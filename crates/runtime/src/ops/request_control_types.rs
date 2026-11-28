@@ -7,6 +7,8 @@ pub enum WorkerSource {
         graph_id: String,
         entrypoint: String,
     },
+    /// First-class pure-Wasm worker (no JavaScript / Scriptw runtime).
+    Wasm(Arc<[u8]>),
 }
 
 impl WorkerSource {

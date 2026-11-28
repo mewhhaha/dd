@@ -2112,6 +2112,30 @@ class _WasmInstance {
         const expName = exp.name;
         exportsObj[expName] = {
           get value() { return _wasmHostCall(4, [instId, expName]); },
+          set value(v) { _wasmHostCall(9, [instId, expName, v]); },
+        };
+      } else if (exp.kind === "memory") {
+        const expName = exp.name;
+        exportsObj[expName] = {
+          read(offset = 0, len) {
+            return _wasmHostCall(5, [instId, expName, offset, len]);
+          },
+          write(offset, source) {
+            const bytes = _bufferBytes(source);
+            if (bytes === null) {
+              throw new _TypeError("WebAssembly.Memory.write(): Argument 1 must be a buffer source");
+            }
+            _wasmHostCall(6, [instId, expName, offset, bytes]);
+          },
+          grow(delta) {
+            return _wasmHostCall(8, [instId, expName, delta]);
+          },
+          get byteLength() {
+            return _wasmHostCall(7, [instId, expName]).byteLength;
+          },
+          get buffer() {
+            return _wasmHostCall(5, [instId, expName, 0]).buffer;
+          },
         };
       }
     }

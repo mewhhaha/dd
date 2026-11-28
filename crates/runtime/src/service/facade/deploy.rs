@@ -108,6 +108,42 @@ impl RuntimeService {
             .await
     }
 
+    /// Deploys a first-class pure-Wasm worker (no JS / Scriptw runtime) with
+    /// default [`DeployConfig`].
+    ///
+    /// The binary must export `memory`, `dd_alloc(i32) -> i32`, and either
+    /// `dd_fetch(i32, i32) -> i64` (full HTTP binary frame) or
+    /// `dd_handle(i32, i32) -> i64` (raw request body -> `200 OK` bytes).
+    pub async fn deploy_wasm(&self, worker_name: String, wasm_bytes: Vec<u8>) -> Result<String> {
+        self.deploy_wasm_with_config(worker_name, wasm_bytes, DeployConfig::default())
+            .await
+    }
+
+    /// Deploys a first-class pure-Wasm worker with explicit [`DeployConfig`].
+    pub async fn deploy_wasm_with_config(
+        &self,
+        worker_name: String,
+        wasm_bytes: Vec<u8>,
+        config: DeployConfig,
+    ) -> Result<String> {
+        use base64::Engine as _;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&wasm_bytes);
+        self.deploy_with_bundle_config_lifecycle_and_server_modules(
+            worker_name,
+            String::new(),
+            config,
+            Vec::new(),
+            vec![DeployServerModule {
+                path: "worker.wasm".to_string(),
+                kind: common::DeployServerModuleKind::CompiledWasm,
+                content_base64: encoded,
+            }],
+            None,
+            false,
+        )
+        .await
+    }
+
     pub async fn deploy_with_bundle_config(
         &self,
         worker_name: String,

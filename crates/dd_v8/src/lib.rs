@@ -33,3 +33,7 @@ pub use runtime::{
 };
 pub use serde_v8::{ToJsBuffer, WireValue};
 pub use state::OpState;
+pub use wasm_api::{
+    PureWasmEntrypoint, PureWasmInstance, PureWasmLogFn, PureWasmModule, PureWasmRequest,
+    PureWasmResponse, precompile_wasm_module,
+};

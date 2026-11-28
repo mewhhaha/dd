@@ -47,5 +47,6 @@ mod sessions;
 mod shutdown;
 mod startup;
 mod streaming;
+mod wasm_workers;
 
 use self::fixtures::*;

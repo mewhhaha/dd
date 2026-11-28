@@ -479,3 +479,395 @@ async fn wake_with_op_state_preserves_concurrent_in_flight_ops() {
         .clone();
     assert_eq!(logged, vec!["a=first".to_string(), "b=second".to_string()]);
 }
+
+fn push_leb_u32(out: &mut Vec<u8>, mut val: u32) {
+    loop {
+        let mut byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
+}
+
+fn push_section(wasm: &mut Vec<u8>, id: u8, payload: &[u8]) {
+    wasm.push(id);
+    push_leb_u32(wasm, payload.len() as u32);
+    wasm.extend_from_slice(payload);
+}
+
+fn push_name(out: &mut Vec<u8>, name: &str) {
+    push_leb_u32(out, name.len() as u32);
+    out.extend_from_slice(name.as_bytes());
+}
+
+/// Builds a valid Wasm module with:
+/// - exported `memory` (1..4 pages)
+/// - exported mutable i32 global `counter` (init = 10)
+/// - exported `bump(delta: i32) -> i32`
+/// - exported `sum_bytes(ptr: i32, len: i32) -> i32`
+fn stateful_guest_wasm() -> Vec<u8> {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+    // Type section:
+    // 0: (i32) -> (i32)
+    // 1: (i32, i32) -> (i32)
+    let types = [2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f];
+    push_section(&mut wasm, 1, &types);
+
+    // Function section: fn 0 -> type 0 (bump), fn 1 -> type 1 (sum_bytes)
+    push_section(&mut wasm, 3, &[2, 0, 1]);
+
+    // Memory section: 1 memory, min=1, max=4
+    push_section(&mut wasm, 5, &[1, 0x01, 1, 4]);
+
+    // Global section: global 0 mutable i32 = 10
+    push_section(&mut wasm, 6, &[1, 0x7f, 0x01, 0x41, 10, 0x0b]);
+
+    // Export section
+    let mut exports = vec![4];
+    push_name(&mut exports, "memory");
+    exports.extend_from_slice(&[0x02, 0]);
+    push_name(&mut exports, "counter");
+    exports.extend_from_slice(&[0x03, 0]);
+    push_name(&mut exports, "bump");
+    exports.extend_from_slice(&[0x00, 0]);
+    push_name(&mut exports, "sum_bytes");
+    exports.extend_from_slice(&[0x00, 1]);
+    push_section(&mut wasm, 7, &exports);
+
+    // Code section
+    // fn 0: global.get 0; local.get 0; i32.add; global.set 0; global.get 0; end
+    let fn0 = [0, 0x23, 0, 0x20, 0, 0x6a, 0x24, 0, 0x23, 0, 0x0b];
+    // fn 1(ptr=0, len=1): local acc=2, i=3
+    let fn1 = [
+        1, 2, 0x7f, // 2 i32 locals (acc=2, i=3)
+        0x02, 0x40, // block
+        0x03, 0x40, // loop
+        0x20, 3, 0x20, 1, 0x4f, // i >=u len
+        0x0d, 1, // br_if 1 (break)
+        0x20, 2, // acc
+        0x20, 0, 0x20, 3, 0x6a, // ptr + i
+        0x2d, 0, 0, // i32.load8_u align=0 offset=0
+        0x6a, 0x21, 2, // acc = acc + byte
+        0x20, 3, 0x41, 1, 0x6a, 0x21, 3, // i += 1
+        0x0c, 0,    // br 0
+        0x0b, // end loop
+        0x0b, // end block
+        0x20, 2,    // return acc
+        0x0b, // end fn
+    ];
+    let mut code = vec![2];
+    push_leb_u32(&mut code, fn0.len() as u32);
+    code.extend_from_slice(&fn0);
+    push_leb_u32(&mut code, fn1.len() as u32);
+    code.extend_from_slice(&fn1);
+    push_section(&mut wasm, 10, &code);
+    wasm
+}
+
+/// Builds a pure-Wasm `dd_handle` worker importing `dd::log` + `dd::now_ms`:
+/// - increments mutable hit counter `g0` on each request
+/// - logs the incoming request body via `dd::log`
+/// - checks `dd::now_ms() > 0`
+/// - returns `[b'0' + hits, now_ok_char, b':', ...input_bytes]` at offset 4096
+/// - if input starts with `b'S'`, spins forever reading memory[0] (for termination test)
+fn pure_wasm_handle_test_module() -> Vec<u8> {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+
+    // Types:
+    // 0: (i32, i32) -> ()        (dd::log, dd_dealloc)
+    // 1: () -> (i64)             (dd::now_ms)
+    // 2: (i32) -> (i32)          (dd_alloc)
+    // 3: (i32, i32) -> (i64)     (dd_handle)
+    let types = [
+        4, 0x60, 2, 0x7f, 0x7f, 0, 0x60, 0, 1, 0x7e, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f,
+        1, 0x7e,
+    ];
+    push_section(&mut wasm, 1, &types);
+
+    // Imports: fn 0 = dd::log (type 0), fn 1 = dd::now_ms (type 1)
+    let mut imports = vec![2];
+    push_name(&mut imports, "dd");
+    push_name(&mut imports, "log");
+    imports.extend_from_slice(&[0x00, 0]);
+    push_name(&mut imports, "dd");
+    push_name(&mut imports, "now_ms");
+    imports.extend_from_slice(&[0x00, 1]);
+    push_section(&mut wasm, 2, &imports);
+
+    // Defined functions:
+    // fn 2 = dd_alloc (type 2)
+    // fn 3 = dd_handle (type 3)
+    // fn 4 = dd_dealloc (type 0)
+    push_section(&mut wasm, 3, &[3, 2, 3, 0]);
+
+    // Memory: 1 page (min=1, max=4)
+    push_section(&mut wasm, 5, &[1, 0x01, 1, 4]);
+
+    // Globals: g0 = hits (mutable i32 = 0)
+    push_section(&mut wasm, 6, &[1, 0x7f, 0x01, 0x41, 0, 0x0b]);
+
+    // Exports: memory, dd_alloc(2), dd_handle(3), dd_dealloc(4)
+    let mut exports = vec![4];
+    push_name(&mut exports, "memory");
+    exports.extend_from_slice(&[0x02, 0]);
+    push_name(&mut exports, "dd_alloc");
+    exports.extend_from_slice(&[0x00, 2]);
+    push_name(&mut exports, "dd_handle");
+    exports.extend_from_slice(&[0x00, 3]);
+    push_name(&mut exports, "dd_dealloc");
+    exports.extend_from_slice(&[0x00, 4]);
+    push_section(&mut wasm, 7, &exports);
+
+    // fn 2: dd_alloc(_len) -> 256 (0x80 0x02 signed LEB)
+    let fn_alloc = [0, 0x41, 0x80, 0x02, 0x0b];
+    // fn 3: dd_handle(ptr=0, len=1) -> i64
+    // locals: i=2 (i32), out_len=3 (i32)
+    let mut fn_handle = vec![1, 2, 0x7f];
+    // If len > 0 && load8_u(ptr) == 83 ('S'), spin forever incrementing mem[0]
+    fn_handle.extend_from_slice(&[
+        0x20, 1, 0x41, 0, 0x4b, // len >u 0
+        0x04, 0x40, // if
+        0x20, 0, 0x2d, 0, 0, 0x41, 0xd3, 0x00, 0x46, // load8_u(ptr) == 83
+        0x04, 0x40, // if
+        0x03, 0x40, // loop
+        0x41, 0, 0x41, 0, 0x28, 2, 0, 0x41, 1, 0x6a, 0x36, 2, 0, // mem[0] = mem[0] + 1
+        0x0c, 0,    // br 0
+        0x0b, // end loop
+        0x0b, // end if
+        0x0b, // end if
+    ]);
+    // g0 += 1
+    fn_handle.extend_from_slice(&[0x23, 0, 0x41, 1, 0x6a, 0x24, 0]);
+    // call dd::log(ptr, len)
+    fn_handle.extend_from_slice(&[0x20, 0, 0x20, 1, 0x10, 0]);
+    // mem[4096] = '0' + g0
+    fn_handle.extend_from_slice(&[0x41, 0x80, 0x20, 0x41, 48, 0x23, 0, 0x6a, 0x3a, 0, 0]);
+    // mem[4097] = (dd::now_ms() > 0) ? 'T' : 'F'
+    fn_handle.extend_from_slice(&[
+        0x41, 0x81, 0x20, // addr 4097
+        0x41, 0xd4, 0x00, // 'T' (84)
+        0x41, 0xc6, 0x00, // 'F' (70)
+        0x10, 1, // call dd::now_ms()
+        0x42, 0, 0x55, // i64.gt_s 0
+        0x1b, // select
+        0x3a, 0, 0, // i32.store8
+    ]);
+    // mem[4098] = ':' (58)
+    fn_handle.extend_from_slice(&[0x41, 0x82, 0x20, 0x41, 58, 0x3a, 0, 0]);
+    // Copy len bytes from ptr..ptr+len to 4099..
+    fn_handle.extend_from_slice(&[
+        0x02, 0x40, // block
+        0x03, 0x40, // loop
+        0x20, 2, 0x20, 1, 0x4f, 0x0d, 1, // if i >=u len break
+        0x41, 0x83, 0x20, 0x20, 2, 0x6a, // 4099 + i
+        0x20, 0, 0x20, 2, 0x6a, 0x2d, 0, 0, // load8_u(ptr + i)
+        0x3a, 0, 0, // store8
+        0x20, 2, 0x41, 1, 0x6a, 0x21, 2, // i += 1
+        0x0c, 0,    // br 0
+        0x0b, // end loop
+        0x0b, // end block
+    ]);
+    // out_len = len + 3
+    fn_handle.extend_from_slice(&[0x20, 1, 0x41, 3, 0x6a, 0x21, 3]);
+    // return (4096 as i64) | ((out_len as i64) << 32)
+    fn_handle.extend_from_slice(&[
+        0x42, 0x80, 0x20, // i64.const 4096
+        0x20, 3, 0xad, // i64.extend_i32_u(out_len)
+        0x42, 32, 0x86, // i64.shl 32
+        0x84, // i64.or
+        0x0b, // end
+    ]);
+
+    // fn 4: dd_dealloc(ptr, len) -> noop
+    let fn_dealloc = [0, 0x0b];
+
+    let mut code = vec![3];
+    push_leb_u32(&mut code, fn_alloc.len() as u32);
+    code.extend_from_slice(&fn_alloc);
+    push_leb_u32(&mut code, fn_handle.len() as u32);
+    code.extend_from_slice(&fn_handle);
+    push_leb_u32(&mut code, fn_dealloc.len() as u32);
+    code.extend_from_slice(&fn_dealloc);
+    push_section(&mut wasm, 10, &code);
+    wasm
+}
+
+#[tokio::test]
+async fn hibernate_wake_preserves_aot_webassembly_memory_and_globals() {
+    let wasm_bytes = stateful_guest_wasm();
+    let wasm_array_lit = wasm_bytes
+        .iter()
+        .map(|b| b.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let mut rt1 = JsRuntime::new(RuntimeOptions {
+        ops: test_ops(),
+        ..Default::default()
+    })
+    .expect("create runtime 1");
+
+    let script = format!(
+        r#"
+        return (async () => {{
+          const bytes = new Uint8Array([{wasm_array_lit}]);
+          if (!WebAssembly.validate(bytes)) throw new Error("validate failed");
+          const {{ module, instance }} = await WebAssembly.instantiate(bytes);
+          if (WebAssembly.Module.exports(module).length !== 4) throw new Error("exports len");
+          const beforeBump = instance.exports.bump(5); // 10 -> 15
+          instance.exports.counter.value = 100;
+          instance.exports.memory.write(64, new Uint8Array([10, 20, 30, 40]));
+          const beforeSum = instance.exports.sum_bytes(64, 4); // 100
+          const beforePages = instance.exports.memory.byteLength;
+
+          // Park mid-await — isolate will hibernate with live AOT WebAssembly memory & globals!
+          const reply = await ops.op_slow_io("wasm-hop");
+
+          // Verify AOT linear memory, mutable global, and grow() all survived wake!
+          const afterGlobal = instance.exports.counter.value;
+          const afterBump = instance.exports.bump(7); // 100 -> 107
+          const afterSum = instance.exports.sum_bytes(64, 4); // 100
+          const readBack = Array.from(instance.exports.memory.read(64, 4)).join(",");
+          const prevPages = instance.exports.memory.grow(1);
+          const grownBytes = instance.exports.memory.byteLength;
+          return `${{beforeBump}}|${{beforeSum}}|${{beforePages}}|${{reply}}|${{afterGlobal}}|${{afterBump}}|${{afterSum}}|${{readBack}}|${{prevPages}}|${{grownBytes}}`;
+        }})();
+        "#
+    );
+
+    let promise1 = rt1.execute_with_ops("<wasm-hib>", &script).expect("start");
+    rt1.drain_microtasks().expect("drain");
+    assert!(
+        rt1.can_hibernate(),
+        "runtime with live AOT WebAssembly handles must support hibernation"
+    );
+    assert_eq!(rt1.pending_io_count(), 1);
+
+    let hib = rt1.hibernate(&[&promise1]).expect("hibernate with wasm");
+    assert_eq!(
+        u32::from_le_bytes(hib.bytes()[8..12].try_into().unwrap()),
+        4,
+        "guest-Wasm zstd hibernation emits DDHB0001 v4"
+    );
+    let pending_id = hib.pending_ops()[0].id;
+    let blob = hib.bytes().to_vec();
+
+    let mut woken = JsRuntime::wake(
+        RuntimeOptions {
+            ops: test_ops(),
+            ..Default::default()
+        },
+        &blob,
+    )
+    .expect("wake runtime with wasm");
+    let promise2 = woken.retained.into_iter().next().unwrap();
+    woken
+        .runtime
+        .settle_pending_op(pending_id, Ok(WireValue::String("resumed".to_string())))
+        .expect("settle");
+    let out = woken.runtime.resolve(promise2).await.expect("resolve");
+    assert_eq!(
+        woken.runtime.value_to_string(&out).expect("to_string"),
+        "15|100|65536|resumed|100|107|100|10,20,30,40|1|131072"
+    );
+}
+
+#[test]
+fn pure_wasm_instance_handle_hibernation_and_termination() {
+    use dd_v8::{PureWasmEntrypoint, PureWasmInstance, PureWasmModule, PureWasmRequest};
+    use std::sync::{Arc, Mutex};
+
+    let bytes = pure_wasm_handle_test_module();
+    let module = PureWasmModule::compile(&bytes).expect("compile pure wasm");
+    assert_eq!(module.entrypoint(), PureWasmEntrypoint::Handle);
+
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log_cb = {
+        let logs = Arc::clone(&logs);
+        Arc::new(move |msg: &str| {
+            logs.lock().unwrap().push(msg.to_string());
+        })
+    };
+
+    let mut inst =
+        PureWasmInstance::new(Arc::clone(&module), 16 * 1024 * 1024, Some(log_cb.clone()))
+            .expect("instantiate pure wasm");
+    let resp1 = inst
+        .invoke(
+            PureWasmRequest {
+                method: "POST",
+                url: "http://worker/",
+                headers: &[],
+                body: b"alpha",
+            },
+            1_700_000_000_000,
+            1024 * 1024,
+        )
+        .expect("invoke 1");
+    assert_eq!(resp1.status, 200);
+    assert_eq!(resp1.body, b"1T:alpha");
+    assert_eq!(&*logs.lock().unwrap(), &["alpha".to_string()]);
+
+    // Hibernate pure-Wasm Store to compressed DDPW0001 bytes and verify tiny size!
+    let hib_bytes = inst.hibernate().expect("hibernate pure wasm");
+    assert_eq!(&hib_bytes[..8], b"DDPW0001");
+    assert!(
+        hib_bytes.len() < 16 * 1024,
+        "pure-Wasm zstd hibernation blob should be tiny, got {} bytes",
+        hib_bytes.len()
+    );
+
+    // Wake in a fresh Store — hit counter g0=1 must be preserved!
+    let mut woken = PureWasmInstance::wake(
+        Arc::clone(&module),
+        16 * 1024 * 1024,
+        Some(log_cb.clone()),
+        &hib_bytes,
+    )
+    .expect("wake pure wasm");
+    let resp2 = woken
+        .invoke(
+            PureWasmRequest {
+                method: "POST",
+                url: "http://worker/",
+                headers: &[],
+                body: b"beta",
+            },
+            1_700_000_000_123,
+            1024 * 1024,
+        )
+        .expect("invoke 2");
+    assert_eq!(resp2.status, 200);
+    assert_eq!(resp2.body, b"2T:beta");
+
+    // Verify fault-based termination kills an infinite loop cleanly via RuntimeHandle!
+    let handle = woken.handle();
+    let killer = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(handle.terminate_execution());
+    });
+    let err = woken
+        .invoke(
+            PureWasmRequest {
+                method: "POST",
+                url: "http://worker/",
+                headers: &[],
+                body: b"SPIN",
+            },
+            1_700_000_000_200,
+            1024 * 1024,
+        )
+        .expect_err("infinite loop must terminate");
+    killer.join().unwrap();
+    assert!(woken.is_terminated());
+    assert!(
+        err.to_string().contains("terminated"),
+        "unexpected error: {err}"
+    );
+}

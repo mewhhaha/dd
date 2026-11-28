@@ -170,11 +170,40 @@ impl WorkerManager {
     }
 }
 
+const MAX_PURE_WASM_MODULE_BYTES: usize = 16 * 1024 * 1024;
+
 pub(in crate::service) fn deployed_worker_source(
     module_registry: &crate::module_registry::ModuleRegistry,
     source: &str,
     server_modules: &[DeployServerModule],
 ) -> Result<crate::ops::WorkerSource> {
+    if source.trim().is_empty()
+        && server_modules.len() == 1
+        && server_modules[0].kind == common::DeployServerModuleKind::CompiledWasm
+    {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(server_modules[0].content_base64.as_bytes())
+            .map_err(|error| {
+                PlatformError::bad_request(format!(
+                    "invalid pure-Wasm module base64 for {}: {error}",
+                    server_modules[0].path
+                ))
+            })?;
+        if bytes.len() > MAX_PURE_WASM_MODULE_BYTES {
+            return Err(PlatformError::bad_request(format!(
+                "pure-Wasm worker exceeds {MAX_PURE_WASM_MODULE_BYTES} bytes"
+            )));
+        }
+        if bytes.len() < 8 || &bytes[..4] != b"\0asm" {
+            return Err(PlatformError::bad_request(
+                "pure-Wasm worker must be a valid WebAssembly binary",
+            ));
+        }
+        return Ok(crate::ops::WorkerSource::Wasm(Arc::from(
+            bytes.into_boxed_slice(),
+        )));
+    }
     if server_modules.is_empty() {
         return Ok(crate::ops::WorkerSource::inline(source.to_string()));
     }

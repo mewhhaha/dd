@@ -43,6 +43,33 @@ impl DeploymentValidator {
             .acquire_owned()
             .await
             .map_err(|_| PlatformError::internal("deployment validator is closed"))?;
+        if let WorkerSource::Wasm(bytes) = source {
+            let timeout = self.timeout;
+            let (reply, receive) = oneshot::channel();
+            std::thread::Builder::new()
+                .name("dd-wasm-deployment-validation".to_string())
+                .spawn(move || {
+                    let _permit = permit;
+                    let result = dd_v8::PureWasmModule::compile(&bytes)
+                        .map(|_| ())
+                        .map_err(|error| PlatformError::bad_request(error.to_string()));
+                    let _ = reply.send(result);
+                })
+                .map_err(|error| {
+                    PlatformError::internal(format!("starting wasm deployment validator: {error}"))
+                })?;
+            return tokio::time::timeout(timeout, receive)
+                .await
+                .map_err(|_| {
+                    PlatformError::runtime(format!(
+                        "deployment startup exceeded {} ms",
+                        timeout.as_millis()
+                    ))
+                })?
+                .map_err(|_| {
+                    PlatformError::internal("wasm deployment validator exited without a result")
+                })?;
+        }
         let snapshot = self.snapshot;
         let max_heap_bytes = self.max_heap_bytes;
         let policy = self.policy;

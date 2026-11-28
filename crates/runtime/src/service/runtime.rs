@@ -491,6 +491,9 @@ async fn wake_hibernated_isolate(
 }
 
 pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateHandle> {
+    if let crate::ops::WorkerSource::Wasm(wasm_bytes) = start.source.clone() {
+        return spawn_pure_wasm_isolate_thread(start, wasm_bytes);
+    }
     let IsolateThreadStart {
         admission,
         snapshot,
@@ -1236,5 +1239,471 @@ async fn handle_isolate_command_or_fail(
                 .await;
             false
         }
+    }
+}
+
+enum PureWasmVmState {
+    Awake(Box<dd_v8::PureWasmInstance>),
+    Hibernated(HibernatedImage),
+}
+
+fn spawn_pure_wasm_isolate_thread(
+    start: IsolateThreadStart,
+    wasm_bytes: Arc<[u8]>,
+) -> Result<IsolateHandle> {
+    let IsolateThreadStart {
+        admission,
+        console,
+        execution_limits,
+        io_hibernate_after,
+        io_hibernate_storage,
+        hibernation_dir,
+        worker_name,
+        generation,
+        isolate_id,
+        event_tx,
+        thread_tracker,
+        ..
+    } = start;
+    let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(());
+    let slot_starting = Arc::clone(&admission.starting);
+    let (command_tx, mut command_rx) = mpsc::channel(ISOLATE_COMMAND_CHANNEL_CAPACITY);
+    let request_control_inbox = crate::ops::RequestControlInbox::default();
+    let v8_handle = Arc::new(StdMutex::new(None));
+    let thread_v8_handle = Arc::clone(&v8_handle);
+    let thread_name = format!("dd-wasm-{worker_name}-{generation}-{isolate_id}");
+    let thread_event_tx = event_tx.clone();
+    let exit_event_tx = event_tx.clone();
+    let exit_worker_name = worker_name.clone();
+    let thread_guard = thread_tracker.register();
+
+    thread::Builder::new()
+        .name(thread_name)
+        .spawn(move || {
+            let runtime = match Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(error) => {
+                    drop(thread_guard);
+                    let _ = thread_event_tx.blocking_send(RuntimeEvent::IsolateFailed {
+                        worker_name: worker_name.clone(),
+                        generation,
+                        isolate_id,
+                        error: PlatformError::internal(error.to_string()),
+                    });
+                    let _ = exit_event_tx.blocking_send(RuntimeEvent::IsolateExited {
+                        worker_name: exit_worker_name.clone(),
+                        generation,
+                        isolate_id,
+                    });
+                    return;
+                }
+            };
+
+            runtime.block_on(async move {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => {},
+                    _ = async move {
+                        let module = match dd_v8::PureWasmModule::compile(&wasm_bytes) {
+                            Ok(module) => module,
+                            Err(error) => {
+                                let _ = event_tx.send(RuntimeEvent::IsolateFailed {
+                                    worker_name: worker_name.clone(),
+                                    generation,
+                                    isolate_id,
+                                    error: PlatformError::runtime(error.to_string()),
+                                }).await;
+                                return;
+                            }
+                        };
+                        let active_request_id = Arc::new(StdMutex::new(String::new()));
+                        let log_cb: dd_v8::PureWasmLogFn = {
+                            let console = console.clone();
+                            let worker_name = worker_name.clone();
+                            let active_request_id = Arc::clone(&active_request_id);
+                            Arc::new(move |message: &str| {
+                                let request_id = active_request_id
+                                    .lock()
+                                    .expect("wasm request_id mutex poisoned")
+                                    .clone();
+                                let _ = console.0.send(crate::ops::WorkerConsoleLine {
+                                    worker: worker_name.clone(),
+                                    request_id,
+                                    level: crate::ops::WorkerConsoleLevel::Info,
+                                    message: message.to_string(),
+                                });
+                            })
+                        };
+                        let max_mem = execution_limits.max_isolate_heap_bytes;
+                        let instance = match dd_v8::PureWasmInstance::new(
+                            Arc::clone(&module),
+                            max_mem,
+                            Some(Arc::clone(&log_cb)),
+                        ) {
+                            Ok(instance) => instance,
+                            Err(error) => {
+                                let _ = event_tx.send(RuntimeEvent::IsolateFailed {
+                                    worker_name: worker_name.clone(),
+                                    generation,
+                                    isolate_id,
+                                    error: PlatformError::runtime(error.to_string()),
+                                }).await;
+                                return;
+                            }
+                        };
+                        *thread_v8_handle.lock().expect("v8 handle mutex poisoned") =
+                            Some(instance.handle());
+                        let _ = event_tx.send(RuntimeEvent::IsolateReady {
+                            worker_name: worker_name.clone(),
+                            generation,
+                            isolate_id,
+                        }).await;
+
+                        let mut vm_state = PureWasmVmState::Awake(Box::new(instance));
+                        loop {
+                            match vm_state {
+                                PureWasmVmState::Awake(mut instance) => {
+                                    let next_cmd = if let Some(delay) = io_hibernate_after {
+                                        tokio::select! {
+                                            command = command_rx.recv() => match command {
+                                                Some(cmd) => Some(cmd),
+                                                None => return,
+                                            },
+                                            _ = tokio::time::sleep(delay) => None,
+                                        }
+                                    } else {
+                                        match command_rx.recv().await {
+                                            Some(cmd) => Some(cmd),
+                                            None => return,
+                                        }
+                                    };
+
+                                    match next_cmd {
+                                        Some(command) => {
+                                            let keep_running = execute_pure_wasm_command(
+                                                &mut instance,
+                                                &active_request_id,
+                                                &execution_limits,
+                                                &event_tx,
+                                                &worker_name,
+                                                generation,
+                                                isolate_id,
+                                                command,
+                                            )
+                                            .await;
+                                            if !keep_running {
+                                                return;
+                                            }
+                                            vm_state = PureWasmVmState::Awake(instance);
+                                        }
+                                        None => {
+                                            let bytes = match (*instance).hibernate() {
+                                                Ok(bytes) => bytes,
+                                                Err(error) => {
+                                                    let _ = event_tx.send(RuntimeEvent::IsolateFailed {
+                                                        worker_name: worker_name.clone(),
+                                                        generation,
+                                                        isolate_id,
+                                                        error: PlatformError::runtime(error.to_string()),
+                                                    }).await;
+                                                    return;
+                                                }
+                                            };
+                                            *thread_v8_handle
+                                                .lock()
+                                                .expect("v8 handle mutex poisoned") = None;
+                                            let image = match store_hibernated_image(
+                                                io_hibernate_storage,
+                                                &hibernation_dir,
+                                                isolate_id,
+                                                bytes,
+                                            )
+                                            .await
+                                            {
+                                                Ok(image) => image,
+                                                Err(error) => {
+                                                    let _ = event_tx.send(RuntimeEvent::IsolateFailed {
+                                                        worker_name: worker_name.clone(),
+                                                        generation,
+                                                        isolate_id,
+                                                        error,
+                                                    }).await;
+                                                    return;
+                                                }
+                                            };
+                                            let image_bytes = image.len();
+                                            let _ = event_tx.send(RuntimeEvent::IsolateHibernated {
+                                                worker_name: worker_name.clone(),
+                                                generation,
+                                                isolate_id,
+                                                bytes: image_bytes,
+                                            }).await;
+                                            vm_state = PureWasmVmState::Hibernated(image);
+                                        }
+                                    }
+                                }
+                                PureWasmVmState::Hibernated(image) => {
+                                    let Some(command) = command_rx.recv().await else {
+                                        return;
+                                    };
+                                    let bytes = match image.load().await {
+                                        Ok(bytes) => bytes,
+                                        Err(error) => {
+                                            let _ = event_tx.send(RuntimeEvent::IsolateFailed {
+                                                worker_name: worker_name.clone(),
+                                                generation,
+                                                isolate_id,
+                                                error,
+                                            }).await;
+                                            return;
+                                        }
+                                    };
+                                    let mut instance = match dd_v8::PureWasmInstance::wake(
+                                        Arc::clone(&module),
+                                        max_mem,
+                                        Some(Arc::clone(&log_cb)),
+                                        &bytes,
+                                    ) {
+                                        Ok(instance) => Box::new(instance),
+                                        Err(error) => {
+                                            let _ = event_tx.send(RuntimeEvent::IsolateFailed {
+                                                worker_name: worker_name.clone(),
+                                                generation,
+                                                isolate_id,
+                                                error: PlatformError::runtime(error.to_string()),
+                                            }).await;
+                                            return;
+                                        }
+                                    };
+                                    drop(bytes);
+                                    *thread_v8_handle.lock().expect("v8 handle mutex poisoned") =
+                                        Some(instance.handle());
+                                    let _ = event_tx.send(RuntimeEvent::IsolateWoken {
+                                        worker_name: worker_name.clone(),
+                                        generation,
+                                        isolate_id,
+                                    }).await;
+                                    let keep_running = execute_pure_wasm_command(
+                                        &mut instance,
+                                        &active_request_id,
+                                        &execution_limits,
+                                        &event_tx,
+                                        &worker_name,
+                                        generation,
+                                        isolate_id,
+                                        command,
+                                    )
+                                    .await;
+                                    if !keep_running {
+                                        return;
+                                    }
+                                    vm_state = PureWasmVmState::Awake(instance);
+                                }
+                            }
+                        }
+                    } => {},
+                }
+            });
+            drop(thread_guard);
+            drop(admission);
+            let _ = exit_event_tx.blocking_send(RuntimeEvent::IsolateExited {
+                worker_name: exit_worker_name,
+                generation,
+                isolate_id,
+            });
+        })
+        .map_err(|error| PlatformError::internal(error.to_string()))?;
+
+    Ok(IsolateHandle {
+        shutdown,
+        slot_starting,
+        id: isolate_id,
+        sender: command_tx,
+        v8_handle,
+        request_control_inbox,
+        startup: IsolateStartup::Starting {
+            started_at: Instant::now(),
+        },
+        hibernated: false,
+        hibernated_bytes: 0,
+        internal_rescue: false,
+        inflight_count: 0,
+        active_websocket_sessions: 0,
+        served_requests: 0,
+        last_used_at: Instant::now(),
+        pending_replies: HashMap::new(),
+        pending_wait_until: HashMap::new(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_pure_wasm_command(
+    instance: &mut dd_v8::PureWasmInstance,
+    active_request_id: &StdMutex<String>,
+    execution_limits: &crate::ops::RuntimeExecutionLimits,
+    event_tx: &RuntimeEventSender,
+    worker_name: &str,
+    generation: u64,
+    isolate_id: u64,
+    command: IsolateCommand,
+) -> bool {
+    match command {
+        IsolateCommand::Execute {
+            runtime_request_id,
+            completion_token,
+            request,
+            request_body,
+            stream_response,
+            ..
+        } => {
+            let mut request = *request;
+            if let Some(mut body_rx) = request_body {
+                let mut buffered = std::mem::take(&mut request.body);
+                while let Some(chunk_res) = body_rx.recv().await {
+                    match chunk_res {
+                        Ok(chunk) => {
+                            if buffered.len().saturating_add(chunk.len())
+                                > execution_limits.max_request_body_bytes
+                            {
+                                let _ = event_tx
+                                    .send(RuntimeEvent::RequestFinished {
+                                        worker_name: worker_name.to_string(),
+                                        generation,
+                                        isolate_id,
+                                        request_id: runtime_request_id,
+                                        completion_token,
+                                        finished_at: Instant::now(),
+                                        wait_until_count: 0,
+                                        result: Err(PlatformError::bad_request(
+                                            "request body exceeded limit",
+                                        )),
+                                    })
+                                    .await;
+                                return true;
+                            }
+                            buffered.extend_from_slice(&chunk);
+                        }
+                        Err(msg) => {
+                            let _ = event_tx
+                                .send(RuntimeEvent::RequestFinished {
+                                    worker_name: worker_name.to_string(),
+                                    generation,
+                                    isolate_id,
+                                    request_id: runtime_request_id,
+                                    completion_token,
+                                    finished_at: Instant::now(),
+                                    wait_until_count: 0,
+                                    result: Err(PlatformError::bad_request(msg)),
+                                })
+                                .await;
+                            return true;
+                        }
+                    }
+                }
+                request.body = buffered;
+            }
+
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            *active_request_id
+                .lock()
+                .expect("wasm request_id mutex poisoned") = runtime_request_id.clone();
+
+            let invoke_result = instance.invoke(
+                dd_v8::PureWasmRequest {
+                    method: &request.method,
+                    url: &request.url,
+                    headers: &request.headers,
+                    body: &request.body,
+                },
+                now_ms,
+                execution_limits.max_response_body_bytes,
+            );
+
+            active_request_id
+                .lock()
+                .expect("wasm request_id mutex poisoned")
+                .clear();
+
+            match invoke_result {
+                Ok(resp) if stream_response => {
+                    let status = resp.status;
+                    let _ = event_tx
+                        .send(RuntimeEvent::ResponseStart {
+                            worker_name: worker_name.to_string(),
+                            request_id: runtime_request_id.clone(),
+                            completion_token: completion_token.clone(),
+                            status,
+                            headers: resp.headers,
+                        })
+                        .await;
+                    if !resp.body.is_empty() {
+                        let (reply_tx, reply_rx) = oneshot::channel();
+                        let _ = event_tx
+                            .send(RuntimeEvent::ResponseChunk {
+                                worker_name: worker_name.to_string(),
+                                request_id: runtime_request_id.clone(),
+                                completion_token: completion_token.clone(),
+                                chunk: Bytes::from(resp.body),
+                                reply: reply_tx,
+                            })
+                            .await;
+                        let _ = reply_rx.await;
+                    }
+                    let _ = event_tx
+                        .send(RuntimeEvent::RequestFinished {
+                            worker_name: worker_name.to_string(),
+                            generation,
+                            isolate_id,
+                            request_id: runtime_request_id,
+                            completion_token,
+                            finished_at: Instant::now(),
+                            wait_until_count: 0,
+                            result: Ok(WorkerOutput {
+                                status,
+                                headers: Vec::new(),
+                                body: Vec::new(),
+                            }),
+                        })
+                        .await;
+                }
+                Ok(resp) => {
+                    let _ = event_tx
+                        .send(RuntimeEvent::RequestFinished {
+                            worker_name: worker_name.to_string(),
+                            generation,
+                            isolate_id,
+                            request_id: runtime_request_id,
+                            completion_token,
+                            finished_at: Instant::now(),
+                            wait_until_count: 0,
+                            result: Ok(WorkerOutput {
+                                status: resp.status,
+                                headers: resp.headers,
+                                body: resp.body,
+                            }),
+                        })
+                        .await;
+                }
+                Err(error) => {
+                    let _ = event_tx
+                        .send(RuntimeEvent::RequestFinished {
+                            worker_name: worker_name.to_string(),
+                            generation,
+                            isolate_id,
+                            request_id: runtime_request_id,
+                            completion_token,
+                            finished_at: Instant::now(),
+                            wait_until_count: 0,
+                            result: Err(PlatformError::runtime(error.to_string())),
+                        })
+                        .await;
+                }
+            }
+            !instance.is_terminated()
+        }
+        IsolateCommand::Abort { .. } | IsolateCommand::DrainRequestControl => true,
     }
 }

@@ -53,6 +53,8 @@ const SNAPSHOT_MAGIC: &[u8; 8] = b"DDSW0001";
 const HIBERNATION_MAGIC: &[u8; 8] = b"DDHB0001";
 const HIBERNATION_VERSION_RAW: u32 = 1;
 const HIBERNATION_VERSION_ZSTD: u32 = 2;
+const HIBERNATION_VERSION_RAW_V3: u32 = 3;
+const HIBERNATION_VERSION_ZSTD_V3: u32 = 4;
 const DEFAULT_HIBERNATION_ZSTD_LEVEL: i32 = 1;
 const MAX_HIBERNATION_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 
@@ -130,6 +132,19 @@ pub struct RuntimeHandle {
 }
 
 impl RuntimeHandle {
+    pub(crate) fn from_interrupt(
+        interrupt: wasmtime::InterruptHandle,
+        terminated: Arc<AtomicBool>,
+        alive: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            interrupt: Some(interrupt),
+            terminated,
+            alive,
+            inspector: Arc::new(OnceLock::new()),
+        }
+    }
+
     /// Terminates the JavaScript running on the runtime's thread. Returns false
     /// once the runtime is gone.
     pub fn terminate_execution(&self) -> bool {
@@ -432,7 +447,7 @@ pub fn bundle_source_sha256(source: &str) -> [u8; 32] {
     sha256_bytes(source.as_bytes())
 }
 
-fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -1890,13 +1905,12 @@ impl JsRuntime {
     }
 
     /// Returns `true` when this runtime can currently be serialized via
-    /// [`Self::hibernate`] (live VM, not terminated, no snapshot recorder, no
-    /// DevTools inspector, and no live WebAssembly JS-API handles).
+    /// [`Self::hibernate`] (live VM, not terminated, no snapshot recorder, and
+    /// no DevTools inspector; live AOT `WebAssembly` handles are preserved).
     pub fn can_hibernate(&self) -> bool {
         !self.terminated.load(Ordering::Acquire)
             && self.recorder.is_none()
             && self.inspector_handle.get().is_none()
-            && self.state.wasm.borrow().is_empty()
             && self.vm.is_some()
     }
 
@@ -1975,11 +1989,6 @@ impl JsRuntime {
                 "cannot hibernate a runtime with an active DevTools inspector",
             ));
         }
-        if !self.state.wasm.borrow().is_empty() {
-            return Err(Error::new(
-                "cannot hibernate a runtime with live WebAssembly JS-API handles",
-            ));
-        }
 
         // Flush synchronous continuations so all in-flight async ops have parked.
         self.pump_microtasks()?;
@@ -2009,8 +2018,20 @@ impl JsRuntime {
             (bytes, heap_len)
         };
 
-        // Release Wasm Store + GC heap BEFORE encoding/compressing to minimize peak RSS.
+        // Release JS Wasm Store + GC heap BEFORE capturing guest Wasm snapshots
+        // and compressing to minimize peak RSS.
         self.vm.take();
+
+        let has_guest_wasm = !self.state.wasm.borrow().is_empty();
+        let guest_wasm_bytes = if has_guest_wasm {
+            let mut buf = Vec::new();
+            self.state.wasm.borrow_mut().encode_snapshot(&mut buf)?;
+            // Release guest Wasm Stores immediately after capturing their snapshots.
+            *self.state.wasm.borrow_mut() = WasmHostState::new();
+            Some(buf)
+        } else {
+            None
+        };
 
         let pending_ops = self.pending_io_tickets();
         let pending_meta_snapshot: HashMap<u32, String> = self
@@ -2070,29 +2091,55 @@ impl JsRuntime {
             meta_prefix.extend_from_slice(&wire_args);
         }
 
+        // Optional guest AOT WebAssembly snapshot section (v3/v4 only).
+        let guest_wasm_slice = guest_wasm_bytes.as_deref().unwrap_or(&[]);
+        if has_guest_wasm {
+            meta_prefix.extend_from_slice(&(guest_wasm_slice.len() as u64).to_le_bytes());
+        }
+
         // Length prefix for inner Scriptw/wtime portable snapshot bytes.
         meta_prefix.extend_from_slice(&(embedded_bytes.len() as u64).to_le_bytes());
-        let raw_body_len = meta_prefix.len() + embedded_bytes.len();
+        let raw_body_len = meta_prefix.len() + guest_wasm_slice.len() + embedded_bytes.len();
 
         let mut out = match compression {
             HibernationCompression::None => {
+                let version = if has_guest_wasm {
+                    HIBERNATION_VERSION_RAW_V3
+                } else {
+                    HIBERNATION_VERSION_RAW
+                };
                 let mut out = Vec::with_capacity(8 + 4 + raw_body_len + 32);
                 out.extend_from_slice(HIBERNATION_MAGIC);
-                out.extend_from_slice(&HIBERNATION_VERSION_RAW.to_le_bytes());
+                out.extend_from_slice(&version.to_le_bytes());
                 out.extend_from_slice(&meta_prefix);
+                if has_guest_wasm {
+                    out.extend_from_slice(guest_wasm_slice);
+                }
                 out.extend_from_slice(&embedded_bytes);
                 out
             }
             HibernationCompression::Zstd { level } => {
                 use std::io::Write as _;
+                let version = if has_guest_wasm {
+                    HIBERNATION_VERSION_ZSTD_V3
+                } else {
+                    HIBERNATION_VERSION_ZSTD
+                };
                 let mut out = Vec::with_capacity((raw_body_len / 4).max(64 * 1024));
                 out.extend_from_slice(HIBERNATION_MAGIC);
-                out.extend_from_slice(&HIBERNATION_VERSION_ZSTD.to_le_bytes());
+                out.extend_from_slice(&version.to_le_bytes());
                 out.extend_from_slice(&(raw_body_len as u64).to_le_bytes());
                 let mut encoder = zstd::stream::write::Encoder::new(out, level)
                     .map_err(|e| Error::new(format!("hibernate zstd encoder init failed: {e}")))?;
                 encoder
                     .write_all(&meta_prefix)
+                    .and_then(|()| {
+                        if has_guest_wasm {
+                            encoder.write_all(guest_wasm_slice)
+                        } else {
+                            Ok(())
+                        }
+                    })
                     .and_then(|()| encoder.write_all(&embedded_bytes))
                     .map_err(|e| Error::new(format!("hibernate zstd compress failed: {e}")))?;
                 let mut out = encoder
@@ -2103,6 +2150,7 @@ impl JsRuntime {
             }
         };
         drop(embedded_bytes);
+        drop(guest_wasm_bytes);
         drop(meta_prefix);
 
         // Trailing SHA-256 integrity digest over header + payload.
@@ -2162,9 +2210,15 @@ impl JsRuntime {
 
         let header_and_payload = &bytes[..body_end];
         let version = u32::from_le_bytes(header_and_payload[8..12].try_into().unwrap());
+        let has_guest_wasm = matches!(
+            version,
+            HIBERNATION_VERSION_RAW_V3 | HIBERNATION_VERSION_ZSTD_V3
+        );
         let decoded_payload: std::borrow::Cow<'_, [u8]> = match version {
-            HIBERNATION_VERSION_RAW => std::borrow::Cow::Borrowed(&header_and_payload[12..]),
-            HIBERNATION_VERSION_ZSTD => {
+            HIBERNATION_VERSION_RAW | HIBERNATION_VERSION_RAW_V3 => {
+                std::borrow::Cow::Borrowed(&header_and_payload[12..])
+            }
+            HIBERNATION_VERSION_ZSTD | HIBERNATION_VERSION_ZSTD_V3 => {
                 if header_and_payload.len() < 20 {
                     return Err(Error::new("hibernation snapshot unexpected EOF"));
                 }
@@ -2289,8 +2343,27 @@ impl JsRuntime {
             pending_ops.push(ticket);
         }
 
+        let guest_wasm_len = if has_guest_wasm {
+            usize::try_from(read_u64(body, &mut pos)?)
+                .map_err(|_| Error::new("hibernation guest wasm snapshot length overflow"))?
+        } else {
+            0
+        };
         let embedded_len = usize::try_from(read_u64(body, &mut pos)?)
             .map_err(|_| Error::new("hibernation embedded snapshot length overflow"))?;
+        let wasm_host_state = if has_guest_wasm {
+            let guest_bytes = read_exact(body, &mut pos, guest_wasm_len)?;
+            let mut gpos = 0usize;
+            let state = WasmHostState::decode_snapshot(guest_bytes, &mut gpos)?;
+            if gpos != guest_bytes.len() {
+                return Err(Error::new(
+                    "hibernation guest wasm snapshot has unexpected trailing bytes",
+                ));
+            }
+            state
+        } else {
+            WasmHostState::new()
+        };
         let embedded_bytes = read_exact(body, &mut pos, embedded_len)?;
         if pos != body.len() {
             return Err(Error::new(
@@ -2327,7 +2400,7 @@ impl JsRuntime {
             waker,
             loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
             modules: RefCell::new(module_map),
-            wasm: RefCell::new(WasmHostState::new()),
+            wasm: RefCell::new(wasm_host_state),
             inspector: Arc::clone(&inspector_handle),
             last_wire_out: RefCell::new(Vec::new()),
             pending_bytes_fallback: RefCell::new(None),

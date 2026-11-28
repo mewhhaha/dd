@@ -210,6 +210,9 @@ pub(super) fn worker_source_text<'a>(
                 "export {{ default }} from {specifier:?};\n"
             )))
         }
+        WorkerSource::Wasm(_) => Err(PlatformError::internal(
+            "pure-Wasm worker cannot be loaded through the JavaScript module loader",
+        )),
     }
 }
 

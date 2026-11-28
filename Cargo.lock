@@ -1294,7 +1294,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "wtime-aot-host",
- "wtime-runtime",
  "zstd",
 ]
 
@@ -5743,15 +5742,6 @@ version = "0.1.17"
 source = "git+https://github.com/mewhhaha/wtime.git?tag=v0.1.17#8a330974d4eef25795eb8404464fd2c596302176"
 dependencies = [
  "wtime-types",
-]
-
-[[package]]
-name = "wtime-runtime"
-version = "0.1.17"
-source = "git+https://github.com/mewhhaha/wtime.git?tag=v0.1.17#8a330974d4eef25795eb8404464fd2c596302176"
-dependencies = [
- "wtime-types",
- "wtime-validate",
 ]
 
 [[package]]
