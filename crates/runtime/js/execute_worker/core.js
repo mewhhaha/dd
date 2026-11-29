@@ -271,6 +271,7 @@ const WorkerInvocation = record(function WorkerInvocation(d, body) {
   this.url = d[12];
   this.input_request_id = d[13];
   this.body = body;
+  this.cache_bypass_stale = d[16];
 });
 // Direct zero-JSON invocation record matching WorkerInvocation's exact field order.
 const DirectWorkerInvocation = record(function DirectWorkerInvocation(
@@ -298,6 +299,7 @@ const DirectWorkerInvocation = record(function DirectWorkerInvocation(
   this.url = url;
   this.input_request_id = inputRequestId;
   this.body = null;
+  this.cache_bypass_stale = false;
 });
 // The store asyncContext carries for a request. memory.js runs each memory
 // call under a copy with its own memory scope. The request's handles here
@@ -627,20 +629,6 @@ const createKvBinding = (bindingName) => ObjectFreeze({
     return list;
   },
 });
-
-const hasCacheBypassStaleHeader = (headers) => {
-  for (let i = 0; i < headers.length; i++) {
-    const header = headers[i];
-    if (StringPrototypeToLowerCase(String(header[0] || "")) !== "x-dd-cache-bypass-stale") {
-      continue;
-    }
-    const normalized = StringPrototypeToLowerCase(String(header[1] || ""));
-    if (normalized === "1" || normalized === "true" || normalized === "yes") {
-      return true;
-    }
-  }
-  return false;
-};
 
 // The worker's request body, read from the host stream `handle` as the
 // worker reads it.

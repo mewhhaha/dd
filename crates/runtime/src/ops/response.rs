@@ -178,28 +178,65 @@ pub(crate) fn op_request_wait_until_finish(state: &mut OpState, completion_handl
     true
 }
 
+/// Start streaming and return whether the first chunk was admitted with the headers.
 pub(crate) fn op_response_start(
     state: &mut OpState,
     completion_handle: u32,
     status: u16,
     headers_handle: u32,
-) {
+    static_body: Option<JsBuffer>,
+) -> bool {
     let headers = state
         .borrow_mut::<HttpPreparedHeaders>()
         .take(headers_handle)
         .unwrap_or_default();
     let Some(context) = active_request_context_for_completion(state, completion_handle) else {
-        return;
+        return false;
     };
-    let _ = emit_isolate_event(
+
+    let limits = state.borrow::<RuntimeExecutionLimits>();
+    let first_chunk = static_body.and_then(|body| {
+        let len = body.len();
+        if len == 0
+            || len
+                > limits
+                    .max_response_body_bytes
+                    .min(response_chunk_limit(limits))
+        {
+            return None;
+        }
+        let permit = limits
+            .response_byte_budget
+            .clone()
+            .try_acquire_many_owned(len as u32)
+            .ok()?;
+        Some(admitted_response_chunk(body.into_vec(), permit))
+    });
+    let admitted = first_chunk.is_some();
+    emit_isolate_event(
         state,
         IsolateEventPayload::ResponseStart {
             request_id: context.request_id,
             completion_token: context.completion_token,
             status,
             headers: crate::web::sorted_headers(headers),
+            first_chunk,
         },
-    );
+    )
+    .is_ok()
+        && admitted
+}
+
+fn response_chunk_limit(limits: &RuntimeExecutionLimits) -> usize {
+    limits.max_buffered_response_bytes.min(64 * 1024)
+}
+
+fn admitted_response_chunk(bytes: Vec<u8>, permit: tokio::sync::OwnedSemaphorePermit) -> Bytes {
+    Bytes::from_owner(BufferedResponseChunk {
+        // A retained chunk must keep only the bytes charged to its permit.
+        bytes: Bytes::from(bytes.into_boxed_slice()),
+        _permit: permit,
+    })
 }
 
 struct BufferedResponseChunk {
@@ -254,7 +291,7 @@ impl ResponseSink {
     }
 
     async fn write(&self, mut bytes: Bytes) -> Result<()> {
-        let max_chunk = self.limits.max_buffered_response_bytes.min(64 * 1024);
+        let max_chunk = response_chunk_limit(&self.limits);
         while !bytes.is_empty() {
             let len = bytes.len().min(max_chunk);
             let permit = self
@@ -264,12 +301,7 @@ impl ResponseSink {
                 .acquire_many_owned(len as u32)
                 .await
                 .map_err(|_| PlatformError::internal("response byte budget closed"))?;
-            let chunk = Bytes::from_owner(BufferedResponseChunk {
-                // A queued chunk must not keep a larger allocation alive on a small permit.
-                // Vec takes ownership directly when the original allocation is unique.
-                bytes: Bytes::from(Vec::from(bytes.split_to(len)).into_boxed_slice()),
-                _permit: permit,
-            });
+            let chunk = admitted_response_chunk(Vec::from(bytes.split_to(len)), permit);
             let (reply, ack) = oneshot::channel();
             if !(self.sender)(IsolateEventPayload::ResponseChunk {
                 request_id: self.context.request_id.clone(),

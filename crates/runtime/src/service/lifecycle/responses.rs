@@ -11,15 +11,25 @@ impl WorkerManager {
         completion_token: &str,
         status: u16,
         headers: Vec<(String, String)>,
+        first_chunk: Option<Bytes>,
     ) {
         let Some(registration) = self.stream_registrations.get_mut(request_id) else {
             return;
         };
-        if registration.worker_name != worker_name {
+        if registration.started || registration.worker_name != worker_name {
             return;
         }
         if registration.completion_token.as_deref() != Some(completion_token) {
             return;
+        }
+        if let Some(chunk) = first_chunk {
+            // The start event carries pre-admitted bytes. Enqueue them before
+            // exposing headers so the caller sees the chunk on its first poll.
+            let len = chunk.len();
+            if registration.body_sender.try_send(chunk).is_err() {
+                return;
+            }
+            registration.bytes_sent = len;
         }
         registration.started = true;
         if let Some(ready) = registration.ready.take() {

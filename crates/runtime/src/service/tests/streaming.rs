@@ -19,7 +19,8 @@ async fn response_paths_preserve_canonical_urls_and_repeated_headers() {
               }
             });
             return new Response(body, { headers: [
-              ["X-Test", "one"], ["Set-Cookie", "a=1"], ["x-test", "two"], ["set-cookie", "b=2"]
+              ["X-Test", "one"], ["Set-Cookie", "a=1"], ["x-test", "two"], ["set-cookie", "b=2"],
+              ["x-seen", request.headers.get("x-input") ?? "absent"],
             ] });
           }
         };
@@ -31,6 +32,7 @@ async fn response_paths_preserve_canonical_urls_and_repeated_headers() {
     let expected_headers = vec![
         ("set-cookie".into(), "a=1".into()),
         ("set-cookie".into(), "b=2".into()),
+        ("x-seen".into(), "absent".into()),
         ("x-test".into(), "one, two".into()),
     ];
     let request = |path: &str| WorkerInvocation {
@@ -48,16 +50,25 @@ async fn response_paths_preserve_canonical_urls_and_repeated_headers() {
             format!("https://example.org/{path}").as_bytes()
         );
     }
-    let mut stream = service
-        .invoke_stream(worker.into(), request("stream"))
-        .await
-        .expect("stream response");
-    assert_eq!(stream.headers, expected_headers);
-    let mut body = Vec::new();
-    while let Some(chunk) = stream.body.recv().await {
-        body.extend_from_slice(&chunk.expect("body chunk"));
+    for path in ["inline", "stream"] {
+        let mut invocation = request(path);
+        invocation.headers = vec![
+            ("X-Input".into(), " one ".into()),
+            ("x-input".into(), "two".into()),
+        ];
+        let mut stream = service
+            .invoke_stream(worker.into(), invocation)
+            .await
+            .expect("stream response");
+        let mut expected_stream_headers = expected_headers.clone();
+        expected_stream_headers[2].1 = "one, two".into();
+        assert_eq!(stream.headers, expected_stream_headers);
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.body.recv().await {
+            body.extend_from_slice(&chunk.expect("body chunk"));
+        }
+        assert_eq!(body, format!("https://example.org/{path}").as_bytes());
     }
-    assert_eq!(body, b"https://example.org/stream");
 }
 
 #[tokio::test]

@@ -143,6 +143,7 @@ pub enum IsolateEventPayload {
         completion_token: String,
         status: u16,
         headers: Vec<(String, String)>,
+        first_chunk: Option<Bytes>,
     },
     ResponseChunk {
         request_id: String,

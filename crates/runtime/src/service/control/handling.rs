@@ -329,6 +329,7 @@ impl WorkerManager {
                 completion_token,
                 status,
                 headers,
+                first_chunk,
             } => {
                 self.handle_response_start(
                     &worker_name,
@@ -336,6 +337,7 @@ impl WorkerManager {
                     &completion_token,
                     status,
                     headers,
+                    first_chunk,
                 );
             }
             RuntimeEvent::ResponseChunk {

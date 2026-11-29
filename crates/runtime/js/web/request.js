@@ -226,12 +226,11 @@ return (() => {
   idl.configureInterface(Request);
   B.mixinBody(Request.prototype, body, mime);
   c.Request = idl.createInterfaceConverter("Request", Request.prototype);
-  function fromHostRequest(url, method, makeBody, headers, makeSignal, urlIsCanonical) {
-    // Direct dispatch canonicalizes the URL before crossing into the worker.
-    const s = defaults(urlIsCanonical ? url : parseURL(url), methodOf(method));
+  function fromHostRequest(url, method, makeBody, headers, makeSignal) {
+    const s = defaults(url, methodOf(method));
     if ((s.method === "GET" || s.method === "HEAD") && makeBody != null)
       throw new p.TypeError("Request with GET/HEAD method cannot have body");
-    if (headers?.length) s.list = H.normalizeHostHeaders(headers);
+    if (headers?.length) s.list = headers;
     s.makeBody = makeBody ?? null;
     s.makeSignal = makeSignal ?? null;
     return wrap(s);

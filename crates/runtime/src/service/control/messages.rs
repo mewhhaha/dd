@@ -129,6 +129,7 @@ pub(in crate::service) enum RuntimeEvent {
         completion_token: String,
         status: u16,
         headers: Vec<(String, String)>,
+        first_chunk: Option<Bytes>,
     },
     ResponseChunk {
         worker_name: String,

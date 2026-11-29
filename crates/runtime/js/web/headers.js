@@ -202,7 +202,6 @@ return (() => {
     fillHeaderList,
     getHeader,
     headersFromHeaderList,
-    normalizeHostHeaders: normalize,
     headerListFromHeaders: (value) => value[slots],
     guardFromHeaders: (value) => value[guard],
   };

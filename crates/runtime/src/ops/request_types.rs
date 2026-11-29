@@ -133,10 +133,11 @@ pub(crate) struct WorkerRequestPayload {
     pub(crate) method: String,
     pub(crate) url: String,
     pub(crate) input_request_id: String,
+    pub(crate) cache_bypass_stale: bool,
 }
 
 /// Compact positional tuple serialized for `op_request_invocation_take` so JS
-/// skips parsing 16 object key strings on every incoming request.
+/// skips parsing object key strings on every incoming request.
 #[derive(Debug, Serialize)]
 pub(crate) struct WorkerRequestTaken(
     pub(crate) String,                      // 0: request_id
@@ -155,6 +156,7 @@ pub(crate) struct WorkerRequestTaken(
     pub(crate) String,                      // 13: input_request_id
     pub(crate) u64,                         // 14: now_ms
     pub(crate) f64,                         // 15: perf_ms
+    pub(crate) bool,                        // 16: cache_bypass_stale
 );
 
 pub(crate) type MemoryRequestScopes = HandleTable<MemoryRequestScope>;
@@ -469,6 +471,7 @@ mod tests {
             method: "POST".to_string(),
             url: "http://worker/path".to_string(),
             input_request_id: "user-1".to_string(),
+            cache_bypass_stale: false,
         });
 
         let descriptor = handles.remove(handle).expect("descriptor should exist");

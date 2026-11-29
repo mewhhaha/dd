@@ -339,12 +339,13 @@ const storeResponseHeaders = (headers) => toHandle(op_http_headers_store(
   ArrayIsArray(headers) ? headers : [],
 ));
 
-const emitResponseStart = (requestContext, status, headersHandle) => {
+const emitResponseStart = (requestContext, status, headersHandle, staticChunk) => {
   syncFrozenTimeNow();
-  op_response_start(
+  return op_response_start(
     requestContext.completionHandle,
     status,
     headersHandle,
+    staticChunk,
   );
 };
 
@@ -456,15 +457,20 @@ const completeStreamOrAsyncResponse = async (
     const bodyChunks = streamResponse ? null : [];
     let bodyLength = 0;
     let forwarded;
-    if (streamResponse) {
-      emitResponseStart(requestContext, status, storeResponseHeaders(headers));
-    }
+    const hasStaticBody = staticBody !== undefined && staticBody !== null && invocation.method !== "HEAD";
+    const aborted = hasStaticBody && isRequestAborted(requestContext);
+    const staticChunk = hasStaticBody && !aborted ? toBytes(staticBody) : null;
+    // Keep larger bodies on the chunked path without sending them across the bridge twice.
+    const canAdmit = staticChunk !== null && byteLength(staticChunk) <= 64 * 1024;
+    const staticAdmitted = streamResponse && emitResponseStart(
+      requestContext, status, storeResponseHeaders(headers), canAdmit ? staticChunk : null,
+    );
     if (staticBody !== undefined) {
-      if (staticBody !== null && invocation.method !== "HEAD") {
-        if (isRequestAborted(requestContext)) {
-          throw AbortSignalPrototypeGetReason(requestSignalOf(requestContext));
-        }
-        const chunk = toBytes(staticBody);
+      if (aborted) {
+        throw AbortSignalPrototypeGetReason(requestSignalOf(requestContext));
+      }
+      if (staticChunk !== null && !staticAdmitted) {
+        const chunk = staticChunk;
         const chunkLength = byteLength(chunk);
         if (chunkLength > 0) {
           if (streamResponse) {
@@ -685,7 +691,7 @@ const completeSettledResponse = (requestContext, invocation, response) => {
       return;
     }
 
-    syncFrozenTimeNow();
+    if (!invocation.stream_response) syncFrozenTimeNow();
     completeStreamOrAsyncResponse(
       requestContext,
       invocation,
@@ -721,7 +727,7 @@ ExecutionContextPrototype.sleep = sleep;
 
 // One request: its context, the worker run under it, and the report of how
 // it went.
-const executeWorker = (invocation, urlIsCanonical = false) => {
+const executeWorker = (invocation) => {
   const deployment = workerDeployment;
   if (deployment === null) {
     throw new Error("Worker deployment config is not installed");
@@ -738,7 +744,7 @@ const executeWorker = (invocation, urlIsCanonical = false) => {
     invocation.memory_request_scope_handle,
     invocation.request_body_stream_handle,
     invocation.max_request_body_bytes,
-    invocation.headers.length > 0 && hasCacheBypassStaleHeader(invocation.headers),
+    invocation.cache_bypass_stale,
   );
   if (invocation.request_context_handle > 0) {
     inflightRequests.set(invocation.request_context_handle, requestContext);
@@ -761,7 +767,6 @@ const executeWorker = (invocation, urlIsCanonical = false) => {
           requestBody,
           invocation.headers,
           () => requestSignalOf(requestContext),
-          urlIsCanonical,
         );
         const ctx = new ExecutionContext(invocation.input_request_id, requestContext);
         outcome = worker.fetch(request, env, ctx);
@@ -837,7 +842,7 @@ dd.executeWorkerDirect = (
     DIRECT_METHODS[methodCode],
     url,
     inputRequestId,
-  ), true);
+  ));
 };
 
 const listOf = (input) => (ArrayIsArray(input) ? input : []);

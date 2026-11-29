@@ -288,12 +288,14 @@ fn runtime_event_from_isolate_payload(
             completion_token,
             status,
             headers,
+            first_chunk,
         } => RuntimeEvent::ResponseStart {
             worker_name: worker_name.to_string(),
             request_id,
             completion_token,
             status,
             headers,
+            first_chunk,
         },
         IsolateEventPayload::ResponseChunk {
             request_id,
@@ -1564,6 +1566,7 @@ async fn execute_pure_wasm_command(
                             completion_token: completion_token.clone(),
                             status,
                             headers: resp.headers,
+                            first_chunk: None,
                         })
                         .await;
                     if !resp.body.is_empty() {

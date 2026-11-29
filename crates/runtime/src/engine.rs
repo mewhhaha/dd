@@ -431,7 +431,7 @@ pub fn dispatch_worker_request(
 
     // Fast path for simple HTTP invocations (no memory call, no headers, no body,
     // no streaming, standard HTTP method): bypass all 3 Rust HashMaps, skip
-    // `op_request_invocation_take`, and eliminate 16-field JSON serialize + parse.
+    // `op_request_invocation_take`, and skip serializing the request descriptor.
     if memory_call.is_none()
         && request.headers.is_empty()
         && request.body.is_empty()
@@ -473,6 +473,22 @@ pub fn dispatch_worker_request(
         return Ok(());
     }
 
+    let cache_bypass_stale = request.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("x-dd-cache-bypass-stale")
+            && (value == "1"
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("yes"))
+    });
+    if memory_call.is_none() {
+        // The host already owns this metadata. Validate it before marshaling
+        // the request so the guest can use it without another host call.
+        request.url = Url::parse(&request.url)
+            .map_err(|_| PlatformError::runtime(format!("Invalid URL: '{}'", request.url)))?
+            .into();
+        crate::web::normalize_headers(&mut request.headers)
+            .map_err(|error| PlatformError::runtime(error.to_string()))?;
+    }
+
     let request_handle = {
         let op_state = runtime.op_state();
         let mut op_state = op_state.borrow_mut();
@@ -502,6 +518,7 @@ pub fn dispatch_worker_request(
             method: mem::take(&mut request.method),
             url: mem::take(&mut request.url),
             input_request_id: mem::take(&mut request.request_id),
+            cache_bypass_stale,
         };
         register_request_invocation(&mut op_state, payload)
     };

@@ -34,6 +34,7 @@ pub(super) fn op_request_invocation_take(
         payload.input_request_id,
         time.now_ms,
         time.perf_ms,
+        payload.cache_bypass_stale,
     ))
 }
 
