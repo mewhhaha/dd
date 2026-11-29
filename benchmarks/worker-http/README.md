@@ -11,11 +11,11 @@ taskset -c 4-7 python3 -B benchmarks/worker-http/run.py \
   --workerd workerd --celld celld --rounds 6 --requests 500 --output /tmp/worker-http.json
 ```
 
-The November 29, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `41078aa` (Scriptw `16a7439f`, wtime `0f53b2c`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
+The November 29, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `46b08cf` (Scriptw `16a7439f`, wtime `0f53b2c`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
 
 Each round starts fresh processes and rotates runtime order. Each route gets 50 warmups followed by 500 sequential requests on one persistent HTTP/1.1 connection. Timing includes the client, loopback, routing and worker response. The chart reports the median across rounds for each percentile. The p95 is the time within which 95% of requests completed in that round. Celld runs through `celld dev --no-watch`; its deployed service can have different costs. Startup, saturation throughput and hibernation require separate measurements.
 
-The first request is timed after deployment and TCP readiness, using a fresh connection. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. The host's one-minute load averages at the start and end of the chart run were 9.9 and 10.2 on 16 logical CPUs. The six rounds are recorded in [results.json](results.json). Use Matplotlib to plot a new run.
+The first request is timed after deployment and TCP readiness, using a fresh connection. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. The host's one-minute load averages at the start and end of the chart run were 6.3 and 5.6 on 16 logical CPUs. The six rounds are recorded in [results.json](results.json). Use Matplotlib to plot a new run.
 
 ```sh
 python3 -B benchmarks/worker-http/plot.py /tmp/worker-http.json /tmp/worker-http.svg
@@ -44,7 +44,9 @@ A socket and runtime trace on `0db24a6` used the same listener and keep-alive co
 
 The terminal event removes the body-channel handoff for completed responses. Ordinary requests send the invocation descriptor directly into JavaScript, skipping the staged request lookup and host callback. The worker also avoids allocating a dispatch callback and eagerly constructing a consumed body for each static text response.
 
-Eight paired runs on the same host, alternating build order, took text p50 from 246 to 227 µs and JSON p50 from 285 to 262 µs between `0db24a6` and `41078aa`. Text p95 varied across comparisons. In this run it went from 401 to 411 µs, and JSON p95 fell from 441 to 417 µs. The paired runs and the three-runtime chart used separate samples.
+Eight paired runs on the same host, alternating build order, took text p50 from 246 to 227 µs and JSON p50 from 285 to 262 µs between `0db24a6` and `41078aa`. Text p95 varied across comparisons. In this run it went from 401 to 411 µs, and JSON p95 fell from 441 to 417 µs.
+
+`46b08cf` sends the terminal event to the scheduler immediately when the isolate has no earlier events queued and the scheduler has room. In two comparisons of eight paired rounds each against `eb2ce13`, text p50 went from 199 to 189 µs and from 192 to 176 µs. JSON p50 went from 229 to 221 µs and from 229 to 216 µs. A compact delimiter-separated request descriptor gave similar text latency and raised JSON p50 by 9 µs, so dd keeps the JSON descriptor. The paired runs and the three-runtime chart used separate samples.
 
 A separate `/proc` thread CPU sample on the updated path used four rounds of 3,000 requests per route. The isolate used about 104 µs of CPU per text request and 146 µs per JSON request. The scheduler used 25–26 µs and HTTP threads used 42–43 µs. These are median CPU totals per request across rounds.
 
