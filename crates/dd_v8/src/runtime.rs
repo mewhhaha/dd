@@ -3178,6 +3178,9 @@ fn register_dd_foreigns(
                 WireValue::String(body),
                 WireValue::Bool(*finish != 0.0),
             ];
+            if !wire_args_within_budget(&decoded, state.max_op_argument_bytes) {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            }
             Ok(ForeignValue::StringUtf16(dispatch_sync_direct(
                 state,
                 *op_id_f as usize,

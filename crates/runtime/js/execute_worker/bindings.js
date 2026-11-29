@@ -632,6 +632,35 @@ const completeSettledResponse = (requestContext, invocation, response) => {
       ? null
       : tryTakeStaticResponseBody(response);
 
+    if (invocation.stream_response && invocation.request_body_stream_handle === 0
+        && staticBody !== undefined) {
+      const text = staticBody === null || invocation.method === "HEAD" ? "" : staticBody;
+      if (typeof text === "string" && text.length <= 64 * 1024
+          && (!text.length || !isRequestAborted(requestContext))) {
+        const finish = requestContext.waitUntilPromises.length === 0;
+        const time = op_try_response_complete_stream_inline(
+          requestContext.completionHandle,
+          requestContext.requestContextHandle,
+          requestContext.memoryRequestScopeHandle,
+          status,
+          headers,
+          text,
+          finish,
+        );
+        if (time !== null) {
+          cleanupRequestResources(requestContext, invocation);
+          setTime(time[0], time[1]);
+          if (finish) {
+            requestContext.memoryRequestScopeHandle = 0;
+            requestContext.requestContextHandle = 0;
+          } else {
+            finishWaitUntilWork(requestContext);
+          }
+          return;
+        }
+      }
+    }
+
     if (!invocation.stream_response && staticBody !== undefined) {
       const maxResponseBodyBytes = invocation.max_response_body_bytes;
       const finishWaitUntil = requestContext.waitUntilPromises.length === 0;

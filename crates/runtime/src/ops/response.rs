@@ -58,6 +58,22 @@ fn complete_response_inline(
             }),
         );
     }
+    finish_inline_response(
+        state,
+        completion_handle,
+        request_context_handle,
+        memory_scope_handle,
+        finish_wait_until,
+    )
+}
+
+fn finish_inline_response(
+    state: &mut OpState,
+    completion_handle: u32,
+    request_context_handle: u32,
+    memory_scope_handle: u32,
+    finish_wait_until: bool,
+) -> (u64, f64) {
     if finish_wait_until && op_request_wait_until_finish(state, completion_handle) {
         if memory_scope_handle > 0 {
             clear_memory_request_scope(state, memory_scope_handle);
@@ -91,6 +107,56 @@ pub(crate) fn op_response_complete_inline(
         body.into_bytes(),
         finish_wait_until,
     )
+}
+
+/// Send a static text response in one call when the stream has room for it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn op_try_response_complete_stream_inline(
+    state: &mut OpState,
+    completion_handle: u32,
+    request_context_handle: u32,
+    memory_scope_handle: u32,
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
+    finish_wait_until: bool,
+) -> Option<(u64, f64)> {
+    let context = active_request_context_for_completion(state, completion_handle)?;
+    let first_chunk = if body.is_empty() {
+        None
+    } else {
+        Some(try_admit_response_chunk(state, body.into_bytes())?)
+    };
+    emit_isolate_event(
+        state,
+        IsolateEventPayload::ResponseStart {
+            request_id: context.request_id.clone(),
+            completion_token: context.completion_token.clone(),
+            status,
+            headers: crate::web::sorted_headers(headers),
+            first_chunk,
+        },
+    )
+    .ok()?;
+    emit_completion_result(
+        state,
+        context.request_id,
+        context.completion_token,
+        context.request_context_handle,
+        context.wait_until_count,
+        Ok(WorkerOutput {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }),
+    );
+    Some(finish_inline_response(
+        state,
+        completion_handle,
+        request_context_handle,
+        memory_scope_handle,
+        finish_wait_until,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -194,24 +260,7 @@ pub(crate) fn op_response_start(
         return false;
     };
 
-    let limits = state.borrow::<RuntimeExecutionLimits>();
-    let first_chunk = static_body.and_then(|body| {
-        let len = body.len();
-        if len == 0
-            || len
-                > limits
-                    .max_response_body_bytes
-                    .min(response_chunk_limit(limits))
-        {
-            return None;
-        }
-        let permit = limits
-            .response_byte_budget
-            .clone()
-            .try_acquire_many_owned(len as u32)
-            .ok()?;
-        Some(admitted_response_chunk(body.into_vec(), permit))
-    });
+    let first_chunk = static_body.and_then(|body| try_admit_response_chunk(state, body.into_vec()));
     let admitted = first_chunk.is_some();
     emit_isolate_event(
         state,
@@ -225,6 +274,24 @@ pub(crate) fn op_response_start(
     )
     .is_ok()
         && admitted
+}
+
+fn try_admit_response_chunk(state: &OpState, body: Vec<u8>) -> Option<Bytes> {
+    let limits = state.borrow::<RuntimeExecutionLimits>();
+    if body.is_empty()
+        || body.len()
+            > limits
+                .max_response_body_bytes
+                .min(response_chunk_limit(limits))
+    {
+        return None;
+    }
+    let permit = limits
+        .response_byte_budget
+        .clone()
+        .try_acquire_many_owned(body.len() as u32)
+        .ok()?;
+    Some(admitted_response_chunk(body, permit))
 }
 
 fn response_chunk_limit(limits: &RuntimeExecutionLimits) -> usize {

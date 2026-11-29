@@ -73,6 +73,57 @@ async fn response_paths_preserve_canonical_urls_and_repeated_headers() {
 
 #[tokio::test]
 #[serial]
+async fn inline_stream_finishes_before_pending_wait_until_work() {
+    let service = test_service(test_pool_config(1, 1, 8)).await;
+    let worker = "inline-stream-wait-until";
+    service
+        .deploy(
+            worker.into(),
+            r#"
+let release;
+let state = "pending";
+export default {
+  fetch(request, _env, ctx) {
+    if (request.url.endsWith("/start")) {
+      ctx.waitUntil(new Promise((resolve) => {
+        release = () => { state = "released"; resolve(); };
+      }));
+      return new Response("queued");
+    }
+    if (request.url.endsWith("/release")) release();
+    return new Response(state);
+  }
+};
+"#
+            .into(),
+        )
+        .await
+        .expect("deploy");
+    let mut stream = service
+        .invoke_stream(worker.into(), test_invocation_with_path("/start", "start"))
+        .await
+        .expect("response starts");
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(
+            stream.body.recv().await.unwrap().unwrap().as_ref(),
+            b"queued"
+        );
+        assert!(stream.body.recv().await.is_none());
+    })
+    .await
+    .expect("response ends while waitUntil is pending");
+    let output = service
+        .invoke(
+            worker.into(),
+            test_invocation_with_path("/release", "release"),
+        )
+        .await
+        .expect("background work can be released");
+    assert_eq!(output.body, b"released");
+}
+
+#[tokio::test]
+#[serial]
 async fn buffered_response_limit_cancels_endless_producer_before_completion() {
     let service = test_service(RuntimeConfig {
         max_isolates_per_worker: 1,

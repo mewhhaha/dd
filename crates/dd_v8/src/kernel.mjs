@@ -2494,7 +2494,8 @@ function _makeSyncOp(opId, name) {
       if (!env.ok) throw env.error;
       _call(_TASet, new _Uint8Array(ab, off, len), env.value);
     };
-  } else if (name === "op_response_complete_inline") {
+  } else if (name === "op_response_complete_inline" || name === "op_try_response_complete_stream_inline") {
+    const optional = name === "op_try_response_complete_stream_inline";
     fn = function op_response_complete_inline(comp, reqCtx, memScope, status, headers, body, finish) {
       if (
         arguments.length === 7
@@ -2515,6 +2516,7 @@ function _makeSyncOp(opId, name) {
           }
         }
       }
+      if (optional) return null;
       const n = arguments.length;
       const jsonArgs = _tryEncodeStrArgs(arguments, n);
       if (jsonArgs !== null) {

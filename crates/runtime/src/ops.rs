@@ -243,6 +243,7 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_async!(op_response_forward),
         op_sync!(op_response_complete),
         op_sync!(op_response_complete_inline),
+        op_sync!(op_try_response_complete_stream_inline),
         op_sync!(op_response_complete_inline_bytes),
         op_sync!(op_response_fail),
         op_sync!(op_http_body_store),

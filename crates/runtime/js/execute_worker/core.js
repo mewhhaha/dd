@@ -228,6 +228,7 @@ const {
   op_request_wait_until_register,
   op_response_complete,
   op_response_complete_inline,
+  op_try_response_complete_stream_inline,
   op_response_complete_inline_bytes,
   op_response_fail,
   op_response_start,
