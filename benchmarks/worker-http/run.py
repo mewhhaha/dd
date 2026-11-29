@@ -55,11 +55,11 @@ def process_tree_pss_kib(pid):
     return total
 
 
-def request(conn, path):
+def request(conn, path, expected):
     conn.request("GET", path, headers={"Host": HOST})
     response = conn.getresponse()
     body = response.read()
-    if response.status != 200 or body != EXPECTED[path]:
+    if response.status != 200 or body != expected:
         raise ValueError(f"{path}: HTTP {response.status}, {body[:180]!r}")
 
 
@@ -105,7 +105,7 @@ def serve(name, bins, work):
             conn = http.client.HTTPConnection("127.0.0.1", public, timeout=20)
             try:
                 start = time.perf_counter_ns()
-                request(conn, "/text")
+                request(conn, "/text", EXPECTED["/text"])
                 first_us = (time.perf_counter_ns() - start) / 1000
                 yield conn, first_us, proc.pid
             finally:
@@ -124,14 +124,14 @@ def serve(name, bins, work):
                 proc.wait()
 
 
-def measure(conn, path, count):
+def measure(conn, path, expected, count):
     for _ in range(50):
-        request(conn, path)
+        request(conn, path, expected)
     samples = []
     batch_start = time.perf_counter_ns()
     for _ in range(count):
         start = time.perf_counter_ns()
-        request(conn, path)
+        request(conn, path, expected)
         samples.append((time.perf_counter_ns() - start) / 1000)
     elapsed = time.perf_counter_ns() - batch_start
     samples.sort()
@@ -144,6 +144,7 @@ def main():
         parser.add_argument("--" + tool, required=True)
     parser.add_argument("--requests", type=int, default=300)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--output", type=Path, help="write per-round measurements as JSON")
     args = parser.parse_args()
     if min(args.requests, args.rounds) < 1:
         parser.error("requests and rounds must be positive")
@@ -153,28 +154,35 @@ def main():
         if not exe:
             parser.error(f"{tool} binary not found")
         bins[tool] = str(Path(exe).resolve())
-    results = {name: {path: [] for path in EXPECTED} for name in ("dd", "workerd", "celld")}
-    first_results = {name: [] for name in results}
-    memory_results = {name: [] for name in results}
+    results = {name: [] for name in ("dd", "workerd", "celld")}
     for i in range(args.rounds):
         order = list(results)
         for name in order[i % 3:] + order[:i % 3]:
             with tempfile.TemporaryDirectory() as tmp, serve(name, bins, Path(tmp)) as server:
                 conn, first_us, pid = server
-                first_results[name].append(first_us)
-                for path in EXPECTED:
-                    pair = measure(conn, path, args.requests)
-                    results[name][path].append(pair)
-                    print(f"round {i+1} {name} {path} {pair}", flush=True)
+                sample = {"first_us": first_us, "routes": {}}
+                for path, expected in EXPECTED.items():
+                    p50, p95, rps = measure(conn, path, expected, args.requests)
+                    sample["routes"][path] = {"p50_us": p50, "p95_us": p95, "rps": rps}
+                    print(f"round {i+1} {name} {path}: {p50:.1f} / {p95:.1f} µs", flush=True)
                 conn.close()
                 time.sleep(0.25)
-                memory_results[name].append(process_tree_pss_kib(pid))
-    for name, routes in results.items():
-        print(f"{name} first {statistics.median(first_results[name]):.1f} µs, "
-              f"idle {statistics.median(memory_results[name]) / 1024:.1f} MiB PSS")
-        for path, rounds in routes.items():
-            p50, p95, rps = map(statistics.median, zip(*rounds))
+                sample["idle_pss_kib"] = process_tree_pss_kib(pid)
+                if name == "dd":
+                    # Sample the Rust-only handler after the comparable worker and memory measurements.
+                    sample["health_p50_us"], _, _ = measure(conn, "/healthz", b'{"ok":true}', args.requests)
+                results[name].append(sample)
+    for name, rounds in results.items():
+        first = statistics.median(r["first_us"] for r in rounds)
+        idle = statistics.median(r["idle_pss_kib"] for r in rounds) / 1024
+        print(f"{name} first {first:.1f} µs, idle {idle:.1f} MiB PSS")
+        for path in EXPECTED:
+            p50, p95, rps = (statistics.median(r["routes"][path][k] for r in rounds)
+                             for k in ("p50_us", "p95_us", "rps"))
             print(f"{name} {path}: p50 {p50:.1f} µs, p95 {p95:.1f} µs, {rps:.0f} req/s")
+    if args.output:
+        payload = {"requests_per_route_per_round": args.requests, "rounds_by_runtime": results}
+        args.output.write_text(json.dumps(payload, indent=2) + "\n")
 
 
 if __name__ == "__main__":

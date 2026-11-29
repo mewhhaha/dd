@@ -8,14 +8,24 @@ Build dd in release mode. Put the workerd, celld and esbuild executables on your
 cargo build --locked --release -p dd_server --bin dd_server -p cli --bin cli
 taskset -c 4-7 python3 -B benchmarks/worker-http/run.py \
   --dd target/release/dd_server --cli target/release/cli \
-  --workerd workerd --celld celld --rounds 6 --requests 500
+  --workerd workerd --celld celld --rounds 6 --requests 500 --output /tmp/worker-http.json
 ```
 
-The published run used Linux x86-64, a Ryzen 7 7800X3D, workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
+The November 29, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `102af86` (Scriptw `a2d73da8`, wtime `0f53b2c`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
 
-Each round starts fresh processes and rotates runtime order. Each route gets 50 warmups followed by 500 sequential requests on one persistent HTTP/1.1 connection. Timing includes the client, loopback, routing and worker response. The table reports the median across rounds for each percentile. Celld runs through `celld dev --no-watch`; its deployed service can have different costs. Startup, saturation throughput and hibernation require separate measurements.
+Each round starts fresh processes and rotates runtime order. Each route gets 50 warmups followed by 500 sequential requests on one persistent HTTP/1.1 connection. Timing includes the client, loopback, routing and worker response. The chart reports the median across rounds for each percentile. The p95 is the time within which 95% of requests completed in that round. Celld runs through `celld dev --no-watch`; its deployed service can have different costs. Startup, saturation throughput and hibernation require separate measurements.
 
-The first request is timed after deployment and TCP readiness, using a fresh connection. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. On dd `7f95467`, the JSON route sustained 657 requests/s, compared with 2,090 for workerd and 1,693 for celld. Other builds were running on the shared host. Its one-minute load average was about 44 on 16 logical CPUs shortly after the run. First-request and tail latency include that scheduling delay.
+The first request is timed after deployment and TCP readiness, using a fresh connection. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. The six rounds are recorded in [results.json](results.json). Use Matplotlib to plot a new run.
+
+```sh
+python3 -B benchmarks/worker-http/plot.py /tmp/worker-http.json /tmp/worker-http.svg
+```
+
+### Where dd spends time
+
+On the public listener, dd's Rust-only `/healthz` returned in 41 µs at p50. The text worker took 336 µs. Its request also goes through hostname routing, isolate dispatch, JS request and response handling, and streamed HTTP delivery. The JSON worker took 380 µs. Invoking that same JSON worker directly through `RuntimeService::invoke` took 131 µs at p50 across six runs. The direct call uses buffered output and bypasses public HTTP. Measuring each stage's share would require timing it inside the server.
+
+The old README reported 1.01 ms for dd's warm JSON request with a one-minute load average around 44 on 16 logical CPUs. The new run started at 12.4 and ended at 11.7. In a separate comparison under the lighter load, alternating the old and new dd release binaries for six rounds each gave JSON medians of 365 and 357 µs. Both builds ran much faster than the old published result under these conditions.
 
 ## Comparing wtime revisions inside dd
 
@@ -31,12 +41,12 @@ First and warm latency measure `RuntimeService::invoke` after deployment. The id
 
 In a separate six-run comparison, the build with accelerated SHA-256 for module identity and snapshot checksums woke in 14.1 ms against 23.6 ms on v0.1.17. First requests took 3.47 and 2.91 ms respectively, and warm JSON p50 was 146 and 156 µs. dd selected those two hashing changes from the performance branch.
 
-The final dd build (`7f95467`, Scriptw `c4617c8e`, wtime `3eab156`) was also measured end to end against the original dd build (`358beaa`, wtime v0.1.17). Alternating the two builds for six runs each on the loaded host gave these medians.
+The earlier dd build (`7f95467`, Scriptw `c4617c8e`, wtime `3eab156`) was also measured end to end against the original dd build (`358beaa`, wtime v0.1.17). Alternating the two builds for six runs each on the loaded host gave these medians.
 
 | dd build | First JSON request | Warm JSON p50 | Idle RSS per worker | Wake to response |
 | --- | ---: | ---: | ---: | ---: |
 | Original | 7.23 ms | 238 µs | 4.84 MiB | 41.6 ms |
-| Final | 8.79 ms | 263 µs | 4.90 MiB | 33.6 ms |
+| `7f95467` | 8.79 ms | 263 µs | 4.90 MiB | 33.6 ms |
 
 For a register-only Wasm checksum, adding a cancellation check at each native loop header changed the median CPU time for five million iterations from 4.138 to 4.148 ms (+0.25%). A longer, finite checksum took another 80 ms to finish on the old engine after cancellation was requested. The new engine trapped within 1 µs at the timer’s resolution, and the same Store ran its next call. Both builds used the same input and CPU.
 

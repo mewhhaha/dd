@@ -29,15 +29,13 @@ See the [worker examples](examples/), [architecture](docs/architecture.md), [Vit
 
 ## Benchmarks
 
-Local HTTP on a shared Ryzen 7 7800X3D under heavy CPU load. All three served the same JavaScript worker with one request in flight. Warm latency is p50 / p95 in milliseconds.
+Six runs of the same JavaScript worker on a Ryzen 7 7800X3D, with one local HTTP request in flight. Lower is better. The first request starts after the server is ready. Idle memory covers the server and its children.
 
-| Runtime | First text request | Warm text | Warm JSON¹ | Idle server PSS² |
-| --- | ---: | ---: | ---: | ---: |
-| dd (`7f95467`, release) | 17.68 ms | 0.83 / 5.07 | 1.01 / 3.97 | 214 MiB |
-| workerd (2026-11-23) | 4.61 ms | 0.19 / 1.60 | 0.21 / 1.80 | 65 MiB |
-| celld (v0.6.3, local dev server) | 49.93 ms | 0.20 / 1.47 | 0.26 / 1.97 | 128 MiB |
+![Worker HTTP benchmark. Median text and JSON latency in microseconds: dd 336 and 380, workerd 69 and 94, celld 91 and 117. The chart also shows p95 latency, first request time and idle memory.](benchmarks/worker-http/comparison.svg)
 
-¹ Parse 128 rows and return their aggregate. ² Proportional resident memory of the whole server process tree after serving one worker. First requests start after the server is ready. Median of six runs on November 29, 2026, with 500 warm requests per route. [Method and engine revision comparison](benchmarks/worker-http/)
+On dd, a warm request to the Rust health endpoint took 41 µs. Returning a constant string through a worker took 336 µs. Parsing 128 JSON rows and returning their aggregate took 380 µs. Most of the latency was already present on the simple worker route.
+
+Measured November 29, 2026 with dd `102af86` (release), workerd 2026-11-23 and celld v0.6.3 (`dev --no-watch`). [Method, measurements and engine comparisons](benchmarks/worker-http/)
 
 ## Prior art
 
