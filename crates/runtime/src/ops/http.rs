@@ -1,6 +1,7 @@
 use super::*;
 use dd_v8::ToJsBuffer;
 use reqwest::dns::{Name, Resolve, Resolving};
+use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -82,10 +83,51 @@ impl Resolve for PinnedDnsResolver {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Eq, PartialEq)]
 struct ResolvedEgressTarget {
     host: String,
     addresses: Vec<SocketAddr>,
+}
+
+/// An isolate belongs to one deployment. Every checkout still resolves and
+/// validates the destination against the request policy before using a pool.
+#[derive(Default)]
+struct PinnedEgressClients(VecDeque<PinnedEgressClient>);
+
+struct PinnedEgressClient {
+    origin: url::Origin,
+    target: ResolvedEgressTarget,
+    client: reqwest::Client,
+}
+
+impl PinnedEgressClients {
+    fn get(
+        &mut self,
+        origin: url::Origin,
+        target: ResolvedEgressTarget,
+    ) -> std::result::Result<reqwest::Client, String> {
+        const MAX_POOLS: usize = 8;
+        if let Some(index) = self
+            .0
+            .iter()
+            .position(|entry| entry.origin == origin && entry.target == target)
+        {
+            let entry = self.0.remove(index).expect("matched pinned client");
+            let client = entry.client.clone();
+            self.0.push_back(entry);
+            return Ok(client);
+        }
+        let client = build_pinned_http_client(target.clone())?;
+        if self.0.len() == MAX_POOLS {
+            self.0.pop_front();
+        }
+        self.0.push_back(PinnedEgressClient {
+            origin,
+            target,
+            client: client.clone(),
+        });
+        Ok(client)
+    }
 }
 
 async fn pinned_client(
@@ -108,7 +150,13 @@ async fn pinned_client(
     if canceled.load(Ordering::SeqCst) {
         return Err("host fetch request canceled".into());
     }
-    build_pinned_http_client(target)
+    let mut state = state.borrow_mut();
+    if !state.has::<PinnedEgressClients>() {
+        state.put(PinnedEgressClients::default());
+    }
+    state
+        .borrow_mut::<PinnedEgressClients>()
+        .get(url.origin(), target)
 }
 
 async fn resolve_egress_target(
@@ -176,8 +224,8 @@ async fn resolve_egress_target(
 }
 
 /// Builds a client that can only reach the validated addresses of the
-/// validated host. Every fetch gets its own client and connection pool, so
-/// no connection made under one request's egress rules serves another.
+/// validated host. A pool is shared only for an exact origin and freshly
+/// validated address set within the isolate.
 fn build_pinned_http_client(
     target: ResolvedEgressTarget,
 ) -> std::result::Result<reqwest::Client, String> {
@@ -188,6 +236,8 @@ fn build_pinned_http_client(
         }))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(20))
         .build()
         .map_err(|error| format!("failed to create pinned host fetch client: {error}"))
 }

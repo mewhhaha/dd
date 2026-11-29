@@ -796,6 +796,10 @@ where
     B::Error: std::fmt::Display + Send + Sync + 'static,
 {
     let (tx, rx) = mpsc::channel(REQUEST_BODY_STREAM_CAPACITY);
+    if body.is_end_stream() {
+        // Keep the existing empty ReadableStream without a producer task.
+        return rx;
+    }
     tokio::spawn(async move {
         let mut stream = body.into_data_stream();
         let mut total = 0usize;
