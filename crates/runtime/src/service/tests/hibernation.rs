@@ -83,6 +83,82 @@ async fn wait_for_stats(
 }
 
 #[tokio::test]
+async fn retained_request_headers_survive_hibernation_and_clone_independently() {
+    let (addr, mut gates, server) = spawn_gated_http_server(vec![("/release", "ok")]).await;
+    let (arrived_rx, release_tx) = gates.remove(0);
+    let service = test_service(RuntimeConfig {
+        max_isolates_per_worker: 1,
+        io_hibernate_after: Some(Duration::from_millis(40)),
+        ..RuntimeConfig::default()
+    })
+    .await;
+    let worker = "retained-request-headers";
+    service
+        .deploy_with_config(
+            worker.into(),
+            format!(
+                r#"
+                let saved;
+                export default {{
+                  async fetch(request) {{
+                    if (request.url.endsWith("/remember")) {{
+                      saved = [request, request.clone(), new Request(request)];
+                      return new Response("remembered");
+                    }}
+                    const release = await fetch("http://{addr}/release");
+                    await release.text();
+                    saved[0].headers.set("x-retained", "changed");
+                    return new Response(saved.map((r) => r.headers.get("x-retained")).join("|"));
+                  }}
+                }};
+                "#
+            ),
+            DeployConfig {
+                egress_allow_hosts: vec![format!("private:{addr}")],
+                ..DeployConfig::default()
+            },
+        )
+        .await
+        .expect("deploy");
+    let mut remember = test_invocation_with_path("/remember", "remember");
+    remember.headers = vec![
+        ("X-Retained".into(), " one ".into()),
+        ("x-retained".into(), "two".into()),
+    ];
+    let mut remembered = service
+        .invoke_stream(worker.into(), remember)
+        .await
+        .expect("remember the incoming Request");
+    assert_eq!(
+        remembered.body.recv().await.unwrap().unwrap().as_ref(),
+        b"remembered"
+    );
+    assert!(remembered.body.recv().await.is_none());
+
+    let svc_invoke = service.clone();
+    let invoke_task = tokio::spawn(async move {
+        svc_invoke
+            .invoke(worker.into(), test_invocation_with_path("/read", "read"))
+            .await
+    });
+    timeout(Duration::from_secs(5), arrived_rx)
+        .await
+        .expect("fetch should reach server")
+        .expect("arrived");
+    wait_for_stats(&service, worker, |stats| stats.hibernated_isolates == 1).await;
+    release_tx.send(()).expect("wake the worker");
+    let output = timeout(Duration::from_secs(10), invoke_task)
+        .await
+        .expect("invoke join timeout")
+        .expect("invoke join")
+        .expect("invoke result");
+    assert_eq!(output.status, 200);
+    assert_eq!(output.body, b"changed|one, two|one, two");
+    server.await.expect("server clean");
+    service.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
 async fn automatic_io_hibernation_sleeps_and_wakes_on_slow_fetch_in_memory() {
     let (addr, mut gates, server) =
         spawn_gated_http_server(vec![("/slow", "upstream-payload")]).await;

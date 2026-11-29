@@ -438,7 +438,7 @@ async fn send_fetch(
 pub(crate) async fn op_http_response_read(
     state: Rc<RefCell<OpState>>,
     body_handle: u32,
-) -> std::result::Result<Option<ToJsBuffer>, OpError> {
+) -> std::result::Result<Option<Bytes>, OpError> {
     let Some(mut read) = ResponseRead::begin(&state.borrow(), body_handle) else {
         return Ok(None);
     };
@@ -450,7 +450,7 @@ pub(crate) async fn op_http_response_read(
     if chunk.is_some() {
         read.put_back();
     }
-    Ok(chunk.map(|bytes| bytes.to_vec().into()))
+    Ok(chunk)
 }
 
 pub(crate) fn op_http_response_close(state: &mut OpState, body_handle: u32) {
@@ -561,7 +561,20 @@ pub(crate) fn op_http_body_store(
 ) -> std::result::Result<u32, OpError> {
     state
         .borrow_mut::<HttpPreparedBodies>()
-        .try_insert(Bytes::from(body.into_vec()))
+        .try_insert_owned(body.into_vec())
+}
+
+pub(super) fn op_http_body_take_async(
+    state: Rc<RefCell<OpState>>,
+    handle: u32,
+) -> impl Future<Output = std::result::Result<Option<Bytes>, OpError>> + use<> {
+    // Consume the handle at admission, including when the read is canceled
+    // before the pending operation is polled.
+    let bytes = state
+        .borrow_mut()
+        .borrow_mut::<HttpPreparedBodies>()
+        .take(handle);
+    std::future::ready(Ok(bytes))
 }
 
 pub(crate) fn op_http_body_store_text(
@@ -570,7 +583,7 @@ pub(crate) fn op_http_body_store_text(
 ) -> std::result::Result<u32, OpError> {
     state
         .borrow_mut::<HttpPreparedBodies>()
-        .try_insert(Bytes::from(body.into_bytes()))
+        .try_insert_owned(body.into_bytes())
 }
 
 pub(crate) fn op_http_headers_store(state: &mut OpState, headers: Vec<(String, String)>) -> u32 {

@@ -2,6 +2,23 @@
 
 use super::*;
 
+struct StagedDeploymentGuard {
+    sender: RuntimeCancellationSender,
+    worker_name: String,
+    attempt: Option<Uuid>,
+}
+
+impl Drop for StagedDeploymentGuard {
+    fn drop(&mut self) {
+        if let Some(attempt) = self.attempt.take() {
+            let _ = self.sender.send(RuntimeCommand::DiscardStagedDeployment {
+                worker_name: std::mem::take(&mut self.worker_name),
+                attempt,
+            });
+        }
+    }
+}
+
 impl RuntimeService {
     pub fn control_store(&self) -> ControlStore {
         self.control_store.clone()
@@ -255,14 +272,14 @@ impl RuntimeService {
                 expires_at_ms,
                 enforce_temporary_transition,
             } = request;
-            let prepared = prepare_worker_deployment(
+            let prepared = Arc::new(prepare_worker_deployment(
                 worker_name,
                 source,
                 config,
                 assets,
                 server_modules,
                 asset_headers,
-            )?;
+            )?);
             if enforce_temporary_transition {
                 let (reply, receive) = oneshot::channel();
                 service
@@ -278,15 +295,25 @@ impl RuntimeService {
                     .await
                     .map_err(|_| PlatformError::internal("deployment check channel closed"))??;
             }
-            let modules = crate::module_registry::ModuleRegistry::default();
-            let source = crate::service::lifecycle::deployed_worker_source(
-                &modules,
-                &prepared.source,
-                &prepared.server_modules,
-            )?;
-            service
-                .deployment_phase(service.deployment_validator.validate(source, modules))
-                .await?;
+            let deployment_id = deployment_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+            let mut staged = if service.prewarm_workers.contains(&prepared.worker_name) {
+                service
+                    .stage_deployment(Arc::clone(&prepared), &deployment_id)
+                    .await?
+            } else {
+                None
+            };
+            if staged.is_none() {
+                let modules = crate::module_registry::ModuleRegistry::default();
+                let source = crate::service::lifecycle::deployed_worker_source(
+                    &modules,
+                    &prepared.source,
+                    &prepared.server_modules,
+                )?;
+                service
+                    .deployment_phase(service.deployment_validator.validate(source, modules))
+                    .await?;
+            }
             let expires_at_ms = if temporary {
                 let ttl_ms = i64::try_from(service.temporary_worker_ttl.as_millis())
                     .map_err(|_| PlatformError::internal("temporary worker ttl is too large"))?;
@@ -299,7 +326,7 @@ impl RuntimeService {
             } else {
                 None
             };
-            let deployment_id = deployment_id.unwrap_or_else(|| Uuid::new_v4().to_string());
+            // The deployment order lock stays held while a ready isolate waits for publication.
             if matches!(persistence, DeploymentPersistence::Insert)
                 && service.storage.worker_store_enabled
             {
@@ -332,16 +359,64 @@ impl RuntimeService {
                     prepared,
                     deployment_id,
                     expires_at_ms,
+                    stage_attempt: staged.as_ref().and_then(|guard| guard.attempt),
                     reply,
                 })
                 .await
                 .map_err(|_| PlatformError::internal("runtime thread is not available"))?;
-            receive
+            let deployed = receive
                 .await
-                .map_err(|_| PlatformError::internal("runtime deploy channel closed"))?
+                .map_err(|_| PlatformError::internal("runtime deploy channel closed"))??;
+            if let Some(guard) = &mut staged {
+                guard.attempt = None;
+            }
+            Ok(deployed)
         })
         .await
         .map_err(|error| PlatformError::internal(format!("deployment task failed: {error}")))?
+    }
+
+    async fn stage_deployment(
+        &self,
+        prepared: Arc<PreparedWorkerDeployment>,
+        deployment_id: &str,
+    ) -> Result<Option<StagedDeploymentGuard>> {
+        let attempt = Uuid::new_v4();
+        let mut guard = StagedDeploymentGuard {
+            sender: self.cancel_sender.clone(),
+            worker_name: prepared.worker_name.clone(),
+            attempt: Some(attempt),
+        };
+        let timeout = self.deployment_validator.timeout;
+        let ready = self
+            .deployment_phase(async {
+                let (reply, receive) = oneshot::channel();
+                self.sender
+                    .send(RuntimeCommand::StageDeployment {
+                        prepared,
+                        deployment_id: deployment_id.to_owned(),
+                        attempt,
+                        reply,
+                    })
+                    .await
+                    .map_err(|_| PlatformError::internal("runtime thread is not available"))?;
+                tokio::time::timeout(timeout, receive)
+                    .await
+                    .map_err(|_| {
+                        PlatformError::runtime(format!(
+                            "deployment startup exceeded {} ms",
+                            timeout.as_millis()
+                        ))
+                    })?
+                    .map_err(|_| PlatformError::internal("staged deployment channel closed"))?
+            })
+            .await?;
+        if ready {
+            Ok(Some(guard))
+        } else {
+            guard.attempt = None;
+            Ok(None)
+        }
     }
 
     #[cfg(test)]

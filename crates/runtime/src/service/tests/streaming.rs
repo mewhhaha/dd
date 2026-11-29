@@ -333,6 +333,66 @@ export default {
 
 #[tokio::test]
 #[serial]
+async fn split_response_keeps_its_backing_charged_until_the_last_view_drops() {
+    let budget = 96 * 1024;
+    let service = test_service(RuntimeConfig {
+        max_buffered_response_bytes: budget,
+        ..RuntimeConfig::default()
+    })
+    .await;
+    service
+        .deploy(
+            "split-budget".into(),
+            r#"
+export default {
+  fetch(request) {
+    if (request.url.endsWith("/small")) return new Response(new Uint8Array([42]));
+    return new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(96 * 1024));
+        controller.close();
+      }
+    }));
+  }
+};
+"#
+            .into(),
+        )
+        .await
+        .expect("deploy split producer");
+
+    let mut first = service
+        .invoke_stream("split-budget".into(), test_invocation())
+        .await
+        .expect("headers");
+    assert_eq!(first.body.recv().await.unwrap().unwrap().len(), 64 * 1024);
+    let tail = first.body.recv().await.unwrap().unwrap();
+    assert_eq!(tail.len(), 32 * 1024);
+    assert!(first.body.recv().await.is_none());
+
+    let mut second = service
+        .invoke_stream(
+            "split-budget".into(),
+            test_invocation_with_path("/small", "after-split"),
+        )
+        .await
+        .expect("pending admission should allow headers");
+    assert!(
+        timeout(Duration::from_millis(50), second.body.recv())
+            .await
+            .is_err()
+    );
+    drop(tail);
+    let body = timeout(Duration::from_secs(2), second.body.recv())
+        .await
+        .expect("the final view releases the full allocation charge")
+        .unwrap()
+        .unwrap();
+    assert_eq!(body.as_ref(), &[42]);
+}
+
+#[tokio::test]
+#[serial]
 async fn a_full_response_queue_delivers_its_terminal_error_without_blocking_stats() {
     let service = test_service(RuntimeConfig {
         max_isolates_per_worker: 1,

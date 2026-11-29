@@ -1,5 +1,4 @@
 use super::*;
-use dd_v8::ToJsBuffer;
 
 pub(super) fn op_request_invocation_take(
     state: &mut OpState,
@@ -51,7 +50,7 @@ pub(super) fn op_worker_deployment_take(
 pub(super) async fn op_request_body_read(
     state: Rc<RefCell<OpState>>,
     stream_handle: u32,
-) -> std::result::Result<Option<ToJsBuffer>, OpError> {
+) -> std::result::Result<Option<Bytes>, OpError> {
     let stream = {
         let state_ref = state.borrow();
         state_ref
@@ -82,7 +81,7 @@ pub(super) async fn op_request_body_read(
                             stream.max_bytes
                         )));
                     }
-                    Ok(Some(bytes.to_vec().into()))
+                    Ok(Some(bytes))
                 }
                 Some(Err(error)) => {
                     clear_request_body_stream_entry(&state, stream_handle);

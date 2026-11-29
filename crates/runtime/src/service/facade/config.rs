@@ -16,6 +16,8 @@ pub enum IoHibernationStorage {
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
     pub min_isolates: usize,
+    /// Workers whose deployments should start a serving isolate when capacity is available.
+    pub prewarm_workers: Vec<String>,
     pub max_global_isolates: usize,
     pub max_isolates_per_worker: usize,
     pub max_inflight_per_isolate: usize,
@@ -70,6 +72,7 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             min_isolates: 0,
+            prewarm_workers: Vec::new(),
             max_global_isolates: default_global_isolate_budget(),
             max_isolates_per_worker: default_global_isolate_budget(),
             max_inflight_per_isolate: 4,

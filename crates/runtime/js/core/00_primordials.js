@@ -182,6 +182,8 @@
   primordials.BigIntPrototypeValueOf = uncurryThis(BigInt.prototype.valueOf);
   primordials.BooleanPrototypeValueOf = uncurryThis(Boolean.prototype.valueOf);
 
+  primordials.DataViewPrototypeGetFloat64 = uncurryThis(DataView.prototype.getFloat64);
+  primordials.DataViewPrototypeGetUint32 = uncurryThis(DataView.prototype.getUint32);
   primordials.DataViewPrototypeGetBuffer = getGetter(DataView.prototype, "buffer");
   primordials.DataViewPrototypeGetByteLength = getGetter(DataView.prototype, "byteLength");
   primordials.DataViewPrototypeGetByteOffset = getGetter(DataView.prototype, "byteOffset");

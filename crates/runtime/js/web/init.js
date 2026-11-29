@@ -100,7 +100,7 @@ const {
 const { InnerBody } = core.loadExtScript("ext:web/body.js");
 const {
   op_http_body_drop,
-  op_http_body_take,
+  op_http_body_take_async,
   op_http_fetch_unscoped,
   op_http_response_close,
   op_http_response_read,
@@ -289,15 +289,17 @@ function preparedBodyResponse(status, headers, bodyHandle, nullBody = false) {
     preparedBodies.register(source, handle, source);
     inner.body = new InnerBody(nativeStream(source, () => {
       let read = false;
+      let canceled = false;
       return new ReadableStream({
         __proto__: null,
-        pull(controller) {
+        async pull(controller) {
           if (!read) {
             read = true;
             const id = source.take();
             if (id > 0) {
-              const bytes = op_http_body_take(id);
-              if (primordials.TypedArrayPrototypeGetByteLength(bytes) > 0) {
+              const bytes = await op_http_body_take_async(id);
+              if (canceled) return;
+              if (bytes !== null && primordials.TypedArrayPrototypeGetByteLength(bytes) > 0) {
                 ReadableStreamDefaultControllerPrototypeEnqueue(controller, bytes);
               }
             }
@@ -305,6 +307,7 @@ function preparedBodyResponse(status, headers, bodyHandle, nullBody = false) {
           ReadableStreamDefaultControllerPrototypeClose(controller);
         },
         cancel() {
+          canceled = true;
           source.finish();
         },
       }, STREAM_PULL_ON_READ);

@@ -217,8 +217,11 @@ async fn hibernate_wake_multi_hop_async_closures_weakmap_and_modules() {
     let promise3 = woken3.retained.into_iter().next().unwrap();
 
     // Settle hop #2 with binary Uint8Array payload -> advances to hop #3!
-    rt3.settle_pending_op(ticket2_id, Ok(WireValue::Bytes(vec![10, 20, 30, 40])))
-        .expect("settle hop 2");
+    rt3.settle_pending_op(
+        ticket2_id,
+        Ok(WireValue::Bytes(vec![10, 20, 30, 40].into())),
+    )
+    .expect("settle hop 2");
     let tickets3 = rt3.pending_io_tickets();
     assert_eq!(tickets3.len(), 1);
     assert_eq!(tickets3[0].op_name, "op_slow_io");

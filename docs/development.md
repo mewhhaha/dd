@@ -40,6 +40,11 @@ export DD_SERVER=http://127.0.0.1:8081
 }
 ```
 
+Set `DD_RUNTIME_PREWARM_WORKERS=worker-a,worker-b` on the server to start one
+serving isolate before publishing each selected deployment. Startup uses the
+regular isolate budget. Deployments use lazy startup when the budget is full.
+The isolate follows the normal idle retirement policy after publication.
+
 Server precedence is `--server`, `DD_SERVER`, config `base_url`, then the local
 default. `base_url` is not secret; deploy tokens should live in env vars or the
 OS credential store:

@@ -13,9 +13,8 @@ use crate::module_registry::{
     ModuleRegistry, RuntimeModuleKind, normalize_module_path, resolve_module_path,
 };
 use crate::ops::{
-    WorkerDeploymentPayload, WorkerRequestPayload, WorkerRequestTaken, WorkerSource,
-    clear_request_invocation, clear_worker_deployment_config, register_request_invocation,
-    register_worker_deployment_config,
+    WorkerDeploymentPayload, WorkerRequestPayload, WorkerSource, clear_request_invocation,
+    clear_worker_deployment_config, register_request_invocation, register_worker_deployment_config,
 };
 use crate::service::MemoryExecutionCall;
 use base64::Engine;
@@ -331,7 +330,6 @@ struct RuntimeEntrypoints {
     install_worker: JsValue,
     install_worker_deployment_handle: JsValue,
     execute_worker_handle: JsValue,
-    execute_worker_descriptor: JsValue,
     execute_worker_direct: JsValue,
     abort_worker_request_handle: JsValue,
     set_time: JsValue,
@@ -383,7 +381,6 @@ fn cache_runtime_entrypoints(runtime: &mut JsRuntime) -> Result<()> {
             "installWorkerDeploymentHandle",
         )?,
         execute_worker_handle: internal_function(runtime, &dd, "executeWorkerHandle")?,
-        execute_worker_descriptor: internal_function(runtime, &dd, "executeWorkerDescriptor")?,
         execute_worker_direct: internal_function(runtime, &dd, "executeWorkerDirect")?,
         abort_worker_request_handle: internal_function(runtime, &dd, "abortWorkerRequestHandle")?,
         set_time: internal_function(runtime, &dd, "setTime")?,
@@ -432,50 +429,6 @@ pub fn dispatch_worker_request(
         mut request,
     } = dispatch;
 
-    // Fast path for simple HTTP invocations (no memory call, no headers, no body,
-    // no streaming, standard HTTP method): bypass all 3 Rust HashMaps, skip
-    // `op_request_invocation_take`, and skip serializing the request descriptor.
-    if memory_call.is_none()
-        && request.headers.is_empty()
-        && request.body.is_empty()
-        && request_body_stream_handle == 0
-        && !stream_response
-        && let Some(method_code) = direct_method_code(&request.method)
-        && let Ok(url) = Url::parse(&request.url)
-    {
-        let (max_response_body_bytes, max_request_body_bytes, execute_direct) = {
-            let op_state = runtime.op_state();
-            let op_state = op_state.borrow();
-            let limits = op_state.borrow::<crate::ops::RuntimeExecutionLimits>();
-            let entrypoints = op_state.borrow::<RuntimeEntrypoints>();
-            (
-                limits.max_response_body_bytes,
-                limits.max_request_body_bytes,
-                entrypoints.execute_worker_direct.clone(),
-            )
-        };
-        let time = crate::ops::current_time_boundary();
-        runtime
-            .call_execute_worker_direct(
-                &execute_direct,
-                request_context_handle,
-                completion_handle,
-                memory_request_scope_handle,
-                max_response_body_bytes,
-                max_request_body_bytes,
-                time.now_ms,
-                time.perf_ms,
-                method_code,
-                request_id,
-                url.as_str(),
-                &request.request_id,
-            )
-            .map_err(|e| {
-                PlatformError::runtime(format!("runtime entrypoint executeWorkerDirect threw: {e}"))
-            })?;
-        return Ok(());
-    }
-
     let cache_bypass_stale = request.headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("x-dd-cache-bypass-stale")
             && (value == "1"
@@ -493,7 +446,9 @@ pub fn dispatch_worker_request(
     }
 
     if memory_call.is_none() && request.body.is_empty() {
-        let (response_limit, request_limit, entry) = {
+        use dd_v8::HostArgument::{Bytes, Null, String as Text};
+
+        let (response_limit, request_limit, direct) = {
             let op_state = runtime.op_state();
             let state = op_state.borrow();
             let limits = state.borrow::<crate::ops::RuntimeExecutionLimits>();
@@ -502,33 +457,59 @@ pub fn dispatch_worker_request(
                 limits.max_request_body_bytes,
                 state
                     .borrow::<RuntimeEntrypoints>()
-                    .execute_worker_descriptor
+                    .execute_worker_direct
                     .clone(),
             )
         };
         let time = crate::ops::current_time_boundary();
-        let descriptor = WorkerRequestTaken(
-            request_id.into(),
+        let method_code = direct_method_code(&request.method);
+        let flags = u32::from(stream_response) | (u32::from(cache_bypass_stale) << 1);
+        // Fixed-layout scalar fields; the JS entry reads these offsets little-endian.
+        let mut fields = [0; 56];
+        let (integer_fields, float_fields) = fields.split_at_mut(24);
+        for (dst, value) in integer_fields.as_chunks_mut::<4>().0.iter_mut().zip([
             request_context_handle,
             completion_handle,
             memory_request_scope_handle,
-            None,
             request_body_stream_handle,
-            0,
-            request.headers,
-            stream_response,
-            response_limit,
-            request_limit,
-            request.method,
-            request.url,
-            request.request_id,
-            time.now_ms,
+            flags,
+            method_code.unwrap_or(u32::MAX),
+        ]) {
+            *dst = value.to_le_bytes();
+        }
+        for (dst, value) in float_fields.as_chunks_mut::<8>().0.iter_mut().zip([
+            response_limit as f64,
+            request_limit as f64,
+            time.now_ms as f64,
             time.perf_ms,
-            cache_bypass_stale,
-        );
-        let encoded = serde_json::to_string(&descriptor).map_err(runtime_error)?;
+        ]) {
+            *dst = value.to_le_bytes();
+        }
+        let headers = (!request.headers.is_empty())
+            .then(|| serde_json::to_string(&request.headers))
+            .transpose()
+            .map_err(runtime_error)?;
+        let input_request_id = if request.request_id == request_id {
+            Null
+        } else {
+            Text(request.request_id.as_str())
+        };
         runtime
-            .call_function_str(&entry, &encoded)
+            .call_function_with_host_arguments(
+                &direct,
+                &[
+                    Bytes(&fields),
+                    Text(request_id),
+                    Text(request.url.as_str()),
+                    input_request_id,
+                    if method_code.is_some() {
+                        Null
+                    } else {
+                        Text(request.method.as_str())
+                    },
+                    headers.as_deref().map_or(Null, Text),
+                ],
+            )
             .map_err(runtime_error)?;
         return Ok(());
     }

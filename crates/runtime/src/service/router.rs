@@ -136,7 +136,9 @@ impl RuntimeCommandSender {
         if self.coordinator.is_closed()
             || matches!(
                 command,
-                RuntimeCommand::Deploy { .. } | RuntimeCommand::CheckDeployment { .. }
+                RuntimeCommand::Deploy { .. }
+                    | RuntimeCommand::StageDeployment { .. }
+                    | RuntimeCommand::CheckDeployment { .. }
             )
         {
             return self.coordinator.clone();
@@ -260,6 +262,7 @@ impl RuntimeCommand {
         match self {
             Self::Admitted { command, .. } => command.worker_name(),
             Self::CheckDeployment { worker_name, .. }
+            | Self::DiscardStagedDeployment { worker_name, .. }
             | Self::Undeploy { worker_name, .. }
             | Self::Invoke { worker_name, .. }
             | Self::InvokeStream { worker_name, .. }
@@ -271,7 +274,9 @@ impl RuntimeCommand {
             | Self::WaitWebsocketFrame { worker_name, .. }
             | Self::DrainWebsocketFrame { worker_name, .. }
             | Self::CloseWebsocket { worker_name, .. } => Some(worker_name),
-            Self::Deploy { prepared, .. } => Some(&prepared.worker_name),
+            Self::Deploy { prepared, .. } | Self::StageDeployment { prepared, .. } => {
+                Some(&prepared.worker_name)
+            }
             Self::ServiceBindingFetchStart { owner_worker, .. } => Some(owner_worker),
             Self::InvokeInternal(invoke) => Some(&invoke.worker_name),
             #[cfg(test)]
@@ -515,6 +520,9 @@ impl RuntimeCommand {
             Self::Deploy { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
+            Self::StageDeployment { reply, .. } => {
+                let _ = reply.send(Err(error));
+            }
             Self::Undeploy { reply, .. }
             | Self::WaitWebsocketFrame { reply, .. }
             | Self::CloseWebsocket { reply, .. }
@@ -549,7 +557,7 @@ impl RuntimeCommand {
             Self::ServiceBindingFetchStart { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
-            Self::Cancel { .. } => {}
+            Self::Cancel { .. } | Self::DiscardStagedDeployment { .. } => {}
             #[cfg(test)]
             Self::ForceFailIsolate { reply, .. } => {
                 let _ = reply.send(false);
@@ -625,7 +633,7 @@ pub(super) async fn run_runtime_coordinator(start: RuntimeThreadStart) {
                 loop {
                     let route = match routes.get(&worker) {
                         Some(route) if !route.commands.is_closed() => route,
-                        _ if matches!(command, RuntimeCommand::Deploy { .. }) => {
+                        _ if matches!(command, RuntimeCommand::Deploy { .. } | RuntimeCommand::StageDeployment { .. }) => {
                             let (commands, command_rx) = mpsc::channel(256);
                             let (internal, internal_rx) = mpsc::channel(super::facade::RUNTIME_FAST_COMMAND_CHANNEL_CAPACITY);
                             let (cancellation, cancellation_rx) = mpsc::unbounded_channel();
@@ -653,7 +661,7 @@ pub(super) async fn run_runtime_coordinator(start: RuntimeThreadStart) {
                             break;
                         }
                     };
-                    if matches!(command, RuntimeCommand::Cancel { .. } | RuntimeCommand::Deploy { .. } | RuntimeCommand::CheckDeployment { .. }) {
+                    if matches!(command, RuntimeCommand::Cancel { .. } | RuntimeCommand::Deploy { .. } | RuntimeCommand::StageDeployment { .. } | RuntimeCommand::DiscardStagedDeployment { .. } | RuntimeCommand::CheckDeployment { .. }) {
                         // A closing scheduler cannot consume this command. Retry against its successor.
                         match route.cancellation.send(command) {
                             Ok(()) => break,
@@ -891,7 +899,10 @@ async fn run_worker_scheduler(
         if !keep_running {
             break;
         }
-        if manager.workers.is_empty() && manager.exiting_isolate_slots.is_empty() {
+        if manager.workers.is_empty()
+            && manager.staged_deployment.is_none()
+            && manager.exiting_isolate_slots.is_empty()
+        {
             receiver.close();
             internal_receiver.close();
             cancellation_receiver.close();

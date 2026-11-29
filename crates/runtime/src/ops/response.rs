@@ -1,4 +1,5 @@
 use super::*;
+use dd_v8::InlineResponse;
 
 pub(crate) fn op_response_complete(
     state: &mut OpState,
@@ -33,17 +34,19 @@ pub(crate) fn op_response_complete(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn complete_response_inline(
+pub(super) fn complete_buffered_inline(
     state: &mut OpState,
-    completion_handle: u32,
-    request_context_handle: u32,
-    memory_scope_handle: u32,
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-    finish_wait_until: bool,
+    response: InlineResponse,
 ) -> (u64, f64) {
+    let InlineResponse {
+        completion_handle,
+        request_context_handle,
+        memory_scope_handle,
+        status,
+        headers,
+        body,
+        finish_wait_until,
+    } = response;
     if let Some(context) = active_request_context_for_completion(state, completion_handle) {
         emit_completion_result(
             state,
@@ -97,15 +100,17 @@ pub(crate) fn op_response_complete_inline(
     body: String,
     finish_wait_until: bool,
 ) -> (u64, f64) {
-    complete_response_inline(
+    complete_buffered_inline(
         state,
-        completion_handle,
-        request_context_handle,
-        memory_scope_handle,
-        status,
-        headers,
-        body.into_bytes(),
-        finish_wait_until,
+        InlineResponse {
+            completion_handle,
+            request_context_handle,
+            memory_scope_handle,
+            status,
+            headers,
+            body: body.into_bytes(),
+            finish_wait_until,
+        },
     )
 }
 
@@ -121,11 +126,38 @@ pub(crate) fn op_try_response_complete_stream_inline(
     body: String,
     finish_wait_until: bool,
 ) -> Option<(u64, f64)> {
+    try_complete_stream_inline(
+        state,
+        InlineResponse {
+            completion_handle,
+            request_context_handle,
+            memory_scope_handle,
+            status,
+            headers,
+            body: body.into_bytes(),
+            finish_wait_until,
+        },
+    )
+}
+
+pub(super) fn try_complete_stream_inline(
+    state: &mut OpState,
+    response: InlineResponse,
+) -> Option<(u64, f64)> {
+    let InlineResponse {
+        completion_handle,
+        request_context_handle,
+        memory_scope_handle,
+        status,
+        headers,
+        body,
+        finish_wait_until,
+    } = response;
     let context = active_request_context_for_completion(state, completion_handle)?;
     let body = if body.is_empty() {
         Bytes::new()
     } else {
-        try_admit_response_chunk(state, body.into_bytes())?
+        try_admit_response_chunk(state, body)?
     };
     emit_isolate_event(
         state,
@@ -168,15 +200,17 @@ pub(crate) fn op_response_complete_inline_bytes(
     body: JsBuffer,
     finish_wait_until: bool,
 ) -> (u64, f64) {
-    complete_response_inline(
+    complete_buffered_inline(
         state,
-        completion_handle,
-        request_context_handle,
-        memory_scope_handle,
-        status,
-        headers,
-        body.into_vec(),
-        finish_wait_until,
+        InlineResponse {
+            completion_handle,
+            request_context_handle,
+            memory_scope_handle,
+            status,
+            headers,
+            body: body.into_vec(),
+            finish_wait_until,
+        },
     )
 }
 
@@ -290,17 +324,19 @@ fn try_admit_response_chunk(state: &OpState, body: Vec<u8>) -> Option<Bytes> {
         .clone()
         .try_acquire_many_owned(body.len() as u32)
         .ok()?;
-    Some(admitted_response_chunk(body, permit))
+    Some(admitted_response_chunk(
+        body.into_boxed_slice().into(),
+        permit,
+    ))
 }
 
 fn response_chunk_limit(limits: &RuntimeExecutionLimits) -> usize {
     limits.max_buffered_response_bytes.min(64 * 1024)
 }
 
-fn admitted_response_chunk(bytes: Vec<u8>, permit: tokio::sync::OwnedSemaphorePermit) -> Bytes {
+fn admitted_response_chunk(bytes: Bytes, permit: tokio::sync::OwnedSemaphorePermit) -> Bytes {
     Bytes::from_owner(BufferedResponseChunk {
-        // A retained chunk must keep only the bytes charged to its permit.
-        bytes: Bytes::from(bytes.into_boxed_slice()),
+        bytes,
         _permit: permit,
     })
 }
@@ -367,23 +403,53 @@ impl ResponseSink {
                 .acquire_many_owned(len as u32)
                 .await
                 .map_err(|_| PlatformError::internal("response byte budget closed"))?;
-            let chunk = admitted_response_chunk(Vec::from(bytes.split_to(len)), permit);
-            let (reply, ack) = oneshot::channel();
-            if !(self.sender)(IsolateEventPayload::ResponseChunk {
-                request_id: self.context.request_id.clone(),
-                completion_token: self.context.completion_token.clone(),
-                chunk,
-                reply,
-            }) {
-                return Err(PlatformError::internal(
-                    "runtime response stream is unavailable",
-                ));
-            }
-            ack.await.map_err(|_| {
-                PlatformError::internal("response stream acknowledgment channel closed")
-            })??;
+            // Unknown slices may retain an allocation larger than their payload.
+            let owned = Vec::from(bytes.split_to(len)).into_boxed_slice().into();
+            self.send_chunk(admitted_response_chunk(owned, permit))
+                .await?;
         }
         Ok(())
+    }
+
+    async fn write_owned(&self, bytes: Bytes) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        // Every slice retains the entire allocation. Charge it once until the
+        // final slice is released, and fall back to bounded chunks under pressure.
+        let permit = u32::try_from(bytes.len()).ok().and_then(|len| {
+            self.limits
+                .response_byte_budget
+                .clone()
+                .try_acquire_many_owned(len)
+                .ok()
+        });
+        let Some(permit) = permit else {
+            return self.write(bytes).await;
+        };
+        let mut admitted = admitted_response_chunk(bytes, permit);
+        let max_chunk = response_chunk_limit(&self.limits);
+        while !admitted.is_empty() {
+            self.send_chunk(admitted.split_to(admitted.len().min(max_chunk)))
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn send_chunk(&self, chunk: Bytes) -> Result<()> {
+        let (reply, ack) = oneshot::channel();
+        if !(self.sender)(IsolateEventPayload::ResponseChunk {
+            request_id: self.context.request_id.clone(),
+            completion_token: self.context.completion_token.clone(),
+            chunk,
+            reply,
+        }) {
+            return Err(PlatformError::internal(
+                "runtime response stream is unavailable",
+            ));
+        }
+        ack.await
+            .map_err(|_| PlatformError::internal("response stream acknowledgment channel closed"))?
     }
 }
 
@@ -393,7 +459,7 @@ pub(crate) async fn op_response_write(
     chunk: JsBuffer,
 ) -> std::result::Result<(), OpError> {
     let sink = ResponseSink::new(&state.borrow(), completion).map_err(js_error)?;
-    sink.until_canceled(sink.write(chunk.into_vec().into()))
+    sink.until_canceled(sink.write_owned(chunk.into_vec().into_boxed_slice().into()))
         .await
         .map_err(js_error)
 }
@@ -450,7 +516,7 @@ pub(crate) async fn op_response_forward(
                     0
                 } else {
                     bodies
-                        .try_insert(buffered)
+                        .try_insert_owned(buffered)
                         .map_err(|error| PlatformError::runtime(error.to_string()))?
                 })
             };
@@ -465,21 +531,25 @@ pub(crate) async fn op_response_forward(
             .map_err(js_error)
         }
         ForwardSource::Prepared(handle) => {
-            let bytes = bodies
-                .take(handle)
+            let body = bodies
+                .take_prepared(handle)
                 .ok_or_else(|| OpError::new("Prepared body is unavailable"))?;
             sink.until_canceled(async {
                 if streaming {
-                    sink.write(bytes).await?;
+                    if body.exact_backing {
+                        sink.write_owned(body.bytes).await?;
+                    } else {
+                        sink.write(body.bytes).await?;
+                    }
                     Ok(0)
                 } else {
-                    if bytes.len() > limit {
+                    if body.bytes.len() > limit {
                         return Err(PlatformError::runtime(format!(
                             "response body exceeded max_response_body_bytes ({limit} bytes)"
                         )));
                     }
                     bodies
-                        .try_insert(bytes)
+                        .insert(body)
                         .map_err(|error| PlatformError::runtime(error.to_string()))
                 }
             })
@@ -560,7 +630,7 @@ pub(crate) async fn op_response_forward(
                     0
                 } else {
                     bodies
-                        .try_insert(buffered)
+                        .try_insert_owned(buffered)
                         .map_err(|error| PlatformError::runtime(error.to_string()))?
                 })
             };

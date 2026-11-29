@@ -44,6 +44,24 @@ return (() => {
     { key: "signal", converter: idl.createNullableConverter(c.AbortSignal) },
   ]);
   const parseURL = core.ops.op_request_url;
+  const sharedHeaderSources = new p.SafeWeakMap();
+  const copyHeaderList = (list) => p.ArrayPrototypeMap(list, (pair) => [pair[0], pair[1]]);
+
+  function headerList(s) {
+    if (s.encodedHeaders !== null) {
+      s.list = p.JSONParse(s.encodedHeaders);
+      s.encodedHeaders = null;
+    } else if (s.list === null) {
+      const source = sharedHeaderSources.get(s);
+      if (source.list === null) {
+        source.list = p.JSONParse(source.encoded);
+        source.encoded = null;
+      }
+      s.list = copyHeaderList(source.list);
+      sharedHeaderSources.delete(s);
+    }
+    return s.list;
+  }
   const common = {
     __proto__: null,
     GET: "GET",
@@ -70,7 +88,8 @@ return (() => {
       integrity: "",
       keepalive: false,
       headers: null,
-      list,
+      list: typeof list === "string" ? null : list,
+      encodedHeaders: typeof list === "string" ? list : null,
       body: null,
       makeBody: null,
       signal: null,
@@ -80,7 +99,18 @@ return (() => {
   function copyState(old) {
     const s = { __proto__: null, ...old };
     s.headers = s.body = s.makeBody = s.signal = s.makeSignal = null;
-    s.list = p.ArrayPrototypeMap(old.list, (pair) => [pair[0], pair[1]]);
+    if (old.list !== null) {
+      s.list = copyHeaderList(old.list);
+    } else {
+      let source = sharedHeaderSources.get(old);
+      if (source === undefined) {
+        source = { __proto__: null, encoded: old.encodedHeaders, list: null };
+        old.encodedHeaders = null;
+        sharedHeaderSources.set(old, source);
+      }
+      s.encodedHeaders = null;
+      sharedHeaderSources.set(s, source);
+    }
     return s;
   }
   function dependent(signal) {
@@ -136,6 +166,8 @@ return (() => {
       if (opts.referrer !== undefined)
         s.referrer = opts.referrer === "" ? "" : parseURL(opts.referrer);
       if (opts.headers !== undefined) {
+        if (s.list === null) sharedHeaderSources.delete(s);
+        s.encodedHeaders = null;
         s.list = [];
         s.headers = H.headersFromHeaderList(s.list, "request");
         H.fillHeaders(s.headers, opts.headers);
@@ -149,8 +181,11 @@ return (() => {
       if (opts.body != null) {
         const extracted = B.extractBody(opts.body);
         s.body = extracted.body;
-        if (extracted.contentType !== null && H.getHeader(s.list, "content-type") === null)
-          H.appendHeader(s.list, ["content-type", extracted.contentType]);
+        if (extracted.contentType !== null) {
+          const list = headerList(s);
+          if (H.getHeader(list, "content-type") === null)
+            H.appendHeader(list, ["content-type", extracted.contentType]);
+        }
       } else if (hasInput) {
         const inherited = bodyOf(original);
         if (inherited.unusable()) throw new p.TypeError("Input request's body is unusable");
@@ -163,7 +198,7 @@ return (() => {
       return bodyOf(this[slot]);
     }
     get [mime]() {
-      const header = H.getHeader(this[slot].list, "content-type");
+      const header = H.getHeader(headerList(this[slot]), "content-type");
       return header === null ? null : core.ops.op_body_mime(header);
     }
     get method() {
@@ -174,7 +209,7 @@ return (() => {
     }
     get headers() {
       const s = state(this);
-      return (s.headers ??= H.headersFromHeaderList(s.list, "request"));
+      return (s.headers ??= H.headersFromHeaderList(headerList(s), "request"));
     }
     get redirect() {
       return state(this).redirect;

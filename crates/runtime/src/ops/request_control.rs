@@ -168,7 +168,7 @@ pub(super) async fn op_service_binding_fetch(
         .map_err(|_| OpError::new("service binding invoke response channel closed"))?
         .map_err(js_error)?;
     crate::web::normalize_headers(&mut output.headers)?;
-    let body_handle = prepared_bodies.try_insert(output.body)?;
+    let body_handle = prepared_bodies.try_insert_owned(output.body)?;
     let headers_handle = prepared_headers.insert(output.headers);
     let boundary = current_time_boundary();
     Ok(ServiceFetchReply {

@@ -106,12 +106,11 @@ where
         &state.public_base_domain,
     )?;
     let url = build_public_request_url(&parts.headers, &parts.uri)?;
-    let request = Request::from_parts(parts, body);
     if ws_upgrade.is_some() {
         ensure_public_worker(&state, &worker_name)?;
-        return invoke_worker_websocket_public(state, request, ws_upgrade).await;
+        return invoke_worker_websocket_public(state, Request::from_parts(parts, body), ws_upgrade)
+            .await;
     }
-    let (parts, body) = request.into_parts();
     invoke_worker_with_target(state, parts, body, worker_name, url, true).await
 }
 
@@ -558,11 +557,7 @@ pub(crate) fn parse_public_worker_name_from_request(
     let host = headers
         .get(HOST)
         .and_then(|value| value.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| {
-            uri.authority()
-                .map(|authority| authority.as_str().to_string())
-        })
+        .or_else(|| uri.authority().map(http::uri::Authority::as_str))
         .ok_or_else(|| PlatformError::not_found("not found"))?;
     parse_worker_from_host(host, public_base_domain)
 }
@@ -662,15 +657,11 @@ fn worker_asset_path(url: &str) -> Result<String, PlatformError> {
     Ok(uri.path().to_string())
 }
 
-fn request_host_for_matching(headers: &HeaderMap, uri: &http::Uri) -> Option<String> {
+fn request_host_for_matching<'a>(headers: &'a HeaderMap, uri: &'a http::Uri) -> Option<&'a str> {
     headers
         .get(HOST)
         .and_then(|value| value.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| {
-            uri.authority()
-                .map(|authority| authority.as_str().to_string())
-        })
+        .or_else(|| uri.authority().map(http::uri::Authority::as_str))
 }
 
 struct StaticAssetLookup {
@@ -682,25 +673,22 @@ fn try_serve_static_asset(
     state: &AppState,
     worker_name: &str,
     method: &str,
-    host: Option<String>,
+    host: Option<&str>,
     path: &str,
     headers: &[(String, String)],
     public_only: bool,
 ) -> Result<StaticAssetLookup, PlatformError> {
     let (asset, public_worker) = if public_only {
-        let resolution = state.runtime.resolve_public_route_asset(
-            worker_name,
-            method,
-            host.as_deref(),
-            path,
-            headers,
-        )?;
+        let resolution =
+            state
+                .runtime
+                .resolve_public_route_asset(worker_name, method, host, path, headers)?;
         (resolution.asset, resolution.public_worker)
     } else {
         (
             state
                 .runtime
-                .resolve_asset(worker_name, method, host.as_deref(), path, headers)?,
+                .resolve_asset(worker_name, method, host, path, headers)?,
             false,
         )
     };

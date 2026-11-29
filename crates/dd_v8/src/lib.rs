@@ -23,7 +23,8 @@ pub use error::Error;
 pub use inspector::{InspectorHandle, InspectorSession};
 pub use modules::{ModuleCode, ModuleId, ModuleLoader, ModuleSource, ModuleType, NoModules};
 pub use ops::{
-    AsyncOp, FromV8, JsBuffer, OpDecl, OpError, OpErrorClass, OpResult, RawBuffer, SyncOp,
+    AsyncOp, FromV8, InlineResponse, JsBuffer, OpDecl, OpError, OpErrorClass, OpResult, RawBuffer,
+    SyncOp,
 };
 pub use platform::{init, set_flags};
 pub use runtime::{
@@ -32,6 +33,7 @@ pub use runtime::{
     has_precompiled_bundle, precompile_snapshot_bundle, reclaim_process_allocator_pages,
     register_precompiled_bundle,
 };
+pub use scriptw_engine::HostArgument;
 pub use serde_v8::{ToJsBuffer, WireValue};
 pub use state::OpState;
 pub use wasm_api::{

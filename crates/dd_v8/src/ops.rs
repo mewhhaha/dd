@@ -8,6 +8,7 @@
 
 use crate::serde_v8::{self, WireValue};
 use crate::state::OpState;
+use bytes::Bytes;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::any::TypeId;
@@ -75,9 +76,24 @@ pub(crate) enum OpKind {
     RawBuffer(RawBufferOpFn),
 }
 
+/// An admitted inline HTTP response with its body ready to transfer to the host.
+pub struct InlineResponse {
+    pub completion_handle: u32,
+    pub request_context_handle: u32,
+    pub memory_scope_handle: u32,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub finish_wait_until: bool,
+}
+
+type InlineResponseFn = fn(&mut OpState, InlineResponse) -> Option<(u64, f64)>;
+
 pub struct OpDecl {
     pub(crate) name: &'static str,
     pub(crate) kind: OpKind,
+    pub(crate) inline_response: Option<InlineResponseFn>,
+    pub(crate) defer_byte_result: bool,
 }
 
 impl OpDecl {
@@ -85,6 +101,8 @@ impl OpDecl {
         Self {
             name,
             kind: OpKind::Sync(op.into_handler(name)),
+            inline_response: None,
+            defer_byte_result: false,
         }
     }
 
@@ -92,7 +110,40 @@ impl OpDecl {
         Self {
             name,
             kind: OpKind::Async(op.into_handler(name)),
+            inline_response: None,
+            defer_byte_result: false,
         }
+    }
+
+    /// Declares a handle-based byte read that settles directly into a guest buffer.
+    pub fn async_byte_read<Fut>(
+        name: &'static str,
+        op: impl Fn(Rc<RefCell<OpState>>, u32) -> Fut + 'static,
+    ) -> Self
+    where
+        Fut: Future<Output = Result<Option<Bytes>, OpError>> + 'static,
+    {
+        let handler = move |state: &Rc<RefCell<OpState>>, args: &[WireValue]| {
+            let handle =
+                u32::from_wire(get_arg(args, 0)).map_err(|error| arg_error(name, 0, error))?;
+            let result = op(Rc::clone(state), handle);
+            let future: Pin<Box<dyn Future<Output = Result<WireValue, OpError>>>> = Box::pin(
+                async move { Ok(result.await?.map_or(WireValue::Null, WireValue::Bytes)) },
+            );
+            Ok(future)
+        };
+        Self {
+            name,
+            kind: OpKind::Async(Box::new(handler)),
+            inline_response: None,
+            defer_byte_result: true,
+        }
+    }
+
+    /// Use an owned response handler when the argument shape allows direct transfer.
+    pub fn with_inline_response(mut self, handler: InlineResponseFn) -> Self {
+        self.inline_response = Some(handler);
+        self
     }
 
     /// Declares an op whose implementation lives in the Scriptw JS host kernel.
@@ -100,6 +151,8 @@ impl OpDecl {
         Self {
             name,
             kind: OpKind::BuiltinJs,
+            inline_response: None,
+            defer_byte_result: false,
         }
     }
 
@@ -118,6 +171,8 @@ impl OpDecl {
             kind: OpKind::RawBuffer(Box::new(move |state, buf| {
                 op(&mut state.borrow_mut(), buf).into_wire()
             })),
+            inline_response: None,
+            defer_byte_result: false,
         }
     }
 

@@ -520,6 +520,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
         isolate_id,
         event_tx,
         thread_tracker,
+        activate,
     } = start;
     let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(());
     let slot_starting = Arc::clone(&admission.starting);
@@ -558,6 +559,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                 }
             };
 
+            let startup_shutdown = shutdown_rx.clone();
             runtime.block_on(async move {
                 tokio::select! {
                     biased;
@@ -602,6 +604,10 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             None => None,
                         };
                         *thread_v8_handle.lock().expect("v8 handle mutex poisoned") = Some(js_runtime.handle());
+                        // Retirement may arrive while the Store is being restored.
+                        if startup_shutdown.has_changed().unwrap_or(true) {
+                            return;
+                        }
 
                         {
                             let event_sender = {
@@ -691,6 +697,13 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             generation,
                             isolate_id,
                         }).await;
+
+                        // A staged generation cannot run background work until publication.
+                        if let Some(activate) = activate
+                            && activate.await.is_err()
+                        {
+                            return;
+                        }
 
                         let mut vm_state = IsolateVmState::Awake {
                             runtime: Box::new(js_runtime),
@@ -1241,6 +1254,7 @@ fn spawn_pure_wasm_isolate_thread(
         isolate_id,
         event_tx,
         thread_tracker,
+        activate,
         ..
     } = start;
     let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(());
@@ -1276,6 +1290,7 @@ fn spawn_pure_wasm_isolate_thread(
                 }
             };
 
+            let startup_shutdown = shutdown_rx.clone();
             runtime.block_on(async move {
                 tokio::select! {
                     biased;
@@ -1330,11 +1345,21 @@ fn spawn_pure_wasm_isolate_thread(
                         };
                         *thread_v8_handle.lock().expect("v8 handle mutex poisoned") =
                             Some(instance.handle());
+                        if startup_shutdown.has_changed().unwrap_or(true) {
+                            return;
+                        }
                         let _ = event_tx.send(RuntimeEvent::IsolateReady {
                             worker_name: worker_name.clone(),
                             generation,
                             isolate_id,
                         }).await;
+
+                        // A staged generation cannot run background work until publication.
+                        if let Some(activate) = activate
+                            && activate.await.is_err()
+                        {
+                            return;
+                        }
 
                         let mut vm_state = PureWasmVmState::Awake(Box::new(instance));
                         loop {

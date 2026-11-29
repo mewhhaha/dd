@@ -60,7 +60,7 @@ pub(super) fn op_upload_finish(
     match upload {
         Some(upload) if keep => state
             .borrow_mut::<HttpPreparedBodies>()
-            .try_insert(upload.bytes),
+            .try_insert_owned(upload.bytes),
         _ => Ok(0),
     }
 }
@@ -90,25 +90,33 @@ pub(super) fn op_upload_store(
             .borrow::<RuntimeExecutionLimits>()
             .max_request_body_bytes,
     );
-    let bytes: Bytes = match source {
-        BodySource::Text(s) => s.into(),
-        BodySource::Bytes(b) => b.into_vec().into(),
+    let body = match source {
+        BodySource::Text(s) => {
+            check_size(limit, 0, s.len())?;
+            PreparedBody::from_vec(s.into_bytes())
+        }
+        BodySource::Bytes(bytes) => {
+            check_size(limit, 0, bytes.len())?;
+            PreparedBody::from_vec(bytes.into_vec())
+        }
         BodySource::Blob(id) => {
             let blob = crate::web::get_blob(state, &id)?;
             check_size(limit, 0, blob.len)?;
-            blob.collect()?
+            PreparedBody {
+                bytes: blob.collect()?,
+                exact_backing: false,
+            }
         }
         BodySource::Prepared(id) => {
-            let bytes = state
+            let body = state
                 .borrow_mut::<HttpPreparedBodies>()
-                .take(id)
+                .take_prepared(id)
                 .ok_or_else(|| OpError::new("Prepared body is unavailable"))?;
-            check_size(limit, 0, bytes.len())?;
-            bytes
+            check_size(limit, 0, body.bytes.len())?;
+            body
         }
     };
-    check_size(limit, 0, bytes.len())?;
-    state.borrow_mut::<HttpPreparedBodies>().try_insert(bytes)
+    state.borrow_mut::<HttpPreparedBodies>().insert(body)
 }
 
 pub(super) async fn op_upload_response(
@@ -138,7 +146,7 @@ pub(super) async fn op_upload_response(
             check_size(limit, bytes.len(), chunk.len())?;
             bytes.extend_from_slice(&chunk);
         }
-        bodies.try_insert(bytes)
+        bodies.try_insert_owned(bytes)
     };
     tokio::select! {
         biased;
@@ -205,7 +213,7 @@ pub(super) async fn op_http_body_from_native(
                         }
                         bytes.extend_from_slice(&chunk);
                     }
-                    bodies.try_insert(bytes)
+                    bodies.try_insert_owned(bytes)
                 };
             tokio::select! {
                 biased;
@@ -264,7 +272,7 @@ pub(super) async fn op_upload_incoming(
         check_size(limit, previous, chunk.len())?;
         bytes.extend_from_slice(&chunk);
     }
-    bodies.try_insert(bytes)
+    bodies.try_insert_owned(bytes)
 }
 
 pub(super) fn op_http_body_drop(state: &mut OpState, id: u32) {

@@ -602,7 +602,7 @@ impl WasmHostState {
                 })
                 .collect(),
         };
-        Ok(WireValue::Bytes(bytes))
+        Ok(WireValue::Bytes(bytes.into()))
     }
 
     fn op_write_memory_id(&mut self, args: &[WireValue]) -> Result<WireValue, OpError> {

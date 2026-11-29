@@ -233,7 +233,7 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_sync!(op_time_now),
         op_sync!(op_worker_deployment_take),
         op_sync!(op_request_invocation_take),
-        op_async!(op_request_body_read),
+        OpDecl::async_byte_read("op_request_body_read", op_request_body_read),
         op_sync!(op_request_body_close),
         op_sync!(op_request_context_cancel),
         op_sync!(op_request_context_close),
@@ -243,14 +243,20 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_async!(op_response_write),
         op_async!(op_response_forward),
         op_sync!(op_response_complete),
-        op_sync!(op_response_complete_inline),
-        op_sync!(op_try_response_complete_stream_inline),
-        op_sync!(op_response_complete_inline_bytes),
+        op_sync!(op_response_complete_inline).with_inline_response(|state, response| {
+            Some(complete_buffered_inline(state, response))
+        }),
+        op_sync!(op_try_response_complete_stream_inline)
+            .with_inline_response(try_complete_stream_inline),
+        op_sync!(op_response_complete_inline_bytes).with_inline_response(|state, response| {
+            Some(complete_buffered_inline(state, response))
+        }),
         op_sync!(op_response_fail),
         op_sync!(op_http_body_store),
         op_sync!(op_http_body_store_text),
         op_async!(op_http_body_from_native),
         op_sync!(op_http_body_take),
+        OpDecl::async_byte_read("op_http_body_take_async", op_http_body_take_async),
         op_sync!(op_http_headers_store),
         op_sync!(op_http_headers_take),
         op_async!(op_http_prepare),
@@ -265,7 +271,7 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_sync!(op_http_fetch_close),
         op_async!(op_http_fetch),
         op_async!(op_http_fetch_unscoped),
-        op_async!(op_http_response_read),
+        OpDecl::async_byte_read("op_http_response_read", op_http_response_read),
         op_sync!(op_http_response_close),
         op_async!(op_service_binding_fetch),
         op_sync!(op_service_binding_abort),

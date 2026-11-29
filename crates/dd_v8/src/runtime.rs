@@ -7,7 +7,7 @@ use crate::instrument;
 use crate::modules::{
     self, CompiledPayload, ModuleCode, ModuleId, ModuleLoader, ModuleMap, ModuleType, NoModules,
 };
-use crate::ops::{OpDecl, OpError, OpKind, RawBuffer};
+use crate::ops::{InlineResponse, OpDecl, OpError, OpKind, RawBuffer};
 use crate::platform;
 use crate::serde_v8::{
     self, WireValue, decode_json_args, decode_wire_args, encode_err_envelope, encode_ok_envelope,
@@ -20,7 +20,7 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use futures_util::task::AtomicWaker;
 use scriptw_engine::{
     CompileOptions, EmbeddedEvaluation, EmbeddedInstance, EmbeddedRuntime, EmbeddedSnapshot,
-    Engine as ScriptwCompiler, ForeignValue, JsCompletion, JsPromiseState,
+    Engine as ScriptwCompiler, ForeignValue, HostArgument, JsCompletion, JsPromiseState,
     JsValue as ScriptwJsValue, NativeCompilationPolicy, RealmBuilder, WasmStoreState,
     configure_wasm_runtime,
 };
@@ -1308,55 +1308,16 @@ impl JsRuntime {
         Ok(JsValue::live(result))
     }
 
-    /// Direct zero-JSON dispatch for simple HTTP worker invocations (no headers,
-    /// no request body, no stream, no memory call), bypassing `HttpPreparedHeaders`,
-    /// `HttpPreparedBodies`, `RequestInvocationHandles`, and `op_request_invocation_take`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn call_execute_worker_direct(
+    /// Calls a guest function with scalar and borrowed host values in one entry.
+    pub fn call_function_with_host_arguments(
         &mut self,
         function: &JsValue,
-        request_context_handle: u32,
-        completion_handle: u32,
-        memory_request_scope_handle: u32,
-        max_response_body_bytes: usize,
-        max_request_body_bytes: usize,
-        now_ms: u64,
-        perf_ms: f64,
-        method_code: u32,
-        request_id: &str,
-        url: &str,
-        input_request_id: &str,
+        args: &[HostArgument<'_>],
     ) -> Result<JsValue, Error> {
         self.check_terminated()?;
-        let fn_v = function.as_live()?.clone();
         let vm = self.vm.as_mut().expect("live vm");
-        let num = |vm: &mut LiveVm, x: f64| -> Result<ScriptwJsValue, Error> {
-            vm.instance
-                .value(&mut vm.store, ForeignValue::Number(x))
-                .map_err(|e| Error::new(e.to_string()))
-        };
-        let a0 = num(vm, f64::from(request_context_handle))?;
-        let a1 = num(vm, f64::from(completion_handle))?;
-        let a2 = num(vm, f64::from(memory_request_scope_handle))?;
-        let a3 = num(vm, max_response_body_bytes as f64)?;
-        let a4 = num(vm, max_request_body_bytes as f64)?;
-        let a5 = num(vm, now_ms as f64)?;
-        let a6 = num(vm, perf_ms)?;
-        let a7 = num(vm, f64::from(method_code))?;
-        let a8 = str_val(vm, request_id)?;
-        let a9 = str_val(vm, url)?;
-        let a10 = if input_request_id == request_id {
-            a8.clone()
-        } else {
-            str_val(vm, input_request_id)?
-        };
-        let val = call_js(
-            vm,
-            &self.terminated,
-            &fn_v,
-            &[a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10],
-        )?;
-        Ok(JsValue::live(val))
+        let result = call_js_with_host_arguments(vm, &self.terminated, function.as_live()?, args)?;
+        Ok(JsValue::live(result))
     }
 
     /// Reads property `key` from `object`.
@@ -2465,6 +2426,20 @@ fn deliver_async_result(
     id: u32,
     result: Result<WireValue, OpError>,
 ) -> Result<(), Error> {
+    if let Ok(WireValue::Bytes(bytes)) = &result {
+        let settle = vm.exports.settle_async.clone();
+        call_js_with_host_arguments(
+            vm,
+            terminated,
+            &settle,
+            &[
+                HostArgument::Number(f64::from(id)),
+                HostArgument::Bytes(bytes),
+                HostArgument::Number(1.0),
+            ],
+        )?;
+        return Ok(());
+    }
     let str_opt = match &result {
         Ok(val) => try_encode_str_ok(val),
         Err(err) => Some(encode_str_err(err)),
@@ -2815,7 +2790,7 @@ fn register_dd_foreigns(
                     let is_buf = matches!(decoded.first(), Some(WireValue::I32(1)));
                     let buf_bytes = if is_buf {
                         match decoded.get(1) {
-                            Some(WireValue::Bytes(b)) => Some(b.clone()),
+                            Some(WireValue::Bytes(b)) => Some(b.to_vec()),
                             _ => Some(Vec::new()),
                         }
                     } else {
@@ -2825,7 +2800,7 @@ fn register_dd_foreigns(
                     match f(&state.op_state, &mut raw) {
                         Ok(ret) => {
                             let wb = match raw.take_writeback() {
-                                Some(b) => WireValue::Bytes(b),
+                                Some(b) => WireValue::Bytes(b.into()),
                                 None => WireValue::Null,
                             };
                             Ok(WireValue::Array(vec![ret, wb]))
@@ -2885,7 +2860,7 @@ fn register_dd_foreigns(
                     ))));
                 }
             };
-            if tokio::runtime::Handle::try_current().is_ok() {
+            if !op.defer_byte_result && tokio::runtime::Handle::try_current().is_ok() {
                 match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
                     Poll::Ready(Ok(v)) => return Ok(ForeignValue::Bytes(encode_ok_envelope(&v))),
                     Poll::Ready(Err(e)) => return Ok(ForeignValue::Bytes(encode_err_envelope(&e))),
@@ -3001,7 +2976,7 @@ fn register_dd_foreigns(
                     ))));
                 }
             };
-            if tokio::runtime::Handle::try_current().is_ok() {
+            if !op.defer_byte_result && tokio::runtime::Handle::try_current().is_ok() {
                 match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
                     Poll::Ready(Ok(v)) => {
                         let out = match try_encode_str_ok(&v) {
@@ -3082,7 +3057,7 @@ fn register_dd_foreigns(
                 return encode_str_err(&OpError::new(format!("op {} is not async", op.name)));
             }
         };
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if !op.defer_byte_result && tokio::runtime::Handle::try_current().is_ok() {
             match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
                 Poll::Ready(Ok(v)) => {
                     return match try_encode_str_ok(&v) {
@@ -3159,77 +3134,111 @@ fn register_dd_foreigns(
             .map_err(|error| Error::new(format!("register_foreign {name}: {error}")))?;
     }
 
-    embedded
-        .register_foreign(linker, "dd", "call_sync_resp_inline", |caller, args| {
-            let [
-                ForeignValue::Number(op_id_f),
-                ForeignValue::Number(comp),
-                ForeignValue::Number(req_ctx),
-                ForeignValue::Number(mem_scope),
-                ForeignValue::Number(status),
-                ForeignValue::StringUtf16(headers_u16),
-                ForeignValue::StringUtf16(body_u16),
-                ForeignValue::Number(finish),
-            ] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            if headers_u16
-                .len()
-                .saturating_add(body_u16.len())
-                .saturating_mul(2)
-                > state.max_op_argument_bytes
-            {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            }
-            let Some(body) = utf16_to_string_strict(body_u16) else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let headers = if headers_u16.is_empty() {
-                Vec::new()
-            } else {
-                let Some(flat) = utf16_to_string_strict(headers_u16) else {
-                    return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+    for (name, binary) in [
+        ("call_sync_resp_inline", false),
+        ("call_sync_resp_inline_bytes", true),
+    ] {
+        embedded
+            .register_foreign_borrowed(linker, "dd", name, move |caller, args| {
+                let fallback = || ForeignValue::StringUtf16(vec![u16::from(b'F')]);
+                let state_ptr = caller
+                    .data()
+                    .user_data::<StatePtr>()
+                    .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
+                    .0;
+                // SAFETY: Synchronous call inside `&mut JsRuntime`.
+                let state = unsafe { &*state_ptr };
+                let op_id = args.number(0)? as usize;
+                let Some(complete) = state.ops.get(op_id).and_then(|op| op.inline_response) else {
+                    return Ok(fallback());
                 };
-                let mut pairs = Vec::new();
-                let mut it = flat.split('\0');
-                while let Some(k) = it.next() {
-                    let Some(v) = it.next() else {
-                        return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-                    };
-                    pairs.push(WireValue::Array(vec![
-                        WireValue::String(k.to_owned()),
-                        WireValue::String(v.to_owned()),
-                    ]));
+                let to_u32 = |index| -> wasmtime::Result<Option<u32>> {
+                    let value = args.number(index)?;
+                    let integer = value as u32;
+                    Ok((f64::from(integer) == value).then_some(integer))
+                };
+                let (
+                    Some(completion_handle),
+                    Some(request_context_handle),
+                    Some(memory_scope_handle),
+                    Some(status),
+                ) = (
+                    to_u32(1)?,
+                    to_u32(2)?,
+                    to_u32(3)?,
+                    to_u32(4)?.and_then(|n| u16::try_from(n).ok()),
+                )
+                else {
+                    return Ok(fallback());
+                };
+
+                // Reject a too-large transfer before allocating host buffers.
+                let header_size = args.utf16_len(&*caller, 5)?.saturating_mul(2);
+                let body_size = if binary {
+                    args.bytes_len(&*caller, 6)?
+                } else {
+                    args.utf16_len(&*caller, 6)?.saturating_mul(2)
+                };
+                if header_size.saturating_add(body_size) > state.max_op_argument_bytes {
+                    return Ok(fallback());
                 }
-                pairs
-            };
-            let decoded = [
-                WireValue::I32(*comp as i32),
-                WireValue::I32(*req_ctx as i32),
-                WireValue::I32(*mem_scope as i32),
-                WireValue::I32(*status as i32),
-                WireValue::Array(headers),
-                WireValue::String(body),
-                WireValue::Bool(*finish != 0.0),
-            ];
-            if !wire_args_within_budget(&decoded, state.max_op_argument_bytes) {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            }
-            Ok(ForeignValue::StringUtf16(dispatch_sync_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign call_sync_resp_inline: {e}")))?;
+
+                let headers = args.with_utf16(caller, 5, |flat| {
+                    let mut headers = Vec::new();
+                    let mut budget = 7 * serde_v8::VALUE_COST;
+                    if flat.is_empty() {
+                        return Some((headers, budget));
+                    }
+                    let mut fields = flat.split(|&unit| unit == 0);
+                    while let Some(name) = fields.next() {
+                        let value = fields.next()?;
+                        let name = utf16_to_string_strict(name)?;
+                        let value = utf16_to_string_strict(value)?;
+                        budget = budget
+                            .saturating_add(3 * serde_v8::VALUE_COST)
+                            .saturating_add(name.len())
+                            .saturating_add(value.len());
+                        if budget > state.max_op_argument_bytes {
+                            return None;
+                        }
+                        headers.push((name, value));
+                    }
+                    Some((headers, budget))
+                })?;
+                let Some((headers, budget)) = headers else {
+                    return Ok(fallback());
+                };
+                if binary && budget.saturating_add(body_size) > state.max_op_argument_bytes {
+                    return Ok(fallback());
+                }
+                let body = if binary {
+                    args.copy_bytes(caller, 6)?
+                } else {
+                    let Some(text) = args.with_utf16(caller, 6, utf16_to_string_strict)? else {
+                        return Ok(fallback());
+                    };
+                    text.into_bytes()
+                };
+                if budget.saturating_add(body.len()) > state.max_op_argument_bytes {
+                    return Ok(fallback());
+                }
+                let response = InlineResponse {
+                    completion_handle,
+                    request_context_handle,
+                    memory_scope_handle,
+                    status,
+                    headers,
+                    body,
+                    finish_wait_until: args.number(7)? != 0.0,
+                };
+                let encoded = match complete(&mut state.op_state.borrow_mut(), response) {
+                    Some((wall, monotonic)) => str_to_utf16(&format!("2{wall},{monotonic}")),
+                    None => vec![u16::from(b'n')],
+                };
+                Ok(ForeignValue::StringUtf16(encoded))
+            })
+            .map_err(|error| Error::new(format!("register_foreign {name}: {error}")))?;
+    }
 
     // Native UTF-8 encoding.
     embedded
@@ -3739,7 +3748,28 @@ fn call_js(
     callee: &ScriptwJsValue,
     args: &[ScriptwJsValue],
 ) -> Result<ScriptwJsValue, Error> {
-    match vm.instance.call(&mut vm.store, callee, None, args) {
+    let completion = vm.instance.call(&mut vm.store, callee, None, args);
+    resolve_call_result(vm, terminated, completion)
+}
+
+fn call_js_with_host_arguments(
+    vm: &mut LiveVm,
+    terminated: &AtomicBool,
+    callee: &ScriptwJsValue,
+    args: &[HostArgument<'_>],
+) -> Result<ScriptwJsValue, Error> {
+    let completion = vm
+        .instance
+        .call_with_host_arguments(&mut vm.store, callee, None, args);
+    resolve_call_result(vm, terminated, completion)
+}
+
+fn resolve_call_result(
+    vm: &mut LiveVm,
+    terminated: &AtomicBool,
+    completion: Result<JsCompletion, scriptw_engine::EngineError>,
+) -> Result<ScriptwJsValue, Error> {
+    match completion {
         Ok(JsCompletion::Normal(val)) => {
             if terminated.load(Ordering::Acquire) {
                 Err(Error::terminated())

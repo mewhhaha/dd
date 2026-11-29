@@ -634,9 +634,9 @@ const completeSettledResponse = (requestContext, invocation, response) => {
 
     if (invocation.stream_response && invocation.request_body_stream_handle === 0
         && staticBody !== undefined) {
-      const text = staticBody === null || invocation.method === "HEAD" ? "" : staticBody;
-      if (typeof text === "string" && text.length <= 64 * 1024
-          && (!text.length || !isRequestAborted(requestContext))) {
+      const body = staticBody === null || invocation.method === "HEAD" ? "" : staticBody;
+      const length = typeof body === "string" ? body.length : byteLength(body);
+      if (length <= 64 * 1024 && (!length || !isRequestAborted(requestContext))) {
         const finish = requestContext.waitUntilPromises.length === 0;
         const time = op_try_response_complete_stream_inline(
           requestContext.completionHandle,
@@ -644,7 +644,7 @@ const completeSettledResponse = (requestContext, invocation, response) => {
           requestContext.memoryRequestScopeHandle,
           status,
           headers,
-          text,
+          body,
           finish,
         );
         if (time !== null) {
@@ -792,7 +792,7 @@ const executeWorker = (invocation) => {
         : body ? () => body : undefined;
       const request = fromHostRequest(
         invocation.url,
-        String(invocation.method || "GET"),
+        invocation.method || "GET",
         requestBody,
         invocation.headers,
         () => requestSignalOf(requestContext),
@@ -848,36 +848,24 @@ dd.executeWorkerHandle = (requestHandle) => {
   executeWorker(new WorkerInvocation(descriptor, body));
 };
 
-dd.executeWorkerDescriptor = (encoded) => {
-  const descriptor = JSONParse(encoded);
-  setTime(descriptor[14], descriptor[15]);
-  executeWorker(new WorkerInvocation(descriptor, null));
-};
-
-dd.executeWorkerDirect = (
-  requestContextHandle,
-  completionHandle,
-  memoryRequestScopeHandle,
-  maxResponseBodyBytes,
-  maxRequestBodyBytes,
-  nowMs,
-  perfMs,
-  methodCode,
-  requestId,
-  url,
-  inputRequestId,
-) => {
+dd.executeWorkerDirect = (fields, requestId, url, inputRequestId, method, headers) => {
+  const view = new DataView(TypedArrayPrototypeGetBuffer(fields));
+  const nowMs = DataViewPrototypeGetFloat64(view, 40, true);
+  const perfMs = DataViewPrototypeGetFloat64(view, 48, true);
   setTime(nowMs, perfMs);
   executeWorker(new DirectWorkerInvocation(
     requestId,
-    requestContextHandle,
-    completionHandle,
-    memoryRequestScopeHandle,
-    maxResponseBodyBytes,
-    maxRequestBodyBytes,
-    DIRECT_METHODS[methodCode],
+    DataViewPrototypeGetUint32(view, 0, true),
+    DataViewPrototypeGetUint32(view, 4, true),
+    DataViewPrototypeGetUint32(view, 8, true),
+    DataViewPrototypeGetUint32(view, 12, true),
+    headers ?? EMPTY_HEADERS,
+    DataViewPrototypeGetUint32(view, 16, true),
+    DataViewPrototypeGetFloat64(view, 24, true),
+    DataViewPrototypeGetFloat64(view, 32, true),
+    method ?? DIRECT_METHODS[DataViewPrototypeGetUint32(view, 20, true)],
     url,
-    inputRequestId,
+    inputRequestId ?? requestId,
   ));
 };
 

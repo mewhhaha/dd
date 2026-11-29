@@ -23,7 +23,7 @@ const MAX_DEPTH: usize = 128;
 /// its own.
 pub const DEFAULT_MAX_OP_ARGUMENT_BYTES: usize = 256 * 1024 * 1024;
 
-const VALUE_COST: usize = 16;
+pub(crate) const VALUE_COST: usize = 16;
 
 // Wire value tags (must stay in sync with `src/kernel.mjs`):
 pub const TAG_UNDEFINED: u8 = 0;
@@ -119,7 +119,7 @@ pub enum WireValue {
     F64(f64),
     BigInt(String),
     String(String),
-    Bytes(Vec<u8>),
+    Bytes(bytes::Bytes),
     Array(Vec<WireValue>),
     Object(Vec<(String, WireValue)>),
     Error(String),
@@ -746,7 +746,7 @@ impl<'a> WireReader<'a> {
             TAG_BYTES => {
                 let len = self.read_u32()? as usize;
                 let slice = self.read_bytes(len)?;
-                Ok(WireValue::Bytes(slice.to_vec()))
+                Ok(WireValue::Bytes(bytes::Bytes::copy_from_slice(slice)))
             }
             TAG_ARRAY => {
                 let len = self.read_u32()? as usize;
@@ -885,7 +885,7 @@ impl ser::Serializer for Serializer {
         Ok(WireValue::String(v.to_string()))
     }
     fn serialize_bytes(self, v: &[u8]) -> Result<WireValue> {
-        Ok(WireValue::Bytes(v.to_vec()))
+        Ok(WireValue::Bytes(bytes::Bytes::copy_from_slice(v)))
     }
     fn serialize_none(self) -> Result<WireValue> {
         Ok(WireValue::Null)
@@ -1354,7 +1354,7 @@ impl<'de, 'a> de::Deserializer<'de> for Deserializer<'a> {
     fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value> {
         match self.value {
             WireValue::Error(msg) => Err(Error::new(msg.clone())),
-            WireValue::Bytes(b) => visitor.visit_byte_buf(b.clone()),
+            WireValue::Bytes(b) => visitor.visit_byte_buf(b.to_vec()),
             WireValue::Array(items) => {
                 let d = self.next_depth()?;
                 visitor.visit_seq(SeqDe {

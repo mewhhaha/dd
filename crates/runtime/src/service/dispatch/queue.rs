@@ -375,6 +375,16 @@ impl WorkerManager {
     pub(crate) fn expire_starting_isolates(&mut self, event_tx: &RuntimeEventSender) {
         let startup_timeout = self.config.isolate_startup_timeout;
         let now = Instant::now();
+        if self.staged_deployment.as_ref().is_some_and(|candidate| {
+            candidate.pool.isolates[0]
+                .startup
+                .timed_out(now, startup_timeout)
+        }) {
+            self.abort_staged_deployment(PlatformError::runtime(format!(
+                "deployment startup exceeded {} ms",
+                startup_timeout.as_millis()
+            )));
+        }
         let mut expired_isolates = Vec::new();
 
         for (worker_name, entry) in &self.workers {

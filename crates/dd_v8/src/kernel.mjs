@@ -7,6 +7,7 @@ import {
   start_async_str,
   /* direct op imports */
   call_sync_resp_inline,
+  call_sync_resp_inline_bytes,
   utf8_encode,
   utf8_encode_into,
   utf8_decode,
@@ -2494,8 +2495,10 @@ function _makeSyncOp(opId, name) {
       if (!env.ok) throw env.error;
       _call(_TASet, new _Uint8Array(ab, off, len), env.value);
     };
-  } else if (name === "op_response_complete_inline" || name === "op_try_response_complete_stream_inline") {
+  } else if (name === "op_response_complete_inline" || name === "op_response_complete_inline_bytes"
+      || name === "op_try_response_complete_stream_inline") {
     const optional = name === "op_try_response_complete_stream_inline";
+    const binaryOnly = name === "op_response_complete_inline_bytes";
     fn = function op_response_complete_inline(comp, reqCtx, memScope, status, headers, body, finish) {
       if (
         arguments.length === 7
@@ -2503,16 +2506,18 @@ function _makeSyncOp(opId, name) {
         && _isI32(reqCtx)
         && _isI32(memScope)
         && _isI32(status)
-        && typeof body === "string"
         && typeof finish === "boolean"
       ) {
-        const flat = _flattenHeaderPairs(headers);
-        if (flat !== null && (flat.length + body.length) * 2 <= _maxOpArgBytes) {
-          const resp = call_sync_resp_inline(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0);
-          const tag = resp[0];
-          if (tag === "B") return _decodeSyncResult(call_sync(0x7fffffff, _emptyArgsWire));
-          if (tag !== "F") {
-            return _decodeStrValue(resp);
+        const text = !binaryOnly && typeof body === "string";
+        if (text || ((binaryOnly || optional) && !_isProxy(body) && _isTypedArray(body)
+            && _call(_TAGetToStringTag, body) === "Uint8Array")) {
+          const flat = _flattenHeaderPairs(headers);
+          const bodySize = text ? body.length * 2 : _call(_TAGetByteLength, body);
+          if (flat !== null && flat.length * 2 + bodySize <= _maxOpArgBytes) {
+            const resp = text
+              ? call_sync_resp_inline(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0)
+              : call_sync_resp_inline_bytes(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0);
+            if (resp[0] !== "F") return _decodeStrValue(resp);
           }
         }
       }
@@ -2781,10 +2786,14 @@ export function __dd_set_internals(v) { _internals = v; }
 export function __dd_get_internals() { return _internals; }
 export function __dd_set_allow_codegen(allow) { _allowCodeGen = !!allow; }
 
-export function __dd_settle_async(pendingId, envBytes) {
+export function __dd_settle_async(pendingId, envBytes, rawBytes) {
   const rec = _call(_MapGet, _pendingAsyncOps, pendingId);
   if (!rec) return;
   _call(_MapDelete, _pendingAsyncOps, pendingId);
+  if (rawBytes === 1) {
+    rec.resolve(envBytes);
+    return;
+  }
   const env = _decodeEnvelope(envBytes);
   if (env.ok) {
     rec.resolve(env.value);

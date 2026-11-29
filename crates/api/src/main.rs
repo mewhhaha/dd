@@ -105,6 +105,10 @@ struct Cli {
     )]
     runtime_min_isolates_per_worker: Option<usize>,
 
+    /// Comma-separated worker names to start during deployment when capacity is available.
+    #[arg(long, env = "DD_RUNTIME_PREWARM_WORKERS", value_delimiter = ',')]
+    runtime_prewarm_workers: Vec<String>,
+
     #[arg(
         long = "memory-outbox-max-concurrent-shards",
         env = "DD_MEMORY_OUTBOX_MAX_CONCURRENT_SHARDS"
@@ -199,6 +203,12 @@ async fn main() -> Result<()> {
     if let Some(value) = cli.runtime_min_isolates_per_worker {
         server_config.runtime.runtime.min_isolates = value;
     }
+    server_config.runtime.runtime.prewarm_workers = cli
+        .runtime_prewarm_workers
+        .into_iter()
+        .map(|worker| worker.trim().to_owned())
+        .filter(|worker| !worker.is_empty())
+        .collect();
     if let Some(value) = cli.memory_outbox_max_concurrent_shards {
         server_config
             .runtime

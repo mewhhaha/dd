@@ -194,7 +194,10 @@ impl Drop for RuntimeServiceLifetime {
 impl RuntimeService {
     pub async fn start(config: RuntimeServiceConfig) -> Result<Self> {
         ensure_rustls_crypto_provider();
-        let RuntimeServiceConfig { runtime, storage } = config;
+        let RuntimeServiceConfig {
+            mut runtime,
+            storage,
+        } = config;
         validate_runtime_config(&runtime)?;
         ensure_v8_flags(&runtime.v8_flags)?;
         if storage.memory_snapshot_cache_max_entries == 0
@@ -283,6 +286,7 @@ impl RuntimeService {
             slots: Arc::new(tokio::sync::Semaphore::new(1)),
         });
         let temporary_worker_ttl = runtime.temporary_worker_ttl;
+        let prewarm_workers = std::mem::take(&mut runtime.prewarm_workers).into();
         let request_body_budget = Arc::new(tokio::sync::Semaphore::new(
             runtime.max_buffered_request_bytes,
         ));
@@ -331,6 +335,7 @@ impl RuntimeService {
             deployment_order: Arc::new(tokio::sync::Mutex::new(())),
             deployment_stopping: tokio::sync::watch::channel(false).0,
             temporary_worker_ttl,
+            prewarm_workers,
             _module_registry: module_registry,
             storage,
             shutdown,

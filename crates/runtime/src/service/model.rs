@@ -18,6 +18,7 @@ pub(super) struct WorkerManager {
     pub(super) inspector: Option<InspectorRegistry>,
     pub(super) asset_catalog: AssetCatalog,
     pub(super) workers: HashMap<String, WorkerEntry>,
+    pub(super) staged_deployment: Option<StagedDeployment>,
     pub(super) queue_counters: RuntimeQueueCounters,
     pub(super) next_queue_expiry_at: Option<Instant>,
     pub(super) next_wasm_expiry_at: Option<Instant>,
@@ -120,6 +121,22 @@ pub(crate) struct PreparedWorkerDeployment {
     pub(super) asset_headers: Option<String>,
     pub(super) compiled_assets: Arc<AssetBundle>,
     pub(super) bindings: DeployBindings,
+}
+
+pub(super) struct StagedDeployment {
+    pub(super) attempt: Uuid,
+    pub(super) pool: WorkerPool,
+    pub(super) asset_catalog_entry: AssetCatalogEntry,
+    pub(super) activate: oneshot::Sender<()>,
+    pub(super) ready: Option<oneshot::Sender<Result<bool>>>,
+}
+
+impl StagedDeployment {
+    pub(super) fn owns_isolate(&self, worker_name: &str, generation: u64, isolate_id: u64) -> bool {
+        self.pool.worker_name == worker_name
+            && self.pool.generation == generation
+            && self.pool.isolate_idx(isolate_id).is_some()
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -655,6 +672,7 @@ pub(super) struct IsolateThreadStart {
     pub(super) isolate_id: u64,
     pub(super) event_tx: RuntimeEventSender,
     pub(super) thread_tracker: IsolateThreadTracker,
+    pub(super) activate: Option<oneshot::Receiver<()>>,
 }
 
 pub(super) struct WebSocketSessionRegistration {

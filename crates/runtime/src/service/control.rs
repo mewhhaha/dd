@@ -44,6 +44,7 @@ impl WorkerManager {
             inspector,
             asset_catalog,
             workers: HashMap::new(),
+            staged_deployment: None,
             queue_counters: RuntimeQueueCounters::default(),
             next_queue_expiry_at: None,
             next_wasm_expiry_at: None,
@@ -120,6 +121,7 @@ impl WorkerManager {
     }
 
     pub(super) async fn shutdown_all(&mut self) -> Result<()> {
+        self.abort_staged_deployment(PlatformError::internal("runtime shutting down"));
         let worker_names = self.workers.keys().cloned().collect::<Vec<_>>();
         for worker_name in worker_names {
             self.reap_owned_sessions(&worker_name, None, None);

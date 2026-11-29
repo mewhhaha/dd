@@ -9,6 +9,103 @@ async fn service_starts_from_the_bootstrap_snapshot() {
 }
 
 #[tokio::test]
+#[serial]
+async fn selected_deployment_publishes_its_first_isolate_without_invoking_fetch() {
+    let service = test_service_with_store(
+        RuntimeConfig {
+            prewarm_workers: vec!["selected".into()],
+            max_global_isolates: 2,
+            ..test_pool_config(0, 1, 1)
+        },
+        TestStoreDir::new("dd-selected-isolate"),
+        true,
+    )
+    .await;
+    let worker = "selected".to_string();
+    let source =
+        "let calls = 0; export default { fetch() { return new Response(String(++calls)); } };";
+
+    let original = service.deploy(worker.clone(), source.into()).await.unwrap();
+    let before = service.debug_dump(worker.clone()).await.unwrap();
+    assert_eq!(before.isolates.len(), 1);
+    assert_eq!(before.isolates[0].inflight_count, 0);
+
+    let deployment = tokio::spawn({
+        let service = service.clone();
+        let worker = worker.clone();
+        async move {
+            service
+                .deploy(
+                    worker,
+                    r#"
+await __dd_internals.core.ops.op_time_sleep(300);
+throw new Error('failed startup');
+"#
+                    .into(),
+                )
+                .await
+        }
+    });
+    poll_until(Duration::from_secs(2), Duration::from_millis(5), || async {
+        service
+            .stats(worker.clone())
+            .await
+            .unwrap()
+            .global_isolates_starting
+            == 1
+    })
+    .await
+    .expect("replacement should be starting");
+    let output = service
+        .invoke(worker.clone(), test_invocation())
+        .await
+        .unwrap();
+    assert_eq!(output.body, b"1");
+
+    let error = deployment.await.unwrap().unwrap_err();
+    assert!(error.to_string().contains("failed startup"), "{error}");
+    let after = service.debug_dump(worker.clone()).await.unwrap();
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(after.isolates[0].id, before.isolates[0].id);
+    let history = service.deployments(Some(&worker)).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].deployment_id, original);
+    assert!(history[0].active);
+
+    let output = service
+        .invoke(worker.clone(), test_invocation())
+        .await
+        .unwrap();
+    assert_eq!(output.body, b"2");
+    assert_eq!(service.stats(worker).await.unwrap().spawn_count, 1);
+
+    service.deploy("lazy".into(), source.into()).await.unwrap();
+    assert_eq!(
+        service.stats("lazy".into()).await.unwrap().isolates_total,
+        0
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn prewarm_capacity_falls_back_to_lazy_validation() {
+    let service = test_service(RuntimeConfig {
+        prewarm_workers: vec!["hot".into(), "extra".into()],
+        max_global_isolates: 1,
+        ..test_pool_config(0, 1, 1)
+    })
+    .await;
+    let source = "export default { fetch() { return new Response('ok'); } };";
+    service.deploy("hot".into(), source.into()).await.unwrap();
+    service.deploy("extra".into(), source.into()).await.unwrap();
+    assert_eq!(service.stats("hot".into()).await.unwrap().isolates_total, 1);
+    assert_eq!(
+        service.stats("extra".into()).await.unwrap().isolates_total,
+        0
+    );
+}
+
+#[tokio::test]
 async fn service_rejects_empty_snapshot_cache_budgets() {
     let storage = RuntimeStorageConfig {
         memory_snapshot_cache_max_entries: 0,

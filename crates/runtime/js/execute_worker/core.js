@@ -52,12 +52,14 @@ const {
   ArrayIsArray,
   ArrayPrototypePush,
   ArrayPrototypeSort,
+  DataView,
+  DataViewPrototypeGetFloat64,
+  DataViewPrototypeGetUint32,
   DataViewPrototypeGetBuffer,
   DataViewPrototypeGetByteLength,
   DataViewPrototypeGetByteOffset,
   Error,
   ErrorPrototype,
-  JSONParse,
   JSONStringify,
   Map,
   MapPrototypeGet,
@@ -281,6 +283,9 @@ const DirectWorkerInvocation = record(function DirectWorkerInvocation(
   requestContextHandle,
   completionHandle,
   memoryRequestScopeHandle,
+  requestBodyStreamHandle,
+  headers,
+  flags,
   maxResponseBodyBytes,
   maxRequestBodyBytes,
   method,
@@ -292,16 +297,16 @@ const DirectWorkerInvocation = record(function DirectWorkerInvocation(
   this.completion_handle = completionHandle;
   this.memory_request_scope_handle = memoryRequestScopeHandle;
   this.memory_call = null;
-  this.request_body_stream_handle = 0;
-  this.headers = EMPTY_HEADERS;
-  this.stream_response = false;
+  this.request_body_stream_handle = requestBodyStreamHandle;
+  this.headers = headers;
+  this.stream_response = (flags & 1) !== 0;
   this.max_response_body_bytes = maxResponseBodyBytes;
   this.max_request_body_bytes = maxRequestBodyBytes;
   this.method = method;
   this.url = url;
   this.input_request_id = inputRequestId;
   this.body = null;
-  this.cache_bypass_stale = false;
+  this.cache_bypass_stale = (flags & 2) !== 0;
 });
 // The store asyncContext carries for a request. memory.js runs each memory
 // call under a copy with its own memory scope. The request's handles here

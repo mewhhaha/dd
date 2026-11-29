@@ -14,18 +14,19 @@ embed-kernel = []
 boa_ast = { version = "0.21.1", features = ["annex-b"] }
 boa_interner = "0.21.1"
 boa_parser = { version = "0.21.1", features = ["annex-b"] }
+bytes.workspace = true
 futures-util.workspace = true
-scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "16a7439fcf742f638a30e9274564bd7e45858777", features = ["native-host-only"] }
-scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "16a7439fcf742f638a30e9274564bd7e45858777" }
+scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "44972966edbe12c7fe4c32b9719ee40405c520ba", features = ["native-host-only"] }
+scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "44972966edbe12c7fe4c32b9719ee40405c520ba" }
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true }
-wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtime.git", rev = "0f53b2c4451d49b2b06525a08b246e987a9145ef" }
+wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtime.git", rev = "fbf56fc71ec851d251db7009f3355923d5167a01" }
 zstd.workspace = true
 
 [build-dependencies]
-scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "16a7439fcf742f638a30e9274564bd7e45858777", features = ["native-host-only"] }
-scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "16a7439fcf742f638a30e9274564bd7e45858777" }
-wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtime.git", rev = "0f53b2c4451d49b2b06525a08b246e987a9145ef" }
+scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "44972966edbe12c7fe4c32b9719ee40405c520ba", features = ["native-host-only"] }
+scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "44972966edbe12c7fe4c32b9719ee40405c520ba" }
+wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtime.git", rev = "fbf56fc71ec851d251db7009f3355923d5167a01" }
 
 [dev-dependencies]

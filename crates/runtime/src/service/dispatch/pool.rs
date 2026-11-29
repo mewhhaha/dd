@@ -269,19 +269,6 @@ impl WorkerManager {
         event_tx: RuntimeEventSender,
         spawn_policy: IsolateSpawnPolicy,
     ) -> Result<()> {
-        let (snapshot, snapshot_preloaded, source, deployment_config) = self
-            .workers
-            .get(worker_name)
-            .and_then(|entry| entry.pools.get(&generation))
-            .map(|pool| {
-                (
-                    pool.snapshot,
-                    pool.snapshot_preloaded,
-                    pool.source.clone(),
-                    Arc::clone(&pool.deployment_config),
-                )
-            })
-            .ok_or_else(|| PlatformError::not_found("Worker not found"))?;
         let Some(admission) = self.admission.reserve_isolate(&self.config, spawn_policy) else {
             self.stats.scale_up_budget_denied_count =
                 self.stats.scale_up_budget_denied_count.saturating_add(1);
@@ -291,50 +278,14 @@ impl WorkerManager {
             )));
         };
         let reservation = admission.reservation;
-        let policy = crate::engine::IsolatePolicy::for_config(&self.config);
         let isolate_id = self.next_isolate_id;
         self.next_isolate_id += 1;
-        let kv_store = self.kv_store.clone();
-        let memory_store = self.memory_store.clone();
-        let cache_store = self.cache_store.clone();
-        let open_handle_registry = self.open_handle_registry.clone();
-        let execution_limits = crate::ops::RuntimeExecutionLimits {
-            max_request_body_bytes: self.config.max_request_body_bytes,
-            max_response_body_bytes: self.config.max_response_body_bytes,
-            max_isolate_heap_bytes: self.config.max_isolate_heap_bytes,
-            max_buffered_response_bytes: self.config.max_buffered_response_bytes,
-            response_byte_budget: Arc::clone(&self.response_byte_budget),
-        };
-        let mut isolate = match spawn_isolate_thread(IsolateThreadStart {
-            admission,
-            snapshot,
-            snapshot_preloaded,
-            source,
-            module_registry: self.module_registry.clone(),
-            deployment_config,
-            policy,
-            console: self.console.clone(),
-            inspector: self.inspector.clone(),
-            kv_store,
-            memory_store,
-            cache_store,
-            open_handle_registry,
-            execution_limits,
-            io_hibernate_after: self.config.io_hibernate_after,
-            io_hibernate_storage: self.config.io_hibernate_storage,
-            hibernation_dir: self.hibernation_dir.clone(),
-            runtime_fast_sender: self.runtime_fast_sender.clone(),
-            worker_name: worker_name.to_string(),
-            generation,
-            isolate_id,
-            event_tx: event_tx.clone(),
-            thread_tracker: self.isolate_thread_tracker.clone(),
-        }) {
-            Ok(isolate) => isolate,
-            Err(error) => {
-                return Err(error);
-            }
-        };
+        let pool = self
+            .workers
+            .get(worker_name)
+            .and_then(|entry| entry.pools.get(&generation))
+            .ok_or_else(|| PlatformError::not_found("Worker not found"))?;
+        let mut isolate = self.launch_isolate(pool, isolate_id, admission, event_tx, None)?;
         if matches!(reservation, IsolateSlotReservation::InternalRescue) {
             isolate.internal_rescue = true;
             self.internal_rescue_isolate_slots
@@ -350,6 +301,48 @@ impl WorkerManager {
             self.track_exiting_isolate_slot(worker_name, generation, isolate.id, isolate.startup);
             Err(PlatformError::internal("worker pool missing"))
         }
+    }
+
+    pub(in crate::service) fn launch_isolate(
+        &self,
+        pool: &WorkerPool,
+        isolate_id: u64,
+        admission: IsolateAdmission,
+        event_tx: RuntimeEventSender,
+        activate: Option<oneshot::Receiver<()>>,
+    ) -> Result<IsolateHandle> {
+        spawn_isolate_thread(IsolateThreadStart {
+            admission,
+            snapshot: pool.snapshot,
+            snapshot_preloaded: pool.snapshot_preloaded,
+            source: pool.source.clone(),
+            module_registry: self.module_registry.clone(),
+            deployment_config: Arc::clone(&pool.deployment_config),
+            policy: crate::engine::IsolatePolicy::for_config(&self.config),
+            console: self.console.clone(),
+            inspector: self.inspector.clone(),
+            kv_store: self.kv_store.clone(),
+            memory_store: self.memory_store.clone(),
+            cache_store: self.cache_store.clone(),
+            open_handle_registry: self.open_handle_registry.clone(),
+            execution_limits: crate::ops::RuntimeExecutionLimits {
+                max_request_body_bytes: self.config.max_request_body_bytes,
+                max_response_body_bytes: self.config.max_response_body_bytes,
+                max_isolate_heap_bytes: self.config.max_isolate_heap_bytes,
+                max_buffered_response_bytes: self.config.max_buffered_response_bytes,
+                response_byte_budget: Arc::clone(&self.response_byte_budget),
+            },
+            io_hibernate_after: self.config.io_hibernate_after,
+            io_hibernate_storage: self.config.io_hibernate_storage,
+            hibernation_dir: self.hibernation_dir.clone(),
+            runtime_fast_sender: self.runtime_fast_sender.clone(),
+            worker_name: pool.worker_name.clone(),
+            generation: pool.generation,
+            isolate_id,
+            event_tx,
+            thread_tracker: self.isolate_thread_tracker.clone(),
+            activate,
+        })
     }
 
     fn request_scale_up(&mut self, worker_name: &str, generation: u64) {

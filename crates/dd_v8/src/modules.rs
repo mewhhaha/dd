@@ -12,9 +12,10 @@ use boa_ast::scope::Scope;
 use boa_ast::{ModuleItem, ModuleItemSourceSyntax};
 use boa_interner::Interner;
 use boa_parser::{Parser, Source};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::Arc;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub type ModuleId = usize;
 
@@ -117,7 +118,7 @@ impl ModuleLoader for NoModules {
 
 #[derive(Clone)]
 pub(crate) enum CompiledPayload {
-    String(String),
+    String(Arc<str>),
     Bytes(Vec<u8>),
 }
 
@@ -147,8 +148,8 @@ impl ModuleRecord {
 
     pub(crate) fn to_wire(&self) -> WireValue {
         let payload = match &self.payload {
-            CompiledPayload::String(s) => WireValue::String(s.clone()),
-            CompiledPayload::Bytes(b) => WireValue::Bytes(b.clone()),
+            CompiledPayload::String(s) => WireValue::String(s.to_string()),
+            CompiledPayload::Bytes(b) => WireValue::Bytes(bytes::Bytes::copy_from_slice(b)),
         };
         WireValue::Object(vec![
             ("id".to_string(), WireValue::I32(self.id as i32)),
@@ -234,11 +235,10 @@ impl ModuleMap {
                 read_exact(buf, pos, 4)?.try_into().unwrap(),
             ))
         }
-        fn read_string(buf: &[u8], pos: &mut usize) -> Result<String, Error> {
+        fn read_str<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a str, Error> {
             let len = read_u32(buf, pos)? as usize;
             let raw = read_exact(buf, pos, len)?;
             std::str::from_utf8(raw)
-                .map(ToOwned::to_owned)
                 .map_err(|_| Error::new("hibernated ModuleMap contains invalid UTF-8"))
         }
 
@@ -266,7 +266,7 @@ impl ModuleMap {
                     "hibernated ModuleMap id mismatch: expected {expected_id}, got {id}"
                 )));
             }
-            let name = read_string(buf, pos)?;
+            let name = read_str(buf, pos)?.to_owned();
             let module_type = ModuleType::from_kind_code(read_exact(buf, pos, 1)?[0])?;
             let is_main = match read_exact(buf, pos, 1)?[0] {
                 0 => false,
@@ -287,7 +287,7 @@ impl ModuleMap {
                 }
             };
             let payload = match read_exact(buf, pos, 1)?[0] {
-                0 => CompiledPayload::String(read_string(buf, pos)?),
+                0 => CompiledPayload::String(read_str(buf, pos)?.into()),
                 1 => {
                     let len = read_u32(buf, pos)? as usize;
                     CompiledPayload::Bytes(read_exact(buf, pos, len)?.to_vec())
@@ -338,15 +338,106 @@ impl ModuleMap {
 
 struct ParsedJsModule {
     requests: Vec<(String, ModuleType)>,
-    transformed_body: String,
+    transformed_body: Arc<str>,
+}
+
+const MAX_TRANSFORM_ENTRIES: usize = 128;
+const MAX_TRANSFORM_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TRANSFORM_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+
+struct CachedTransform {
+    name: Box<str>,
+    source: Box<str>,
+    parsed: Arc<ParsedJsModule>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+struct TransformCache {
+    entries: HashMap<u64, CachedTransform>,
+    insertion_order: VecDeque<u64>,
+    bytes: usize,
+}
+
+static TRANSFORM_KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+static TRANSFORMS: LazyLock<Mutex<TransformCache>> = LazyLock::new(Mutex::default);
+
+/// Reuse immutable factory source and unresolved imports across Stores. Each
+/// Store still resolves dependencies with its own loader and evaluates the
+/// module independently. Inspector transforms register Store-local scripts.
+fn cached_js_transform(
+    name: &str,
+    source: &str,
+    inspector: Option<&InspectorCore>,
+) -> Result<Arc<ParsedJsModule>, Error> {
+    if inspector.is_some() || name.len().saturating_add(source.len()) > MAX_TRANSFORM_ENTRY_BYTES {
+        return transform_js_module(name, source, inspector).map(Arc::new);
+    }
+    let key = TRANSFORM_KEYS.hash_one((name, source));
+    if let Some(entry) = TRANSFORMS
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .entries
+        .get(&key)
+        .filter(|entry| entry.name.as_ref() == name && entry.source.as_ref() == source)
+    {
+        return Ok(Arc::clone(&entry.parsed));
+    }
+
+    // Parsing may run concurrently for unrelated sources, outside the cache lock.
+    let parsed = Arc::new(transform_js_module(name, source, None)?);
+    let bytes = parsed.requests.iter().fold(
+        name.len()
+            .saturating_add(source.len())
+            .saturating_add(parsed.transformed_body.len())
+            .saturating_add(size_of::<CachedTransform>())
+            .saturating_add(
+                parsed
+                    .requests
+                    .capacity()
+                    .saturating_mul(size_of::<(String, ModuleType)>()),
+            ),
+        |bytes, (specifier, _)| bytes.saturating_add(specifier.capacity()),
+    );
+    if bytes <= MAX_TRANSFORM_ENTRY_BYTES {
+        let mut cache = TRANSFORMS.lock().unwrap_or_else(|err| err.into_inner());
+        // A hash collision never substitutes a different module's transform.
+        if !cache.entries.contains_key(&key) {
+            while cache.entries.len() >= MAX_TRANSFORM_ENTRIES
+                || cache.bytes + bytes > MAX_TRANSFORM_CACHE_BYTES
+            {
+                let oldest = cache
+                    .insertion_order
+                    .pop_front()
+                    .expect("cache has entries");
+                cache.bytes -= cache
+                    .entries
+                    .remove(&oldest)
+                    .expect("cache has oldest entry")
+                    .bytes;
+            }
+            cache.entries.insert(
+                key,
+                CachedTransform {
+                    name: name.into(),
+                    source: source.into(),
+                    parsed: Arc::clone(&parsed),
+                    bytes,
+                },
+            );
+            cache.insertion_order.push_back(key);
+            cache.bytes += bytes;
+        }
+    }
+    Ok(parsed)
 }
 
 fn code_utf8<'a>(name: &str, code: &'a ModuleCode) -> Result<&'a str, Error> {
-    let bytes = match code {
-        ModuleCode::String(s) => s.as_bytes(),
-        ModuleCode::Bytes(b) => b,
-    };
-    std::str::from_utf8(bytes).map_err(|_| Error::new(format!("module is not valid UTF-8: {name}")))
+    match code {
+        ModuleCode::String(s) => Ok(s),
+        ModuleCode::Bytes(bytes) => std::str::from_utf8(bytes)
+            .map_err(|_| Error::new(format!("module is not valid UTF-8: {name}"))),
+    }
 }
 
 fn extract_request_type(
@@ -397,9 +488,8 @@ fn transform_js_module(
         .parse_module(&scope, &mut interner)
         .map_err(|err| Error::new(format!("Uncaught SyntaxError: {err}")))?;
 
-    let utf16_units: Vec<u16> = source.encode_utf16().collect();
     // Map UTF-16 code unit index -> UTF-8 byte offset in `source`.
-    let mut u16_to_byte = Vec::with_capacity(utf16_units.len() + 1);
+    let mut u16_to_byte = Vec::with_capacity(source.encode_utf16().count() + 1);
     for (byte_idx, ch) in source.char_indices() {
         let n = ch.len_utf16();
         for _ in 0..n {
@@ -692,7 +782,7 @@ fn transform_js_module(
 
     Ok(ParsedJsModule {
         requests,
-        transformed_body: body,
+        transformed_body: body.into(),
     })
 }
 
@@ -1003,29 +1093,25 @@ fn load_recursive(
         }
     };
 
-    let (payload, requests) = match module_type {
+    let (payload, parsed) = match module_type {
         ModuleType::JavaScript => {
             let text = code_utf8(name, &code)?;
-            let parsed = transform_js_module(name, text, inspector)?;
+            let parsed = cached_js_transform(name, text, inspector)?;
             (
-                CompiledPayload::String(parsed.transformed_body),
-                parsed.requests,
+                CompiledPayload::String(Arc::clone(&parsed.transformed_body)),
+                Some(parsed),
             )
         }
-        ModuleType::Json => {
+        ModuleType::Json | ModuleType::Text => {
             let text = code_utf8(name, &code)?;
-            (CompiledPayload::String(text.to_string()), Vec::new())
-        }
-        ModuleType::Text => {
-            let text = code_utf8(name, &code)?;
-            (CompiledPayload::String(text.to_string()), Vec::new())
+            (CompiledPayload::String(text.into()), None)
         }
         ModuleType::Bytes => {
             let bytes = match code {
                 ModuleCode::String(s) => s.into_bytes(),
                 ModuleCode::Bytes(b) => b.to_vec(),
             };
-            (CompiledPayload::Bytes(bytes), Vec::new())
+            (CompiledPayload::Bytes(bytes), None)
         }
     };
 
@@ -1050,14 +1136,17 @@ fn load_recursive(
     modules.ids.insert((name.to_string(), module_type), id);
     newly_added.push(id);
 
+    let requests = parsed
+        .as_ref()
+        .map_or(&[][..], |entry| entry.requests.as_slice());
     let mut dep_ids = Vec::with_capacity(requests.len());
     for (specifier, req_type) in requests {
-        let resolved = loader.resolve(&specifier, name).map_err(Error::new)?;
+        let resolved = loader.resolve(specifier, name).map_err(Error::new)?;
         let child_id = load_recursive(
             modules,
             loader,
             &resolved,
-            req_type,
+            *req_type,
             None,
             false,
             inspector,

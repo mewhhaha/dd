@@ -5,6 +5,8 @@ use super::*;
 #[derive(Clone)]
 pub(crate) struct RuntimeFastCommandSender(pub RuntimeCommandSender);
 
+// Keep the internal invocation inline to avoid a heap allocation per dispatch.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum RuntimeCommand {
     Admitted {
         command: Box<RuntimeCommand>,
@@ -17,10 +19,21 @@ pub(crate) enum RuntimeCommand {
         reply: oneshot::Sender<Result<()>>,
     },
     Deploy {
-        prepared: PreparedWorkerDeployment,
+        prepared: Arc<PreparedWorkerDeployment>,
         deployment_id: String,
         expires_at_ms: Option<i64>,
+        stage_attempt: Option<Uuid>,
         reply: oneshot::Sender<Result<String>>,
+    },
+    StageDeployment {
+        prepared: Arc<PreparedWorkerDeployment>,
+        deployment_id: String,
+        attempt: Uuid,
+        reply: oneshot::Sender<Result<bool>>,
+    },
+    DiscardStagedDeployment {
+        worker_name: String,
+        attempt: Uuid,
     },
     Undeploy {
         worker_name: String,

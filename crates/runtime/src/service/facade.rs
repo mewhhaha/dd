@@ -96,6 +96,7 @@ pub struct RuntimeService {
     deployment_admission: Arc<tokio::sync::Semaphore>,
     deployment_order: Arc<tokio::sync::Mutex<()>>,
     deployment_stopping: tokio::sync::watch::Sender<bool>,
+    prewarm_workers: Arc<[String]>,
     temporary_worker_ttl: Duration,
     pub(super) _module_registry: crate::module_registry::ModuleRegistry,
     storage: RuntimeStorageConfig,

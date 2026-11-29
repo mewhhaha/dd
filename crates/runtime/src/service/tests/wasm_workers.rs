@@ -216,6 +216,7 @@ async fn pure_wasm_handle_worker_deploy_stream_console_and_hibernate() {
     let service = RuntimeService::start(RuntimeServiceConfig {
         runtime: RuntimeConfig {
             min_isolates: 0,
+            prewarm_workers: vec!["wasm-echo".into()],
             max_isolates_per_worker: 1,
             max_inflight_per_isolate: 1,
             io_hibernate_after: Some(Duration::from_millis(80)),
@@ -235,6 +236,14 @@ async fn pure_wasm_handle_worker_deploy_stream_console_and_hibernate() {
         .deploy_wasm("wasm-echo".to_string(), pure_wasm_handle_worker())
         .await
         .expect("deploy pure wasm worker");
+    assert_eq!(
+        service
+            .stats("wasm-echo".to_string())
+            .await
+            .unwrap()
+            .isolates_total,
+        1
+    );
 
     // 1. Buffered invoke
     let out1 = service

@@ -40,10 +40,24 @@ impl WorkerManager {
                 prepared,
                 deployment_id,
                 expires_at_ms,
+                stage_attempt,
                 reply,
             } => {
-                let result = self.deploy(prepared, deployment_id, expires_at_ms);
+                let result = self.deploy(&prepared, deployment_id, expires_at_ms, stage_attempt);
                 let _ = reply.send(result);
+                true
+            }
+            RuntimeCommand::StageDeployment {
+                prepared,
+                deployment_id,
+                attempt,
+                reply,
+            } => {
+                self.stage_deployment(&prepared, deployment_id, attempt, reply, event_tx);
+                true
+            }
+            RuntimeCommand::DiscardStagedDeployment { attempt, .. } => {
+                self.discard_staged_deployment(attempt);
                 true
             }
             RuntimeCommand::Undeploy { worker_name, reply } => {

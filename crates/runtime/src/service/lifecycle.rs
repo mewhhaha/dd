@@ -16,6 +16,14 @@ impl WorkerManager {
         isolate_id: u64,
         error: PlatformError,
     ) {
+        if self
+            .staged_deployment
+            .as_ref()
+            .is_some_and(|candidate| candidate.owns_isolate(worker_name, generation, isolate_id))
+        {
+            self.abort_staged_deployment(error);
+            return;
+        }
         let failed = self.remove_isolate_by_id(worker_name, generation, isolate_id);
         if !failed.removed {
             return;
@@ -34,6 +42,13 @@ impl WorkerManager {
         isolate_id: u64,
         startup: IsolateStartup,
     ) {
+        if self
+            .staged_deployment
+            .as_ref()
+            .is_some_and(|candidate| candidate.owns_isolate(worker_name, generation, isolate_id))
+        {
+            self.abort_staged_deployment(PlatformError::runtime("staged isolate exited"));
+        }
         let key = IsolateSlotKey::new(worker_name, generation, isolate_id);
         if self.exiting_isolate_slots.insert(key, startup).is_some() {
             warn!(
@@ -87,6 +102,19 @@ impl WorkerManager {
         generation: u64,
         isolate_id: u64,
     ) {
+        if let Some(candidate) = self.staged_deployment.as_mut()
+            && candidate.owns_isolate(worker_name, generation, isolate_id)
+        {
+            let isolate = &mut candidate.pool.isolates[0];
+            isolate.startup = IsolateStartup::Ready;
+            self.admission.isolate_ready(&isolate.slot_starting);
+            if let Some(ready) = candidate.ready.take()
+                && ready.send(Ok(true)).is_err()
+            {
+                self.abort_staged_deployment(PlatformError::runtime("staged deployment canceled"));
+            }
+            return;
+        }
         let slot_starting;
         {
             let Some(pool) = self.get_pool_mut(worker_name, generation) else {

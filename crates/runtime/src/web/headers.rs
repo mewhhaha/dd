@@ -16,7 +16,12 @@ pub(super) fn op_normalize_headers(
 
 pub(crate) fn normalize_headers(list: &mut List) -> Result<bool, OpError> {
     let mut changed = false;
-    let mut spellings = HashMap::new();
+    // HeaderMap already gives HTTP field names in lowercase. They still need
+    // validation and value trimming, without building a spelling map.
+    let mut spellings = list
+        .iter()
+        .any(|(name, _)| name.bytes().any(|byte| byte.is_ascii_uppercase()))
+        .then(HashMap::new);
     for (name, value) in list {
         if !super::mime::token(name) {
             return Err(OpError::type_error(format!(
@@ -35,12 +40,14 @@ pub(crate) fn normalize_headers(list: &mut List) -> Result<bool, OpError> {
             *value = trimmed.to_owned();
             changed = true;
         }
-        let first = spellings
-            .entry(name.to_ascii_lowercase())
-            .or_insert_with(|| name.clone());
-        if name != first {
-            name.clone_from(first);
-            changed = true;
+        if let Some(spellings) = &mut spellings {
+            let first = spellings
+                .entry(name.to_ascii_lowercase())
+                .or_insert_with(|| name.clone());
+            if name != first {
+                name.clone_from(first);
+                changed = true;
+            }
         }
     }
     Ok(changed)

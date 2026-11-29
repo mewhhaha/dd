@@ -5,10 +5,147 @@ use super::*;
 impl WorkerManager {
     pub(crate) fn deploy(
         &mut self,
-        prepared: PreparedWorkerDeployment,
+        prepared: &PreparedWorkerDeployment,
         deployment_id: String,
         expires_at_ms: Option<i64>,
+        stage_attempt: Option<Uuid>,
     ) -> Result<String> {
+        if let Some(attempt) = stage_attempt {
+            let candidate = self
+                .staged_deployment
+                .as_ref()
+                .filter(|candidate| {
+                    candidate.attempt == attempt
+                        && candidate.pool.deployment_id == deployment_id
+                        && candidate.ready.is_none()
+                        && !candidate.activate.is_closed()
+                })
+                .ok_or_else(|| {
+                    PlatformError::runtime("staged deployment isolate is unavailable")
+                })?;
+            debug_assert!(candidate.pool.isolates[0].startup.is_ready());
+            let StagedDeployment {
+                mut pool,
+                asset_catalog_entry,
+                activate,
+                ..
+            } = self
+                .staged_deployment
+                .take()
+                .expect("checked staged deployment");
+            pool.expires_at_ms = expires_at_ms;
+            pool.isolates[0].last_used_at = Instant::now();
+            let id = self.publish_deployment(pool, asset_catalog_entry);
+            let _ = activate.send(());
+            return Ok(id);
+        }
+        let (pool, assets) = self.build_deployment(prepared, deployment_id, expires_at_ms)?;
+        Ok(self.publish_deployment(pool, assets))
+    }
+
+    pub(crate) fn stage_deployment(
+        &mut self,
+        prepared: &PreparedWorkerDeployment,
+        deployment_id: String,
+        attempt: Uuid,
+        reply: oneshot::Sender<Result<bool>>,
+        event_tx: &RuntimeEventSender,
+    ) {
+        if reply.is_closed() {
+            return;
+        }
+        if self.staged_deployment.is_some() {
+            let _ = reply.send(Err(PlatformError::conflict(
+                "another deployment is staging",
+            )));
+            return;
+        }
+        // Start-on-request debuggers must be attachable after deployment returns.
+        if self
+            .inspector
+            .as_ref()
+            .is_some_and(InspectorRegistry::wait_for_debugger)
+        {
+            let _ = reply.send(Ok(false));
+            return;
+        }
+        let Some(admission) = self
+            .admission
+            .reserve_isolate(&self.config, IsolateSpawnPolicy::WithinGlobalBudget)
+        else {
+            let _ = reply.send(Ok(false));
+            return;
+        };
+        let (mut pool, asset_catalog_entry) =
+            match self.build_deployment(prepared, deployment_id, None) {
+                Ok(staged) => staged,
+                Err(error) => {
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            };
+        let (activate, activated) = oneshot::channel();
+        let isolate_id = self.next_isolate_id;
+        self.next_isolate_id += 1;
+        let isolate = match self.launch_isolate(
+            &pool,
+            isolate_id,
+            admission,
+            event_tx.clone(),
+            Some(activated),
+        ) {
+            Ok(isolate) => isolate,
+            Err(error) => {
+                release_worker_source_modules(&self.module_registry, &pool.source);
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
+        pool.stats.spawn_count += 1;
+        pool.push_isolate(isolate);
+        self.staged_deployment = Some(StagedDeployment {
+            attempt,
+            pool,
+            asset_catalog_entry,
+            activate,
+            ready: Some(reply),
+        });
+    }
+
+    pub(crate) fn discard_staged_deployment(&mut self, attempt: Uuid) {
+        if self
+            .staged_deployment
+            .as_ref()
+            .is_some_and(|candidate| candidate.attempt == attempt)
+        {
+            self.abort_staged_deployment(PlatformError::runtime("staged deployment discarded"));
+        }
+    }
+
+    pub(crate) fn abort_staged_deployment(&mut self, error: PlatformError) {
+        if let Some(mut candidate) = self.staged_deployment.take() {
+            let pool = &mut candidate.pool;
+            let isolate = pool.isolates.pop().expect("staged isolate");
+            isolate.request_shutdown();
+            self.track_exiting_isolate_slot(
+                &pool.worker_name,
+                pool.generation,
+                isolate.id,
+                isolate.startup,
+            );
+            release_worker_source_modules(&self.module_registry, &pool.source);
+            if let Some(ready) = candidate.ready {
+                let _ = ready.send(Err(error));
+            }
+        }
+    }
+
+    fn build_deployment(
+        &mut self,
+        prepared: &PreparedWorkerDeployment,
+        deployment_id: String,
+        expires_at_ms: Option<i64>,
+    ) -> Result<(WorkerPool, AssetCatalogEntry)> {
         let PreparedWorkerDeployment {
             worker_name,
             source,
@@ -18,8 +155,7 @@ impl WorkerManager {
             bindings,
             ..
         } = prepared;
-        let worker_source =
-            deployed_worker_source(&self.module_registry, &source, &server_modules)?;
+        let worker_source = deployed_worker_source(&self.module_registry, source, server_modules)?;
         let (snapshot, snapshot_preloaded) = (self.bootstrap_snapshot, false);
         let generation = self.next_generation;
         self.next_generation += 1;
@@ -67,7 +203,7 @@ impl WorkerManager {
                 snapshot,
                 snapshot_preloaded,
                 source: worker_source,
-                memory_bindings: bindings.memory,
+                memory_bindings: bindings.memory.clone(),
                 deployment_config,
                 request_context,
                 strict_request_isolation: false,
@@ -80,6 +216,18 @@ impl WorkerManager {
                 queue_warn_level: 0,
             };
 
+        Ok((pool, asset_catalog_entry))
+    }
+
+    fn publish_deployment(
+        &mut self,
+        pool: WorkerPool,
+        asset_catalog_entry: AssetCatalogEntry,
+    ) -> String {
+        let worker_name = pool.worker_name.clone();
+        let generation = pool.generation;
+        let deployment_id = pool.deployment_id.clone();
+        let expires_at_ms = pool.expires_at_ms;
         let entry = self
             .workers
             .entry(worker_name.clone())
@@ -122,7 +270,7 @@ impl WorkerManager {
             expires_at_ms,
             "deployed worker"
         );
-        Ok(deployment_id)
+        deployment_id
     }
 
     pub(in crate::service) fn current_worker_is_permanent(&self, worker_name: &str) -> bool {

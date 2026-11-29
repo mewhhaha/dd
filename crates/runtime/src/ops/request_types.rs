@@ -5,9 +5,23 @@ pub type RequestBodyReceiver = mpsc::Receiver<RequestBodyChunk>;
 
 #[derive(Default)]
 struct PreparedBodiesInner {
-    handles: HandleTable<Bytes>,
+    handles: HandleTable<PreparedBody>,
     retained_bytes: usize,
     max_retained_bytes: usize,
+}
+
+pub(crate) struct PreparedBody {
+    pub(crate) bytes: Bytes,
+    pub(crate) exact_backing: bool,
+}
+
+impl PreparedBody {
+    pub(crate) fn from_vec(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: bytes.into_boxed_slice().into(),
+            exact_backing: true,
+        }
+    }
 }
 
 /// Bodies passed between ops by handle. An empty body takes no entry: it is
@@ -33,12 +47,22 @@ impl HttpPreparedBodies {
         &mut self,
         body: impl Into<Bytes>,
     ) -> std::result::Result<u32, OpError> {
-        let body = body.into();
-        if body.is_empty() {
+        self.insert(PreparedBody {
+            bytes: body.into(),
+            exact_backing: false,
+        })
+    }
+
+    pub(crate) fn try_insert_owned(&mut self, body: Vec<u8>) -> std::result::Result<u32, OpError> {
+        self.insert(PreparedBody::from_vec(body))
+    }
+
+    pub(crate) fn insert(&mut self, body: PreparedBody) -> std::result::Result<u32, OpError> {
+        if body.bytes.is_empty() {
             return Ok(0);
         }
         let mut inner = self.bodies.borrow_mut();
-        let next = inner.retained_bytes.saturating_add(body.len());
+        let next = inner.retained_bytes.saturating_add(body.bytes.len());
         if inner.max_retained_bytes != 0 && next > inner.max_retained_bytes {
             return Err(OpError::range_error(format!(
                 "prepared body storage exceeded isolate heap limit ({} bytes)",
@@ -50,12 +74,19 @@ impl HttpPreparedBodies {
     }
 
     pub(crate) fn take(&mut self, handle: u32) -> Option<Bytes> {
+        self.take_prepared(handle).map(|body| body.bytes)
+    }
+
+    pub(crate) fn take_prepared(&mut self, handle: u32) -> Option<PreparedBody> {
         if handle == 0 {
-            return Some(Bytes::new());
+            return Some(PreparedBody {
+                bytes: Bytes::new(),
+                exact_backing: true,
+            });
         }
         let mut inner = self.bodies.borrow_mut();
         let body = inner.handles.remove(handle)?;
-        inner.retained_bytes = inner.retained_bytes.saturating_sub(body.len());
+        inner.retained_bytes = inner.retained_bytes.saturating_sub(body.bytes.len());
         Some(body)
     }
 
