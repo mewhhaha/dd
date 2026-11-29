@@ -511,6 +511,14 @@ just wpt streams/piping -v      # one directory, with every failure's message
 
 Bumping the pin is the same: edit `wpt/WPT_SHA`, then `just wpt --update`.
 
+The File API, encoding, streams and URL Web IDL harnesses registered 438
+subtests across five files at WPT revision `6a3c46c7` on November 29, 2026.
+Of those, 232 passed.
+In 197 cases the harness itself calls `eval` to construct a test object
+and encounters the worker's code-generation restriction. The separate
+`encodeInto` suite passes 110 of 111 cases. Its detached-output case uses
+`MessageChannel`, which dd does not yet expose.
+
 ### Fuzzing dd_v8
 
 `crates/dd_v8` is the only path from worker JavaScript into Rust, so it has
