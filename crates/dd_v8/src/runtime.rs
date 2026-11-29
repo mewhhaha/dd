@@ -61,7 +61,8 @@ pub struct RuntimeOptions {
     pub ops: Vec<OpDecl>,
     pub module_loader: Option<Rc<dyn ModuleLoader>>,
     pub startup_snapshot: Option<&'static [u8]>,
-    /// The GC heap limit in bytes; 0 keeps the default.
+    /// GC heap limit in bytes. Guest Wasm memories share a separate byte budget
+    /// capped at this value and 256 MiB. Zero selects the runtime defaults.
     pub max_heap_bytes: usize,
     /// The most one op argument may copy into Rust; 0 keeps
     /// [`serde_v8::DEFAULT_MAX_OP_ARGUMENT_BYTES`].
@@ -932,7 +933,7 @@ impl JsRuntime {
             waker,
             loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
             modules: RefCell::new(ModuleMap::default()),
-            wasm: RefCell::new(WasmHostState::new()),
+            wasm: RefCell::new(WasmHostState::new(max_heap_bytes)),
             terminated: Arc::clone(&terminated),
             active_guest_interrupt,
             inspector: Arc::clone(&inspector_handle),
@@ -1700,12 +1701,29 @@ impl JsRuntime {
 
     /// Returns `true` when this runtime can currently be serialized via
     /// [`Self::hibernate`] (live VM, not terminated, no snapshot recorder, and
-    /// no DevTools inspector; live AOT `WebAssembly` handles are preserved).
+    /// no DevTools inspector or live external buffer views).
     pub fn can_hibernate(&self) -> bool {
         !self.terminated.load(Ordering::Acquire)
             && self.recorder.is_none()
             && self.inspector_handle.get().is_none()
-            && self.vm.is_some()
+            && self
+                .vm
+                .as_ref()
+                .is_some_and(|vm| !vm.store.data().has_external_memory_views())
+    }
+
+    /// Checks idle hibernation eligibility, collecting unreachable buffer views
+    /// when native WebAssembly pages are still mapped into the JS heap.
+    pub fn prepare_to_hibernate(&mut self) -> bool {
+        if let Some(vm) = self.vm.as_mut()
+            && !self.terminated.load(Ordering::Acquire)
+            && self.recorder.is_none()
+            && self.inspector_handle.get().is_none()
+            && vm.store.data().has_external_memory_views()
+        {
+            let _ = vm.store.gc(None);
+        }
+        self.can_hibernate()
     }
 
     /// Returns metadata tickets for all currently unsettled async ops (sorted
@@ -1787,6 +1805,12 @@ impl JsRuntime {
         // Flush synchronous continuations so all in-flight async ops have parked.
         self.pump_microtasks()?;
 
+        if !self.prepare_to_hibernate() {
+            return Err(Error::new(
+                "native WebAssembly buffer views require a live runtime",
+            ));
+        }
+
         let mut retained_live = Vec::with_capacity(retained.len());
         for val in retained {
             retained_live.push(val.as_live()?);
@@ -1821,7 +1845,7 @@ impl JsRuntime {
             let mut buf = Vec::new();
             self.state.wasm.borrow_mut().encode_snapshot(&mut buf)?;
             // Release guest Wasm Stores immediately after capturing their snapshots.
-            *self.state.wasm.borrow_mut() = WasmHostState::new();
+            *self.state.wasm.borrow_mut() = WasmHostState::new(self.max_heap_bytes);
             Some(buf)
         } else {
             None
@@ -2148,7 +2172,7 @@ impl JsRuntime {
         let wasm_host_state = if has_guest_wasm {
             let guest_bytes = read_exact(body, &mut pos, guest_wasm_len)?;
             let mut gpos = 0usize;
-            let state = WasmHostState::decode_snapshot(guest_bytes, &mut gpos)?;
+            let state = WasmHostState::decode_snapshot(guest_bytes, &mut gpos, max_heap_bytes)?;
             if gpos != guest_bytes.len() {
                 return Err(Error::new(
                     "hibernation guest wasm snapshot has unexpected trailing bytes",
@@ -2156,7 +2180,7 @@ impl JsRuntime {
             }
             state
         } else {
-            WasmHostState::new()
+            WasmHostState::new(max_heap_bytes)
         };
         let embedded_bytes = read_exact(body, &mut pos, embedded_len)?;
         if pos != body.len() {
@@ -3396,6 +3420,32 @@ fn register_dd_foreigns(
             Ok(ForeignValue::Bytes(out))
         })
         .map_err(|e| Error::new(format!("register_foreign wasm_op: {e}")))?;
+
+    for (name, shared) in [("wasm_memory_buffer", false), ("wasm_shared_buffer", true)] {
+        embedded
+            .register_foreign(linker, "dd", name, move |caller, args| {
+                let [ForeignValue::Number(id)] = args.as_slice() else {
+                    return Err(wasmtime::Error::msg("invalid WebAssembly memory handle"));
+                };
+                let ptr = caller
+                    .data()
+                    .user_data::<StatePtr>()
+                    .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
+                    .0;
+                // SAFETY: synchronous callback under the owning JsRuntime.
+                let state = unsafe { &*ptr };
+                let mut wasm = state.wasm.borrow_mut();
+                if shared {
+                    wasm.shared_buffer(*id as usize)
+                        .map(ForeignValue::SharedBuffer)
+                } else {
+                    wasm.private_buffer(*id as usize)
+                        .map(ForeignValue::MemoryBuffer)
+                }
+                .map_err(|e| wasmtime::Error::msg(e.to_string()))
+            })
+            .map_err(|e| Error::new(format!("register_foreign {name}: {e}")))?;
+    }
 
     // 5. `dd.inspector_op(kind: f64, payload: Bytes) -> Bytes`
     embedded

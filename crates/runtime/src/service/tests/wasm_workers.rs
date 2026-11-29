@@ -33,7 +33,7 @@ fn push_name(out: &mut Vec<u8>, name: &str) {
 /// Pure-Wasm `dd_handle` worker:
 /// - imports `dd::log`
 /// - maintains persistent mutable `i32` hit counter `g0`
-/// - if request body starts with `b'S'`, spins forever reading memory[0]
+/// - if the request body starts with `b'S'`, computes a long, finite checksum in registers
 /// - otherwise logs request body and returns `[b'0' + hits, b':', ...body]`
 fn pure_wasm_handle_worker() -> Vec<u8> {
     let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
@@ -68,7 +68,14 @@ fn pure_wasm_handle_worker() -> Vec<u8> {
     let mut fn_handle = vec![1, 2, 0x7f]; // i=2, out_len=3
     fn_handle.extend_from_slice(&[
         0x20, 1, 0x41, 0, 0x4b, 0x04, 0x40, 0x20, 0, 0x2d, 0, 0, 0x41, 0xd3, 0x00, 0x46, 0x04,
-        0x40, 0x03, 0x40, 0x41, 0, 0x41, 0, 0x28, 2, 0, 0x41, 1, 0x6a, 0x36, 2, 0, 0x0c, 0, 0x0b,
+        0x40, 0x41, // if the first byte is 'S': i32.const 2^30
+    ]);
+    push_leb_u32(&mut fn_handle, 1 << 30);
+    fn_handle.extend_from_slice(&[
+        0x21, 2, 0x03, 0x40, // local.set counter; loop
+        0x20, 3, 0x41, 33, 0x6c, 0x20, 2, 0x73, 0x21, 3, // hash = hash * 33 ^ counter
+        0x20, 2, 0x41, 1, 0x6b, 0x22, 2, 0x0d, 0, 0x0b, // br_if loop (--counter)
+        0x41, 0, 0x20, 3, 0x36, 2, 0, // store the checksum after the loop
         0x0b, 0x0b,
     ]);
     fn_handle.extend_from_slice(&[0x23, 0, 0x41, 1, 0x6a, 0x24, 0]);

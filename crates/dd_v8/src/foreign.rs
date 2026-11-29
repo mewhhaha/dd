@@ -90,6 +90,8 @@ pub(crate) fn registry() -> Result<ForeignModuleRegistry, ForeignDeclarationErro
             ResultType::Bytes,
         ),
         ("wasm_op", &[Number, Bytes], ResultType::Bytes),
+        ("wasm_shared_buffer", &[Number], ResultType::SharedBuffer),
+        ("wasm_memory_buffer", &[Number], ResultType::MemoryBuffer),
         ("inspector_op", &[Number, Bytes], ResultType::Bytes),
     ];
     let mut functions = Vec::with_capacity(signatures.len());

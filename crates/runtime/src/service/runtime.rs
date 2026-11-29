@@ -743,8 +743,8 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
 
                                     let hibernate_delay = io_hibernate_after.filter(|_| {
                                         runtime.pending_io_count() > 0
-                                            && runtime.can_hibernate()
                                             && !has_open_memory_transaction(&runtime)
+                                            && runtime.prepare_to_hibernate()
                                     });
 
                                     if let Some(delay) = hibernate_delay {

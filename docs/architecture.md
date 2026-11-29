@@ -185,6 +185,16 @@ the control and response-cache databases. Checkpoint responses report
 
 ## Deployment and recovery
 
+On Linux, JavaScript workers can construct, import and export 32-bit
+`WebAssembly.Memory` objects. JavaScript typed arrays and Wasm instructions
+access the same bytes. Successful growth detaches the old private
+`ArrayBuffer`. An old `SharedArrayBuffer` keeps its original length and
+still references the same prefix. The runtime can snapshot a Wasm memory and
+its importing instances once JavaScript releases the live buffer views.
+An isolate's guest memories share a byte budget of up to 256 MiB, capped by
+the configured worker heap limit. An import shares the existing allocation.
+The native Store retains these memories until the isolate is torn down.
+
 Validation runs in a separately limited isolate with an external timeout and
 heap limit. Successful deployments persist before their route is published.
 Accepted deployment operations finish even if their client disconnects. An

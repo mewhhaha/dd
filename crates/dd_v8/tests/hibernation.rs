@@ -778,6 +778,214 @@ async fn hibernate_wake_preserves_aot_webassembly_memory_and_globals() {
     );
 }
 
+/// Imports a memory with minimum two pages, re-exports it and supplies
+/// ordinary functions for loading, storing and growing that same allocation.
+fn imported_memory_module(shared: bool) -> String {
+    let mut module = b"\0asm\x01\0\0\0".to_vec();
+    push_section(
+        &mut module,
+        1,
+        &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 0],
+    );
+    let mut imports = vec![1];
+    push_name(&mut imports, "env");
+    push_name(&mut imports, "memory");
+    imports.extend([2, if shared { 3 } else { 1 }, 2, 4]);
+    push_section(&mut module, 2, &imports);
+    let signatures: &[u8] = if shared {
+        &[4, 0, 1, 0, 0]
+    } else {
+        &[3, 0, 1, 0]
+    };
+    push_section(&mut module, 3, signatures);
+    let mut ex = vec![if shared { 5 } else { 4 }];
+    for (name, kind, index) in [
+        ("memory", 2u8, 0u8),
+        ("load", 0, 0),
+        ("store", 0, 1),
+        ("grow", 0, 2),
+    ] {
+        push_name(&mut ex, name);
+        ex.extend([kind, index]);
+    }
+    if shared {
+        push_name(&mut ex, "notify");
+        ex.extend([0, 3]);
+    }
+    push_section(&mut module, 7, &ex);
+    let mut code = vec![if shared { 4 } else { 3 }];
+    for body in [
+        &[0u8, 0x20, 0, 0x2d, 0, 0, 0x0b][..],
+        &[0, 0x20, 0, 0x20, 1, 0x3a, 0, 0, 0x0b][..],
+        &[0, 0x20, 0, 0x40, 0, 0x0b][..],
+    ] {
+        push_leb_u32(&mut code, body.len() as u32);
+        code.extend_from_slice(body);
+    }
+    if shared {
+        // (param i32 address) -> memory.atomic.notify(address, 1)
+        let notify = [0, 0x20, 0, 0x41, 1, 0xfe, 0, 2, 0, 0x0b];
+        push_leb_u32(&mut code, notify.len() as u32);
+        code.extend_from_slice(&notify);
+    }
+    push_section(&mut module, 10, &code);
+    module
+        .iter()
+        .map(u8::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[test]
+fn shared_wasm_memory_aliases_js_and_guest_across_growth() {
+    let mut rt = JsRuntime::new(RuntimeOptions::default()).unwrap();
+    let bytes = imported_memory_module(true);
+    let script = format!(
+        r#"
+        const m = new WebAssembly.Memory({{initial:1, maximum:4, shared:true}});
+        const first = m.buffer;
+        if (!(first instanceof SharedArrayBuffer) || first !== m.buffer) throw Error("view");
+        const old = new Uint8Array(first);
+        Atomics.store(old, 19, 73);
+        if (m.grow(1) !== 1) throw Error("grow");
+        const module = new WebAssembly.Module(new Uint8Array([{bytes}]));
+        const api = new WebAssembly.Instance(module, {{env:{{memory:m}}}}).exports;
+        if (api.memory !== m || api.load(19) !== 73) throw Error("import");
+        const second = m.buffer;
+        if (first === second || first.byteLength !== 65536 || second.byteLength !== 131072) throw Error("extent");
+        api.store(19, 89);
+        if (Atomics.load(old, 19) !== 89 || new Uint8Array(second)[19] !== 89) throw Error("guest write");
+        if (api.grow(1) !== 2 || m.buffer.byteLength !== 196608) throw Error("guest grow");
+        const third = m.buffer;
+        if (api.grow(0) !== 3 || m.buffer === third || third.byteLength !== 196608) throw Error("guest zero grow");
+        new Uint8Array(m.buffer)[31] = 52;
+        if (api.load(31) !== 52 || old[31] !== 52) throw Error("JS write");
+        old.set([1, 2, 3, 4], 64);
+        new Uint8Array(second).set(old.subarray(64, 68), 65);
+        if (old[65] !== 1 || old[66] !== 2 || old[67] !== 3 || old[68] !== 4) throw Error("overlap");
+        const waiter = Atomics.waitAsync(new Int32Array(first), 32, 0);
+        if (!waiter.async || api.notify(128) !== 1 || api.notify(128) !== 0) throw Error("Wasm notify");
+        globalThis.keptView = old;
+        return waiter.value;
+    "#
+    );
+    let out = rt.execute_with_ops("<shared-wasm>", &script).unwrap();
+    rt.drain_microtasks().unwrap();
+    let wake = rt
+        .try_resolve_settled(&out)
+        .unwrap()
+        .expect("Wasm notification settles JS waiter");
+    assert_eq!(rt.value_to_string(&wake).unwrap(), "ok");
+    assert!(!rt.prepare_to_hibernate());
+    rt.execute_script("release.js", "globalThis.keptView = undefined")
+        .unwrap();
+    rt.drain_microtasks().unwrap();
+    assert!(rt.prepare_to_hibernate());
+}
+
+#[test]
+fn private_wasm_memory_views_alias_and_detach_on_guest_growth() {
+    let mut rt = JsRuntime::new(RuntimeOptions::default()).unwrap();
+    let bytes = imported_memory_module(false);
+    let script = format!(
+        r#"
+        const m = new WebAssembly.Memory({{initial:2, maximum:4}});
+        const api = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array([{bytes}])), {{env:{{memory:m}}}}).exports;
+        const old = m.buffer;
+        if (!(old instanceof ArrayBuffer) || old instanceof SharedArrayBuffer || old !== api.memory.buffer || old.resizable) throw Error("private view");
+        const ints = new Uint8Array(old);
+        const view = new DataView(old);
+        ints[8] = 107;
+        const copy = old.slice(8, 10);
+        if (new Uint8Array(copy)[0] !== 107) throw Error("slice");
+        let blocked = false;
+        try {{ Atomics.wait(new Int32Array(old), 0, 0, 0); }} catch (e) {{ blocked = e instanceof TypeError; }}
+        if (!blocked) throw Error("private Atomics.wait");
+        if (api.load(8) !== 107) throw Error("JS write");
+        api.store(9, 234);
+        if (view.getUint8(9) !== 234) throw Error("guest write");
+        let transferred = false;
+        try {{ old.transfer(); transferred = true; }} catch(e) {{ if (!(e instanceof TypeError)) throw e; }}
+        if (transferred || old.detached) throw Error("transfer");
+        if (api.grow(0) !== 2 || !old.detached || ints.length !== 0) throw Error("zero growth");
+        let detachedView = false;
+        try {{ view.getUint8(0); }} catch (e) {{ detachedView = e instanceof TypeError; }}
+        if (!detachedView) throw Error("old DataView stayed live");
+        const next = m.buffer;
+        if (next === old || next.byteLength !== 131072) throw Error("renewal");
+        if (m.grow(1) !== 2 || !next.detached || m.buffer.byteLength !== 196608) throw Error("grow");
+        if (new Uint8Array(m.buffer)[8] !== 107) throw Error("preserved");
+        globalThis.keptView = m.buffer;
+        return "ok";
+    "#
+    );
+    let out = rt.execute_with_ops("<private-wasm>", &script).unwrap();
+    assert_eq!(rt.value_to_string(&out).unwrap(), "ok");
+    assert!(!rt.prepare_to_hibernate());
+    rt.execute_script("release.js", "globalThis.keptView = undefined")
+        .unwrap();
+    rt.drain_microtasks().unwrap();
+    assert!(rt.prepare_to_hibernate());
+}
+
+#[test]
+fn js_memories_share_the_isolate_guest_byte_budget() {
+    let mut rt = JsRuntime::new(RuntimeOptions {
+        max_heap_bytes: 32 * 1024 * 1024,
+        ..Default::default()
+    })
+    .unwrap();
+    let value = rt.execute_with_ops("<guest-memory-budget>", r#"
+        const memory = new WebAssembly.Memory({ initial:256, maximum:512 });
+        const shared = new WebAssembly.Memory({ initial:256, maximum:512, shared:true });
+        let rejected = 0;
+        for (const allocate of [() => new WebAssembly.Memory({initial:1}), () => memory.grow(1), () => shared.grow(1)]) {
+          try { allocate(); } catch (error) { if (error instanceof RangeError) rejected++; else throw error; }
+        }
+        return [rejected, memory.grow(0), shared.grow(0)].join(",");
+    "#).unwrap();
+    assert_eq!(rt.value_to_string(&value).unwrap(), "3,256,256");
+}
+
+#[test]
+fn wasm_memory_imports_survive_wake_with_the_same_backing() {
+    let mut rt = JsRuntime::new(RuntimeOptions::default()).unwrap();
+    let bytes = imported_memory_module(false);
+    rt.execute_script(
+        "setup.js",
+        &format!(
+            r#"
+        globalThis.m = new WebAssembly.Memory({{initial:1, maximum:4}});
+        const mod = new WebAssembly.Module(new Uint8Array([{bytes}]));
+        let linkRejected = false;
+        try {{ new WebAssembly.Instance(mod, {{env:{{memory:m}}}}); }}
+        catch (e) {{ linkRejected = e instanceof WebAssembly.LinkError; }}
+        if (!linkRejected) throw Error("unsatisfied import size");
+        // A start function can trap after the Store has initialized an instance.
+        const fails = new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,8,1,0,10,5,1,3,0,0,11]));
+        let startTrapped = false;
+        try {{ new WebAssembly.Instance(fails); }} catch (e) {{ startTrapped = e instanceof WebAssembly.RuntimeError; }}
+        if (!startTrapped) throw Error("expected failed start");
+        m.grow(1);
+        globalThis.api = new WebAssembly.Instance(mod, {{env:{{memory:m}}}}).exports;
+        api.store(20, 17);
+    "#
+        ),
+    )
+    .unwrap();
+    let image = rt.hibernate(&[]).unwrap().into_bytes();
+    let mut rt = JsRuntime::wake(RuntimeOptions::default(), &image)
+        .unwrap()
+        .runtime;
+    let out = rt
+        .execute_script(
+            "check.js",
+            "api.store(20, api.load(20) + 1); (api.memory === m) && m.read(20,1)[0]",
+        )
+        .unwrap();
+    assert_eq!(rt.value_to_string(&out).unwrap(), "18");
+}
+
 #[test]
 fn pure_wasm_instance_handle_hibernation_and_termination() {
     use dd_v8::{PureWasmEntrypoint, PureWasmInstance, PureWasmModule, PureWasmRequest};

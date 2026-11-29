@@ -12,6 +12,8 @@ import {
   utf8_decode,
   load_module,
   wasm_op,
+  wasm_shared_buffer,
+  wasm_memory_buffer,
   inspector_op,
 } from "dd:host";
 
@@ -2019,6 +2021,12 @@ let _wasmStreamingHandler = null;
 const _wasmStreams = new _Map();
 let _nextWasmStreamId = 1;
 const _wasmModuleInfo = new _WeakMap();
+const _wasmMemoryInfo = new _WeakMap();
+const _wasmWeakRef = WeakRef;
+const _wasmDeref = WeakRef.prototype.deref;
+const _wasmMemories = new _Map();
+const _wasmTrunc = Math.trunc;
+const _wasmIsFinite = Number.isFinite;
 
 class _WasmCompileError extends _Error {
   constructor(message) {
@@ -2058,20 +2066,134 @@ class _WasmModule {
     const res = _wasmHostCall(1, [bytes]);
     _call(_WeakMapSet, _wasmModuleInfo, this, res);
   }
+  static imports(mod) {
+    const info = _call(_WeakMapGet, _wasmModuleInfo, mod);
+    if (!info) throw new _TypeError("WebAssembly.Module.imports requires a module");
+    const result = [];
+    for (let index = 0; index < info.imports.length; index++) {
+      const i = info.imports[index];
+      _defineArrayEntry(result, index, { module: i.module, name: i.name, kind: i.kind });
+    }
+    return result;
+  }
   static exports(mod) {
     const info = _call(_WeakMapGet, _wasmModuleInfo, mod);
     if (!info) throw new _TypeError("WebAssembly.Module.exports(): Argument 0 must be a WebAssembly.Module");
-    return info.exports.map((e) => ({ name: e.name, kind: e.kind }));
+    const result = [];
+    for (let index = 0; index < info.exports.length; index++) {
+      const e = info.exports[index];
+      _defineArrayEntry(result, index, { name: e.name, kind: e.kind });
+    }
+    return result;
   }
 }
 
+function _defineArrayEntry(array, index, value) {
+  _ObjectDefineProperty(array, index, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+}
+
+function _wasmPages(value) {
+  const number = +value;
+  if (!_wasmIsFinite(number) || number < 0 || number > 0xffffffff) {
+    throw new _TypeError("Expected an unsigned memory page count");
+  }
+  return _wasmTrunc(number);
+}
+
+function _wasmMemoryState(memory) {
+  const info = _call(_WeakMapGet, _wasmMemoryInfo, memory);
+  if (!info) throw new _TypeError("Expected a WebAssembly.Memory");
+  return info;
+}
+
+function _rememberWasmMemory(object, id) {
+  _call(_WeakMapSet, _wasmMemoryInfo, object, { __proto__: null, id, shared: false, buffer: undefined, pages: -1, generationLo: 0, generationHi: 0 });
+  _call(_MapSet, _wasmMemories, id, new _wasmWeakRef(object));
+  return object;
+}
+
+function _exportedWasmMemory(id) {
+  const ref = _call(_MapGet, _wasmMemories, id);
+  return (ref && _call(_wasmDeref, ref)) || _rememberWasmMemory(_ObjectCreate(_WasmMemory.prototype), id);
+}
+
+class _WasmMemory {
+  constructor(descriptor) {
+    if (descriptor === null || (typeof descriptor !== "object" && typeof descriptor !== "function")) {
+      throw new _TypeError("WebAssembly.Memory requires a descriptor");
+    }
+    const address = descriptor.address;
+    if (address !== undefined && _String(address) !== "i32") {
+      throw new _TypeError("Unsupported WebAssembly memory address type");
+    }
+    const initial = _wasmPages(descriptor.initial);
+    const maxValue = descriptor.maximum;
+    const maximum = maxValue === undefined ? undefined : _wasmPages(maxValue);
+    const shared = !!descriptor.shared;
+    const id = _wasmHostCall(10, [initial, maximum, shared]);
+    _rememberWasmMemory(this, id);
+  }
+  get byteLength() {
+    return _wasmHostCall(11, [_wasmMemoryState(this).id]).byteLength;
+  }
+  get buffer() {
+    const state = _wasmMemoryState(this);
+    if (state.buffer !== undefined && !state.shared && !_call(_ABGetDetached, state.buffer)) return state.buffer;
+    const info = _wasmHostCall(11, [state.id]);
+    if (state.buffer === undefined || state.pages !== info.pages || (info.shared
+        ? state.generationLo !== info.generationLo || state.generationHi !== info.generationHi
+        : _call(_ABGetDetached, state.buffer))) {
+      state.buffer = info.shared ? wasm_shared_buffer(state.id) : wasm_memory_buffer(state.id);
+      state.shared = info.shared;
+      state.pages = info.pages;
+      state.generationLo = info.generationLo;
+      state.generationHi = info.generationHi;
+    }
+    return state.buffer;
+  }
+  grow(delta) {
+    const state = _wasmMemoryState(this);
+    return _wasmHostCall(12, [state.id, _wasmPages(delta)]);
+  }
+  read(offset = 0, length) {
+    return _wasmHostCall(13, [_wasmMemoryState(this).id, offset, length]);
+  }
+  write(offset, source) {
+    const state = _wasmMemoryState(this);
+    const bytes = _bufferBytes(source);
+    if (bytes === null) throw new _TypeError("WebAssembly.Memory.write requires a buffer source");
+    _wasmHostCall(14, [state.id, offset, bytes]);
+  }
+}
+_ObjectDefineProperty(_WasmMemory, "name", { value: "Memory", configurable: true });
+_ObjectDefineProperty(_WasmMemory.prototype, "buffer", { __proto__: null, enumerable: true });
+_ObjectDefineProperty(_WasmMemory.prototype, "grow", { __proto__: null, enumerable: true });
+_ObjectDefineProperty(_WasmMemory.prototype, _SymbolToStringTag, { value: "WebAssembly.Memory", configurable: true });
+
 class _WasmInstance {
-  constructor(mod, _importObject) {
+  constructor(mod, importObject) {
     const info = _call(_WeakMapGet, _wasmModuleInfo, mod);
     if (!info) {
       throw new _TypeError("WebAssembly.Instance(): Argument 0 must be a WebAssembly.Module");
     }
-    const res = _wasmHostCall(2, [info.id]);
+    if (importObject !== undefined && (importObject === null ||
+        (typeof importObject !== "object" && typeof importObject !== "function"))) {
+      throw new _TypeError("WebAssembly.Instance requires an object for imports");
+    }
+    const imports = [];
+    for (let i = 0; i < info.imports.length; i++) {
+      const imp = info.imports[i];
+      const ns = importObject?.[imp.module];
+      if (ns === null || (typeof ns !== "object" && typeof ns !== "function")) {
+        throw new _TypeError("Missing WebAssembly import module " + imp.module);
+      }
+      const value = ns[imp.name];
+      if (imp.kind !== "memory" || !_call(_WeakMapHas, _wasmMemoryInfo, value)) {
+        throw new _WasmLinkError("Incompatible WebAssembly import " + imp.module + "." + imp.name);
+      }
+      _defineArrayEntry(imports, i, _wasmMemoryState(value).id);
+    }
+    const res = _wasmHostCall(2, [info.id, imports]);
     const instId = res.id;
     const exportsObj = _ObjectCreate(null);
     for (let i = 0; i < res.exports.length; i++) {
@@ -2088,28 +2210,7 @@ class _WasmInstance {
           set value(v) { _wasmHostCall(9, [instId, expName, v]); },
         };
       } else if (exp.kind === "memory") {
-        const expName = exp.name;
-        exportsObj[expName] = {
-          read(offset = 0, len) {
-            return _wasmHostCall(5, [instId, expName, offset, len]);
-          },
-          write(offset, source) {
-            const bytes = _bufferBytes(source);
-            if (bytes === null) {
-              throw new _TypeError("WebAssembly.Memory.write(): Argument 1 must be a buffer source");
-            }
-            _wasmHostCall(6, [instId, expName, offset, bytes]);
-          },
-          grow(delta) {
-            return _wasmHostCall(8, [instId, expName, delta]);
-          },
-          get byteLength() {
-            return _wasmHostCall(7, [instId, expName]).byteLength;
-          },
-          get buffer() {
-            return _wasmHostCall(5, [instId, expName, 0]).buffer;
-          },
-        };
+        exportsObj[exp.name] = _exportedWasmMemory(exp.memoryId);
       }
     }
     _ObjectFreeze(exportsObj);
@@ -2127,6 +2228,7 @@ const _WebAssembly = {
   LinkError: _WasmLinkError,
   RuntimeError: _WasmRuntimeError,
   Module: _WasmModule,
+  Memory: _WasmMemory,
   Instance: _WasmInstance,
   validate(bufferSource) {
     const bytes = _bufferBytes(bufferSource);

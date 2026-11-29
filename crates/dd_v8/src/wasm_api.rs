@@ -5,8 +5,9 @@
 //!
 //! 1. **JavaScript `WebAssembly` API (`WasmHostState`)**: exposes native x64/AArch64
 //!    AOT execution for `WebAssembly.{validate, compile, instantiate, Module,
-//!    Instance, compileStreaming, instantiateStreaming}` with full linear memory
-//!    read/write/grow, mutable globals, and `StoreSnapshot` hibernation.
+//!    Instance, Memory, compileStreaming, instantiateStreaming}`. Exported and imported
+//!    memories support live JS buffer views and growth. Instances can hibernate once
+//!    JS releases external memory views.
 //! 2. **First-class pure-Wasm workers (`PureWasmModule` / `PureWasmInstance`)**:
 //!    executes non-JS Rust/C/Zig/Goose `.wasm` workers directly on `dd` without
 //!    `scriptw`, JS GC, or Web-API bootstrap overhead, with fault-based
@@ -20,11 +21,12 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use wasmtime::{
-    Caller, Config, Engine, ExternType, Instance, Linker, Memory, Module, Mutability, OptLevel,
-    Store, StoreLimits, StoreLimitsBuilder, StoreSnapshot, Val, ValType,
+    Caller, Config, Engine, Extern, ExternType, Instance, Linker, Memory, Module, Mutability,
+    OptLevel, SharedMemory, Store, StoreLimits, StoreLimitsBuilder, StoreSnapshot, Val, ValType,
 };
 
 const MAX_CACHED_GUEST_MODULES: usize = 256;
+const MAX_GUEST_WASM_HANDLES: usize = 1024;
 const DEFAULT_GUEST_WASM_MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PURE_WASM_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const PURE_WASM_HIBERNATION_MAGIC: &[u8; 8] = b"DDPW0001";
@@ -42,6 +44,7 @@ fn guest_wasm_engine() -> Result<&'static Engine, Error> {
         .get_or_init(|| {
             let mut config = Config::new();
             config.cranelift_opt_level(OptLevel::Speed);
+            config.wasm_memory_views(true);
             // Keep GC heap reservation minimal for linear-memory Wasm modules
             // while still allowing Wasm-GC modules to grow on demand.
             config.gc_heap_initial_size(64 * 1024);
@@ -170,96 +173,206 @@ struct GuestStoreState {
     limits: StoreLimits,
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct GuestInstancePlan {
+    module: usize,
+    realm: usize,
+    // A failed start can have populated an imported resource before trapping.
+    #[serde(default)]
+    failed: bool,
+    // An import can require a size reached by JS or by an earlier guest call.
+    imports: Vec<(usize, u64)>,
+}
+
 struct GuestInstanceRec {
-    mod_id: usize,
-    store: Store<GuestStoreState>,
-    instance: Instance,
-    exports: Vec<(String, GuestExportKind)>,
+    plan: GuestInstancePlan,
+    instance: Option<Instance>,
+}
+
+struct CreatedGuest {
+    id: usize,
+    // Pairs the module export index with its stable native memory ID.
+    memories: Vec<(usize, usize)>,
+}
+
+type GuestExecution<'a> = (&'a AtomicBool, &'a Mutex<Option<wasmtime::InterruptHandle>>);
+
+#[derive(Clone)]
+enum GuestMemory {
+    Private(Memory),
+    Shared(SharedMemory),
+}
+
+impl GuestMemory {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Private(a), Self::Private(b)) => a == b,
+            (Self::Shared(a), Self::Shared(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    fn size(&self, store: &Store<GuestStoreState>) -> u64 {
+        match self {
+            Self::Private(m) => m.size(store),
+            Self::Shared(m) => m.size(),
+        }
+    }
+
+    fn grow(&self, store: &mut Store<GuestStoreState>, delta: u64) -> Result<u64, OpError> {
+        let pages = self.size(store);
+        if pages
+            .checked_add(delta)
+            .is_none_or(|n| n > (DEFAULT_GUEST_WASM_MAX_MEMORY_BYTES / 65536) as u64)
+        {
+            return Err(OpError::range_error(
+                "WebAssembly memory exceeds worker capacity",
+            ));
+        }
+        match self {
+            Self::Private(m) => m.grow(store, delta),
+            Self::Shared(m) => m.grow_with_limit(delta, DEFAULT_GUEST_WASM_MAX_MEMORY_BYTES),
+        }
+        .map_err(|e| OpError::range_error(format!("WebAssembly.Memory.grow failed: {e}")))
+    }
+
+    fn as_extern(&self) -> Extern {
+        match self {
+            Self::Private(m) => Extern::Memory(*m),
+            Self::Shared(m) => Extern::SharedMemory(m.clone()),
+        }
+    }
 }
 
 pub(crate) struct WasmHostState {
+    memory_budget: wasmtime::LinearMemoryBudget,
     modules: Vec<Arc<CompiledGuestWasm>>,
+    stores: Vec<Store<GuestStoreState>>,
     instances: Vec<GuestInstanceRec>,
+    memories: Vec<(usize, GuestMemory)>,
 }
 
 impl WasmHostState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(max_heap_bytes: usize) -> Self {
+        let limit = if max_heap_bytes == 0 {
+            DEFAULT_GUEST_WASM_MAX_MEMORY_BYTES
+        } else {
+            max_heap_bytes.min(DEFAULT_GUEST_WASM_MAX_MEMORY_BYTES)
+        };
         Self {
+            memory_budget: wasmtime::LinearMemoryBudget::new(limit),
             modules: Vec::new(),
+            stores: Vec::new(),
             instances: Vec::new(),
+            memories: Vec::new(),
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.modules.is_empty() && self.instances.is_empty()
+        self.modules.is_empty() && self.stores.is_empty()
     }
 
-    /// Serializes all guest AOT Wasm modules and live instance `StoreSnapshot`s
-    /// so JS workers using `WebAssembly` can hibernate and resume losslessly.
     pub(crate) fn encode_snapshot(&mut self, out: &mut Vec<u8>) -> Result<(), Error> {
         out.extend_from_slice(&(self.modules.len() as u32).to_le_bytes());
         for compiled in &self.modules {
             out.extend_from_slice(&(compiled.wasm_bytes.len() as u32).to_le_bytes());
             out.extend_from_slice(&compiled.wasm_bytes);
         }
-        out.extend_from_slice(&(self.instances.len() as u32).to_le_bytes());
-        for rec in &mut self.instances {
-            out.extend_from_slice(&(rec.mod_id as u32).to_le_bytes());
-            let snap = rec
-                .store
+        // Earlier payloads contain an instance count in this position. Each
+        // Store now has one snapshot so re-exported memories retain identity.
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        let plans: Vec<_> = self.instances.iter().map(|i| &i.plan).collect();
+        let plan_bytes = serde_json::to_vec(&plans).map_err(|e| Error::new(e.to_string()))?;
+        out.extend_from_slice(&(plan_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&plan_bytes);
+        out.extend_from_slice(&(self.stores.len() as u32).to_le_bytes());
+        for store in &mut self.stores {
+            let snapshot = store
                 .capture_snapshot::<wasmtime::Rooted<wasmtime::EqRef>>(&[])
                 .map_err(|e| {
                     Error::new(format!("guest WebAssembly capture_snapshot failed: {e}"))
                 })?;
-            let snap_bytes = snap.to_bytes();
-            out.extend_from_slice(&(snap_bytes.len() as u32).to_le_bytes());
-            out.extend_from_slice(&snap_bytes);
+            let bytes = snapshot.to_bytes();
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(&bytes);
         }
         Ok(())
     }
 
-    /// Restores guest AOT Wasm modules (via SHA-256 cache) and live instance
-    /// state (linear memories, globals, tables) from hibernation bytes.
-    pub(crate) fn decode_snapshot(buf: &[u8], pos: &mut usize) -> Result<Self, Error> {
-        let mod_count = read_u32_err(buf, pos)? as usize;
-        if mod_count.saturating_mul(4) > buf.len().saturating_sub(*pos) {
-            return Err(Error::new(
-                "hibernation wasm module count exceeds remaining bytes",
-            ));
+    pub(crate) fn decode_snapshot(
+        buf: &[u8],
+        pos: &mut usize,
+        max_heap_bytes: usize,
+    ) -> Result<Self, Error> {
+        let mut host = Self::new(max_heap_bytes);
+        let modules = read_u32_err(buf, pos)? as usize;
+        if modules > MAX_GUEST_WASM_HANDLES {
+            return Err(Error::new("guest WebAssembly module limit exceeded"));
         }
-        let mut modules = Vec::with_capacity(mod_count);
-        for _ in 0..mod_count {
+        for _ in 0..modules {
             let len = read_u32_err(buf, pos)? as usize;
-            let raw = read_exact_err(buf, pos, len)?;
-            modules.push(compile_cached_guest_wasm(raw)?);
+            host.modules
+                .push(compile_cached_guest_wasm(read_exact_err(buf, pos, len)?)?);
         }
+        let marker = read_u32_err(buf, pos)?;
+        if marker == u32::MAX {
+            let size = read_u32_err(buf, pos)? as usize;
+            let plans: Vec<GuestInstancePlan> =
+                serde_json::from_slice(read_exact_err(buf, pos, size)?).map_err(|e| {
+                    Error::new(format!("invalid guest WebAssembly creation plan: {e}"))
+                })?;
+            let store_count = read_u32_err(buf, pos)? as usize;
+            if store_count > buf.len().saturating_sub(*pos) / 4 {
+                return Err(Error::new("invalid guest WebAssembly Store count"));
+            }
+            for plan in plans {
+                host.instantiate(plan, None)
+                    .map_err(|e| Error::new(e.to_string()))?;
+            }
+            if host.stores.len() != store_count {
+                return Err(Error::new("guest WebAssembly Store topology mismatch"));
+            }
+            for store in &mut host.stores {
+                restore_guest_store(store, buf, pos)?;
+            }
+        } else {
+            // Old images captured a separate Store per instance.
+            for realm in 0..marker as usize {
+                let module = read_u32_err(buf, pos)? as usize;
+                host.instantiate(
+                    GuestInstancePlan {
+                        module,
+                        realm,
+                        failed: false,
+                        imports: Vec::new(),
+                    },
+                    None,
+                )
+                .map_err(|e| Error::new(e.to_string()))?;
+                restore_guest_store(&mut host.stores[realm], buf, pos)?;
+            }
+        }
+        Ok(host)
+    }
 
-        let inst_count = read_u32_err(buf, pos)? as usize;
-        if inst_count.saturating_mul(8) > buf.len().saturating_sub(*pos) {
-            return Err(Error::new(
-                "hibernation wasm instance count exceeds remaining bytes",
-            ));
-        }
-        let mut instances = Vec::with_capacity(inst_count);
-        for _ in 0..inst_count {
-            let mod_id = read_u32_err(buf, pos)? as usize;
-            let compiled = modules
-                .get(mod_id)
-                .ok_or_else(|| Error::new(format!("hibernation wasm invalid mod_id {mod_id}")))?
-                .clone();
-            let snap_len = read_u32_err(buf, pos)? as usize;
-            let snap_bytes = read_exact_err(buf, pos, snap_len)?;
-            let snap = StoreSnapshot::from_bytes(snap_bytes)
-                .map_err(|e| Error::new(format!("hibernation wasm snapshot decode failed: {e}")))?;
-            let mut rec = instantiate_guest_module(mod_id, &compiled, None)
-                .map_err(|e| Error::new(format!("hibernation wasm instantiate failed: {e}")))?;
-            rec.store.restore_snapshot(&snap).map_err(|e| {
-                Error::new(format!("hibernation wasm restore_snapshot failed: {e}"))
-            })?;
-            register_guest_memories(&mut rec).map_err(|error| Error::new(error.to_string()))?;
-            instances.push(rec);
-        }
-        Ok(Self { modules, instances })
+    fn lookup_instance(
+        &mut self,
+        id: usize,
+    ) -> Result<(Instance, &mut Store<GuestStoreState>), OpError> {
+        let rec = self
+            .instances
+            .get(id)
+            .ok_or_else(|| OpError::type_error("unknown WebAssembly.Instance handle"))?;
+        let instance = rec
+            .instance
+            .ok_or_else(|| OpError::type_error("invalid WebAssembly.Instance handle"))?;
+        Ok((instance, &mut self.stores[rec.plan.realm]))
+    }
+
+    fn lookup_memory(&self, id: usize) -> Result<&(usize, GuestMemory), OpError> {
+        self.memories
+            .get(id)
+            .ok_or_else(|| OpError::type_error("unknown WebAssembly.Memory handle"))
     }
 
     pub(crate) fn dispatch(
@@ -280,11 +393,13 @@ impl WasmHostState {
             2 => self.op_instantiate(&args, terminated, active_guest_interrupt),
             3 => self.op_call(&args, terminated, active_guest_interrupt),
             4 => self.op_read_global(&args),
-            5 => self.op_read_memory(&args, max_bytes),
-            6 => self.op_write_memory(&args),
-            7 => self.op_memory_info(&args),
-            8 => self.op_grow_memory(&args),
+            5..=8 => self.legacy_memory_op(kind, args, max_bytes),
             9 => self.op_write_global(&args),
+            10 => self.op_create_memory(&args, terminated, active_guest_interrupt),
+            11 => self.op_memory_details(&args),
+            12 => self.op_memory_grow(&args),
+            13 => self.op_read_memory_id(&args, max_bytes),
+            14 => self.op_write_memory_id(&args),
             _ => Err(OpError::type_error(format!("unknown wasm_op kind {kind}"))),
         };
         match result {
@@ -312,12 +427,217 @@ impl WasmHostState {
         let compiled = compile_cached_guest_wasm(bytes)
             .map_err(|e| OpError::custom("WebAssemblyCompileError", e.to_string()))?;
         let exports = encode_export_list(&compiled.exports);
-        let id = self.modules.len() as i32;
-        self.modules.push(compiled);
+        let imports = compiled
+            .module
+            .imports()
+            .map(|i| {
+                WireValue::Object(vec![
+                    ("module".into(), WireValue::String(i.module().into())),
+                    ("name".into(), WireValue::String(i.name().into())),
+                    (
+                        "kind".into(),
+                        WireValue::String(
+                            GuestExportKind::from_extern_type(&i.ty()).as_str().into(),
+                        ),
+                    ),
+                ])
+            })
+            .collect();
+        let id = self.register_module(compiled)?;
         Ok(WireValue::Object(vec![
-            ("id".to_string(), WireValue::I32(id)),
-            ("exports".to_string(), WireValue::Array(exports)),
+            ("id".into(), WireValue::I32(id as i32)),
+            ("exports".into(), WireValue::Array(exports)),
+            ("imports".into(), WireValue::Array(imports)),
         ]))
+    }
+
+    fn register_module(&mut self, module: Arc<CompiledGuestWasm>) -> Result<usize, OpError> {
+        if let Some(id) = self.modules.iter().position(|m| m.sha256 == module.sha256) {
+            return Ok(id);
+        }
+        if self.modules.len() >= MAX_GUEST_WASM_HANDLES {
+            return Err(OpError::range_error(
+                "guest WebAssembly module limit exceeded",
+            ));
+        }
+        self.modules.push(module);
+        Ok(self.modules.len() - 1)
+    }
+
+    fn op_create_memory(
+        &mut self,
+        args: &[WireValue],
+        terminated: &AtomicBool,
+        slot: &Mutex<Option<wasmtime::InterruptHandle>>,
+    ) -> Result<WireValue, OpError> {
+        let initial = parse_handle_arg(args.first(), "invalid initial memory size")?;
+        let maximum = match args.get(1) {
+            Some(WireValue::Undefined) | None => None,
+            arg => Some(parse_handle_arg(arg, "invalid maximum memory size")?),
+        };
+        let shared = matches!(args.get(2), Some(WireValue::Bool(true)));
+        if initial > DEFAULT_GUEST_WASM_MAX_MEMORY_BYTES / 65536
+            || maximum.is_some_and(|m| m < initial || m > 65536)
+        {
+            return Err(OpError::range_error("invalid WebAssembly.Memory bounds"));
+        }
+        if shared && maximum.is_none() {
+            return Err(OpError::type_error(
+                "shared WebAssembly.Memory requires a maximum",
+            ));
+        }
+        // A tiny module gives standalone memories the same native allocation,
+        // linking, serialization and restore path as module-defined memories.
+        let mut descriptor = vec![
+            1,
+            if shared {
+                3
+            } else {
+                u8::from(maximum.is_some())
+            },
+        ];
+        push_leb(&mut descriptor, initial as u32);
+        if let Some(m) = maximum {
+            push_leb(&mut descriptor, m as u32);
+        }
+        let mut bytes = b"\0asm\x01\0\0\0".to_vec();
+        bytes.extend([5, descriptor.len() as u8]);
+        bytes.extend(descriptor);
+        bytes.extend_from_slice(b"\x07\x0a\x01\x06memory\x02\x00");
+        let module =
+            compile_cached_guest_wasm(&bytes).map_err(|e| OpError::range_error(e.to_string()))?;
+        let id = self.register_module(module)?;
+        let created = self
+            .instantiate(
+                GuestInstancePlan {
+                    module: id,
+                    realm: 0,
+                    failed: false,
+                    imports: Vec::new(),
+                },
+                Some((terminated, slot)),
+            )
+            .map_err(|e| OpError::range_error(e.to_string()))?;
+        Ok(WireValue::F64(created.memories[0].1 as f64))
+    }
+
+    fn op_memory_details(&self, args: &[WireValue]) -> Result<WireValue, OpError> {
+        let (realm, m) =
+            self.lookup_memory(parse_handle_arg(args.first(), "invalid memory handle")?)?;
+        let pages = m.size(&self.stores[*realm]);
+        let mut fields = vec![
+            ("byteLength".into(), WireValue::F64((pages * 65536) as f64)),
+            ("pages".into(), WireValue::F64(pages as f64)),
+            (
+                "shared".into(),
+                WireValue::Bool(matches!(m, GuestMemory::Shared(_))),
+            ),
+        ];
+        if let GuestMemory::Shared(memory) = m {
+            let generation = memory.growth_generation();
+            fields.push((
+                "generationLo".into(),
+                WireValue::F64(f64::from(generation as u32)),
+            ));
+            fields.push((
+                "generationHi".into(),
+                WireValue::F64(f64::from((generation >> 32) as u32)),
+            ));
+        }
+        Ok(WireValue::Object(fields))
+    }
+
+    pub(crate) fn private_buffer(
+        &mut self,
+        id: usize,
+    ) -> Result<wasmtime::PrivateMemoryView, OpError> {
+        let (realm, memory) = self.lookup_memory(id)?.clone();
+        let GuestMemory::Private(memory) = memory else {
+            return Err(OpError::type_error("expected private WebAssembly.Memory"));
+        };
+        // SAFETY: guest calls and JS view access are serialized on the isolate thread.
+        // Private ArrayBuffers have a detach key preventing transfer to other agents.
+        // Hibernation is disabled while the guest mapping has a JS view.
+        let view = unsafe { memory.private_buffer_view(&mut self.stores[realm]) }
+            .map_err(|e| OpError::new(e.to_string()))?;
+        Ok(view)
+    }
+
+    pub(crate) fn shared_buffer(&mut self, id: usize) -> Result<SharedMemory, OpError> {
+        match self.lookup_memory(id)?.1.clone() {
+            GuestMemory::Shared(m) => Ok(m),
+            GuestMemory::Private(_) => {
+                Err(OpError::type_error("expected shared WebAssembly.Memory"))
+            }
+        }
+    }
+
+    fn op_read_memory_id(
+        &self,
+        args: &[WireValue],
+        max_bytes: usize,
+    ) -> Result<WireValue, OpError> {
+        let (realm, memory) =
+            self.lookup_memory(parse_handle_arg(args.first(), "invalid memory handle")?)?;
+        let offset = parse_handle_arg(args.get(1), "invalid memory offset")?;
+        let size = memory.size(&self.stores[*realm]) as usize * 65536;
+        let len = match args.get(2) {
+            None | Some(WireValue::Undefined) => size.saturating_sub(offset),
+            arg => parse_handle_arg(arg, "invalid memory length")?,
+        };
+        if max_bytes > 0 && len > max_bytes {
+            return Err(OpError::range_error(
+                "WebAssembly memory read exceeds operation limit",
+            ));
+        }
+        let range = checked_memory_range(offset, len, size)?;
+        let bytes = match memory {
+            GuestMemory::Private(m) => m.data(&self.stores[*realm])[range].to_vec(),
+            GuestMemory::Shared(m) => m.data()[range]
+                .iter()
+                .map(|cell| {
+                    // Shared Wasm memory is accessed one atomic byte at a time.
+                    unsafe { std::sync::atomic::AtomicU8::from_ptr(cell.get()) }
+                        .load(Ordering::Relaxed)
+                })
+                .collect(),
+        };
+        Ok(WireValue::Bytes(bytes))
+    }
+
+    fn op_write_memory_id(&mut self, args: &[WireValue]) -> Result<WireValue, OpError> {
+        let (realm, memory) = self
+            .lookup_memory(parse_handle_arg(args.first(), "invalid memory handle")?)?
+            .clone();
+        let offset = parse_handle_arg(args.get(1), "invalid memory offset")?;
+        let Some(WireValue::Bytes(bytes)) = args.get(2) else {
+            return Err(OpError::type_error("expected memory contents"));
+        };
+        match memory {
+            GuestMemory::Private(m) => m
+                .write(&mut self.stores[realm], offset, bytes)
+                .map_err(|e| OpError::custom("WebAssemblyRuntimeError", e.to_string()))?,
+            GuestMemory::Shared(m) => {
+                let data = m.data();
+                let range = checked_memory_range(offset, bytes.len(), data.len())?;
+                for (cell, &byte) in data[range].iter().zip(bytes) {
+                    // The SharedMemory handle keeps the mapped range live through this store.
+                    unsafe { std::sync::atomic::AtomicU8::from_ptr(cell.get()) }
+                        .store(byte, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(WireValue::Undefined)
+    }
+
+    fn op_memory_grow(&mut self, args: &[WireValue]) -> Result<WireValue, OpError> {
+        let (realm, m) = self
+            .lookup_memory(parse_handle_arg(args.first(), "invalid memory handle")?)?
+            .clone();
+        let delta = parse_handle_arg(args.get(1), "invalid memory growth")?;
+        Ok(WireValue::F64(
+            m.grow(&mut self.stores[realm], delta as u64)? as f64,
+        ))
     }
 
     fn op_instantiate(
@@ -326,19 +646,168 @@ impl WasmHostState {
         terminated: &AtomicBool,
         slot: &Mutex<Option<wasmtime::InterruptHandle>>,
     ) -> Result<WireValue, OpError> {
-        let mod_id = parse_handle_arg(args.first(), "invalid WebAssembly.Module handle")?;
-        let Some(compiled) = self.modules.get(mod_id).cloned() else {
-            return Err(OpError::type_error("unknown WebAssembly.Module handle"));
-        };
-        let mut rec = instantiate_guest_module(mod_id, &compiled, Some((terminated, slot)))?;
-        register_guest_memories(&mut rec)?;
-        let exports = encode_export_list(&rec.exports);
-        let id = self.instances.len() as i32;
-        self.instances.push(rec);
+        let module = parse_handle_arg(args.first(), "invalid WebAssembly.Module handle")?;
+        let mut imports = Vec::new();
+        let mut realm = None;
+        if let Some(WireValue::Array(ids)) = args.get(1) {
+            for value in ids {
+                let id = parse_handle_arg(Some(value), "invalid WebAssembly.Memory import")?;
+                let (owner, memory) = self.lookup_memory(id)?;
+                if realm.is_some_and(|r| r != *owner) {
+                    return Err(OpError::custom(
+                        "WebAssemblyLinkError",
+                        "memory imports belong to different legacy Stores",
+                    ));
+                }
+                realm = Some(*owner);
+                imports.push((id, memory.size(&self.stores[*owner])));
+            }
+        }
+        let created = self.instantiate(
+            GuestInstancePlan {
+                module,
+                realm: realm.unwrap_or(0),
+                failed: false,
+                imports,
+            },
+            Some((terminated, slot)),
+        )?;
+        let mut exports = encode_export_list(&self.modules[module].exports);
+        for (index, memory_id) in created.memories {
+            if let WireValue::Object(fields) = &mut exports[index] {
+                fields.push(("memoryId".into(), WireValue::F64(memory_id as f64)));
+            }
+        }
         Ok(WireValue::Object(vec![
-            ("id".to_string(), WireValue::I32(id)),
-            ("exports".to_string(), WireValue::Array(exports)),
+            ("id".into(), WireValue::F64(created.id as f64)),
+            ("exports".into(), WireValue::Array(exports)),
         ]))
+    }
+
+    fn instantiate(
+        &mut self,
+        mut plan: GuestInstancePlan,
+        execution: Option<GuestExecution<'_>>,
+    ) -> Result<CreatedGuest, OpError> {
+        if self.instances.len() >= MAX_GUEST_WASM_HANDLES {
+            return Err(OpError::range_error(
+                "guest WebAssembly instance limit exceeded",
+            ));
+        }
+        let compiled = self
+            .modules
+            .get(plan.module)
+            .cloned()
+            .ok_or_else(|| OpError::type_error("unknown WebAssembly.Module handle"))?;
+        if compiled.module.imports().len() != plan.imports.len() {
+            return Err(OpError::custom(
+                "WebAssemblyLinkError",
+                "missing WebAssembly imports",
+            ));
+        }
+        let mut imports = Vec::with_capacity(plan.imports.len());
+        for &(id, pages) in &plan.imports {
+            let (realm, memory) = self.lookup_memory(id)?.clone();
+            if realm != plan.realm {
+                return Err(OpError::type_error("invalid WebAssembly import realm"));
+            }
+            if execution.is_none() {
+                let store = &mut self.stores[realm];
+                let current = memory.size(store);
+                if current < pages {
+                    memory.grow(store, pages - current)?;
+                }
+            }
+            imports.push(memory.as_extern());
+        }
+        let new_realm = plan.realm == self.stores.len();
+        if new_realm {
+            let engine = guest_wasm_engine().map_err(|e| OpError::new(e.to_string()))?;
+            let limits = StoreLimitsBuilder::new()
+                .memory_size(DEFAULT_GUEST_WASM_MAX_MEMORY_BYTES)
+                .memories(MAX_GUEST_WASM_HANDLES)
+                .linear_memory_budget(self.memory_budget.clone())
+                .build();
+            let mut store = Store::new(engine, GuestStoreState { limits });
+            store.limiter(|s| &mut s.limits);
+            self.stores.push(store);
+        }
+        let store = self
+            .stores
+            .get_mut(plan.realm)
+            .ok_or_else(|| OpError::type_error("invalid WebAssembly realm"))?;
+        let before = store.instance_count();
+        let result = if let Some((terminated, slot)) = execution {
+            let _guard = GuestInterruptGuard::enter(slot, terminated, store.interrupt_handle())?;
+            Instance::new(&mut *store, &compiled.module, &imports)
+        } else {
+            Instance::new_for_snapshot_restore(&mut *store, &compiled.module, &imports)
+        };
+        let id = self.instances.len();
+        let allocated = store.instance_count() > before;
+        if execution.is_none() && plan.failed && allocated {
+            self.instances.push(GuestInstanceRec {
+                instance: None,
+                plan,
+            });
+            return Ok(CreatedGuest {
+                id,
+                memories: Vec::new(),
+            });
+        }
+        let instance = match result {
+            Ok(instance) => instance,
+            Err(e) => {
+                let class = if allocated {
+                    "WebAssemblyRuntimeError"
+                } else {
+                    "WebAssemblyLinkError"
+                };
+                if allocated {
+                    plan.failed = true;
+                    self.instances.push(GuestInstanceRec {
+                        instance: None,
+                        plan,
+                    });
+                } else if new_realm {
+                    self.stores.pop();
+                }
+                return Err(OpError::custom(class, e.to_string()));
+            }
+        };
+        let mut exported_memories = Vec::new();
+        for (index, (name, kind)) in compiled.exports.iter().enumerate() {
+            if *kind != GuestExportKind::Memory {
+                continue;
+            }
+            let memory = match instance.get_export(&mut *store, name) {
+                Some(Extern::Memory(m)) => {
+                    store
+                        .interrupt_on_memory(&m)
+                        .map_err(|e| OpError::new(e.to_string()))?;
+                    GuestMemory::Private(m)
+                }
+                Some(Extern::SharedMemory(m)) => GuestMemory::Shared(m),
+                _ => return Err(OpError::type_error("missing WebAssembly memory export")),
+            };
+            let id = self
+                .memories
+                .iter()
+                .position(|(_, m)| m.same(&memory))
+                .unwrap_or_else(|| {
+                    self.memories.push((plan.realm, memory));
+                    self.memories.len() - 1
+                });
+            exported_memories.push((index, id));
+        }
+        self.instances.push(GuestInstanceRec {
+            instance: Some(instance),
+            plan,
+        });
+        Ok(CreatedGuest {
+            id,
+            memories: exported_memories,
+        })
     }
 
     fn op_call(
@@ -361,15 +830,13 @@ impl WasmHostState {
                 "execution terminated",
             ));
         }
-        let Some(rec) = self.instances.get_mut(inst_id) else {
-            return Err(OpError::type_error("unknown WebAssembly.Instance handle"));
-        };
-        let Some(func) = rec.instance.get_func(&mut rec.store, name) else {
+        let (instance, store) = self.lookup_instance(inst_id)?;
+        let Some(func) = instance.get_func(&mut *store, name) else {
             return Err(OpError::type_error(format!(
                 "export {name} is not a function"
             )));
         };
-        let func_ty = func.ty(&rec.store);
+        let func_ty = func.ty(&*store);
         let params: Vec<ValType> = func_ty.params().collect();
         let results_ty: Vec<ValType> = func_ty.results().collect();
         let mut wasm_args = Vec::with_capacity(params.len());
@@ -380,10 +847,10 @@ impl WasmHostState {
         let _guard = GuestInterruptGuard::enter(
             active_guest_interrupt,
             terminated,
-            rec.store.interrupt_handle(),
+            store.interrupt_handle(),
         )?;
         let mut results = vec![Val::I32(0); results_ty.len()];
-        func.call(&mut rec.store, &wasm_args, &mut results)
+        func.call(&mut *store, &wasm_args, &mut results)
             .map_err(|e| OpError::custom("WebAssemblyRuntimeError", e.to_string()))?;
         match results.len() {
             0 => Ok(WireValue::Undefined),
@@ -397,15 +864,13 @@ impl WasmHostState {
         let Some(WireValue::String(name)) = args.get(1) else {
             return Err(OpError::type_error("missing global name"));
         };
-        let Some(rec) = self.instances.get_mut(inst_id) else {
-            return Err(OpError::type_error("unknown WebAssembly.Instance handle"));
-        };
-        let Some(global) = rec.instance.get_global(&mut rec.store, name) else {
+        let (instance, store) = self.lookup_instance(inst_id)?;
+        let Some(global) = instance.get_global(&mut *store, name) else {
             return Err(OpError::type_error(format!(
                 "export {name} is not a global"
             )));
         };
-        let val = global.get(&mut rec.store);
+        let val = global.get(&mut *store);
         Ok(wasm_to_wire(&val))
     }
 
@@ -415,15 +880,13 @@ impl WasmHostState {
             return Err(OpError::type_error("missing global name"));
         };
         let value = args.get(2).unwrap_or(&WireValue::Undefined);
-        let Some(rec) = self.instances.get_mut(inst_id) else {
-            return Err(OpError::type_error("unknown WebAssembly.Instance handle"));
-        };
-        let Some(global) = rec.instance.get_global(&mut rec.store, name) else {
+        let (instance, store) = self.lookup_instance(inst_id)?;
+        let Some(global) = instance.get_global(&mut *store, name) else {
             return Err(OpError::type_error(format!(
                 "export {name} is not a global"
             )));
         };
-        let gty = global.ty(&rec.store);
+        let gty = global.ty(&*store);
         if gty.mutability() != Mutability::Var {
             return Err(OpError::type_error(format!(
                 "WebAssembly global {name} is immutable"
@@ -431,117 +894,42 @@ impl WasmHostState {
         }
         let wasm_val = wire_to_wasm(value, gty.content())?;
         global
-            .set(&mut rec.store, wasm_val)
+            .set(&mut *store, wasm_val)
             .map_err(|e| OpError::custom("WebAssemblyRuntimeError", e.to_string()))?;
         Ok(WireValue::Undefined)
     }
 
-    fn op_read_memory(
+    // Snapshots of the older kernel call the memory ops using (instance, export name).
+    fn legacy_memory_op(
         &mut self,
-        args: &[WireValue],
+        kind: u32,
+        mut args: Vec<WireValue>,
         max_bytes: usize,
     ) -> Result<WireValue, OpError> {
         let inst_id = parse_handle_arg(args.first(), "invalid WebAssembly.Instance handle")?;
         let Some(WireValue::String(name)) = args.get(1) else {
             return Err(OpError::type_error("missing memory name"));
         };
-        let offset = parse_usize_arg(args.get(2)).unwrap_or(0);
-        let Some(rec) = self.instances.get_mut(inst_id) else {
-            return Err(OpError::type_error("unknown WebAssembly.Instance handle"));
+        let (inst, store) = self.lookup_instance(inst_id)?;
+        let memory = match inst.get_export(store, name) {
+            Some(Extern::Memory(m)) => GuestMemory::Private(m),
+            Some(Extern::SharedMemory(m)) => GuestMemory::Shared(m),
+            _ => return Err(OpError::type_error("unknown memory export")),
         };
-        let Some(mem) = rec.instance.get_memory(&mut rec.store, name) else {
-            return Err(OpError::type_error(format!(
-                "export {name} is not a memory"
-            )));
-        };
-        let data = mem.data(&rec.store);
-        let len = match args.get(3) {
-            Some(WireValue::Undefined) | None => data.len().saturating_sub(offset),
-            other => parse_usize_arg(other).unwrap_or(0),
-        };
-        if max_bytes > 0 && len > max_bytes {
-            return Err(OpError::range_error(format!(
-                "WebAssembly memory read of {len} bytes exceeds limit {max_bytes}"
-            )));
+        let id = self
+            .memories
+            .iter()
+            .position(|(_, m)| m.same(&memory))
+            .ok_or_else(|| OpError::type_error("missing memory handle"))?;
+        args.remove(0);
+        args[0] = WireValue::F64(id as f64);
+        match kind {
+            5 => self.op_read_memory_id(&args, max_bytes),
+            6 => self.op_write_memory_id(&args),
+            7 => self.op_memory_details(&args),
+            8 => self.op_memory_grow(&args),
+            _ => unreachable!(),
         }
-        let end = offset.checked_add(len).ok_or_else(|| {
-            OpError::custom("WebAssemblyRuntimeError", "memory read offset overflow")
-        })?;
-        if end > data.len() {
-            return Err(OpError::custom(
-                "WebAssemblyRuntimeError",
-                format!(
-                    "memory read {offset}..{end} out of bounds (len {})",
-                    data.len()
-                ),
-            ));
-        }
-        Ok(WireValue::Bytes(data[offset..end].to_vec()))
-    }
-
-    fn op_write_memory(&mut self, args: &[WireValue]) -> Result<WireValue, OpError> {
-        let inst_id = parse_handle_arg(args.first(), "invalid WebAssembly.Instance handle")?;
-        let Some(WireValue::String(name)) = args.get(1) else {
-            return Err(OpError::type_error("missing memory name"));
-        };
-        let offset = parse_usize_arg(args.get(2)).unwrap_or(0);
-        let Some(WireValue::Bytes(bytes)) = args.get(3) else {
-            return Err(OpError::type_error(
-                "WebAssembly memory write requires a BufferSource",
-            ));
-        };
-        let Some(rec) = self.instances.get_mut(inst_id) else {
-            return Err(OpError::type_error("unknown WebAssembly.Instance handle"));
-        };
-        let Some(mem) = rec.instance.get_memory(&mut rec.store, name) else {
-            return Err(OpError::type_error(format!(
-                "export {name} is not a memory"
-            )));
-        };
-        mem.write(&mut rec.store, offset, bytes)
-            .map_err(|e| OpError::custom("WebAssemblyRuntimeError", e.to_string()))?;
-        Ok(WireValue::Undefined)
-    }
-
-    fn op_memory_info(&mut self, args: &[WireValue]) -> Result<WireValue, OpError> {
-        let inst_id = parse_handle_arg(args.first(), "invalid WebAssembly.Instance handle")?;
-        let Some(WireValue::String(name)) = args.get(1) else {
-            return Err(OpError::type_error("missing memory name"));
-        };
-        let Some(rec) = self.instances.get_mut(inst_id) else {
-            return Err(OpError::type_error("unknown WebAssembly.Instance handle"));
-        };
-        let Some(mem) = rec.instance.get_memory(&mut rec.store, name) else {
-            return Err(OpError::type_error(format!(
-                "export {name} is not a memory"
-            )));
-        };
-        let byte_len = mem.data_size(&rec.store);
-        let pages = mem.size(&rec.store);
-        Ok(WireValue::Object(vec![
-            ("byteLength".to_string(), WireValue::F64(byte_len as f64)),
-            ("pages".to_string(), WireValue::F64(pages as f64)),
-        ]))
-    }
-
-    fn op_grow_memory(&mut self, args: &[WireValue]) -> Result<WireValue, OpError> {
-        let inst_id = parse_handle_arg(args.first(), "invalid WebAssembly.Instance handle")?;
-        let Some(WireValue::String(name)) = args.get(1) else {
-            return Err(OpError::type_error("missing memory name"));
-        };
-        let delta = parse_usize_arg(args.get(2)).unwrap_or(0) as u64;
-        let Some(rec) = self.instances.get_mut(inst_id) else {
-            return Err(OpError::type_error("unknown WebAssembly.Instance handle"));
-        };
-        let Some(mem) = rec.instance.get_memory(&mut rec.store, name) else {
-            return Err(OpError::type_error(format!(
-                "export {name} is not a memory"
-            )));
-        };
-        let prev = mem
-            .grow(&mut rec.store, delta)
-            .map_err(|e| OpError::range_error(format!("WebAssembly.Memory.grow failed: {e}")))?;
-        Ok(WireValue::F64(prev as f64))
     }
 }
 
@@ -572,56 +960,41 @@ impl Drop for GuestInterruptGuard<'_> {
     }
 }
 
-fn instantiate_guest_module(
-    mod_id: usize,
-    compiled: &CompiledGuestWasm,
-    execution: Option<(&AtomicBool, &Mutex<Option<wasmtime::InterruptHandle>>)>,
-) -> Result<GuestInstanceRec, OpError> {
-    let engine = guest_wasm_engine().map_err(|e| OpError::new(e.to_string()))?;
-    if compiled.module.imports().len() > 0 {
-        let missing: Vec<String> = compiled
-            .module
-            .imports()
-            .map(|imp| format!("{}::{}", imp.module(), imp.name()))
-            .collect();
-        return Err(OpError::custom(
-            "WebAssemblyLinkError",
-            format!("unsatisfied WebAssembly imports: {}", missing.join(", ")),
-        ));
-    }
-    let limits = StoreLimitsBuilder::new()
-        .memory_size(DEFAULT_GUEST_WASM_MAX_MEMORY_BYTES)
-        .build();
-    let mut store = Store::new(engine, GuestStoreState { limits });
-    store.limiter(|state| &mut state.limits);
-    let linker = Linker::new(engine);
-    let _guard = execution
-        .map(|(terminated, slot)| {
-            GuestInterruptGuard::enter(slot, terminated, store.interrupt_handle())
-        })
-        .transpose()?;
-    let instance = linker
-        .instantiate(&mut store, &compiled.module)
-        .map_err(|e| OpError::custom("WebAssemblyLinkError", e.to_string()))?;
-    Ok(GuestInstanceRec {
-        mod_id,
-        store,
-        instance,
-        exports: compiled.exports.clone(),
-    })
+fn checked_memory_range(
+    offset: usize,
+    length: usize,
+    size: usize,
+) -> Result<std::ops::Range<usize>, OpError> {
+    let end = offset
+        .checked_add(length)
+        .filter(|end| *end <= size)
+        .ok_or_else(|| OpError::custom("WebAssemblyRuntimeError", "memory access out of bounds"))?;
+    Ok(offset..end)
 }
 
-fn register_guest_memories(rec: &mut GuestInstanceRec) -> Result<(), OpError> {
-    for (name, kind) in &rec.exports {
-        if matches!(kind, GuestExportKind::Memory)
-            && let Some(memory) = rec.instance.get_memory(&mut rec.store, name)
-        {
-            rec.store
-                .interrupt_on_memory(&memory)
-                .map_err(|error| OpError::new(error.to_string()))?;
+fn restore_guest_store(
+    store: &mut Store<GuestStoreState>,
+    buf: &[u8],
+    pos: &mut usize,
+) -> Result<(), Error> {
+    let len = read_u32_err(buf, pos)? as usize;
+    let snap = StoreSnapshot::from_bytes(read_exact_err(buf, pos, len)?)
+        .map_err(|e| Error::new(e.to_string()))?;
+    store
+        .restore_snapshot(&snap)
+        .map_err(|e| Error::new(format!("guest WebAssembly restore_snapshot failed: {e}")))?;
+    Ok(())
+}
+
+fn push_leb(out: &mut Vec<u8>, mut value: u32) {
+    loop {
+        let byte = (value & 127) as u8;
+        value >>= 7;
+        out.push(if value == 0 { byte } else { byte | 128 });
+        if value == 0 {
+            break;
         }
     }
-    Ok(())
 }
 
 fn encode_export_list(exports: &[(String, GuestExportKind)]) -> Vec<WireValue> {
@@ -642,16 +1015,10 @@ fn encode_export_list(exports: &[(String, GuestExportKind)]) -> Vec<WireValue> {
 fn parse_handle_arg(arg: Option<&WireValue>, msg: &str) -> Result<usize, OpError> {
     match arg {
         Some(WireValue::I32(n)) if *n >= 0 => Ok(*n as usize),
-        Some(WireValue::F64(n)) if *n >= 0.0 && n.is_finite() => Ok(*n as usize),
+        Some(WireValue::F64(n)) if (0.0..=f64::from(u32::MAX)).contains(n) && n.fract() == 0.0 => {
+            Ok(*n as usize)
+        }
         _ => Err(OpError::type_error(msg)),
-    }
-}
-
-fn parse_usize_arg(arg: Option<&WireValue>) -> Option<usize> {
-    match arg {
-        Some(WireValue::I32(n)) if *n >= 0 => Some(*n as usize),
-        Some(WireValue::F64(n)) if *n >= 0.0 && n.is_finite() => Some(*n as usize),
-        _ => None,
     }
 }
 
