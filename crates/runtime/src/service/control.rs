@@ -46,7 +46,7 @@ impl WorkerManager {
             workers: HashMap::new(),
             queue_counters: RuntimeQueueCounters::default(),
             next_queue_expiry_at: None,
-            next_inflight_expiry_at: None,
+            next_wasm_expiry_at: None,
             pre_canceled: HashMap::new(),
             stream_registrations: HashMap::new(),
             response_byte_budget,

@@ -825,14 +825,14 @@ async fn run_worker_scheduler(
     let mut shutdown_complete = false;
     loop {
         manager.begin_runtime_batch();
-        if let Some(deadline) = manager.next_inflight_expiry_at
+        if let Some(deadline) = manager.next_wasm_expiry_at
             && deadline_timer.deadline() != deadline.into()
         {
             deadline_timer.as_mut().reset(deadline.into());
         }
         let keep_running = tokio::select! {
-            _ = &mut deadline_timer, if manager.next_inflight_expiry_at.is_some() => {
-                manager.expire_inflight_requests(&event_tx);
+            _ = &mut deadline_timer, if manager.next_wasm_expiry_at.is_some() => {
+                manager.expire_inflight_requests(&event_tx, super::dispatch::RequestTimeoutScope::PureWasm);
                 true
             },
             Some(command) = cancellation_receiver.recv() => {
@@ -857,6 +857,7 @@ async fn run_worker_scheduler(
                 manager.expire_temporary_workers();
                 manager.expire_queued_requests();
                 manager.expire_starting_isolates(&event_tx);
+                manager.expire_inflight_requests(&event_tx, super::dispatch::RequestTimeoutScope::AllWorkers);
                 manager.retry_pending_memory_outbox_drains();
                 manager.scale_down_idle();
                 manager.process_scale_up_requests(&event_tx);

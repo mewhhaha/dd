@@ -29,6 +29,8 @@ occupy regular capacity. A single worker can use the entire regular isolate
 budget; the default follows available CPU parallelism, with a minimum of two.
 Isolates start lazily by default.
 
+Pure Wasm requests arm a scheduler timer at dispatch so compute-bound guests
+can be interrupted at the request deadline, independently of the scaling tick.
 Isolate permits remain held until the actual isolate thread exits. Cancellation
 has a separate delivery lane, and isolate termination does not depend on space
 in its command queue. A response waiting for a reader does not suspend its

@@ -140,10 +140,6 @@ impl WorkerManager {
             let mut pending_reply = Some(pending_invoke.reply);
             let completion_token = next_runtime_token("done");
             let dispatched_at = Instant::now();
-            if self.next_inflight_expiry_at.is_none() {
-                self.next_inflight_expiry_at =
-                    dispatched_at.checked_add(self.config.request_wall_timeout);
-            }
             if let Some(registration) = self.stream_registrations.get_mut(&runtime_request_id)
                 && registration.worker_name == worker_name
             {
@@ -151,6 +147,7 @@ impl WorkerManager {
             }
             let stream_response = self.stream_registrations.contains_key(&runtime_request_id);
             let mut send_failed = false;
+            let mut pure_wasm = false;
             let active_memory_epoch = if active_memory_entity.is_some() {
                 self.next_memory_entity_epoch =
                     self.next_memory_entity_epoch.saturating_add(1).max(1);
@@ -193,8 +190,8 @@ impl WorkerManager {
                     (Some(route), Some(epoch)) => Some(route.with_owner_epoch(epoch)),
                     (route, _) => route,
                 };
-                let wasm_cancel = matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
-                    .then(dd_v8::PureWasmCancellation::default);
+                pure_wasm = matches!(pool.source, crate::ops::WorkerSource::Wasm(_));
+                let wasm_cancel = pure_wasm.then(dd_v8::PureWasmCancellation::default);
                 let command = pool.build_execute_command(BuildExecuteCommand {
                     wasm_cancel: wasm_cancel.clone(),
                     runtime_request_id: runtime_request_id.clone(),
@@ -257,6 +254,10 @@ impl WorkerManager {
                     PlatformError::internal("isolate is unavailable"),
                 );
                 continue;
+            }
+            if pure_wasm && self.next_wasm_expiry_at.is_none() {
+                self.next_wasm_expiry_at =
+                    dispatched_at.checked_add(self.config.request_wall_timeout);
             }
         }
     }

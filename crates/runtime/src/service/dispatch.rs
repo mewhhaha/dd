@@ -8,6 +8,11 @@ mod queue;
 
 pub(super) use queue::estimate_pending_invoke_bytes;
 
+pub(super) enum RequestTimeoutScope {
+    PureWasm,
+    AllWorkers,
+}
+
 const PRE_CANCELED_TTL: Duration = Duration::from_secs(60);
 const MAX_PRE_CANCELED_REQUESTS_PER_WORKER: usize = 1024;
 const RESPONSE_STREAM_CHANNEL_CAPACITY: usize = 16;

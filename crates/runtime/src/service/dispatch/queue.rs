@@ -280,7 +280,11 @@ impl WorkerManager {
         }
     }
 
-    pub(crate) fn expire_inflight_requests(&mut self, event_tx: &RuntimeEventSender) {
+    pub(in crate::service) fn expire_inflight_requests(
+        &mut self,
+        event_tx: &RuntimeEventSender,
+        scope: RequestTimeoutScope,
+    ) {
         let request_wall_timeout = self.config.request_wall_timeout;
         let now = Instant::now();
         let mut expired_isolates = Vec::new();
@@ -288,6 +292,10 @@ impl WorkerManager {
 
         for (worker_name, entry) in &self.workers {
             for (generation, pool) in &entry.pools {
+                let pure_wasm = matches!(pool.source, crate::ops::WorkerSource::Wasm(_));
+                if matches!(scope, RequestTimeoutScope::PureWasm) && !pure_wasm {
+                    continue;
+                }
                 for isolate in &pool.isolates {
                     let expired_request_ids = isolate
                         .pending_replies
@@ -302,8 +310,11 @@ impl WorkerManager {
                         .filter_map(|(id, start, waiting)| {
                             let deadline = start.checked_add(request_wall_timeout)?;
                             if deadline > now {
-                                next_expiry =
-                                    Some(next_expiry.map_or(deadline, |next| next.min(deadline)));
+                                if pure_wasm {
+                                    next_expiry = Some(
+                                        next_expiry.map_or(deadline, |next| next.min(deadline)),
+                                    );
+                                }
                                 return None;
                             }
                             Some(if waiting {
@@ -332,7 +343,7 @@ impl WorkerManager {
             }
         }
 
-        self.next_inflight_expiry_at = next_expiry;
+        self.next_wasm_expiry_at = next_expiry;
         for (worker_name, generation, isolate_id, expired_request_ids, v8_handle) in
             expired_isolates
         {

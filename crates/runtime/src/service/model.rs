@@ -20,7 +20,7 @@ pub(super) struct WorkerManager {
     pub(super) workers: HashMap<String, WorkerEntry>,
     pub(super) queue_counters: RuntimeQueueCounters,
     pub(super) next_queue_expiry_at: Option<Instant>,
-    pub(super) next_inflight_expiry_at: Option<Instant>,
+    pub(super) next_wasm_expiry_at: Option<Instant>,
     pub(super) pre_canceled: HashMap<String, HashMap<String, Instant>>,
     pub(super) stream_registrations: HashMap<String, StreamRegistration>,
     pub(super) response_byte_budget: Arc<tokio::sync::Semaphore>,
