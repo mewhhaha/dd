@@ -179,13 +179,42 @@ impl std::fmt::Debug for RuntimeHandle {
 // =========================================================================
 
 static SHARED_ENGINE: OnceLock<Result<wasmtime::Engine, String>> = OnceLock::new();
-static BASE_KERNEL: OnceLock<Result<Arc<EmbeddedRuntime>, String>> = OnceLock::new();
+static BASE_KERNEL: OnceLock<Result<Arc<CompiledProgram>, String>> = OnceLock::new();
 static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 static SNAPSHOTS: LazyLock<Mutex<HashMap<u64, Arc<CompiledSnapshot>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+struct CompiledProgram {
+    runtime: EmbeddedRuntime,
+    foreign_linker: OnceLock<Result<wasmtime::Linker<WasmStoreState>, String>>,
+}
+
+impl CompiledProgram {
+    fn new(runtime: EmbeddedRuntime) -> Self {
+        Self {
+            runtime,
+            foreign_linker: OnceLock::new(),
+        }
+    }
+
+    fn linker(&self, engine: &wasmtime::Engine) -> Result<wasmtime::Linker<WasmStoreState>, Error> {
+        // Foreign functions capture this program's authority. They read the
+        // actual isolate state from the calling Store on every invocation.
+        self.foreign_linker
+            .get_or_init(|| {
+                let mut linker = wasmtime::Linker::new(engine);
+                register_dd_foreigns(&self.runtime, &mut linker)
+                    .map_err(|error| error.to_string())?;
+                Ok(linker)
+            })
+            .as_ref()
+            .cloned()
+            .map_err(|error| Error::new(error.clone()))
+    }
+}
+
 struct CompiledSnapshot {
-    runtime: Arc<EmbeddedRuntime>,
+    runtime: Arc<CompiledProgram>,
     op_names: Vec<String>,
     /// Pre-warmed binary GC heap snapshot plus the `max_op_argument_bytes` baked into it.
     /// Restoring into a fresh Store takes ~0.5 ms via `memcpy` + pointer rebase instead of
@@ -354,7 +383,7 @@ pub fn precompile_snapshot_bundle(source: &str) -> Result<([u8; 32], Vec<u8>), E
     Ok((bundle_source_sha256(source), bytes))
 }
 
-fn compile_embedded_module(source: &str) -> Result<Arc<EmbeddedRuntime>, Error> {
+fn compile_embedded_module(source: &str) -> Result<Arc<CompiledProgram>, Error> {
     let engine = shared_engine()?;
     let declarations =
         crate::foreign::registry().map_err(|e| Error::new(format!("dd:host declarations: {e}")))?;
@@ -374,7 +403,7 @@ fn compile_embedded_module(source: &str) -> Result<Arc<EmbeddedRuntime>, Error> 
                 declarations.clone(),
             )
         } {
-            return Ok(Arc::new(embedded));
+            return Ok(Arc::new(CompiledProgram::new(embedded)));
         }
     }
     let compiler = ScriptwCompiler::new(RealmBuilder::new().build());
@@ -393,10 +422,10 @@ fn compile_embedded_module(source: &str) -> Result<Arc<EmbeddedRuntime>, Error> 
         })?;
     let embedded = EmbeddedRuntime::compile_native_host(engine, &artifact)
         .map_err(|e| Error::new(format!("wtime-aot compile_native_host failed: {e}")))?;
-    Ok(Arc::new(embedded))
+    Ok(Arc::new(CompiledProgram::new(embedded)))
 }
 
-fn base_kernel_runtime() -> Result<Arc<EmbeddedRuntime>, Error> {
+fn base_kernel_runtime() -> Result<Arc<CompiledProgram>, Error> {
     BASE_KERNEL
         .get_or_init(|| compile_embedded_module(KERNEL_MJS).map_err(|e| e.message().to_string()))
         .as_ref()
@@ -2411,7 +2440,7 @@ impl Drop for JsRuntime {
 // Low-level Scriptw/Wasmtime Instantiation & Host Foreign Callbacks
 // =========================================================================
 
-type ResolvedEmbeddedRuntime = (Arc<EmbeddedRuntime>, bool, Option<Arc<CompiledSnapshot>>);
+type ResolvedEmbeddedRuntime = (Arc<CompiledProgram>, bool, Option<Arc<CompiledSnapshot>>);
 
 fn resolve_embedded_runtime(
     ops: &[OpDecl],
@@ -2475,7 +2504,7 @@ fn deliver_async_result(
 }
 
 fn restore_vm_from_embedded_snapshot(
-    embedded: &Arc<EmbeddedRuntime>,
+    embedded: &Arc<CompiledProgram>,
     state: &Rc<RuntimeState>,
     max_heap_bytes: usize,
     snapshot: &EmbeddedSnapshot,
@@ -2483,6 +2512,7 @@ fn restore_vm_from_embedded_snapshot(
 ) -> Result<(LiveVm, wasmtime::InterruptHandle, Vec<JsValue>), Error> {
     let engine = shared_engine()?;
     let mut store_state = embedded
+        .runtime
         .new_state(RealmBuilder::new().build(), StatePtr(Rc::as_ptr(state)))
         .map_err(|e| Error::new(format!("scriptw new_state failed: {e}")))?;
     let heap_limit = if max_heap_bytes > 0 {
@@ -2497,12 +2527,13 @@ fn restore_vm_from_embedded_snapshot(
     store.limiter(|s| s.limits_mut());
     let interrupt = store.interrupt_handle();
 
-    let mut linker = wasmtime::Linker::new(engine);
-    register_dd_foreigns(embedded, &mut linker)?;
+    let mut linker = embedded.linker(engine)?;
     embedded
+        .runtime
         .register(&mut store, &mut linker)
         .map_err(|e| Error::new(format!("scriptw register failed: {e}")))?;
     let mut instance = embedded
+        .runtime
         .instantiate(&mut store, &mut linker)
         .map_err(|e| Error::new(format!("scriptw instantiate failed: {e}")))?;
 
@@ -2556,7 +2587,7 @@ fn lookup_snapshot(blob: &[u8], ops: &[OpDecl]) -> Result<Arc<CompiledSnapshot>,
 }
 
 fn instantiate_vm(
-    embedded: &Arc<EmbeddedRuntime>,
+    embedded: &Arc<CompiledProgram>,
     state: &Rc<RuntimeState>,
     max_heap_bytes: usize,
     run_snapshot_export: bool,
@@ -2564,6 +2595,7 @@ fn instantiate_vm(
 ) -> Result<(LiveVm, wasmtime::InterruptHandle), Error> {
     let engine = shared_engine()?;
     let mut store_state = embedded
+        .runtime
         .new_state(RealmBuilder::new().build(), StatePtr(Rc::as_ptr(state)))
         .map_err(|e| Error::new(format!("scriptw new_state failed: {e}")))?;
     let heap_limit = if max_heap_bytes > 0 {
@@ -2578,12 +2610,13 @@ fn instantiate_vm(
     store.limiter(|s| s.limits_mut());
     let interrupt = store.interrupt_handle();
 
-    let mut linker = wasmtime::Linker::new(engine);
-    register_dd_foreigns(embedded, &mut linker)?;
+    let mut linker = embedded.linker(engine)?;
     embedded
+        .runtime
         .register(&mut store, &mut linker)
         .map_err(|e| Error::new(format!("scriptw register failed: {e}")))?;
     let mut instance = embedded
+        .runtime
         .instantiate(&mut store, &mut linker)
         .map_err(|e| Error::new(format!("scriptw instantiate failed: {e}")))?;
 
