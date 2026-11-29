@@ -23,7 +23,21 @@ curl -H 'Host: hello.example.com' http://127.0.0.1:8080/
 # hello from worker
 ```
 
+For a pure Wasm worker, pass its compiled module to the same command, e.g. `cargo run -p cli -- deploy hello worker.wasm --public`. A deploy config also accepts a `.wasm` entrypoint.
+
 See the [worker examples](examples/), [architecture](docs/architecture.md), [Vite and Vitest guide](docs/development.md#vite-and-vitest-worker-development), and [Fly deployment guide](deploy/fly/README.md). Web API coverage is partial and tracked with [Web Platform Tests](docs/development.md#web-platform-tests).
+
+## Benchmarks
+
+Warm HTTP latency on one Ryzen 7 7800X3D, in microseconds (p50 / p95). All three served the same JavaScript worker over loopback with one request in flight.
+
+| Runtime | Text response | Parse 128 JSON rows and respond |
+| --- | ---: | ---: |
+| dd (`358beaa`, release) | 350 / 526 | 375 / 596 |
+| workerd (2026-11-23) | 67 / 149 | 90 / 174 |
+| celld (v0.6.3, local dev server) | 91 / 184 | 112 / 217 |
+
+Median of six runs on November 29, 2026, with 500 timed requests per route per run. [Workload and reproduction instructions](benchmarks/worker-http/)
 
 ## Prior art
 

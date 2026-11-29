@@ -10,7 +10,7 @@ use crate::package::{
 use crate::{parse_json_bytes, to_json_string};
 use common::{
     DeployBinding, DeployCacheConfig, DeployConfig, DeployInternalConfig, DeployRequest,
-    DeployResponse, DeployTraceDestination,
+    DeployResponse, DeployServerModule, DeployServerModuleKind, DeployTraceDestination,
 };
 use std::path::{Path, PathBuf};
 
@@ -56,13 +56,40 @@ pub async fn deploy_config_file(
     Ok(())
 }
 
-pub async fn build_deploy_request(command: DeployCmd) -> Result<DeployRequest, String> {
-    let source = tokio::fs::read_to_string(&command.file)
+async fn read_entrypoint(
+    path: &Path,
+    modules: &mut Vec<DeployServerModule>,
+) -> Result<String, String> {
+    use base64::Engine;
+    let bytes = tokio::fs::read(path)
         .await
-        .map_err(|error| format!("failed to read {}: {error}", command.file))?;
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"))
+    {
+        if !modules.is_empty() {
+            return Err(
+                "a pure Wasm worker accepts a single entrypoint and no additional server modules"
+                    .into(),
+            );
+        }
+        modules.push(DeployServerModule {
+            path: "worker.wasm".into(),
+            kind: DeployServerModuleKind::CompiledWasm,
+            content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        });
+        Ok(String::new())
+    } else {
+        String::from_utf8(bytes).map_err(|e| format!("failed to read {}: {e}", path.display()))
+    }
+}
+
+pub async fn build_deploy_request(command: DeployCmd) -> Result<DeployRequest, String> {
     let (assets, asset_headers) = package_assets_dir(command.assets_dir.as_deref())?;
-    let server_modules =
+    let mut server_modules =
         package_server_module_specs(&command.server_modules, Path::new("."), true)?;
+    let source = read_entrypoint(Path::new(&command.file), &mut server_modules).await?;
     let mut bindings: Vec<DeployBinding> = command
         .kv_bindings
         .into_iter()
@@ -136,10 +163,6 @@ pub async fn build_deploy_request_from_config_file(
         command.allow_outside_config_root,
         "entrypoint",
     )?;
-    let source = tokio::fs::read_to_string(&entry_path)
-        .await
-        .map_err(|error| format!("failed to read {}: {error}", entry_path.display()))?;
-
     let mut asset_excludes = deploy_file.asset_excludes;
     let server_module_file_paths = deploy_file
         .server_modules
@@ -171,11 +194,12 @@ pub async fn build_deploy_request_from_config_file(
     } else {
         (Vec::new(), None)
     };
-    let server_modules = package_deploy_file_server_modules(
+    let mut server_modules = package_deploy_file_server_modules(
         base_dir,
         deploy_file.server_modules,
         command.allow_outside_config_root,
     )?;
+    let source = read_entrypoint(&entry_path, &mut server_modules).await?;
     let mut config = deploy_file.config.unwrap_or_default();
     if let Some(hosts) = deploy_file.egress_allow_hosts {
         config.egress_allow_hosts = hosts;
