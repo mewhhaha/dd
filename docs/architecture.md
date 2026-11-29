@@ -1,6 +1,6 @@
 # Runtime architecture
 
-`dd_server` owns a V8 runtime service and local Turso storage. Its public
+`dd_server` runs JavaScript and Wasm workers on wtime and keeps state in local Turso storage. Its public
 HTTP endpoint and the native development binary use the same Hyper streaming
 and WebSocket implementation. Development stdio carries deployment and control
 messages; worker requests travel over loopback HTTP.
@@ -10,8 +10,8 @@ flowchart LR
   HTTP[Public or development HTTP] --> Routes[Immutable worker routes]
   Routes --> A[Worker A scheduler]
   Routes --> B[Worker B scheduler]
-  A --> AV[V8 isolates]
-  B --> BV[V8 isolates]
+  A --> AV[Worker A isolates]
+  B --> BV[Worker B isolates]
   Admission[Shared CPU and queue budgets] -.-> A
   Admission -.-> B
   AV --> State[32 fixed state shards]
