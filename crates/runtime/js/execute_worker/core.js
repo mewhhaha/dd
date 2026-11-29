@@ -57,6 +57,7 @@ const {
   DataViewPrototypeGetByteOffset,
   Error,
   ErrorPrototype,
+  JSONParse,
   JSONStringify,
   Map,
   MapPrototypeGet,

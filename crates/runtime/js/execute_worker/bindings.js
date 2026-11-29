@@ -847,6 +847,12 @@ dd.executeWorkerHandle = (requestHandle) => {
   executeWorker(new WorkerInvocation(descriptor, body));
 };
 
+dd.executeWorkerDescriptor = (encoded) => {
+  const descriptor = JSONParse(encoded);
+  setTime(descriptor[14], descriptor[15]);
+  executeWorker(new WorkerInvocation(descriptor, null));
+};
+
 dd.executeWorkerDirect = (
   requestContextHandle,
   completionHandle,

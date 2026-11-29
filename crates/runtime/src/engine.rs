@@ -13,8 +13,9 @@ use crate::module_registry::{
     ModuleRegistry, RuntimeModuleKind, normalize_module_path, resolve_module_path,
 };
 use crate::ops::{
-    WorkerDeploymentPayload, WorkerRequestPayload, WorkerSource, clear_request_invocation,
-    clear_worker_deployment_config, register_request_invocation, register_worker_deployment_config,
+    WorkerDeploymentPayload, WorkerRequestPayload, WorkerRequestTaken, WorkerSource,
+    clear_request_invocation, clear_worker_deployment_config, register_request_invocation,
+    register_worker_deployment_config,
 };
 use crate::service::MemoryExecutionCall;
 use base64::Engine;
@@ -330,6 +331,7 @@ struct RuntimeEntrypoints {
     install_worker: JsValue,
     install_worker_deployment_handle: JsValue,
     execute_worker_handle: JsValue,
+    execute_worker_descriptor: JsValue,
     execute_worker_direct: JsValue,
     abort_worker_request_handle: JsValue,
     set_time: JsValue,
@@ -381,6 +383,7 @@ fn cache_runtime_entrypoints(runtime: &mut JsRuntime) -> Result<()> {
             "installWorkerDeploymentHandle",
         )?,
         execute_worker_handle: internal_function(runtime, &dd, "executeWorkerHandle")?,
+        execute_worker_descriptor: internal_function(runtime, &dd, "executeWorkerDescriptor")?,
         execute_worker_direct: internal_function(runtime, &dd, "executeWorkerDirect")?,
         abort_worker_request_handle: internal_function(runtime, &dd, "abortWorkerRequestHandle")?,
         set_time: internal_function(runtime, &dd, "setTime")?,
@@ -487,6 +490,47 @@ pub fn dispatch_worker_request(
             .into();
         crate::web::normalize_headers(&mut request.headers)
             .map_err(|error| PlatformError::runtime(error.to_string()))?;
+    }
+
+    if memory_call.is_none() && request.body.is_empty() {
+        let (response_limit, request_limit, entry) = {
+            let op_state = runtime.op_state();
+            let state = op_state.borrow();
+            let limits = state.borrow::<crate::ops::RuntimeExecutionLimits>();
+            (
+                limits.max_response_body_bytes,
+                limits.max_request_body_bytes,
+                state
+                    .borrow::<RuntimeEntrypoints>()
+                    .execute_worker_descriptor
+                    .clone(),
+            )
+        };
+        let time = crate::ops::current_time_boundary();
+        let descriptor = WorkerRequestTaken(
+            request_id.into(),
+            request_context_handle,
+            completion_handle,
+            memory_request_scope_handle,
+            None,
+            request_body_stream_handle,
+            0,
+            request.headers,
+            stream_response,
+            response_limit,
+            request_limit,
+            request.method,
+            request.url,
+            request.request_id,
+            time.now_ms,
+            time.perf_ms,
+            cache_bypass_stale,
+        );
+        let encoded = serde_json::to_string(&descriptor).map_err(runtime_error)?;
+        runtime
+            .call_function_str(&entry, &encoded)
+            .map_err(runtime_error)?;
+        return Ok(());
     }
 
     let request_handle = {

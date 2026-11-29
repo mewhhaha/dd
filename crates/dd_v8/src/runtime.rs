@@ -1270,6 +1270,15 @@ impl JsRuntime {
         Ok(JsValue::live(val))
     }
 
+    /// Calls a JavaScript function with one string and an undefined receiver.
+    pub fn call_function_str(&mut self, function: &JsValue, arg: &str) -> Result<JsValue, Error> {
+        self.check_terminated()?;
+        let vm = self.vm.as_mut().expect("live vm");
+        let argument = str_val(vm, arg)?;
+        let result = call_js(vm, &self.terminated, function.as_live()?, &[argument])?;
+        Ok(JsValue::live(result))
+    }
+
     /// Direct zero-JSON dispatch for simple HTTP worker invocations (no headers,
     /// no request body, no stream, no memory call), bypassing `HttpPreparedHeaders`,
     /// `HttpPreparedBodies`, `RequestInvocationHandles`, and `op_request_invocation_take`.
