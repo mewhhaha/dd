@@ -428,6 +428,7 @@ async fn pure_wasm_worker_timeout_terminates_and_recovers() {
             max_isolates_per_worker: 1,
             max_inflight_per_isolate: 1,
             request_wall_timeout: Duration::from_millis(120),
+            scale_tick: Duration::from_secs(10),
             io_hibernate_after: None,
             ..RuntimeConfig::default()
         },
@@ -444,8 +445,9 @@ async fn pure_wasm_worker_timeout_terminates_and_recovers() {
         .await
         .expect("deploy spin worker");
 
-    let err = service
-        .invoke(
+    let err = timeout(
+        Duration::from_secs(3),
+        service.invoke(
             "wasm-spin".to_string(),
             WorkerInvocation {
                 method: "POST".to_string(),
@@ -454,9 +456,11 @@ async fn pure_wasm_worker_timeout_terminates_and_recovers() {
                 body: b"SPIN".to_vec(),
                 request_id: "spin-1".to_string(),
             },
-        )
-        .await
-        .expect_err("spin request must time out");
+        ),
+    )
+    .await
+    .expect("the request deadline must fire before the scaling tick")
+    .expect_err("spin request must time out");
     assert_eq!(err.kind(), ErrorKind::Runtime, "unexpected error: {err:?}");
 
     // Next normal request spawns a fresh pure-Wasm isolate and succeeds!

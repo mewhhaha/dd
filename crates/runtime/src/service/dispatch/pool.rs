@@ -140,6 +140,10 @@ impl WorkerManager {
             let mut pending_reply = Some(pending_invoke.reply);
             let completion_token = next_runtime_token("done");
             let dispatched_at = Instant::now();
+            if self.next_inflight_expiry_at.is_none() {
+                self.next_inflight_expiry_at =
+                    dispatched_at.checked_add(self.config.request_wall_timeout);
+            }
             if let Some(registration) = self.stream_registrations.get_mut(&runtime_request_id)
                 && registration.worker_name == worker_name
             {

@@ -284,6 +284,7 @@ impl WorkerManager {
         let request_wall_timeout = self.config.request_wall_timeout;
         let now = Instant::now();
         let mut expired_isolates = Vec::new();
+        let mut next_expiry: Option<Instant> = None;
 
         for (worker_name, entry) in &self.workers {
             for (generation, pool) in &entry.pools {
@@ -291,19 +292,26 @@ impl WorkerManager {
                     let expired_request_ids = isolate
                         .pending_replies
                         .iter()
-                        .filter(|(_, pending)| {
-                            now.duration_since(pending.dispatched_at) >= request_wall_timeout
-                        })
-                        .map(|(request_id, _)| request_id.clone())
+                        .map(|(id, pending)| (id, pending.dispatched_at, false))
                         .chain(
                             isolate
                                 .pending_wait_until
                                 .iter()
-                                .filter(|(_, pending)| {
-                                    now.duration_since(pending.completed_at) >= request_wall_timeout
-                                })
-                                .map(|(request_id, _)| format!("{request_id}:waitUntil")),
+                                .map(|(id, pending)| (id, pending.completed_at, true)),
                         )
+                        .filter_map(|(id, start, waiting)| {
+                            let deadline = start.checked_add(request_wall_timeout)?;
+                            if deadline > now {
+                                next_expiry =
+                                    Some(next_expiry.map_or(deadline, |next| next.min(deadline)));
+                                return None;
+                            }
+                            Some(if waiting {
+                                format!("{id}:waitUntil")
+                            } else {
+                                id.clone()
+                            })
+                        })
                         .collect::<Vec<_>>();
                     if expired_request_ids.is_empty() {
                         continue;
@@ -324,6 +332,7 @@ impl WorkerManager {
             }
         }
 
+        self.next_inflight_expiry_at = next_expiry;
         for (worker_name, generation, isolate_id, expired_request_ids, v8_handle) in
             expired_isolates
         {

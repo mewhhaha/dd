@@ -133,7 +133,12 @@ impl RuntimeCommandSender {
     }
 
     fn destination(&self, command: &RuntimeCommand) -> mpsc::Sender<RuntimeCommand> {
-        if self.coordinator.is_closed() || matches!(command, RuntimeCommand::Deploy { .. }) {
+        if self.coordinator.is_closed()
+            || matches!(
+                command,
+                RuntimeCommand::Deploy { .. } | RuntimeCommand::CheckDeployment { .. }
+            )
+        {
             return self.coordinator.clone();
         }
         let route = command
@@ -616,43 +621,55 @@ pub(super) async fn run_runtime_coordinator(start: RuntimeThreadStart) {
                     break Some(reply);
                 }
                 let worker = command.worker_name().expect("worker command has a destination").to_string();
-                let route = match routes.get(&worker) {
-                    Some(route) if !route.commands.is_closed() => route,
-                    _ if matches!(command, RuntimeCommand::Deploy { .. }) => {
-                        let (commands, command_rx) = mpsc::channel(256);
-                        let (internal, internal_rx) = mpsc::channel(super::facade::RUNTIME_FAST_COMMAND_CHANNEL_CAPACITY);
-                        let (cancellation, cancellation_rx) = mpsc::unbounded_channel();
-                        let (events, events_rx) = mpsc::channel(4096);
-                        let route = WorkerRoute { commands, internal, cancellation, events };
-                        routes.insert(worker.clone(), route.clone());
-                        let scheduler_worker = worker.clone();
-                        let scheduler_init = init.clone();
-                        let retired_commands = route.commands.clone();
-                        let scheduler_events = route.events.clone();
-                        workers.spawn(async move {
-                            run_worker_scheduler(
-                                scheduler_worker.clone(), scheduler_init, command_rx, internal_rx, cancellation_rx, events_rx, scheduler_events,
-                            ).await;
-                            (scheduler_worker, retired_commands)
-                        });
-                        route
-                    }
-                    _ => {
-                        if let RuntimeCommand::CheckDeployment { reply, .. } = command {
-                            let _ = reply.send(Ok(()));
-                            continue;
+                let mut command = command;
+                loop {
+                    let route = match routes.get(&worker) {
+                        Some(route) if !route.commands.is_closed() => route,
+                        _ if matches!(command, RuntimeCommand::Deploy { .. }) => {
+                            let (commands, command_rx) = mpsc::channel(256);
+                            let (internal, internal_rx) = mpsc::channel(super::facade::RUNTIME_FAST_COMMAND_CHANNEL_CAPACITY);
+                            let (cancellation, cancellation_rx) = mpsc::unbounded_channel();
+                            let (events, events_rx) = mpsc::channel(4096);
+                            let route = WorkerRoute { commands, internal, cancellation, events };
+                            routes.insert(worker.clone(), route.clone());
+                            let scheduler_worker = worker.clone();
+                            let scheduler_init = init.clone();
+                            let retired_commands = route.commands.clone();
+                            let scheduler_events = route.events.clone();
+                            workers.spawn(async move {
+                                run_worker_scheduler(
+                                    scheduler_worker.clone(), scheduler_init, command_rx, internal_rx, cancellation_rx, events_rx, scheduler_events,
+                                ).await;
+                                (scheduler_worker, retired_commands)
+                            });
+                            route
                         }
-                        command.reject(PlatformError::not_found(format!("worker {worker} is not deployed")));
-                        continue;
+                        _ => {
+                            if let RuntimeCommand::CheckDeployment { reply, .. } = command {
+                                let _ = reply.send(Ok(()));
+                                break;
+                            }
+                            command.reject(PlatformError::not_found(format!("worker {worker} is not deployed")));
+                            break;
+                        }
+                    };
+                    if matches!(command, RuntimeCommand::Cancel { .. } | RuntimeCommand::Deploy { .. } | RuntimeCommand::CheckDeployment { .. }) {
+                        // A closing scheduler cannot consume this command. Retry against its successor.
+                        match route.cancellation.send(command) {
+                            Ok(()) => break,
+                            Err(error) => command = error.0,
+                        }
+                    } else {
+                        match route.commands.try_send(command) {
+                            Ok(()) => break,
+                            Err(mpsc::error::TrySendError::Closed(unsent)) => command = unsent,
+                            Err(mpsc::error::TrySendError::Full(unsent)) => {
+                                unsent.reject(PlatformError::overloaded(format!("worker {worker} command queue is full")));
+                                break;
+                            }
+                        }
                     }
-                };
-                if matches!(command, RuntimeCommand::Cancel { .. } | RuntimeCommand::Deploy { .. }) {
-                    // Deployment preparation is bounded before this lane; publication must survive invocation backpressure.
-                    if let Err(error) = route.cancellation.send(command) {
-                        error.0.reject(PlatformError::internal(format!("worker {worker} control channel closed")));
-                    }
-                } else if let Err(error) = route.commands.try_send(command) {
-                    error.into_inner().reject(PlatformError::overloaded(format!("worker {worker} command queue is full")));
+                    routes.remove(&worker, &route.commands);
                 }
             }
             Some(event) = event_rx.recv() => {
@@ -802,11 +819,22 @@ async fn run_worker_scheduler(
     let mut reclaim_idle = init.admission.reclaim_idle.subscribe();
     let mut ticker = tokio::time::interval(init.config.scale_tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let deadline_timer = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(deadline_timer);
     let mut manager = WorkerManager::new(init);
     let mut shutdown_complete = false;
     loop {
         manager.begin_runtime_batch();
+        if let Some(deadline) = manager.next_inflight_expiry_at
+            && deadline_timer.deadline() != deadline.into()
+        {
+            deadline_timer.as_mut().reset(deadline.into());
+        }
         let keep_running = tokio::select! {
+            _ = &mut deadline_timer, if manager.next_inflight_expiry_at.is_some() => {
+                manager.expire_inflight_requests(&event_tx);
+                true
+            },
             Some(command) = cancellation_receiver.recv() => {
                 if matches!(command, RuntimeCommand::Shutdown { .. }) {
                     event_rx.close();
@@ -829,7 +857,6 @@ async fn run_worker_scheduler(
                 manager.expire_temporary_workers();
                 manager.expire_queued_requests();
                 manager.expire_starting_isolates(&event_tx);
-                manager.expire_inflight_requests(&event_tx);
                 manager.retry_pending_memory_outbox_drains();
                 manager.scale_down_idle();
                 manager.process_scale_up_requests(&event_tx);
