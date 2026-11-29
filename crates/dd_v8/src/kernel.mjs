@@ -10,14 +10,20 @@ import {
   call_sync_u32,
   call_sync_u32_str,
   call_sync_u32_str_str,
+  call_sync_u32_4,
   call_sync_resp_inline,
   start_async_u32,
   start_async_u32_2,
   start_async_u32_str2,
   start_async_str2,
+  start_async_str2_u32,
   start_async_str3,
+  start_async_str3_u32,
+  start_async_str3_u32_2,
+  start_async_str3_u32_4,
   start_async_u32_2_str2_u32,
   utf8_encode,
+  utf8_encode_into,
   utf8_decode,
   load_module,
   wasm_op,
@@ -532,14 +538,15 @@ function _utf8DecodeRange(bytes, start, end, stripBom) {
     throw new _RangeError("Invalid string length");
   }
   if (len === 0) return "";
-  const slice = (start === 0 && end === bytes.length)
+  const totalLen = _call(_TAGetByteLength, bytes);
+  const slice = (start === 0 && end === totalLen)
     ? bytes
     : _call(_TASubarray, bytes, start, end);
   return utf8_decode(slice, stripBom ? 1 : 0);
 }
 
 function _utf8Decode(bytes, stripBom) {
-  return _utf8DecodeRange(bytes, 0, bytes.length, stripBom);
+  return _utf8DecodeRange(bytes, 0, _call(_TAGetByteLength, bytes), stripBom);
 }
 
 function _utf8EncodeInto(source, dest) {
@@ -548,56 +555,14 @@ function _utf8EncodeInto(source, dest) {
     throw new _TypeError("expected a Uint8Array");
   }
   const destLen = _call(_TAGetByteLength, dest);
-  let read = 0;
-  let written = 0;
-  const n = source.length;
-  for (let i = 0; i < n; i++) {
-    let cp = _call(_StrCharCodeAt, source, i);
-    let step = 1;
-    let need = 1;
-    if (cp < 0x80) {
-      need = 1;
-    } else if (cp < 0x800) {
-      need = 2;
-    } else if (cp >= 0xd800 && cp <= 0xdbff) {
-      if (i + 1 < n) {
-        const lo = _call(_StrCharCodeAt, source, i + 1);
-        if (lo >= 0xdc00 && lo <= 0xdfff) {
-          cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
-          step = 2;
-          need = 4;
-        } else {
-          cp = 0xfffd;
-          need = 3;
-        }
-      } else {
-        cp = 0xfffd;
-        need = 3;
-      }
-    } else if (cp >= 0xdc00 && cp <= 0xdfff) {
-      cp = 0xfffd;
-      need = 3;
-    } else {
-      need = 3;
-    }
-    if (written + need > destLen) break;
-    if (need === 1) {
-      dest[written++] = cp;
-    } else if (need === 2) {
-      dest[written++] = 0xc0 | (cp >> 6);
-      dest[written++] = 0x80 | (cp & 0x3f);
-    } else if (need === 3) {
-      dest[written++] = 0xe0 | (cp >> 12);
-      dest[written++] = 0x80 | ((cp >> 6) & 0x3f);
-      dest[written++] = 0x80 | (cp & 0x3f);
-    } else {
-      dest[written++] = 0xf0 | (cp >> 18);
-      dest[written++] = 0x80 | ((cp >> 12) & 0x3f);
-      dest[written++] = 0x80 | ((cp >> 6) & 0x3f);
-      dest[written++] = 0x80 | (cp & 0x3f);
-    }
-    read += step;
-    if (step === 2) i++;
+  const srcLen = source.length;
+  if (srcLen === 0 || destLen === 0) return [0, 0];
+  const limit = destLen < srcLen * 3 ? destLen : srcLen * 3;
+  const res = utf8_encode_into(source, limit);
+  const written = res.length - 4;
+  const read = (res[0] | (res[1] << 8) | (res[2] << 16) | (res[3] << 24)) >>> 0;
+  if (written > 0) {
+    _call(_TASet, dest, _call(_TASubarray, res, 4), 0);
   }
   return [read, written];
 }
@@ -2394,6 +2359,9 @@ const _BUILTIN_OPS = {
     }
     return _ReflectApply(method, undefined, args);
   },
+  op_encoding_decode_utf8(bytes, ignoreBom) {
+    return _utf8Decode(bytes, !ignoreBom);
+  },
   op_encoding_encode_into: _utf8EncodeInto,
   op_load_ext_script(specifier, bootstrap) {
     const fn = _call(_MapGet, _extFactories, specifier);
@@ -2486,6 +2454,14 @@ function _makeSyncOp(opId, name) {
           ) {
             resp = call_sync_u32_str_str(opId, a0, a1, a2);
           }
+        } else if (n === 4) {
+          const a0 = arguments[0];
+          const a1 = arguments[1];
+          const a2 = arguments[2];
+          const a3 = arguments[3];
+          if (_isI32(a0) && _isI32(a1) && _isI32(a2) && _isI32(a3)) {
+            resp = call_sync_u32_4(opId, a0, a1, a2, a3);
+          }
         }
         if (resp === null) {
           const jsonArgs = _tryEncodeStrArgs(arguments, n);
@@ -2566,6 +2542,27 @@ function _makeAsyncOp(opId, name) {
             && (a0.length + a1.length + a2.length) * 2 <= _maxOpArgBytes
           ) {
             resp = start_async_str3(opId, a0, a1, a2);
+          } else if (
+            typeof a0 === "string"
+            && typeof a1 === "string"
+            && _isI32(a2)
+            && (a0.length + a1.length) * 2 <= _maxOpArgBytes
+          ) {
+            resp = start_async_str2_u32(opId, a0, a1, a2);
+          }
+        } else if (n === 4) {
+          const a0 = arguments[0];
+          const a1 = arguments[1];
+          const a2 = arguments[2];
+          const a3 = arguments[3];
+          if (
+            typeof a0 === "string"
+            && typeof a1 === "string"
+            && typeof a2 === "string"
+            && _isI32(a3)
+            && (a0.length + a1.length + a2.length) * 2 <= _maxOpArgBytes
+          ) {
+            resp = start_async_str3_u32(opId, a0, a1, a2, a3);
           }
         } else if (n === 5) {
           const a0 = arguments[0];
@@ -2582,6 +2579,35 @@ function _makeAsyncOp(opId, name) {
             && (a2.length + a3.length) * 2 <= _maxOpArgBytes
           ) {
             resp = start_async_u32_2_str2_u32(opId, a0, a1, a2, a3, a4);
+          } else if (
+            typeof a0 === "string"
+            && typeof a1 === "string"
+            && typeof a2 === "string"
+            && _isI32(a3)
+            && _isI32(a4)
+            && (a0.length + a1.length + a2.length) * 2 <= _maxOpArgBytes
+          ) {
+            resp = start_async_str3_u32_2(opId, a0, a1, a2, a3, a4);
+          }
+        } else if (n === 7) {
+          const a0 = arguments[0];
+          const a1 = arguments[1];
+          const a2 = arguments[2];
+          const a3 = arguments[3];
+          const a4 = arguments[4];
+          const a5 = arguments[5];
+          const a6 = arguments[6];
+          if (
+            typeof a0 === "string"
+            && typeof a1 === "string"
+            && typeof a2 === "string"
+            && _isI32(a3)
+            && _isI32(a4)
+            && _isI32(a5)
+            && _isI32(a6)
+            && (a0.length + a1.length + a2.length) * 2 <= _maxOpArgBytes
+          ) {
+            resp = start_async_str3_u32_4(opId, a0, a1, a2, a3, a4, a5, a6);
           }
         }
         if (resp === undefined) {

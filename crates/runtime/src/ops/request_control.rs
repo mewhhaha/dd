@@ -3,10 +3,10 @@ use super::*;
 static SERVICE_FETCH_REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn service_binding_owner_for_request(
-    state: &Rc<RefCell<OpState>>,
+    state: &OpState,
     request_context_handle: u32,
     binding: &str,
-) -> Result<(String, u64, u64, String)> {
+) -> Result<(String, u64, String)> {
     let binding = binding.trim();
     if binding.is_empty() {
         return Err(PlatformError::bad_request(
@@ -18,8 +18,7 @@ fn service_binding_owner_for_request(
             "service binding request context handle must not be empty",
         ));
     }
-    let op_state = state.borrow();
-    let contexts = op_state.borrow::<RequestSecretContexts>();
+    let contexts = state.borrow::<RequestSecretContexts>();
     let context = contexts
         .get(request_context_handle)
         .ok_or_else(|| PlatformError::runtime("service binding request scope is unavailable"))?;
@@ -34,119 +33,52 @@ fn service_binding_owner_for_request(
     Ok((
         context.execution.worker_name.as_ref().to_string(),
         context.execution.generation,
-        context.isolate_id,
         target_worker,
     ))
 }
 
-#[cfg(test)]
-fn request_owner_for_request(
-    state: &Rc<RefCell<OpState>>,
-    request_context_handle: u32,
-) -> Result<(String, u64, u64)> {
-    if request_context_handle == 0 {
-        return Err(PlatformError::bad_request(
-            "request context handle must not be empty",
-        ));
+struct ServiceFetchAbortGuard {
+    aborts: ServiceFetchAborts,
+    call_id: u32,
+}
+
+impl Drop for ServiceFetchAbortGuard {
+    fn drop(&mut self) {
+        self.aborts.remove(self.call_id);
     }
-    let op_state = state.borrow();
-    let context = op_state
-        .borrow::<RequestSecretContexts>()
-        .get(request_context_handle)
-        .ok_or_else(|| PlatformError::runtime("request scope is unavailable"))?;
-    Ok((
-        context.execution.worker_name.as_ref().to_string(),
-        context.execution.generation,
-        context.isolate_id,
-    ))
 }
 
-pub(super) fn op_request_reply_cancel(state: &mut OpState, reply_id: String) {
-    let pending = state.borrow::<PendingReplies>().clone();
-    pending.cancel(reply_id.trim());
+/// Cancels an in-flight `op_service_binding_fetch` call when the caller's
+/// `AbortSignal` fires.
+pub(super) fn op_service_binding_abort(state: &mut OpState, call_id: u32) {
+    state.borrow::<ServiceFetchAborts>().cancel(call_id);
 }
 
-pub(super) fn op_request_control_take(state: &mut OpState) -> Vec<RequestControlItem> {
-    let inbox = state.borrow::<RequestControlInbox>().clone();
-    let mut batch = inbox.take_batch();
-    for item in &mut batch {
-        match item {
-            RequestControlItem::Reply(PushedReplyPayload::Fetch(reply)) => {
-                if let Some(output) = reply.pending_output.take() {
-                    reply.headers_handle = state
-                        .borrow_mut::<HttpPreparedHeaders>()
-                        .insert(output.headers);
-                    reply.body_handle =
-                        state.borrow_mut::<HttpPreparedBodies>().insert(output.body);
-                }
-            }
-            #[cfg(test)]
-            RequestControlItem::Reply(PushedReplyPayload::TestAsync(_)) => {}
-        }
-    }
-    batch
-}
-
-/// Starts a reply the runtime pushes after `delay_ms`, and returns its id.
-#[cfg(test)]
-pub(super) fn op_test_async_reply_start(
+/// Dispatches a fetch against the service named by `binding` and awaits its
+/// response natively on Tokio.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn op_service_binding_fetch(
     state: Rc<RefCell<OpState>>,
-    request_context_handle: u32,
-    delay_ms: f64,
-    ok: bool,
-    value: String,
-    error: String,
-) -> std::result::Result<String, OpError> {
-    let delay_ms = if delay_ms.is_finite() && delay_ms > 0.0 {
-        delay_ms.trunc() as u64
-    } else {
-        0
-    };
-    let (worker_name, generation, isolate_id) =
-        request_owner_for_request(&state, request_context_handle).map_err(js_error)?;
-    let replies = state.borrow().borrow::<TestAsyncReplies>().clone();
-    let reply_id = replies.allocate(PendingReplyOwner {
-        worker_name,
-        generation,
-        isolate_id,
-    });
-    if emit_isolate_event_from_rc(
-        &state,
-        IsolateEventPayload::TestAsyncReply(TestAsyncReplyEvent {
-            reply_id: reply_id.clone(),
-            replies: replies.clone(),
-            delay_ms,
-            ok,
-            value,
-            error,
-        }),
-    )
-    .is_err()
-    {
-        replies.cancel(&reply_id);
-        return Err(OpError::new("test async reply runtime is unavailable"));
-    }
-    Ok(reply_id)
-}
-
-#[cfg(test)]
-pub(super) fn op_test_async_reply_cancel(state: &mut OpState, reply_id: String) {
-    let replies = state.borrow::<TestAsyncReplies>().clone();
-    replies.cancel(reply_id.trim());
-}
-
-/// Starts a fetch of the service `binding` names, and returns the id of the
-/// reply that will carry its response.
-pub(super) fn op_service_binding_fetch_start(
-    state: Rc<RefCell<OpState>>,
-    request_context_handle: u32,
     binding: String,
     method: String,
     url: String,
+    request_context_handle: u32,
     headers_handle: u32,
     body_handle: u32,
-) -> std::result::Result<String, OpError> {
-    let (headers, body) = {
+    call_id: u32,
+) -> std::result::Result<ServiceFetchReply, OpError> {
+    let (
+        mut prepared_headers,
+        mut prepared_bodies,
+        aborts,
+        command_sender,
+        owner_worker,
+        owner_generation,
+        target_worker,
+        request,
+        parent_canceled,
+        parent_notify,
+    ) = {
         let mut op_state = state.borrow_mut();
         let headers = op_state
             .borrow_mut::<HttpPreparedHeaders>()
@@ -156,33 +88,14 @@ pub(super) fn op_service_binding_fetch_start(
             .borrow_mut::<HttpPreparedBodies>()
             .take(body_handle)
             .unwrap_or_default();
-        (headers, body)
-    };
-    let caller_request_id = state
-        .borrow()
-        .borrow::<ActiveRequestContextHandles>()
-        .get_handle(request_context_handle)
-        .map(|context| context.request_id.clone())
-        .ok_or_else(|| OpError::new("service binding fetch request context is unavailable"))?;
-    let (owner_worker, owner_generation, _owner_isolate_id, target_worker) =
-        service_binding_owner_for_request(&state, request_context_handle, &binding)
-            .map_err(js_error)?;
-    let subrequest_id = format!(
-        "{}:service:{}",
-        caller_request_id,
-        SERVICE_FETCH_REQUEST_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-
-    let request = WorkerInvocation {
-        method,
-        url,
-        headers,
-        body: body.to_vec(),
-        request_id: subrequest_id,
-    };
-
-    let (pending_replies, parent_canceled, parent_notify) = {
-        let op_state = state.borrow();
+        let caller_request_id = op_state
+            .borrow::<ActiveRequestContextHandles>()
+            .get_handle(request_context_handle)
+            .map(|context| context.request_id.clone())
+            .ok_or_else(|| OpError::new("service binding fetch request context is unavailable"))?;
+        let (owner_worker, owner_generation, target_worker) =
+            service_binding_owner_for_request(&op_state, request_context_handle, &binding)
+                .map_err(js_error)?;
         let Some(parent) = op_state
             .borrow::<RequestSecretContexts>()
             .get(request_context_handle)
@@ -192,35 +105,70 @@ pub(super) fn op_service_binding_fetch_start(
         if parent.canceled.load(Ordering::Acquire) {
             return Err(OpError::new("service binding request was aborted"));
         }
+        let parent_canceled = Arc::clone(&parent.canceled);
+        let parent_notify = Arc::clone(&parent.canceled_notify);
+        let subrequest_id = format!(
+            "{}:service:{}",
+            caller_request_id,
+            SERVICE_FETCH_REQUEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let request = WorkerInvocation {
+            method,
+            url,
+            headers,
+            body: body.to_vec(),
+            request_id: subrequest_id,
+        };
         (
-            op_state.borrow::<PendingReplies>().clone(),
-            Arc::clone(&parent.canceled),
-            Arc::clone(&parent.canceled_notify),
+            op_state.borrow::<HttpPreparedHeaders>().clone(),
+            op_state.borrow::<HttpPreparedBodies>().clone(),
+            op_state.borrow::<ServiceFetchAborts>().clone(),
+            op_state
+                .borrow::<crate::service::RuntimeFastCommandSender>()
+                .clone(),
+            owner_worker,
+            owner_generation,
+            target_worker,
+            request,
+            parent_canceled,
+            parent_notify,
         )
     };
-    // Register cancellation before any command can dispatch the child request.
-    let (reply_id, cancellation) = pending_replies.allocate(parent_canceled, parent_notify);
-    let command_sender = state
-        .borrow()
-        .borrow::<crate::service::RuntimeFastCommandSender>()
-        .clone();
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    aborts.insert(call_id, cancel_tx);
+    let _abort_guard = ServiceFetchAbortGuard { aborts, call_id };
+    let cancellation = ServiceFetchCancellation::new(cancel_rx, parent_canceled, parent_notify);
+
     if command_sender
         .0
         .try_send(crate::service::RuntimeCommand::ServiceBindingFetchStart {
-            reply_inbox: state.borrow().borrow::<RequestControlInbox>().clone(),
             owner_worker,
             owner_generation,
             binding,
             target_worker,
             request,
-            reply_id: reply_id.clone(),
-            pending_replies: pending_replies.clone(),
             cancellation,
+            reply: reply_tx,
         })
         .is_err()
     {
-        pending_replies.cancel(&reply_id);
         return Err(OpError::new("service binding runtime is unavailable"));
     }
-    Ok(reply_id)
+
+    let output = reply_rx
+        .await
+        .map_err(|_| OpError::new("service binding invoke response channel closed"))?
+        .map_err(js_error)?;
+    let headers_handle = prepared_headers.insert(output.headers);
+    let body_handle = prepared_bodies.insert(output.body);
+    let boundary = current_time_boundary();
+    Ok(ServiceFetchReply {
+        status: output.status,
+        headers_handle,
+        body_handle,
+        boundary_now_ms: boundary.now_ms,
+        boundary_perf_ms: boundary.perf_ms,
+    })
 }

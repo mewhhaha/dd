@@ -1,19 +1,68 @@
 use super::*;
 
+async fn deploy_service_async_reply_pair(service: &TestRuntime) {
+    service
+        .deploy(
+            "async-reply-child".to_string(),
+            r#"
+export default {
+  async fetch(request, _env, ctx) {
+    const path = new URL(request.url).pathname;
+    if (path === "/immediate") return new Response("immediate");
+    if (path === "/delayed") {
+      await ctx.sleep(25);
+      return new Response("delayed");
+    }
+    if (path === "/timeout") {
+      await ctx.sleep(500);
+      return new Response("late");
+    }
+    return new Response("not found", { status: 404 });
+  },
+};
+"#
+            .to_string(),
+        )
+        .await
+        .expect("child deploy should succeed");
+    service
+        .deploy_with_config(
+            "async-reply-probe".to_string(),
+            r#"
+export default {
+  async fetch(request, env) {
+    const path = new URL(request.url).pathname;
+    try {
+      return await env.CHILD.fetch("http://child" + path);
+    } catch (error) {
+      return new Response(String(error?.message ?? error), { status: 504 });
+    }
+  },
+};
+"#
+            .to_string(),
+            DeployConfig {
+                bindings: vec![DeployBinding::Service {
+                    binding: "CHILD".to_string(),
+                    service: "async-reply-child".to_string(),
+                }],
+                ..DeployConfig::default()
+            },
+        )
+        .await
+        .expect("parent deploy should succeed");
+}
+
 #[tokio::test]
 #[serial]
 async fn async_reply_immediate_completion_resumes_request() {
-    let service = test_service(serial_runtime_config()).await;
-
-    service
-        .deploy("async-reply-probe".to_string(), async_reply_probe_worker())
-        .await
-        .expect("deploy should succeed");
+    let service = test_service(test_pool_config(1, 2, 2)).await;
+    deploy_service_async_reply_pair(&service).await;
 
     let output = invoke_with_timeout_and_dump(
         &service,
         "async-reply-probe",
-        test_invocation_with_path("/async/immediate", "reply-immediate"),
+        test_invocation_with_path("/immediate", "reply-immediate"),
         "async reply immediate",
     )
     .await;
@@ -24,17 +73,13 @@ async fn async_reply_immediate_completion_resumes_request() {
 #[tokio::test]
 #[serial]
 async fn async_reply_delayed_completion_resumes_after_yield() {
-    let service = test_service(serial_runtime_config()).await;
-
-    service
-        .deploy("async-reply-probe".to_string(), async_reply_probe_worker())
-        .await
-        .expect("deploy should succeed");
+    let service = test_service(test_pool_config(1, 2, 2)).await;
+    deploy_service_async_reply_pair(&service).await;
 
     let output = invoke_with_timeout_and_dump(
         &service,
         "async-reply-probe",
-        test_invocation_with_path("/async/delayed", "reply-delayed"),
+        test_invocation_with_path("/delayed", "reply-delayed"),
         "async reply delayed",
     )
     .await;
@@ -45,24 +90,30 @@ async fn async_reply_delayed_completion_resumes_after_yield() {
 #[tokio::test]
 #[serial]
 async fn async_reply_timeout_surfaces_explicit_error() {
-    let service = test_service(serial_runtime_config()).await;
-
-    service
-        .deploy("async-reply-probe".to_string(), async_reply_probe_worker())
-        .await
-        .expect("deploy should succeed");
+    let service = test_service(RuntimeConfig {
+        max_global_isolates: 2,
+        max_isolates_per_worker: 1,
+        max_inflight_per_isolate: 2,
+        request_wall_timeout: Duration::from_millis(80),
+        scale_tick: Duration::from_millis(10),
+        ..RuntimeConfig::default()
+    })
+    .await;
+    deploy_service_async_reply_pair(&service).await;
 
     let output = invoke_with_timeout_and_dump(
         &service,
         "async-reply-probe",
-        test_invocation_with_path("/async/timeout", "reply-timeout"),
+        test_invocation_with_path("/timeout", "reply-timeout"),
         "async reply timeout",
     )
     .await;
     assert_eq!(output.status, 504);
-    assert_eq!(
-        String::from_utf8(output.body).expect("utf8"),
-        "test async reply timed out after 25ms"
+    assert!(
+        String::from_utf8(output.body)
+            .expect("utf8")
+            .contains("timed out"),
+        "timeout error should surface cleanly"
     );
 }
 

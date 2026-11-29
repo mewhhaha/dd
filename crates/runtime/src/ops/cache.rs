@@ -16,45 +16,59 @@ pub(crate) async fn op_cache_match(
     method: String,
     url: String,
     headers_handle: u32,
-    bypass_stale: bool,
+    bypass_stale: u32,
 ) -> std::result::Result<Option<CacheMatch>, OpError> {
-    let headers = state
-        .borrow_mut()
-        .borrow_mut::<HttpPreparedHeaders>()
-        .take(headers_handle)
-        .unwrap_or_default();
+    let (headers, store, mut prepared_headers, mut prepared_bodies, scoped_name) = {
+        let mut op_state = state.borrow_mut();
+        let headers = op_state
+            .borrow_mut::<HttpPreparedHeaders>()
+            .take(headers_handle)
+            .unwrap_or_default();
+        let store = op_state.borrow::<CacheStore>().clone();
+        let prepared_headers = op_state.borrow::<HttpPreparedHeaders>().clone();
+        let prepared_bodies = op_state.borrow::<HttpPreparedBodies>().clone();
+        let worker = &op_state.borrow::<WorkerCacheNamespace>().0;
+        let scoped_name = format!("worker:{worker}:{}", cache_name.trim());
+        (
+            headers,
+            store,
+            prepared_headers,
+            prepared_bodies,
+            scoped_name,
+        )
+    };
     let request = CacheRequest {
-        cache_name: scoped_cache_name(&state, &cache_name),
+        cache_name: scoped_name,
         method,
         url,
         headers,
-        bypass_stale,
+        bypass_stale: bypass_stale != 0,
     };
-    let store = state.borrow().borrow::<CacheStore>().clone();
     Ok(match store.get(&request).await.map_err(js_error)? {
-        CacheLookup::Fresh(response) => Some(cache_match_hit(&state, response, false)),
-        CacheLookup::StaleWhileRevalidate(response) => {
-            Some(cache_match_hit(&state, response, true))
-        }
+        CacheLookup::Fresh(response) => Some(cache_match_hit(
+            &mut prepared_headers,
+            &mut prepared_bodies,
+            response,
+            false,
+        )),
+        CacheLookup::StaleWhileRevalidate(response) => Some(cache_match_hit(
+            &mut prepared_headers,
+            &mut prepared_bodies,
+            response,
+            true,
+        )),
         CacheLookup::StaleIfError(_) | CacheLookup::Miss => None,
     })
 }
 
 fn cache_match_hit(
-    state: &Rc<RefCell<OpState>>,
+    prepared_headers: &mut HttpPreparedHeaders,
+    prepared_bodies: &mut HttpPreparedBodies,
     response: CacheResponse,
     should_revalidate: bool,
 ) -> CacheMatch {
-    let (headers_handle, body_handle) = {
-        let mut op_state = state.borrow_mut();
-        let headers_handle = op_state
-            .borrow_mut::<HttpPreparedHeaders>()
-            .insert(response.headers);
-        let body_handle = op_state
-            .borrow_mut::<HttpPreparedBodies>()
-            .insert(response.body);
-        (headers_handle, body_handle)
-    };
+    let headers_handle = prepared_headers.insert(response.headers);
+    let body_handle = prepared_bodies.insert(response.body);
     CacheMatch {
         should_revalidate,
         status: response.status,

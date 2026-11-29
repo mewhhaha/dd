@@ -114,27 +114,23 @@ impl WorkerManager {
                 true
             }
             RuntimeCommand::ServiceBindingFetchStart {
-                reply_inbox,
                 owner_worker,
                 owner_generation,
                 binding,
                 target_worker,
                 request,
-                reply_id,
-                pending_replies,
                 cancellation,
+                reply,
             } => {
                 self.start_service_binding_fetch(ServiceBindingFetchStart {
-                    reply_inbox,
                     queue_admission,
                     owner_worker,
                     owner_generation,
                     binding,
                     target_worker,
                     request,
-                    reply_id,
-                    pending_replies,
                     cancellation,
+                    reply,
                 });
                 true
             }
@@ -367,18 +363,6 @@ impl WorkerManager {
             }
             RuntimeEvent::MemorySocketClose(payload) => {
                 self.handle_memory_socket_close(payload, event_tx);
-            }
-            #[cfg(test)]
-            RuntimeEvent::TestAsyncReply(payload) => {
-                self.handle_test_async_reply(payload, event_tx);
-            }
-            #[cfg(test)]
-            RuntimeEvent::TestAsyncReplyComplete {
-                reply_id,
-                replies,
-                result,
-            } => {
-                self.complete_test_async_reply(reply_id, replies, result);
             }
             RuntimeEvent::IsolateReady {
                 worker_name,

@@ -3234,6 +3234,39 @@ fn register_dd_foreigns(
         .map_err(|e| Error::new(format!("register_foreign call_sync_resp_inline: {e}")))?;
 
     embedded
+        .register_foreign(linker, "dd", "call_sync_u32_4", |caller, args| {
+            let [
+                ForeignValue::Number(op_id_f),
+                ForeignValue::Number(a0),
+                ForeignValue::Number(a1),
+                ForeignValue::Number(a2),
+                ForeignValue::Number(a3),
+            ] = args.as_slice()
+            else {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            };
+            let state_ptr = caller
+                .data()
+                .user_data::<StatePtr>()
+                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
+                .0;
+            // SAFETY: Synchronous call inside `&mut JsRuntime`.
+            let state = unsafe { &*state_ptr };
+            let decoded = [
+                WireValue::I32(*a0 as i32),
+                WireValue::I32(*a1 as i32),
+                WireValue::I32(*a2 as i32),
+                WireValue::I32(*a3 as i32),
+            ];
+            Ok(ForeignValue::StringUtf16(dispatch_sync_direct(
+                state,
+                *op_id_f as usize,
+                &decoded,
+            )))
+        })
+        .map_err(|e| Error::new(format!("register_foreign call_sync_u32_4: {e}")))?;
+
+    embedded
         .register_foreign(linker, "dd", "start_async_u32", |caller, args| {
             let [ForeignValue::Number(op_id_f), ForeignValue::Number(a0)] = args.as_slice() else {
                 return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
@@ -3446,6 +3479,199 @@ fn register_dd_foreigns(
         )
         .map_err(|e| Error::new(format!("register_foreign start_async_u32_2_str2_u32: {e}")))?;
 
+    embedded
+        .register_foreign(linker, "dd", "start_async_str2_u32", |caller, args| {
+            let [
+                ForeignValue::Number(op_id_f),
+                ForeignValue::StringUtf16(u0),
+                ForeignValue::StringUtf16(u1),
+                ForeignValue::Number(a0),
+            ] = args.as_slice()
+            else {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            };
+            let state_ptr = caller
+                .data()
+                .user_data::<StatePtr>()
+                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
+                .0;
+            // SAFETY: Synchronous call inside `&mut JsRuntime`.
+            let state = unsafe { &*state_ptr };
+            if u0.len().saturating_add(u1.len()).saturating_mul(2) > state.max_op_argument_bytes {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            }
+            let (Some(s0), Some(s1)) = (utf16_to_string_strict(u0), utf16_to_string_strict(u1))
+            else {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            };
+            let decoded = [
+                WireValue::String(s0),
+                WireValue::String(s1),
+                WireValue::I32(*a0 as i32),
+            ];
+            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
+                state,
+                *op_id_f as usize,
+                &decoded,
+            )))
+        })
+        .map_err(|e| Error::new(format!("register_foreign start_async_str2_u32: {e}")))?;
+
+    embedded
+        .register_foreign(linker, "dd", "start_async_str3_u32", |caller, args| {
+            let [
+                ForeignValue::Number(op_id_f),
+                ForeignValue::StringUtf16(u0),
+                ForeignValue::StringUtf16(u1),
+                ForeignValue::StringUtf16(u2),
+                ForeignValue::Number(a0),
+            ] = args.as_slice()
+            else {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            };
+            let state_ptr = caller
+                .data()
+                .user_data::<StatePtr>()
+                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
+                .0;
+            // SAFETY: Synchronous call inside `&mut JsRuntime`.
+            let state = unsafe { &*state_ptr };
+            if u0
+                .len()
+                .saturating_add(u1.len())
+                .saturating_add(u2.len())
+                .saturating_mul(2)
+                > state.max_op_argument_bytes
+            {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            }
+            let (Some(s0), Some(s1), Some(s2)) = (
+                utf16_to_string_strict(u0),
+                utf16_to_string_strict(u1),
+                utf16_to_string_strict(u2),
+            ) else {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            };
+            let decoded = [
+                WireValue::String(s0),
+                WireValue::String(s1),
+                WireValue::String(s2),
+                WireValue::I32(*a0 as i32),
+            ];
+            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
+                state,
+                *op_id_f as usize,
+                &decoded,
+            )))
+        })
+        .map_err(|e| Error::new(format!("register_foreign start_async_str3_u32: {e}")))?;
+
+    embedded
+        .register_foreign(linker, "dd", "start_async_str3_u32_2", |caller, args| {
+            let [
+                ForeignValue::Number(op_id_f),
+                ForeignValue::StringUtf16(u0),
+                ForeignValue::StringUtf16(u1),
+                ForeignValue::StringUtf16(u2),
+                ForeignValue::Number(a0),
+                ForeignValue::Number(a1),
+            ] = args.as_slice()
+            else {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            };
+            let state_ptr = caller
+                .data()
+                .user_data::<StatePtr>()
+                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
+                .0;
+            // SAFETY: Synchronous call inside `&mut JsRuntime`.
+            let state = unsafe { &*state_ptr };
+            if u0
+                .len()
+                .saturating_add(u1.len())
+                .saturating_add(u2.len())
+                .saturating_mul(2)
+                > state.max_op_argument_bytes
+            {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            }
+            let (Some(s0), Some(s1), Some(s2)) = (
+                utf16_to_string_strict(u0),
+                utf16_to_string_strict(u1),
+                utf16_to_string_strict(u2),
+            ) else {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            };
+            let decoded = [
+                WireValue::String(s0),
+                WireValue::String(s1),
+                WireValue::String(s2),
+                WireValue::I32(*a0 as i32),
+                WireValue::I32(*a1 as i32),
+            ];
+            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
+                state,
+                *op_id_f as usize,
+                &decoded,
+            )))
+        })
+        .map_err(|e| Error::new(format!("register_foreign start_async_str3_u32_2: {e}")))?;
+
+    embedded
+        .register_foreign(linker, "dd", "start_async_str3_u32_4", |caller, args| {
+            let [
+                ForeignValue::Number(op_id_f),
+                ForeignValue::StringUtf16(u0),
+                ForeignValue::StringUtf16(u1),
+                ForeignValue::StringUtf16(u2),
+                ForeignValue::Number(a0),
+                ForeignValue::Number(a1),
+                ForeignValue::Number(a2),
+                ForeignValue::Number(a3),
+            ] = args.as_slice()
+            else {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            };
+            let state_ptr = caller
+                .data()
+                .user_data::<StatePtr>()
+                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
+                .0;
+            // SAFETY: Synchronous call inside `&mut JsRuntime`.
+            let state = unsafe { &*state_ptr };
+            if u0
+                .len()
+                .saturating_add(u1.len())
+                .saturating_add(u2.len())
+                .saturating_mul(2)
+                > state.max_op_argument_bytes
+            {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            }
+            let (Some(s0), Some(s1), Some(s2)) = (
+                utf16_to_string_strict(u0),
+                utf16_to_string_strict(u1),
+                utf16_to_string_strict(u2),
+            ) else {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            };
+            let decoded = [
+                WireValue::String(s0),
+                WireValue::String(s1),
+                WireValue::String(s2),
+                WireValue::I32(*a0 as i32),
+                WireValue::I32(*a1 as i32),
+                WireValue::I32(*a2 as i32),
+                WireValue::I32(*a3 as i32),
+            ];
+            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
+                state,
+                *op_id_f as usize,
+                &decoded,
+            )))
+        })
+        .map_err(|e| Error::new(format!("register_foreign start_async_str3_u32_4: {e}")))?;
+
     // 2d. `dd.utf8_encode(text: StringUtf16) -> Bytes`
     embedded
         .register_foreign(linker, "dd", "utf8_encode", |_caller, args| {
@@ -3466,6 +3692,85 @@ fn register_dd_foreigns(
             Ok(ForeignValue::Bytes(out))
         })
         .map_err(|e| Error::new(format!("register_foreign utf8_encode: {e}")))?;
+
+    // 2d-ii. `dd.utf8_encode_into(text: StringUtf16, max_bytes: f64) -> Bytes`
+    // Returns `[read_u32_le | utf8_bytes]` so TextEncoder.encodeInto runs natively.
+    embedded
+        .register_foreign(linker, "dd", "utf8_encode_into", |_caller, args| {
+            let [
+                ForeignValue::StringUtf16(units),
+                ForeignValue::Number(max_f),
+            ] = args.as_slice()
+            else {
+                return Ok(ForeignValue::Bytes(0u32.to_le_bytes().to_vec()));
+            };
+            let max_bytes = if !max_f.is_finite() || *max_f <= 0.0 {
+                0usize
+            } else {
+                (*max_f as usize).min(units.len().saturating_mul(3))
+            };
+            let ascii_limit = units.len().min(max_bytes);
+            if units[..ascii_limit].iter().all(|&u| u < 0x80) {
+                let mut out = Vec::with_capacity(4 + ascii_limit);
+                out.extend_from_slice(&(ascii_limit as u32).to_le_bytes());
+                out.extend(units[..ascii_limit].iter().map(|&u| u as u8));
+                return Ok(ForeignValue::Bytes(out));
+            }
+            let mut out = Vec::with_capacity(4 + max_bytes);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            let mut i = 0usize;
+            let mut written = 0usize;
+            while i < units.len() && written < max_bytes {
+                let c = units[i];
+                if c < 0x80 {
+                    out.push(c as u8);
+                    written += 1;
+                    i += 1;
+                } else if c < 0x800 {
+                    if written + 2 > max_bytes {
+                        break;
+                    }
+                    out.push((0xC0 | (c >> 6)) as u8);
+                    out.push((0x80 | (c & 0x3F)) as u8);
+                    written += 2;
+                    i += 1;
+                } else if (0xD800..=0xDBFF).contains(&c)
+                    && i + 1 < units.len()
+                    && (0xDC00..=0xDFFF).contains(&units[i + 1])
+                {
+                    if written + 4 > max_bytes {
+                        break;
+                    }
+                    let cp = 0x10000
+                        + (((u32::from(c) - 0xD800) << 10) | (u32::from(units[i + 1]) - 0xDC00));
+                    out.push((0xF0 | (cp >> 18)) as u8);
+                    out.push((0x80 | ((cp >> 12) & 0x3F)) as u8);
+                    out.push((0x80 | ((cp >> 6) & 0x3F)) as u8);
+                    out.push((0x80 | (cp & 0x3F)) as u8);
+                    written += 4;
+                    i += 2;
+                } else if (0xD800..=0xDFFF).contains(&c) {
+                    if written + 3 > max_bytes {
+                        break;
+                    }
+                    out.extend_from_slice(&[0xEF, 0xBF, 0xBD]);
+                    written += 3;
+                    i += 1;
+                } else {
+                    if written + 3 > max_bytes {
+                        break;
+                    }
+                    out.push((0xE0 | (c >> 12)) as u8);
+                    out.push((0x80 | ((c >> 6) & 0x3F)) as u8);
+                    out.push((0x80 | (c & 0x3F)) as u8);
+                    written += 3;
+                    i += 1;
+                }
+            }
+            out[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            Ok(ForeignValue::Bytes(out))
+        })
+        .map_err(|e| Error::new(format!("register_foreign utf8_encode_into: {e}")))?;
 
     // 2e. `dd.utf8_decode(bytes: Bytes, strip_bom: f64) -> StringUtf16`
     embedded

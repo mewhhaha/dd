@@ -295,47 +295,165 @@ pub(crate) async fn op_response_write(
         .map_err(js_error)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ForwardSource {
+    Response(u32),
+    Prepared(u32),
+    Incoming(u32),
+    Blob(String),
+}
+
 pub(crate) async fn op_response_forward(
     state: Rc<RefCell<OpState>>,
     completion: u32,
-    handle: u32,
+    source: ForwardSource,
     streaming: bool,
     limit: usize,
 ) -> std::result::Result<u32, OpError> {
-    let (mut read, sink, mut bodies) = {
+    let (sink, mut bodies) = {
         let state = state.borrow();
-        let read = ResponseRead::begin(&state, handle)
-            .ok_or_else(|| OpError::new("Upstream response is unavailable"))?;
         (
-            read,
             ResponseSink::new(&state, completion).map_err(js_error)?,
             state.borrow::<HttpPreparedBodies>().clone(),
         )
     };
     let limit = limit.min(sink.limits.max_response_body_bytes);
-    let upstream = read.upstream.as_mut().unwrap();
-    let forward =
-        async {
-            let mut buffered = Vec::new();
-            while let Some(chunk) = upstream.chunk().await.map_err(|e| {
-                PlatformError::runtime(format!("error reading a host fetch body: {e}"))
-            })? {
-                if streaming {
-                    sink.write(&chunk).await?;
+    match source {
+        ForwardSource::Response(handle) => {
+            let mut read = {
+                let state = state.borrow();
+                ResponseRead::begin(&state, handle)
+                    .ok_or_else(|| OpError::new("Upstream response is unavailable"))?
+            };
+            let upstream = read.upstream.as_mut().unwrap();
+            let forward = async {
+                let mut buffered = Vec::new();
+                while let Some(chunk) = upstream.chunk().await.map_err(|e| {
+                    PlatformError::runtime(format!("error reading a host fetch body: {e}"))
+                })? {
+                    if streaming {
+                        sink.write(&chunk).await?;
+                    } else {
+                        if chunk.len() > limit - buffered.len() {
+                            return Err(PlatformError::runtime(format!(
+                                "response body exceeded max_response_body_bytes ({limit} bytes)"
+                            )));
+                        }
+                        buffered.extend_from_slice(&chunk);
+                    }
+                }
+                Ok(if streaming {
+                    0
                 } else {
-                    if chunk.len() > limit - buffered.len() {
+                    bodies.insert(buffered)
+                })
+            };
+            sink.until_canceled(async {
+                tokio::select! {
+                    biased;
+                    _ = &mut read.canceled => Err(PlatformError::runtime("Host fetch body was canceled")),
+                    result = forward => result,
+                }
+            })
+            .await
+            .map_err(js_error)
+        }
+        ForwardSource::Prepared(handle) => {
+            let bytes = bodies
+                .take(handle)
+                .ok_or_else(|| OpError::new("Prepared body is unavailable"))?;
+            sink.until_canceled(async {
+                if streaming {
+                    sink.write(&bytes).await?;
+                    Ok(0)
+                } else {
+                    if bytes.len() > limit {
                         return Err(PlatformError::runtime(format!(
                             "response body exceeded max_response_body_bytes ({limit} bytes)"
                         )));
                     }
-                    buffered.extend_from_slice(&chunk);
+                    Ok(bodies.insert(bytes))
                 }
-            }
-            Ok(bodies.insert(buffered))
-        };
-    sink.until_canceled(async {
-        tokio::select! { biased; _ = &mut read.canceled => Err(PlatformError::runtime("Host fetch body was canceled")), result = forward => result }
-    })
-    .await
-    .map_err(js_error)
+            })
+            .await
+            .map_err(js_error)
+        }
+        ForwardSource::Blob(id) => {
+            let blob = crate::web::get_blob(&mut state.borrow_mut(), &id)?;
+            sink.until_canceled(async {
+                if streaming {
+                    let mut offset = 0usize;
+                    while offset < blob.len {
+                        let chunk = blob.chunk(offset);
+                        offset += chunk.len();
+                        sink.write(&chunk).await?;
+                    }
+                    Ok(0)
+                } else {
+                    if blob.len > limit {
+                        return Err(PlatformError::runtime(format!(
+                            "response body exceeded max_response_body_bytes ({limit} bytes)"
+                        )));
+                    }
+                    let bytes = blob
+                        .collect()
+                        .map_err(|error| PlatformError::runtime(error.to_string()))?;
+                    Ok(bodies.insert(bytes))
+                }
+            })
+            .await
+            .map_err(js_error)
+        }
+        ForwardSource::Incoming(handle) => {
+            let stream = state
+                .borrow()
+                .borrow::<RequestBodyStreams>()
+                .get(handle)
+                .cloned()
+                .ok_or_else(|| OpError::new("Request stream unavailable"))?;
+            let forward = async {
+                let canceled = stream.canceled_notify.notified();
+                tokio::pin!(canceled);
+                canceled.as_mut().enable();
+                let mut receiver = stream.receiver.lock().await;
+                let mut buffered = Vec::new();
+                loop {
+                    if stream.is_canceled() {
+                        return Err(PlatformError::runtime("request body stream canceled"));
+                    }
+                    let chunk = tokio::select! {
+                        biased;
+                        _ = &mut canceled => return Err(PlatformError::runtime("request body stream canceled")),
+                        chunk = receiver.recv() => chunk,
+                    };
+                    let Some(chunk) = chunk else { break };
+                    let chunk = chunk.map_err(PlatformError::runtime)?;
+                    let previous = stream.bytes_read.fetch_add(chunk.len(), Ordering::SeqCst);
+                    if previous.saturating_add(chunk.len()) > stream.max_bytes {
+                        return Err(PlatformError::runtime(format!(
+                            "request body exceeded max_request_body_bytes ({} bytes)",
+                            stream.max_bytes
+                        )));
+                    }
+                    if streaming {
+                        sink.write(&chunk).await?;
+                    } else {
+                        if chunk.len() > limit - buffered.len() {
+                            return Err(PlatformError::runtime(format!(
+                                "response body exceeded max_response_body_bytes ({limit} bytes)"
+                            )));
+                        }
+                        buffered.extend_from_slice(&chunk);
+                    }
+                }
+                Ok(if streaming {
+                    0
+                } else {
+                    bodies.insert(buffered)
+                })
+            };
+            sink.until_canceled(forward).await.map_err(js_error)
+        }
+    }
 }

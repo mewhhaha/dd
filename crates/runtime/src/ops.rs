@@ -11,7 +11,7 @@ use common::{PlatformError, Result, WorkerInvocation, WorkerOutput};
 use dd_v8::{JsBuffer, OpDecl, OpError, OpState, op_async, op_sync};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -152,8 +152,6 @@ pub enum IsolateEventPayload {
     },
     CacheRevalidate(CacheRevalidatePayload),
     MemorySocketClose(MemorySocketCloseEvent),
-    #[cfg(test)]
-    TestAsyncReply(TestAsyncReplyEvent),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -237,8 +235,6 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_sync!(op_request_body_close),
         op_sync!(op_request_context_cancel),
         op_sync!(op_request_context_close),
-        op_sync!(op_request_control_take),
-        op_sync!(op_request_reply_cancel),
         op_sync!(op_request_wait_until_register),
         op_sync!(op_request_wait_until_finish),
         op_sync!(op_response_start),
@@ -249,6 +245,8 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_sync!(op_response_complete_inline_bytes),
         op_sync!(op_response_fail),
         op_sync!(op_http_body_store),
+        op_sync!(op_http_body_store_text),
+        op_async!(op_http_body_from_native),
         op_sync!(op_http_body_take),
         op_sync!(op_http_headers_store),
         op_sync!(op_http_headers_take),
@@ -258,6 +256,7 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_sync!(op_upload_append),
         op_sync!(op_upload_finish),
         op_async!(op_upload_incoming),
+        op_async!(op_upload_response),
         op_sync!(op_http_body_drop),
         op_async!(op_http_redirect),
         op_sync!(op_http_fetch_close),
@@ -265,7 +264,8 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_async!(op_http_fetch_unscoped),
         op_async!(op_http_response_read),
         op_sync!(op_http_response_close),
-        op_sync!(op_service_binding_fetch_start),
+        op_async!(op_service_binding_fetch),
+        op_sync!(op_service_binding_abort),
         op_async!(op_cache_match),
         op_async!(op_cache_put),
         op_async!(op_cache_delete),
@@ -305,16 +305,11 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_sync!(op_memory_profile_take),
         op_sync!(op_memory_profile_reset),
     ];
-    // The runtime's tests use these to push replies on a schedule they pick,
-    // and to fail a memory batch as storage would.
+    // The runtime's tests use this to fail a memory batch as storage would.
     #[cfg(test)]
     let ops = ops
         .into_iter()
-        .chain([
-            op_sync!(op_test_async_reply_start),
-            op_sync!(op_test_async_reply_cancel),
-            op_sync!(op_test_memory_batch_begin_fail),
-        ])
+        .chain([op_sync!(op_test_memory_batch_begin_fail)])
         .collect();
     ops
 }
@@ -381,13 +376,11 @@ pub fn register_memory_request_scope(
 
 pub fn register_request_secret_context(
     state: &mut OpState,
-    isolate_id: u64,
     execution: RequestExecutionContext,
 ) -> u32 {
     state
         .borrow_mut::<RequestSecretContexts>()
         .insert(RequestSecretContext {
-            isolate_id,
             execution,
             canceled: Arc::new(AtomicBool::new(false)),
             canceled_notify: Arc::new(Notify::new()),
@@ -480,10 +473,7 @@ fn wall_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        EgressAllowHost, PushedReplyPayload, RequestControlInbox, RequestControlItem,
-        TestAsyncReplyResult, is_egress_url_allowed, parse_egress_allow_host,
-    };
+    use super::{EgressAllowHost, is_egress_url_allowed, parse_egress_allow_host};
 
     #[test]
     fn parse_egress_allow_host_supports_exact_and_port_rules() {
@@ -577,94 +567,5 @@ mod tests {
         }
         let public = reqwest::Url::parse("https://1.1.1.1/").expect("url");
         assert!(is_egress_url_allowed(&public, &allow));
-    }
-
-    #[test]
-    fn request_control_inbox_batches_reply_items_under_one_schedule() {
-        let inbox = RequestControlInbox::default();
-        assert!(
-            inbox.push_reply(PushedReplyPayload::TestAsync(TestAsyncReplyResult {
-                reply_id: "reply-1".to_string(),
-                ok: true,
-                value: String::new(),
-                error: String::new(),
-            }))
-        );
-        assert!(
-            !inbox.push_reply(PushedReplyPayload::TestAsync(TestAsyncReplyResult {
-                reply_id: "reply-2".to_string(),
-                ok: true,
-                value: String::new(),
-                error: String::new(),
-            }))
-        );
-
-        let first = inbox.take_batch();
-        assert_eq!(first.len(), 2);
-        assert!(matches!(
-            &first[0],
-            RequestControlItem::Reply(PushedReplyPayload::TestAsync(payload))
-                if payload.reply_id == "reply-1"
-        ));
-        assert!(matches!(
-            &first[1],
-            RequestControlItem::Reply(PushedReplyPayload::TestAsync(payload))
-                if payload.reply_id == "reply-2"
-        ));
-        assert!(inbox.take_batch().is_empty());
-        assert!(
-            inbox.push_reply(PushedReplyPayload::TestAsync(TestAsyncReplyResult {
-                reply_id: "reply-3".to_string(),
-                ok: true,
-                value: String::new(),
-                error: String::new(),
-            }))
-        );
-    }
-
-    #[test]
-    fn request_control_inbox_reschedules_after_empty_drain() {
-        let inbox = RequestControlInbox::default();
-        assert!(
-            inbox.push_reply(PushedReplyPayload::TestAsync(TestAsyncReplyResult {
-                reply_id: "reply-1".to_string(),
-                ok: true,
-                value: String::new(),
-                error: String::new(),
-            }))
-        );
-
-        let first = inbox.take_batch();
-        assert_eq!(first.len(), 1);
-        assert!(matches!(
-            &first[0],
-            RequestControlItem::Reply(PushedReplyPayload::TestAsync(payload))
-                if payload.reply_id == "reply-1"
-        ));
-
-        assert!(
-            !inbox.push_reply(PushedReplyPayload::TestAsync(TestAsyncReplyResult {
-                reply_id: "reply-2".to_string(),
-                ok: true,
-                value: String::new(),
-                error: String::new(),
-            }))
-        );
-        let second = inbox.take_batch();
-        assert_eq!(second.len(), 1);
-        assert!(matches!(
-            &second[0],
-            RequestControlItem::Reply(PushedReplyPayload::TestAsync(payload))
-                if payload.reply_id == "reply-2"
-        ));
-        assert!(inbox.take_batch().is_empty());
-        assert!(
-            inbox.push_reply(PushedReplyPayload::TestAsync(TestAsyncReplyResult {
-                reply_id: "reply-3".to_string(),
-                ok: true,
-                value: String::new(),
-                error: String::new(),
-            }))
-        );
     }
 }

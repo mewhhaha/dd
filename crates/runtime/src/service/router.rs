@@ -541,20 +541,8 @@ impl RuntimeCommand {
             Self::DebugDump { reply, .. } => {
                 let _ = reply.send(None);
             }
-            Self::ServiceBindingFetchStart {
-                pending_replies,
-                reply_id,
-                reply_inbox,
-                ..
-            } => {
-                pending_replies.finish_into(
-                    reply_id,
-                    crate::ops::PendingReplyPayload::Fetch {
-                        result: Err(error),
-                        boundary: None,
-                    },
-                    &reply_inbox,
-                );
+            Self::ServiceBindingFetchStart { reply, .. } => {
+                let _ = reply.send(Err(error));
             }
             Self::Cancel { .. } => {}
             #[cfg(test)]

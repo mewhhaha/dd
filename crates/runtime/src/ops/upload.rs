@@ -73,6 +73,7 @@ pub(super) enum BodySource {
     Text(String),
     Blob(String),
     Bytes(JsBuffer),
+    Prepared(u32),
 }
 
 pub(super) fn op_upload_store(
@@ -93,9 +94,131 @@ pub(super) fn op_upload_store(
             check_size(limit, 0, blob.len)?;
             blob.collect()?
         }
+        BodySource::Prepared(id) => {
+            let bytes = state
+                .borrow_mut::<HttpPreparedBodies>()
+                .take(id)
+                .ok_or_else(|| OpError::new("Prepared body is unavailable"))?;
+            check_size(limit, 0, bytes.len())?;
+            bytes
+        }
     };
     check_size(limit, 0, bytes.len())?;
     Ok(state.borrow_mut::<HttpPreparedBodies>().insert(bytes))
+}
+
+pub(super) async fn op_upload_response(
+    state: Rc<RefCell<OpState>>,
+    id: u32,
+    limit: usize,
+) -> std::result::Result<u32, OpError> {
+    let (mut read, mut bodies, limit) = {
+        let state = state.borrow();
+        let read = ResponseRead::begin(&state, id)
+            .ok_or_else(|| OpError::new("Upstream response is unavailable"))?;
+        let limit = limit.min(
+            state
+                .borrow::<RuntimeExecutionLimits>()
+                .max_request_body_bytes,
+        );
+        (read, state.borrow::<HttpPreparedBodies>().clone(), limit)
+    };
+    let upstream = read.upstream.as_mut().unwrap();
+    let collect = async {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = upstream
+            .chunk()
+            .await
+            .map_err(|e| OpError::new(format!("error reading a host fetch body: {e}")))?
+        {
+            check_size(limit, bytes.len(), chunk.len())?;
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bodies.insert(bytes))
+    };
+    tokio::select! {
+        biased;
+        _ = &mut read.canceled => Err(OpError::new("Host fetch body was canceled")),
+        result = collect => result,
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum NativeBodySource {
+    Blob(String),
+    Response(u32),
+    Incoming(u32),
+}
+
+/// Collects a native stream (`Blob`, upstream `fetch()` response, or incoming
+/// request body) directly into `HttpPreparedBodies` without copying bytes
+/// through JavaScript. Used by `Cache.put`.
+pub(super) async fn op_http_body_from_native(
+    state: Rc<RefCell<OpState>>,
+    source: NativeBodySource,
+) -> std::result::Result<u32, OpError> {
+    match source {
+        NativeBodySource::Blob(id) => {
+            let mut op_state = state.borrow_mut();
+            let heap_limit = op_state
+                .try_borrow::<RuntimeExecutionLimits>()
+                .map_or(0, |limits| limits.max_isolate_heap_bytes);
+            let blob = crate::web::get_blob(&mut op_state, &id)?;
+            if heap_limit != 0 && blob.len > heap_limit {
+                return Err(OpError::range_error("Blob read exceeds isolate heap limit"));
+            }
+            let bytes = blob.collect()?;
+            Ok(op_state.borrow_mut::<HttpPreparedBodies>().insert(bytes))
+        }
+        NativeBodySource::Response(id) => {
+            let (mut read, mut bodies, heap_limit) = {
+                let state = state.borrow();
+                let read = ResponseRead::begin(&state, id)
+                    .ok_or_else(|| OpError::new("Upstream response is unavailable"))?;
+                let heap_limit = state
+                    .try_borrow::<RuntimeExecutionLimits>()
+                    .map_or(0, |limits| limits.max_isolate_heap_bytes);
+                (
+                    read,
+                    state.borrow::<HttpPreparedBodies>().clone(),
+                    heap_limit,
+                )
+            };
+            let upstream = read.upstream.as_mut().unwrap();
+            let collect =
+                async {
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = upstream.chunk().await.map_err(|e| {
+                        OpError::new(format!("error reading a host fetch body: {e}"))
+                    })? {
+                        if heap_limit != 0 && chunk.len() > heap_limit.saturating_sub(bytes.len()) {
+                            return Err(OpError::range_error(
+                                "Response body exceeds isolate heap limit",
+                            ));
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    Ok(bodies.insert(bytes))
+                };
+            tokio::select! {
+                biased;
+                _ = &mut read.canceled => Err(OpError::new("Host fetch body was canceled")),
+                result = collect => result,
+            }
+        }
+        NativeBodySource::Incoming(id) => {
+            let max_bytes = {
+                let state = state.borrow();
+                state
+                    .borrow::<RequestBodyStreams>()
+                    .get(id)
+                    .map(|stream| stream.max_bytes)
+                    .ok_or_else(|| OpError::new("Request stream unavailable"))?
+            };
+            op_upload_incoming(state, id, max_bytes).await
+        }
+    }
 }
 
 pub(super) async fn op_upload_incoming(

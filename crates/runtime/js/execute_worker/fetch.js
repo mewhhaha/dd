@@ -16,13 +16,39 @@ const readFetchBody = async (request, signal, current) => {
     return op_upload_store(typeof value === "string" ? { text: value } : { bytes: value }, maxBytes);
   }
   const body = RequestPrototypeGetBody(request);
-  const claim = claimNativeStream(body, (source) => source.blob !== undefined || source.incoming > 0);
+  const claim = claimNativeStream(
+    body,
+    (source) =>
+      source.blob !== undefined
+      || source.incoming > 0
+      || source.prepared > 0
+      || source.response > 0,
+  );
   if (claim) {
-    const id = claim.source.incoming;
-    const stop = () => op_request_body_close(id);
+    const source = claim.source;
+    const incomingId = source.incoming;
+    const responseId = source.response;
+    const stop = incomingId
+      ? () => op_request_body_close(incomingId)
+      : responseId
+      ? () => source.finish()
+      : null;
     try {
-      if (id) AbortSignalPrototypeAddEventListener(signal, "abort", stop, ONCE);
-      const handle = id ? await op_upload_incoming(id, maxBytes) : op_upload_store({ blob: claim.source.blob }, maxBytes);
+      if (stop) AbortSignalPrototypeAddEventListener(signal, "abort", stop, ONCE);
+      let handle;
+      if (incomingId) {
+        handle = await op_upload_incoming(incomingId, maxBytes);
+      } else if (responseId) {
+        if (source.signal && AbortSignalPrototypeGetAborted(source.signal)) {
+          throw abortErrorForSignal(source.signal);
+        }
+        handle = await op_upload_response(responseId, maxBytes);
+      } else if (source.prepared > 0) {
+        const preparedId = source.take();
+        handle = op_upload_store({ __proto__: null, prepared: preparedId }, maxBytes);
+      } else {
+        handle = op_upload_store({ __proto__: null, blob: source.blob }, maxBytes);
+      }
       if (AbortSignalPrototypeGetAborted(signal)) {
         op_http_body_drop(handle);
         throw abortErrorForSignal(signal);
@@ -34,9 +60,11 @@ const readFetchBody = async (request, signal, current) => {
       if (AbortSignalPrototypeGetAborted(signal)) throw abortErrorForSignal(signal);
       throw error;
     } finally {
-      if (id) {
+      if (stop) {
         AbortSignalPrototypeRemoveEventListener(signal, "abort", stop);
         stop();
+      } else if (typeof source.finish === "function") {
+        source.finish();
       }
     }
   }

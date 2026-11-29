@@ -1,56 +1,56 @@
-const REQUEST_CANCELED_REPLY_MAX_ENTRIES = 4_096;
-const REQUEST_CANCELED_REPLY_TTL_MS = 5 * 60 * 1000;
-
-const applyRequestReplyBoundary = (result) => {
-  if (!result || typeof result !== "object" || result.boundary_changed !== true) {
-    return;
-  }
-  setTime(result.boundary_now_ms, result.boundary_perf_ms);
-};
+let nextServiceFetchId = 0;
 
 const invokeServiceBindingFetch = async (
   bindingName,
-  targetWorker,
   request,
   requestContextHandle,
   signal,
 ) => {
-  const invokeLabel = `service binding fetch (${bindingName} -> ${targetWorker})`;
-  const result = await awaitRequestReply(
-    invokeLabel,
-    () => {
-      let headersHandle = 0;
-      try {
-        headersHandle = storeResponseHeaders(request.headers);
-        return op_service_binding_fetch_start(
-          requestContextHandle,
-          bindingName,
-          request.method,
-          request.url,
-          headersHandle,
-          request.body,
-        );
-      } finally {
-        // The start op consumes these handles; a thrown preparation/start op
-        // must release any handles that it did not consume.
-        if (headersHandle > 0) op_http_headers_take(headersHandle);
-      }
-    },
-    30_000,
-    new ReplyWaitOptions(false, signal),
-  );
-  if (!result || typeof result !== "object" || result.ok === false) {
-    applyRequestReplyBoundary(result);
-    throw new Error(formatRequestFailure("service binding fetch failed", result));
+  if (signal && AbortSignalPrototypeGetAborted(signal)) {
+    throw abortErrorForSignal(signal);
   }
-  applyRequestReplyBoundary(result);
-  const body = op_http_body_take(toHandle(result.body_handle));
+  const callId = (nextServiceFetchId = (nextServiceFetchId % 0x7fffffff) + 1);
+  let headersHandle = 0;
+  let pending;
+  try {
+    headersHandle = storeResponseHeaders(request.headers);
+    pending = op_service_binding_fetch(
+      bindingName,
+      request.method,
+      request.url,
+      requestContextHandle,
+      headersHandle,
+      request.body,
+      callId,
+    );
+    headersHandle = 0;
+  } finally {
+    if (headersHandle > 0) op_http_headers_take(headersHandle);
+  }
+  const onAbort = () => op_service_binding_abort(callId);
+  if (signal) AbortSignalPrototypeAddEventListener(signal, "abort", onAbort, ONCE);
+  let result;
+  try {
+    result = await raceAbortSignal(pending, signal);
+  } catch (error) {
+    PromisePrototypeThen(pending, (late) => {
+      if (late && typeof late === "object") {
+        const h = toHandle(late.headers_handle);
+        const b = toHandle(late.body_handle);
+        if (h > 0) op_http_headers_take(h);
+        if (b > 0) op_http_body_drop(b);
+      }
+    }, noop);
+    await syncFrozenTime();
+    throw error;
+  } finally {
+    if (signal) AbortSignalPrototypeRemoveEventListener(signal, "abort", onAbort);
+  }
+  setTime(result.boundary_now_ms, result.boundary_perf_ms);
   const status = Number(result.status ?? 200);
   const nullBody = request.method === "HEAD" || status === 204 || status === 205 || status === 304;
   const headers = op_http_headers_take(toHandle(result.headers_handle));
-  const response = new Response(nullBody ? null : body, new ResponseInit(status, undefined));
-  appendHeaderPairs(ResponsePrototypeGetHeaders(response), ArrayIsArray(headers) ? headers : []);
-  return response;
+  return preparedBodyResponse(status, headers, toHandle(result.body_handle), nullBody);
 };
 
 const createServiceBinding = (bindingName, targetWorker) => ObjectFreeze({
@@ -62,7 +62,6 @@ const createServiceBinding = (bindingName, targetWorker) => ObjectFreeze({
     try {
       return await invokeServiceBindingFetch(
         bindingName,
-        targetWorker,
         request,
         activeRequestContextHandle(),
         request.signal,
@@ -72,166 +71,6 @@ const createServiceBinding = (bindingName, targetWorker) => ObjectFreeze({
     }
   },
 });
-
-// Replies to the requests this runtime starts, by reply id: who waits for
-// each, the replies that arrived before anyone waited, and the ids given up
-// on, each until when a late reply is still expected.
-const requestReplyWaiters = new SafeMap();
-const requestReplyReady = new SafeMap();
-const requestReplyCanceled = new SafeMap();
-
-const sweepRequestReplyCanceled = (now = frozenPerfNow()) => {
-  const canceled = requestReplyCanceled;
-  for (const entry of canceled.entries()) {
-    if (entry[1] > now && canceled.size <= REQUEST_CANCELED_REPLY_MAX_ENTRIES) {
-      break;
-    }
-    canceled.delete(entry[0]);
-  }
-  while (canceled.size > REQUEST_CANCELED_REPLY_MAX_ENTRIES) {
-    const oldest = canceled.keys().next();
-    if (oldest.done) {
-      break;
-    }
-    canceled.delete(oldest.value);
-  }
-};
-
-const discardRequestReplyHandles = (payload) => {
-  const headersHandle = toHandle(payload?.headers_handle);
-  if (headersHandle > 0) {
-    op_http_headers_take(headersHandle);
-  }
-  const bodyHandle = toHandle(payload?.body_handle);
-  if (bodyHandle > 0) {
-    op_http_body_take(bodyHandle);
-  }
-};
-
-const deliverRequestReply = (payload) => {
-  const replyId = StringPrototypeTrim(String(payload?.reply_id ?? ""));
-  if (!replyId) {
-    return;
-  }
-  const canceledUntil = requestReplyCanceled.get(replyId);
-  if (canceledUntil !== undefined) {
-    requestReplyCanceled.delete(replyId);
-    discardRequestReplyHandles(payload);
-    return;
-  }
-  sweepRequestReplyCanceled();
-  const waiter = requestReplyWaiters.get(replyId);
-  if (waiter) {
-    requestReplyWaiters.delete(replyId);
-    waiter.resolve(payload);
-    return;
-  }
-  requestReplyReady.set(replyId, payload);
-};
-
-const waitForRequestReply = (replyId) => {
-  if (requestReplyReady.has(replyId)) {
-    const payload = requestReplyReady.get(replyId);
-    requestReplyReady.delete(replyId);
-    return PromiseResolve(payload);
-  }
-  return new Promise((resolve, reject) => {
-    requestReplyWaiters.set(replyId, new ReplyWaiter(resolve, reject));
-  });
-};
-
-const cancelRequestReply = (replyId, cause) => {
-  if (!replyId) {
-    return;
-  }
-  const now = frozenPerfNow();
-  sweepRequestReplyCanceled(now);
-  requestReplyCanceled.set(replyId, now + REQUEST_CANCELED_REPLY_TTL_MS);
-  sweepRequestReplyCanceled(now);
-  const readyPayload = requestReplyReady.get(replyId);
-  if (readyPayload) {
-    discardRequestReplyHandles(readyPayload);
-  }
-  requestReplyReady.delete(replyId);
-  const waiter = requestReplyWaiters.get(replyId);
-  if (waiter) {
-    requestReplyWaiters.delete(replyId);
-    waiter.reject(cause);
-  }
-  op_request_reply_cancel(replyId);
-};
-
-const awaitRequestReply = async (label, startOp, timeoutMs = 5_000, options = undefined) => {
-  const signal = options?.signal;
-  if (signal && AbortSignalPrototypeGetAborted(signal)) {
-    throw abortErrorForSignal(signal);
-  }
-  // The start op returns the reply's id, or throws when the request cannot
-  // start.
-  const replyId = StringPrototypeTrim(String(startOp() ?? ""));
-  if (!replyId) {
-    throw new Error(`${label} missing reply id`);
-  }
-  let timeoutId = null;
-  let onAbort;
-  try {
-    const reply = waitForRequestReply(replyId);
-    const timeoutError = new Promise((_, reject) => {
-      timeoutId = setTimeout(
-        () => reject(new Error(`${label} timed out after ${timeoutMs}ms`)),
-        timeoutMs,
-      );
-    });
-    const aborted = new Promise((_, reject) => {
-      if (!signal) return;
-      onAbort = () => reject(abortErrorForSignal(signal));
-      AbortSignalPrototypeAddEventListener(signal, "abort", onAbort, ONCE);
-      if (AbortSignalPrototypeGetAborted(signal)) onAbort();
-    });
-    const result = await SafePromiseRace([reply, timeoutError, aborted]);
-    if (options?.syncTime !== false) {
-      await syncFrozenTime();
-    }
-    return result;
-  } catch (error) {
-    cancelRequestReply(replyId, error);
-    throw error;
-  } finally {
-    clearTimeout(timeoutId);
-    if (onAbort) AbortSignalPrototypeRemoveEventListener(signal, "abort", onAbort);
-  }
-};
-
-const formatRequestFailure = (fallback, result) => {
-  if (result && typeof result === "object") {
-    if (typeof result.error === "string" && result.error) {
-      return result.error;
-    }
-    try {
-      return JSONStringify(result);
-    } catch {
-      return fallback;
-    }
-  }
-  return String(result ?? fallback);
-};
-
-const drainRequestControlQueue = async () => {
-  for (;;) {
-    const batch = op_request_control_take();
-    if (!ArrayIsArray(batch) || batch.length === 0) {
-      return;
-    }
-    for (let i = 0; i < batch.length; i++) {
-      const item = batch[i];
-      if (item?.kind === "reply") {
-        deliverRequestReply(item.payload);
-      }
-    }
-  }
-};
-
-dd.awaitRequestReply = awaitRequestReply;
 
 const defineLazyValue = (target, propertyName, factory) => {
   let initialized = false;
@@ -634,19 +473,42 @@ const completeStreamOrAsyncResponse = async (
     } else {
       const responseBody = isWebSocketAcceptResponse ? null : ResponsePrototypeGetBody(response);
       const claim = responseBody !== null && invocation.method !== "HEAD"
-        ? claimNativeStream(responseBody, (source) => source.response > 0) : null;
+        ? claimNativeStream(
+          responseBody,
+          (source) =>
+            source.response > 0
+            || source.prepared > 0
+            || source.incoming > 0
+            || source.blob !== undefined,
+        )
+        : null;
       if (claim) {
+        const source = claim.source;
         try {
-          const source = claim.source;
-          if (source.signal && AbortSignalPrototypeGetAborted(source.signal)) throw abortErrorForSignal(source.signal);
+          let forwardSource;
+          if (source.response > 0) {
+            if (source.signal && AbortSignalPrototypeGetAborted(source.signal)) {
+              throw abortErrorForSignal(source.signal);
+            }
+            forwardSource = { __proto__: null, response: source.response };
+          } else if (source.prepared > 0) {
+            forwardSource = { __proto__: null, prepared: source.take() };
+          } else if (source.incoming > 0) {
+            forwardSource = { __proto__: null, incoming: source.incoming };
+          } else {
+            forwardSource = { __proto__: null, blob: source.blob };
+          }
           forwarded = await op_response_forward(
-            requestContext.completionHandle, source.response, streamResponse, maxResponseBodyBytes,
+            requestContext.completionHandle,
+            forwardSource,
+            streamResponse,
+            maxResponseBodyBytes,
           );
         } catch (error) {
           claim.finish(error);
           throw error;
         } finally {
-          claim.source.finish();
+          if (typeof source.finish === "function") source.finish();
         }
         claim.finish();
       } else if (responseBody !== null && invocation.method === "HEAD") {
@@ -1008,10 +870,6 @@ dd.installWorkerDeploymentHandle = (deploymentHandle) => {
     memory_bindings: bindingNames(payload.memory_bindings),
     service_bindings: serviceBindingPairs(payload.service_bindings),
   });
-};
-
-dd.drainRequestControlQueueHandle = () => {
-  ignoreRejection(drainRequestControlQueue());
 };
 
 dd.abortWorkerRequestHandle = (requestContextHandle) => {

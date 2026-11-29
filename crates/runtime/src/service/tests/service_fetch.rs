@@ -485,3 +485,317 @@ export default {
     assert!(body.contains("\"service\":\"app\""), "body was {body}");
     assert!(body.contains("\"body\":\"hello\""), "body was {body}");
 }
+
+#[tokio::test]
+#[serial]
+async fn zero_copy_native_forwarding_across_cache_service_blob_and_incoming() {
+    let service = service_fetch_workers(
+        r#"
+export default {
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/echo") {
+      return new Response(request.body, {
+        status: 201,
+        headers: { "x-echo": "ok" },
+      });
+    }
+    if (path === "/big") {
+      return new Response("x".repeat(512), {
+        headers: { "x-big": "yes" },
+      });
+    }
+    return new Response("from-child:" + path, {
+      headers: { "x-source": "child" },
+    });
+  },
+};
+"#,
+        r#"
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const path = url.pathname;
+    if (path === "/blob") {
+      const blob = new Blob(["part-1:", new Uint8Array([65, 66, 67]), ":part-2"], {
+        type: "text/plain",
+      });
+      return new Response(blob, { headers: { "x-kind": "blob" } });
+    }
+    if (path === "/blob-oversize") {
+      const blob = new Blob(["z".repeat(2048)]);
+      return new Response(blob);
+    }
+    if (path === "/echo-incoming") {
+      return new Response(request.body, { headers: { "x-kind": "incoming" } });
+    }
+    if (path === "/service-pass") {
+      return await env.CHILD.fetch("http://child/hello");
+    }
+    if (path === "/service-clone") {
+      const res = await env.CHILD.fetch("http://child/cloned");
+      const copy = res.clone();
+      return Response.json({
+        a: await res.text(),
+        b: await copy.text(),
+      });
+    }
+    if (path === "/cache-roundtrip") {
+      const key = new Request("https://cache.test/item");
+      const svcRes = await env.CHILD.fetch("http://child/cached-via-service");
+      await caches.default.put(key, svcRes);
+      const hit = await caches.default.match(key);
+      // Forward the untouched Cache.match prepared response directly as the reply.
+      return hit;
+    }
+    if (path === "/cache-to-service") {
+      const key = new Request("https://cache.test/blob-item");
+      await caches.default.put(key, new Response(new Blob(["cached-blob-payload"])));
+      const hit = await caches.default.match(key);
+      // Forward Cache.match prepared body directly as outbound service request body.
+      return await env.CHILD.fetch("http://child/echo", {
+        method: "POST",
+        body: hit.body,
+      });
+    }
+    return new Response("unknown", { status: 404 });
+  },
+};
+"#,
+    )
+    .await;
+
+    // 1. Composite Blob -> buffered Response
+    let out = service
+        .invoke(
+            "fetch-parent".into(),
+            test_invocation_with_path("/blob", "zc-blob"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, 200);
+    assert_eq!(String::from_utf8(out.body).unwrap(), "part-1:ABC:part-2");
+
+    // 2. Composite Blob -> streaming Response
+    let mut stream_out = service
+        .invoke_stream(
+            "fetch-parent".into(),
+            test_invocation_with_path("/blob", "zc-blob-stream"),
+        )
+        .await
+        .unwrap();
+    let mut streamed = Vec::new();
+    while let Some(chunk) = stream_out.body.recv().await {
+        streamed.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(String::from_utf8(streamed).unwrap(), "part-1:ABC:part-2");
+
+    // 3. Oversized Blob enforces max_response_body_bytes before collecting
+    let err = service
+        .invoke(
+            "fetch-parent".into(),
+            test_invocation_with_path("/blob-oversize", "zc-blob-over"),
+        )
+        .await
+        .expect_err("oversized blob should fail");
+    assert!(err.to_string().contains("max_response_body_bytes"), "{err}");
+
+    // 4. Streaming incoming request body -> streaming Response (zero-copy Rust->Rust)
+    let (body_tx, body_rx) = mpsc::channel(4);
+    body_tx
+        .send(Ok(Bytes::from_static(b"stream-in-1-")))
+        .await
+        .unwrap();
+    body_tx
+        .send(Ok(Bytes::from_static(b"stream-in-2")))
+        .await
+        .unwrap();
+    drop(body_tx);
+    let mut req = test_invocation_with_path("/echo-incoming", "zc-incoming");
+    req.method = "POST".to_string();
+    let mut stream_in = service
+        .invoke_stream_with_request_body("fetch-parent".into(), req, Some(body_rx))
+        .await
+        .unwrap();
+    let mut echoed = Vec::new();
+    while let Some(chunk) = stream_in.body.recv().await {
+        echoed.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(
+        String::from_utf8(echoed).unwrap(),
+        "stream-in-1-stream-in-2"
+    );
+
+    // 5. Service binding response direct passthrough (prepared -> response) + clone
+    let svc_out = service
+        .invoke(
+            "fetch-parent".into(),
+            test_invocation_with_path("/service-pass", "zc-svc-pass"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(svc_out.status, 200);
+    assert_eq!(
+        String::from_utf8(svc_out.body).unwrap(),
+        "from-child:/hello"
+    );
+
+    let clone_out = service
+        .invoke(
+            "fetch-parent".into(),
+            test_invocation_with_path("/service-clone", "zc-svc-clone"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&clone_out.body).unwrap(),
+        serde_json::json!({ "a": "from-child:/cloned", "b": "from-child:/cloned" })
+    );
+
+    // 6. Service -> Cache.put -> Cache.match -> direct Response passthrough (both buffered & streaming)
+    let cache_out = service
+        .invoke(
+            "fetch-parent".into(),
+            test_invocation_with_path("/cache-roundtrip", "zc-cache-rt"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cache_out.status, 200);
+    assert_eq!(
+        String::from_utf8(cache_out.body).unwrap(),
+        "from-child:/cached-via-service"
+    );
+
+    let mut cache_stream = service
+        .invoke_stream(
+            "fetch-parent".into(),
+            test_invocation_with_path("/cache-roundtrip", "zc-cache-stream"),
+        )
+        .await
+        .unwrap();
+    let mut cache_streamed = Vec::new();
+    while let Some(chunk) = cache_stream.body.recv().await {
+        cache_streamed.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(
+        String::from_utf8(cache_streamed).unwrap(),
+        "from-child:/cached-via-service"
+    );
+
+    // 7. Blob -> Cache.put -> Cache.match -> outbound env.CHILD.fetch request body -> Response
+    let cache_svc = service
+        .invoke(
+            "fetch-parent".into(),
+            test_invocation_with_path("/cache-to-service", "zc-cache-svc"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cache_svc.status, 201);
+    assert_eq!(
+        String::from_utf8(cache_svc.body).unwrap(),
+        "cached-blob-payload"
+    );
+
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial]
+async fn service_fetch_hibernates_and_wakes_with_response_body() {
+    let service = test_service(RuntimeConfig {
+        max_global_isolates: 2,
+        max_isolates_per_worker: 1,
+        max_inflight_per_isolate: 2,
+        request_wall_timeout: Duration::from_secs(5),
+        scale_tick: Duration::from_millis(10),
+        io_hibernate_after: Some(Duration::from_millis(40)),
+        io_hibernate_storage: crate::IoHibernationStorage::Memory,
+        ..RuntimeConfig::default()
+    })
+    .await;
+    service
+        .deploy(
+            "hib-child".into(),
+            r#"
+export default {
+  async fetch(_request, _env, ctx) {
+    await ctx.sleep(160);
+    return new Response("woken-from-service-fetch", {
+      headers: { "x-from": "hib-child" },
+    });
+  },
+};
+"#
+            .into(),
+        )
+        .await
+        .unwrap();
+    service
+        .deploy_with_config(
+            "hib-parent".into(),
+            r#"
+export default {
+  async fetch(_request, env) {
+    return await env.CHILD.fetch("http://child/slow");
+  },
+};
+"#
+            .into(),
+            DeployConfig {
+                bindings: vec![DeployBinding::Service {
+                    binding: "CHILD".into(),
+                    service: "hib-child".into(),
+                }],
+                ..DeployConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let invoke = {
+        let service = service.clone();
+        tokio::spawn(async move {
+            service
+                .invoke(
+                    "hib-parent".into(),
+                    test_invocation_with_path("/", "hib-svc"),
+                )
+                .await
+        })
+    };
+
+    poll_until(
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+        || async {
+            service
+                .stats("hib-parent".into())
+                .await
+                .unwrap()
+                .hibernated_isolates
+                >= 1
+        },
+    )
+    .await
+    .expect("parent isolate should hibernate while awaiting native async service binding fetch");
+
+    let output = timeout(Duration::from_secs(3), invoke)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(output.status, 200);
+    assert_eq!(
+        String::from_utf8(output.body).unwrap(),
+        "woken-from-service-fetch"
+    );
+    assert!(
+        output
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-from") && v == "hib-child"),
+        "headers should survive hibernation: {:?}",
+        output.headers
+    );
+    service.shutdown().await.unwrap();
+}

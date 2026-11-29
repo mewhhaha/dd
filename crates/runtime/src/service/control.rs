@@ -4,8 +4,6 @@ use super::*;
 
 mod handling;
 mod messages;
-#[cfg(test)]
-mod test_hooks;
 mod websocket;
 
 pub(super) use messages::RuntimeEvent;

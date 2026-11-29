@@ -10,7 +10,6 @@
 const { core, dd, primordials } = __bootstrap;
 
 const {
-  ArrayIsArray,
   ArrayFrom,
   Boolean,
   Date,
@@ -32,10 +31,7 @@ const {
   ReflectApply,
   SafeMap,
   String,
-  StringFromCharCode,
-  StringPrototypeCharCodeAt,
   StringPrototypeTrim,
-  TypedArrayPrototypeSubarray,
   Symbol,
   TypeError,
   Uint8Array,
@@ -90,6 +86,8 @@ const {
 } = dd.web;
 
 const {
+  AbortSignalPrototypeGetAborted,
+  AbortSignalPrototypeGetReason,
   HeadersPrototype,
   RequestPrototype,
   RequestPrototypeGetHeaders,
@@ -97,13 +95,19 @@ const {
   RequestPrototypeGetUrl,
   ResponsePrototype,
   ResponsePrototypeArrayBuffer,
+  ResponsePrototypeGetBody,
   ResponsePrototypeGetHeaders,
   ResponsePrototypeGetStatus,
 } = dd.webPrimordials;
-const { appendHeaderPairs, headerPairs } = dd;
 const {
-  op_base64_decode,
-  op_base64_encode_from_buffer,
+  claimNativeStream,
+  headerPairs,
+  preparedBodyResponse,
+  tryTakeStaticResponseBody,
+} = dd;
+const {
+  op_base64_atob,
+  op_base64_btoa,
   op_cache_delete,
   op_cache_match,
   op_cache_put,
@@ -111,10 +115,13 @@ const {
   op_call_console,
   op_console_write,
   op_console_table,
+  op_http_body_drop,
+  op_http_body_from_native,
   op_http_body_store,
-  op_http_body_take,
+  op_http_body_store_text,
   op_http_headers_store,
   op_http_headers_take,
+  op_request_body_close,
   op_time_now,
   op_time_sleep,
 } = core.ops;
@@ -137,8 +144,8 @@ const TimerState = record(function TimerState(delay, repeat) {
   this.delay = delay;
   this.repeat = repeat;
 });
-const CachedResponseParts = record(function CachedResponseParts(bytes, headers, status) {
-  this.bytes = bytes;
+const CachedResponseParts = record(function CachedResponseParts(bodyHandle, headers, status) {
+  this.bodyHandle = bodyHandle;
   this.headers = headers;
   this.status = status;
 });
@@ -341,32 +348,13 @@ function ensureEncodingGlobals() {
     if (arguments.length === 0) {
       throw new TypeError("btoa requires 1 argument");
     }
-    const input = String(data);
-    const bytes = new Uint8Array(input.length);
-    for (let i = 0; i < input.length; i++) {
-      const code = StringPrototypeCharCodeAt(input, i);
-      if (code > 0xff) {
-        throw new DOMException("btoa input must be Latin1", "InvalidCharacterError");
-      }
-      bytes[i] = code;
-    }
-    return op_base64_encode_from_buffer(bytes, 0, bytes.length);
+    return op_base64_btoa(String(data));
   });
   define("atob", function atob(data) {
     if (arguments.length === 0) {
       throw new TypeError("atob requires 1 argument");
     }
-    let bytes;
-    try {
-      bytes = op_base64_decode(String(data));
-    } catch {
-      throw new DOMException("atob input is not valid base64", "InvalidCharacterError");
-    }
-    let output = "";
-    for (let i = 0; i < bytes.length; i += 8192) {
-      output += ReflectApply(StringFromCharCode, undefined, TypedArrayPrototypeSubarray(bytes, i, i + 8192));
-    }
-    return output;
+    return op_base64_atob(String(data));
   });
 }
 
@@ -523,14 +511,63 @@ const toRequest = (request) => ObjectPrototypeIsPrototypeOf(RequestPrototype, re
   ? request
   : new RuntimeRequest(request);
 
-// The status, header pairs and body of what cache.put was given: a Response,
-// or an object shaped like one, read through its own methods.
+// The status, header pairs and body handle of what cache.put was given: a
+// Response (forwarding untouched native streams straight into Rust), or an
+// object shaped like one, read through its own methods.
 async function cachedResponseParts(response) {
   if (ObjectPrototypeIsPrototypeOf(ResponsePrototype, response)) {
+    const status = ResponsePrototypeGetStatus(response);
+    const headers = headerPairs(ResponsePrototypeGetHeaders(response));
+    const staticBody = tryTakeStaticResponseBody(response);
+    if (staticBody !== undefined) {
+      const bodyHandle = staticBody === null
+        ? 0
+        : typeof staticBody === "string"
+        ? op_http_body_store_text(staticBody)
+        : op_http_body_store(staticBody);
+      return new CachedResponseParts(bodyHandle, headers, status);
+    }
+    const body = ResponsePrototypeGetBody(response);
+    const claim = body !== null
+      ? claimNativeStream(
+        body,
+        (source) =>
+          source.prepared > 0
+          || source.blob !== undefined
+          || source.response > 0
+          || source.incoming > 0,
+      )
+      : null;
+    if (claim) {
+      const source = claim.source;
+      try {
+        let bodyHandle;
+        if (source.prepared > 0) {
+          bodyHandle = source.take();
+        } else if (source.blob !== undefined) {
+          bodyHandle = await op_http_body_from_native({ __proto__: null, blob: source.blob });
+        } else if (source.response > 0) {
+          if (source.signal && AbortSignalPrototypeGetAborted(source.signal)) {
+            throw AbortSignalPrototypeGetReason(source.signal);
+          }
+          bodyHandle = await op_http_body_from_native({ __proto__: null, response: source.response });
+        } else {
+          bodyHandle = await op_http_body_from_native({ __proto__: null, incoming: source.incoming });
+        }
+        claim.finish();
+        return new CachedResponseParts(bodyHandle, headers, status);
+      } catch (error) {
+        claim.finish(error);
+        throw error;
+      } finally {
+        if (typeof source.finish === "function") source.finish();
+        if (source.incoming > 0) op_request_body_close(source.incoming);
+      }
+    }
     return new CachedResponseParts(
-      new Uint8Array(await ResponsePrototypeArrayBuffer(response)),
-      headerPairs(ResponsePrototypeGetHeaders(response)),
-      ResponsePrototypeGetStatus(response),
+      op_http_body_store(new Uint8Array(await ResponsePrototypeArrayBuffer(response))),
+      headers,
+      status,
     );
   }
   if (typeof response?.arrayBuffer !== "function") {
@@ -540,7 +577,7 @@ async function cachedResponseParts(response) {
   const headers = ObjectPrototypeIsPrototypeOf(HeadersPrototype, response.headers)
     ? headerPairs(response.headers)
     : ArrayFrom(response.headers.entries());
-  return new CachedResponseParts(bytes, headers, Number(response.status ?? 200));
+  return new CachedResponseParts(op_http_body_store(bytes), headers, Number(response.status ?? 200));
 }
 
 class Cache {
@@ -558,7 +595,7 @@ class Cache {
       method,
       url,
       op_http_headers_store(requestHeaders),
-      dd.cacheBypassStale(),
+      dd.cacheBypassStale() ? 1 : 0,
     );
     // The cache ops throw what storage failed with; the frozen clock syncs
     // once each settles, either way.
@@ -583,33 +620,44 @@ class Cache {
       await syncFrozenTimeBoundary();
     }
 
-    const body = op_http_body_take(Number(result.body_handle ?? 0));
     const headers = op_http_headers_take(Number(result.headers_handle ?? 0));
-    const response = new RuntimeResponse(
-      body,
-      new ResponseInit(Number(result.status ?? 200), undefined),
+    return preparedBodyResponse(
+      Number(result.status ?? 200),
+      headers,
+      Number(result.body_handle ?? 0),
+      method === "HEAD",
     );
-    appendHeaderPairs(ResponsePrototypeGetHeaders(response), ArrayIsArray(headers) ? headers : []);
-    return response;
   }
 
   async put(request, response) {
     const normalizedRequest = toRequest(request);
     const parts = await cachedResponseParts(response);
-    const bodyHandle = op_http_body_store(parts.bytes);
-    const requestHeadersHandle = op_http_headers_store(
-      headerPairs(RequestPrototypeGetHeaders(normalizedRequest)),
-    );
-    const responseHeadersHandle = op_http_headers_store(parts.headers);
-    const pending = op_cache_put(
-      this.name,
-      RequestPrototypeGetMethod(normalizedRequest),
-      RequestPrototypeGetUrl(normalizedRequest),
-      requestHeadersHandle,
-      Number(parts.status ?? 200),
-      responseHeadersHandle,
-      bodyHandle,
-    );
+    let bodyHandle = parts.bodyHandle;
+    let requestHeadersHandle = 0;
+    let responseHeadersHandle = 0;
+    let pending;
+    try {
+      requestHeadersHandle = op_http_headers_store(
+        headerPairs(RequestPrototypeGetHeaders(normalizedRequest)),
+      );
+      responseHeadersHandle = op_http_headers_store(parts.headers);
+      pending = op_cache_put(
+        this.name,
+        RequestPrototypeGetMethod(normalizedRequest),
+        RequestPrototypeGetUrl(normalizedRequest),
+        requestHeadersHandle,
+        Number(parts.status ?? 200),
+        responseHeadersHandle,
+        bodyHandle,
+      );
+      bodyHandle = 0;
+      requestHeadersHandle = 0;
+      responseHeadersHandle = 0;
+    } finally {
+      if (bodyHandle > 0) op_http_body_drop(bodyHandle);
+      if (requestHeadersHandle > 0) op_http_headers_take(requestHeadersHandle);
+      if (responseHeadersHandle > 0) op_http_headers_take(responseHeadersHandle);
+    }
     try {
       await pending;
     } finally {

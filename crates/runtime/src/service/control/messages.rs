@@ -42,15 +42,13 @@ pub(crate) enum RuntimeCommand {
         reply: oneshot::Sender<Result<WorkerOutput>>,
     },
     ServiceBindingFetchStart {
-        reply_inbox: crate::ops::RequestControlInbox,
         owner_worker: String,
         owner_generation: u64,
         binding: String,
         target_worker: String,
         request: WorkerInvocation,
-        reply_id: String,
-        pending_replies: crate::ops::PendingReplies,
-        cancellation: crate::ops::PendingReplyCancellation,
+        cancellation: crate::ops::ServiceFetchCancellation,
+        reply: oneshot::Sender<Result<WorkerOutput>>,
     },
     Cancel {
         worker_name: String,
@@ -145,14 +143,6 @@ pub(in crate::service) enum RuntimeEvent {
         payload: CacheRevalidatePayload,
     },
     MemorySocketClose(crate::ops::MemorySocketCloseEvent),
-    #[cfg(test)]
-    TestAsyncReply(crate::ops::TestAsyncReplyEvent),
-    #[cfg(test)]
-    TestAsyncReplyComplete {
-        reply_id: String,
-        replies: crate::ops::TestAsyncReplies,
-        result: Result<String>,
-    },
     IsolateReady {
         worker_name: String,
         generation: u64,

@@ -15,7 +15,6 @@ pub(super) enum IsolateCommand {
     Abort {
         runtime_request_id: String,
     },
-    DrainRequestControl,
 }
 
 pub(super) struct IsolateEventLoopWaker {

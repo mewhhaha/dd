@@ -599,16 +599,14 @@ pub(super) struct BuildExecuteCommand {
 }
 
 pub(super) struct ServiceBindingFetchStart {
-    pub(super) reply_inbox: crate::ops::RequestControlInbox,
     pub(super) queue_admission: Option<QueueAdmission>,
     pub(super) owner_worker: String,
     pub(super) owner_generation: u64,
     pub(super) binding: String,
     pub(super) target_worker: String,
     pub(super) request: WorkerInvocation,
-    pub(super) reply_id: String,
-    pub(super) pending_replies: crate::ops::PendingReplies,
-    pub(super) cancellation: crate::ops::PendingReplyCancellation,
+    pub(super) cancellation: crate::ops::ServiceFetchCancellation,
+    pub(super) reply: oneshot::Sender<Result<WorkerOutput>>,
 }
 
 pub(super) struct RuntimeThreadStart {
@@ -710,7 +708,6 @@ pub(super) struct IsolateHandle {
     pub(super) id: u64,
     pub(super) sender: mpsc::Sender<IsolateCommand>,
     pub(super) v8_handle: Arc<StdMutex<Option<dd_v8::RuntimeHandle>>>,
-    pub(super) request_control_inbox: crate::ops::RequestControlInbox,
     pub(super) startup: IsolateStartup,
     pub(super) hibernated: bool,
     pub(super) hibernated_bytes: usize,

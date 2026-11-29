@@ -313,8 +313,6 @@ fn runtime_event_from_isolate_payload(
             payload,
         },
         IsolateEventPayload::MemorySocketClose(payload) => RuntimeEvent::MemorySocketClose(payload),
-        #[cfg(test)]
-        IsolateEventPayload::TestAsyncReply(payload) => RuntimeEvent::TestAsyncReply(payload),
     }
 }
 
@@ -522,8 +520,6 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
     let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(());
     let slot_starting = Arc::clone(&admission.starting);
     let (command_tx, mut command_rx) = mpsc::channel(ISOLATE_COMMAND_CHANNEL_CAPACITY);
-    let request_control_inbox = crate::ops::RequestControlInbox::default();
-    let thread_request_control_inbox = request_control_inbox.clone();
     let v8_handle = Arc::new(StdMutex::new(None));
     let thread_v8_handle = Arc::clone(&v8_handle);
     let event_loop_notify = Arc::new(Notify::new());
@@ -645,10 +641,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             op_state.put(crate::ops::ActiveRequestContextHandles::default());
                             op_state.put(crate::ops::RequestSecretContexts::default());
                             op_state.put(execution_limits.clone());
-                            op_state.put(crate::ops::PendingReplies::default());
-                            #[cfg(test)]
-                            op_state.put(crate::ops::TestAsyncReplies::default());
-                            op_state.put(thread_request_control_inbox.clone());
+                            op_state.put(crate::ops::ServiceFetchAborts::default());
                             op_state.put(RuntimeFastCommandSender(runtime_fast_sender.clone()));
                         }
                         if inspector.as_ref().is_some_and(InspectorRegistry::wait_for_debugger) {
@@ -695,13 +688,6 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                 } => {
                                     let mut made_progress = false;
                                     let mut drained_commands = 0usize;
-                                    if !thread_request_control_inbox.is_empty() {
-                                        if !handle_isolate_command_or_fail(
-                                            &mut runtime, &event_tx, &worker_name, generation,
-                                            isolate_id, IsolateCommand::DrainRequestControl,
-                                        ).await { return; }
-                                        made_progress = true;
-                                    }
 
                                     while drained_commands < ISOLATE_COMMAND_DRAIN_BUDGET {
                                         match command_rx.try_recv() {
@@ -747,7 +733,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                         return;
                                     }
 
-                                    if made_progress || !thread_request_control_inbox.is_empty() {
+                                    if made_progress {
                                         vm_state = IsolateVmState::Awake {
                                             runtime,
                                             gc_reclaimed_while_idle: false,
@@ -788,12 +774,6 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                                 };
                                             }
                                             _ = event_loop_notify.notified() => {
-                                                vm_state = IsolateVmState::Awake {
-                                                    runtime,
-                                                    gc_reclaimed_while_idle: false,
-                                                };
-                                            }
-                                            _ = thread_request_control_inbox.ready.notified() => {
                                                 vm_state = IsolateVmState::Awake {
                                                     runtime,
                                                     gc_reclaimed_while_idle: false,
@@ -876,9 +856,6 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             _ = event_loop_notify.notified() => {
                                                 gc_reclaimed_while_idle = false;
                                             }
-                                            _ = thread_request_control_inbox.ready.notified() => {
-                                                gc_reclaimed_while_idle = false;
-                                            }
                                             _ = tokio::time::sleep(Duration::from_millis(500)) => {
                                                 runtime.reclaim_inactive_gc_space();
                                                 gc_reclaimed_while_idle = true;
@@ -914,9 +891,6 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             _ = event_loop_notify.notified() => {
                                                 gc_reclaimed_while_idle = false;
                                             }
-                                            _ = thread_request_control_inbox.ready.notified() => {
-                                                gc_reclaimed_while_idle = false;
-                                            }
                                         }
                                         vm_state = IsolateVmState::Awake {
                                             runtime,
@@ -928,7 +902,6 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                     enum WakeTrigger {
                                         IoSettled(Vec<(u32, std::result::Result<dd_v8::WireValue, dd_v8::OpError>)>),
                                         Command(IsolateCommand),
-                                        ControlInbox,
                                     }
                                     let trigger = tokio::select! {
                                         Some(done) = slept.detached_futures.next(), if !slept.detached_futures.is_empty() => {
@@ -944,14 +917,10 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             };
                                             WakeTrigger::Command(command)
                                         }
-                                        _ = thread_request_control_inbox.ready.notified() => {
-                                            WakeTrigger::ControlInbox
-                                        }
                                     };
                                     let (settled, pending_command) = match trigger {
                                         WakeTrigger::IoSettled(settled) => (settled, None),
                                         WakeTrigger::Command(command) => (Vec::new(), Some(command)),
-                                        WakeTrigger::ControlInbox => (Vec::new(), None),
                                     };
                                     let mut runtime = match wake_hibernated_isolate(
                                         slept,
@@ -1025,7 +994,6 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
         id: isolate_id,
         sender: command_tx,
         v8_handle,
-        request_control_inbox,
         startup: IsolateStartup::Starting {
             started_at: Instant::now(),
         },
@@ -1104,7 +1072,7 @@ async fn handle_isolate_command(
                     );
                 }
                 request_context_handle =
-                    register_request_secret_context(&mut op_state, isolate_id, request_context);
+                    register_request_secret_context(&mut op_state, request_context);
                 completion_handle = crate::ops::register_active_request_context(
                     &mut op_state,
                     runtime_request_id.clone(),
@@ -1198,14 +1166,6 @@ async fn handle_isolate_command(
             }
             Ok(true)
         }
-        IsolateCommand::DrainRequestControl => {
-            drain_request_control_queue(js_runtime)?;
-            {
-                let op_state = js_runtime.op_state();
-                op_state.borrow().waker.wake();
-            }
-            Ok(true)
-        }
     }
 }
 
@@ -1268,7 +1228,6 @@ fn spawn_pure_wasm_isolate_thread(
     let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(());
     let slot_starting = Arc::clone(&admission.starting);
     let (command_tx, mut command_rx) = mpsc::channel(ISOLATE_COMMAND_CHANNEL_CAPACITY);
-    let request_control_inbox = crate::ops::RequestControlInbox::default();
     let v8_handle = Arc::new(StdMutex::new(None));
     let thread_v8_handle = Arc::clone(&v8_handle);
     let thread_name = format!("dd-wasm-{worker_name}-{generation}-{isolate_id}");
@@ -1520,7 +1479,6 @@ fn spawn_pure_wasm_isolate_thread(
         id: isolate_id,
         sender: command_tx,
         v8_handle,
-        request_control_inbox,
         startup: IsolateStartup::Starting {
             started_at: Instant::now(),
         },
@@ -1704,6 +1662,6 @@ async fn execute_pure_wasm_command(
             }
             !instance.is_terminated()
         }
-        IsolateCommand::Abort { .. } | IsolateCommand::DrainRequestControl => true,
+        IsolateCommand::Abort { .. } => true,
     }
 }

@@ -511,6 +511,12 @@ pub(crate) fn op_http_body_store(state: &mut OpState, body: JsBuffer) -> u32 {
         .insert(Bytes::from(body.into_vec()))
 }
 
+pub(crate) fn op_http_body_store_text(state: &mut OpState, body: String) -> u32 {
+    state
+        .borrow_mut::<HttpPreparedBodies>()
+        .insert(Bytes::from(body.into_bytes()))
+}
+
 pub(crate) fn op_http_headers_store(state: &mut OpState, headers: Vec<(String, String)>) -> u32 {
     state.borrow_mut::<HttpPreparedHeaders>().insert(headers)
 }

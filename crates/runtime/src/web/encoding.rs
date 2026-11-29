@@ -5,7 +5,7 @@
 
 use crate::ops::HandleTable;
 use base64::Engine;
-use dd_v8::{JsBuffer, OpError, OpState, ToJsBuffer};
+use dd_v8::{JsBuffer, OpError, OpState};
 use encoding_rs::{CoderResult, Decoder, DecoderResult, Encoding};
 
 /// Streaming decoders, each with whether it is fatal.
@@ -21,20 +21,6 @@ pub(super) fn op_encoding_normalize_label(
         ))
     })?;
     Ok(encoding.name().to_lowercase())
-}
-
-/// `op_encoding_decode_utf8(bytes, ignoreBOM) -> string`
-pub(super) fn op_encoding_decode_utf8(
-    _state: &mut OpState,
-    bytes: JsBuffer,
-    ignore_bom: bool,
-) -> Result<String, OpError> {
-    let slice = if !ignore_bom {
-        bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)
-    } else {
-        &bytes
-    };
-    Ok(String::from_utf8_lossy(slice).into_owned())
 }
 
 fn decode(decoder: &mut Decoder, fatal: bool, data: &[u8], last: bool) -> Result<String, OpError> {
@@ -165,22 +151,42 @@ fn forgiving_base64_decode(input: &str) -> Result<Vec<u8>, OpError> {
     engine.decode(&data).map_err(|_| invalid())
 }
 
-pub(super) fn op_base64_decode(_state: &mut OpState, input: String) -> Result<ToJsBuffer, OpError> {
-    forgiving_base64_decode(&input).map(Into::into)
+/// <https://html.spec.whatwg.org/multipage/webappapis.html#dom-btoa>
+pub(super) fn op_base64_btoa(_state: &mut OpState, input: String) -> Result<String, OpError> {
+    if input.is_ascii() {
+        return Ok(base64::engine::general_purpose::STANDARD.encode(input.as_bytes()));
+    }
+    let mut bytes = Vec::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        if code > 0xff {
+            return Err(OpError::custom(
+                "DOMExceptionInvalidCharacterError",
+                "btoa input must be Latin1",
+            ));
+        }
+        bytes.push(code as u8);
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(&bytes))
 }
 
-pub(super) fn op_base64_encode_from_buffer(
-    _state: &mut OpState,
-    data: JsBuffer,
-    offset: u32,
-    length: u32,
-) -> Result<String, OpError> {
-    let start = offset as usize;
-    let end = start
-        .checked_add(length as usize)
-        .filter(|end| *end <= data.len())
-        .ok_or_else(|| OpError::range_error("Buffer too small"))?;
-    Ok(base64::engine::general_purpose::STANDARD.encode(&data[start..end]))
+/// <https://html.spec.whatwg.org/multipage/webappapis.html#dom-atob>
+pub(super) fn op_base64_atob(_state: &mut OpState, input: String) -> Result<String, OpError> {
+    let bytes = forgiving_base64_decode(&input).map_err(|_| {
+        OpError::custom(
+            "DOMExceptionInvalidCharacterError",
+            "atob input is not valid base64",
+        )
+    })?;
+    if bytes.is_ascii() {
+        // SAFETY: `bytes.is_ascii()` guarantees valid UTF-8.
+        return Ok(String::from_utf8(bytes).expect("ascii is valid utf-8"));
+    }
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(byte));
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

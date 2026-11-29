@@ -79,7 +79,7 @@ impl Blob {
         })
     }
 
-    fn chunk(&self, mut offset: usize) -> Bytes {
+    pub(crate) fn chunk(&self, mut offset: usize) -> Bytes {
         let mut node = self;
         let mut count = self.len - offset;
         loop {

@@ -335,7 +335,6 @@ impl WorkerManager {
                             || !isolate.pending_replies.is_empty()
                             || !isolate.pending_wait_until.is_empty()
                             || isolate.active_websocket_sessions != 0
-                            || !isolate.request_control_inbox.is_empty()
                         {
                             return None;
                         }

@@ -27,11 +27,13 @@ impl HttpPreparedBodies {
     }
 }
 
+type HeaderPairs = Vec<(String, String)>;
+
 /// Header lists passed between ops by handle. An empty list takes no entry:
 /// it is handle 0.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct HttpPreparedHeaders {
-    headers: HandleTable<Vec<(String, String)>>,
+    headers: Rc<RefCell<HandleTable<HeaderPairs>>>,
 }
 
 impl HttpPreparedHeaders {
@@ -39,14 +41,14 @@ impl HttpPreparedHeaders {
         if headers.is_empty() {
             return 0;
         }
-        self.headers.insert(headers)
+        self.headers.borrow_mut().insert(headers)
     }
 
     pub(crate) fn take(&mut self, handle: u32) -> Option<Vec<(String, String)>> {
         if handle == 0 {
             return Some(Vec::new());
         }
-        self.headers.remove(handle)
+        self.headers.borrow_mut().remove(handle)
     }
 }
 
@@ -354,7 +356,6 @@ pub(crate) struct RequestExecutionContextInit {
 }
 
 pub(crate) struct RequestSecretContext {
-    pub(crate) isolate_id: u64,
     pub(crate) execution: RequestExecutionContext,
     pub(crate) canceled: Arc<AtomicBool>,
     pub(crate) canceled_notify: Arc<Notify>,

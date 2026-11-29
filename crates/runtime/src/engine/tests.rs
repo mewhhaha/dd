@@ -552,6 +552,82 @@ fn zero_delay_timers_are_tasks_and_base64_follows_html() {
 
 #[test]
 #[serial]
+fn native_base64_and_text_encoding_edge_cases() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime should build");
+    let snapshot = runtime
+        .block_on(build_bootstrap_snapshot())
+        .expect("bootstrap snapshot should build");
+    let _context = runtime.enter();
+    let mut js_runtime = new_runtime_from_snapshot(snapshot, false, ModuleRegistry::default())
+        .expect("runtime should start from snapshot");
+    let result = js_runtime
+        .execute_script(
+            "<dd:test>",
+            r#"
+            (() => {
+              const enc = new TextEncoder();
+              const dec = new TextDecoder();
+              const decKeepBom = new TextDecoder("utf-8", { ignoreBOM: true });
+
+              // Latin1 full-range round-trip & lone surrogate rejection
+              let latin1 = "";
+              for (let i = 0; i < 256; i++) latin1 += String.fromCharCode(i);
+              const roundtripOk = atob(btoa(latin1)) === latin1;
+              let loneSurrogateErr = "";
+              try { btoa("\uD800"); } catch (e) { loneSurrogateErr = `${e instanceof DOMException}:${e.name}`; }
+              let atobSurrogateErr = "";
+              try { atob("\uD800"); } catch (e) { atobSurrogateErr = `${e instanceof DOMException}:${e.name}`; }
+
+              // TextEncoder.encodeInto: ASCII, multi-byte, surrogate pairs, lone surrogates, tight buffer, non-zero byteOffset
+              const backing = new Uint8Array(16).fill(0xaa);
+              const slice = backing.subarray(2, 10); // 8 bytes
+              const r1 = enc.encodeInto("aé€😀z", slice);
+              // "a"(1) + "é"(2) + "€"(3) = 6 bytes (read=3); "😀" needs 4 bytes (won't fit in remaining 2)
+              const r1Bytes = Array.from(slice.subarray(0, r1.written));
+              const r1Sentinels = [backing[0], backing[1], backing[10]];
+
+              const pairBuf = new Uint8Array(4);
+              const rPair = enc.encodeInto("😀", pairBuf);
+              const loneBuf = new Uint8Array(4);
+              const rLone = enc.encodeInto("\uD800x", loneBuf);
+              const asciiBuf = new Uint8Array(3);
+              const rAscii = enc.encodeInto("hello", asciiBuf);
+
+              // TextDecoder("utf-8") BOM handling and non-zero byteOffset subarray
+              const bomBacking = new Uint8Array([0x00, 0xef, 0xbb, 0xbf, 0x6f, 0x6b, 0x00]);
+              const bomSlice = bomBacking.subarray(1, 6);
+
+              return JSON.stringify({
+                roundtripOk,
+                loneSurrogateErr,
+                atobSurrogateErr,
+                r1,
+                r1Bytes,
+                r1Sentinels,
+                rPair,
+                pairBytes: Array.from(pairBuf),
+                rLone,
+                loneBytes: Array.from(loneBuf),
+                rAscii,
+                asciiBytes: Array.from(asciiBuf),
+                decStripped: dec.decode(bomSlice),
+                decKept: decKeepBom.decode(bomSlice).charCodeAt(0) === 0xfeff && decKeepBom.decode(bomSlice).slice(1) === "ok",
+              });
+            })()
+            "#,
+        )
+        .expect("encoding script should run");
+    assert_eq!(
+        string(&mut js_runtime, result),
+        r#"{"roundtripOk":true,"loneSurrogateErr":"true:InvalidCharacterError","atobSurrogateErr":"true:InvalidCharacterError","r1":{"read":3,"written":6},"r1Bytes":[97,195,169,226,130,172],"r1Sentinels":[170,170,170],"rPair":{"read":2,"written":4},"pairBytes":[240,159,152,128],"rLone":{"read":2,"written":4},"loneBytes":[239,191,189,120],"rAscii":{"read":3,"written":3},"asciiBytes":[104,101,108],"decStripped":"ok","decKept":true}"#
+    );
+}
+
+#[test]
+#[serial]
 fn pbkdf2_work_is_bounded_before_it_starts() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1037,7 +1113,7 @@ fn worker_fetch_hibernates_and_resumes_across_real_http_io() {
             op_state.put(crate::ops::MemoryByteHandles::default());
             op_state.put(crate::ops::MemoryBatchHandles::default());
             op_state.put(crate::ops::MemoryReadHandles::default());
-            op_state.put(crate::ops::PendingReplies::default());
+            op_state.put(crate::ops::ServiceFetchAborts::default());
         }
 
         let worker_source = format!(
@@ -1113,7 +1189,6 @@ fn worker_fetch_hibernates_and_resumes_across_real_http_io() {
             let mut op_state = op_state_rc.borrow_mut();
             let request_context_handle = crate::ops::register_request_secret_context(
                 &mut op_state,
-                1,
                 crate::ops::RequestExecutionContext::new(crate::ops::RequestExecutionContextInit {
                     worker_name: "hibernate-worker".to_string(),
                     generation: 1,

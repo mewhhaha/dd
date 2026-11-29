@@ -301,7 +301,7 @@ pub fn transfer_hibernated_host_state(
     move_if_present::<crate::ops::MemoryByteHandles>(&mut src, &mut dst);
     move_if_present::<crate::ops::MemoryBatchHandles>(&mut src, &mut dst);
     move_if_present::<crate::ops::MemoryReadHandles>(&mut src, &mut dst);
-    move_if_present::<crate::ops::PendingReplies>(&mut src, &mut dst);
+    move_if_present::<crate::ops::ServiceFetchAborts>(&mut src, &mut dst);
     move_if_present::<crate::ops::UnscopedFetch>(&mut src, &mut dst);
 }
 
@@ -332,7 +332,6 @@ struct RuntimeEntrypoints {
     execute_worker_handle: JsValue,
     execute_worker_direct: JsValue,
     abort_worker_request_handle: JsValue,
-    drain_request_control_queue: JsValue,
     set_time: JsValue,
 }
 
@@ -384,11 +383,6 @@ fn cache_runtime_entrypoints(runtime: &mut JsRuntime) -> Result<()> {
         execute_worker_handle: internal_function(runtime, &dd, "executeWorkerHandle")?,
         execute_worker_direct: internal_function(runtime, &dd, "executeWorkerDirect")?,
         abort_worker_request_handle: internal_function(runtime, &dd, "abortWorkerRequestHandle")?,
-        drain_request_control_queue: internal_function(
-            runtime,
-            &dd,
-            "drainRequestControlQueueHandle",
-        )?,
         set_time: internal_function(runtime, &dd, "setTime")?,
     };
     let op_state = runtime.op_state();
@@ -539,12 +533,6 @@ pub fn abort_worker_request_handle(
     )
 }
 
-pub fn drain_request_control_queue(runtime: &mut JsRuntime) -> Result<()> {
-    call_cached_noarg_function(runtime, "drainRequestControlQueueHandle", |entrypoints| {
-        entrypoints.drain_request_control_queue.clone()
-    })
-}
-
 pub fn pump_event_loop_once(runtime: &mut JsRuntime, waker: &Waker) -> Result<()> {
     let mut cx = Context::from_waker(waker);
     match runtime.poll_event_loop(&mut cx) {
@@ -628,18 +616,6 @@ fn call_cached_u32_function(
     let function = cached_entrypoint(runtime, select);
     runtime
         .call_function_u32(&function, arg)
-        .map_err(|e| PlatformError::runtime(format!("runtime entrypoint {name} threw: {e}")))?;
-    Ok(())
-}
-
-fn call_cached_noarg_function(
-    runtime: &mut JsRuntime,
-    name: &str,
-    select: impl FnOnce(&RuntimeEntrypoints) -> JsValue,
-) -> Result<()> {
-    let function = cached_entrypoint(runtime, select);
-    runtime
-        .call_function(&function, &[])
         .map_err(|e| PlatformError::runtime(format!("runtime entrypoint {name} threw: {e}")))?;
     Ok(())
 }

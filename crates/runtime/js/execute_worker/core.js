@@ -86,7 +86,6 @@ const {
   SafeMap,
   SafeMapIterator,
   SafePromiseAllSettled,
-  SafePromiseRace,
   SafeSet,
   SafeSetIterator,
   SafeWeakMap,
@@ -155,21 +154,19 @@ const {
   STREAM_PULL_ON_READ,
   appendHeaderPairs,
   asyncContext,
-  clearTimeout,
   consoleWarn,
   fromHostRequest,
   fromBlobRef,
   takeStaticRequest,
-  frozenPerfNow,
   getResponseHeaderPairs,
   headerPairs,
   hostFetchResponse,
+  preparedBodyResponse,
   claimNativeStream,
   nativeStream,
   blobFetchResponse,
   record,
   setTime,
-  setTimeout,
   syncTimeBoundary: syncFrozenTime,
   syncTimeBoundaryNow: syncFrozenTimeNow,
   tryTakeStaticResponseBody,
@@ -182,6 +179,7 @@ const {
   op_upload_append,
   op_upload_finish,
   op_upload_incoming,
+  op_upload_response,
   op_blob_take_http_body,
   op_http_body_take,
   op_http_fetch,
@@ -225,9 +223,7 @@ const {
   op_request_body_read,
   op_request_context_cancel,
   op_request_context_close,
-  op_request_control_take,
   op_request_invocation_take,
-  op_request_reply_cancel,
   op_request_wait_until_finish,
   op_request_wait_until_register,
   op_response_complete,
@@ -236,7 +232,8 @@ const {
   op_response_fail,
   op_response_start,
   op_response_write,
-  op_service_binding_fetch_start,
+  op_service_binding_abort,
+  op_service_binding_fetch,
   op_time_sleep,
   op_worker_deployment_take,
 } = core.ops;
@@ -381,14 +378,6 @@ const RequestInit = record(function RequestInit(method, body, signal) {
   this.method = method;
   this.body = body;
   this.signal = signal;
-});
-const ReplyWaitOptions = record(function ReplyWaitOptions(syncTime, signal) {
-  this.syncTime = syncTime;
-  this.signal = signal;
-});
-const ReplyWaiter = record(function ReplyWaiter(resolve, reject) {
-  this.resolve = resolve;
-  this.reject = reject;
 });
 // A worker's fetch, normalized and with its body read.
 const NormalizedFetch = record(function NormalizedFetch(method, url, headers, body, signal, redirect) {

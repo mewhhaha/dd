@@ -8,6 +8,7 @@
 // can reach and replace later.
 const { core, dd, primordials } = __bootstrap;
 const {
+  ArrayIsArray,
   ArrayPrototypePush,
   ObjectDefineProperty,
   ObjectFreeze,
@@ -50,7 +51,7 @@ const { AbortController, AbortSignal } = core.loadExtScript("ext:web/abort.js");
 const { DOMException } = core.loadExtScript("ext:web/dom_exception.js");
 // Ops fail with these classes (WebCrypto above all); throw them as the
 // DOMExceptions they name.
-const domExceptionErrors = ["DataError", "NotSupportedError", "OperationError", "QuotaExceededError", "SyntaxError", "InvalidAccessError"];
+const domExceptionErrors = ["DataError", "NotSupportedError", "OperationError", "QuotaExceededError", "SyntaxError", "InvalidAccessError", "InvalidCharacterError"];
 for (let i = 0; i < domExceptionErrors.length; i++) {
   const name = domExceptionErrors[i];
   core.ops.op_register_error_builder(
@@ -98,6 +99,8 @@ const {
 } = core.loadExtScript("ext:web/response.js");
 const { InnerBody } = core.loadExtScript("ext:web/body.js");
 const {
+  op_http_body_drop,
+  op_http_body_take,
   op_http_fetch_unscoped,
   op_http_response_close,
   op_http_response_read,
@@ -252,6 +255,64 @@ function hostFetchResponse(fetched, url, method, firstUrl = undefined, signal = 
     }
   }
   return fromInnerResponse(inner, "immutable");
+}
+
+const preparedBodies = new primordials.SafeFinalizationRegistry((id) => op_http_body_drop(id));
+
+// A Response backed by an HttpPreparedBodies handle in Rust. Bytes stay in
+// Rust until JS reads the stream, or forward zero-copy into responses,
+// cache.put, and outbound fetch/service calls.
+function preparedBodyResponse(status, headers, bodyHandle, nullBody = false) {
+  const inner = newInnerResponse(status, "");
+  inner.headerList = ArrayIsArray(headers) ? headers : [];
+  const handle = bodyHandle > 0 ? bodyHandle : 0;
+  if (nullBody || nullBodyStatus(status)) {
+    if (handle > 0) op_http_body_drop(handle);
+  } else if (handle > 0) {
+    let alive = true;
+    const source = {
+      __proto__: null,
+      prepared: handle,
+      take() {
+        if (!alive) return 0;
+        alive = false;
+        preparedBodies.unregister(source);
+        return handle;
+      },
+      finish() {
+        if (!alive) return;
+        alive = false;
+        preparedBodies.unregister(source);
+        op_http_body_drop(handle);
+      },
+    };
+    preparedBodies.register(source, handle, source);
+    inner.body = new InnerBody(nativeStream(source, () => {
+      let read = false;
+      return new ReadableStream({
+        __proto__: null,
+        pull(controller) {
+          if (!read) {
+            read = true;
+            const id = source.take();
+            if (id > 0) {
+              const bytes = op_http_body_take(id);
+              if (primordials.TypedArrayPrototypeGetByteLength(bytes) > 0) {
+                ReadableStreamDefaultControllerPrototypeEnqueue(controller, bytes);
+              }
+            }
+          }
+          ReadableStreamDefaultControllerPrototypeClose(controller);
+        },
+        cancel() {
+          source.finish();
+        },
+      }, STREAM_PULL_ON_READ);
+    }));
+  } else {
+    inner.body = new InnerBody();
+  }
+  return fromInnerResponse(inner, "response");
 }
 
 // Only the Request that resolved an object URL (or its clone) holds this
@@ -451,5 +512,6 @@ dd.headerPairs = headerPairs;
 dd.appendHeaderPairs = appendHeaderPairs;
 dd.blobFetchResponse = blobFetchResponse;
 dd.hostFetchResponse = hostFetchResponse;
+dd.preparedBodyResponse = preparedBodyResponse;
 dd.unscopedFetch = unscopedFetch;
 dd.STREAM_PULL_ON_READ = STREAM_PULL_ON_READ;
