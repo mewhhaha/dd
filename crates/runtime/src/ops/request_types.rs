@@ -3,27 +3,70 @@ use super::*;
 pub type RequestBodyChunk = std::result::Result<Bytes, String>;
 pub type RequestBodyReceiver = mpsc::Receiver<RequestBodyChunk>;
 
+#[derive(Default)]
+struct PreparedBodiesInner {
+    handles: HandleTable<Bytes>,
+    retained_bytes: usize,
+    max_retained_bytes: usize,
+}
+
 /// Bodies passed between ops by handle. An empty body takes no entry: it is
-/// handle 0.
+/// handle 0. Retains an aggregate per-isolate byte budget so unread host-backed
+/// responses cannot grow past the isolate heap limit.
 #[derive(Default, Clone)]
 pub struct HttpPreparedBodies {
-    bodies: Rc<RefCell<HandleTable<Bytes>>>,
+    bodies: Rc<RefCell<PreparedBodiesInner>>,
 }
 
 impl HttpPreparedBodies {
-    pub(crate) fn insert(&mut self, body: impl Into<Bytes>) -> u32 {
+    pub(crate) fn with_max_bytes(max_retained_bytes: usize) -> Self {
+        Self {
+            bodies: Rc::new(RefCell::new(PreparedBodiesInner {
+                handles: HandleTable::default(),
+                retained_bytes: 0,
+                max_retained_bytes,
+            })),
+        }
+    }
+
+    pub(crate) fn try_insert(
+        &mut self,
+        body: impl Into<Bytes>,
+    ) -> std::result::Result<u32, OpError> {
         let body = body.into();
         if body.is_empty() {
-            return 0;
+            return Ok(0);
         }
-        self.bodies.borrow_mut().insert(body)
+        let mut inner = self.bodies.borrow_mut();
+        let next = inner.retained_bytes.saturating_add(body.len());
+        if inner.max_retained_bytes != 0 && next > inner.max_retained_bytes {
+            return Err(OpError::range_error(format!(
+                "prepared body storage exceeded isolate heap limit ({} bytes)",
+                inner.max_retained_bytes
+            )));
+        }
+        inner.retained_bytes = next;
+        Ok(inner.handles.insert(body))
     }
 
     pub(crate) fn take(&mut self, handle: u32) -> Option<Bytes> {
         if handle == 0 {
             return Some(Bytes::new());
         }
-        self.bodies.borrow_mut().remove(handle)
+        let mut inner = self.bodies.borrow_mut();
+        let body = inner.handles.remove(handle)?;
+        inner.retained_bytes = inner.retained_bytes.saturating_sub(body.len());
+        Some(body)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.bodies.borrow().handles.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.bodies.borrow().retained_bytes
     }
 }
 
@@ -49,6 +92,11 @@ impl HttpPreparedHeaders {
             return Some(Vec::new());
         }
         self.headers.borrow_mut().remove(handle)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.headers.borrow().len()
     }
 }
 
@@ -475,5 +523,24 @@ mod tests {
         assert!(handles.get_handle(42).is_none());
         assert!(handles.get_completion(completion).is_none());
         assert!(handles.mark_wait_until_done(completion).is_none());
+    }
+}
+
+#[cfg(test)]
+mod prepared_body_tests {
+    use super::*;
+    #[test]
+    fn retained_budget_is_shared_across_detachment_and_released_on_transfer() {
+        let mut awake = HttpPreparedBodies::with_max_bytes(8);
+        let mut detached = awake.clone();
+        let first = awake.try_insert(vec![1; 5]).unwrap();
+        let second = detached.try_insert(vec![2; 3]).unwrap();
+        assert!(detached.try_insert(vec![3]).is_err());
+        assert_eq!(awake.retained_bytes(), 8);
+        awake.take(first).unwrap();
+        let next = detached.try_insert(vec![4; 5]).unwrap();
+        detached.take(second).unwrap();
+        awake.take(next).unwrap();
+        assert_eq!(awake.retained_bytes(), 0);
     }
 }

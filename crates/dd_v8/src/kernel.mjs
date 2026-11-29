@@ -5,23 +5,8 @@ import {
   start_async,
   call_sync_str,
   start_async_str,
-  call_sync_text,
-  call_sync_0,
-  call_sync_u32,
-  call_sync_u32_str,
-  call_sync_u32_str_str,
-  call_sync_u32_4,
+  /* direct op imports */
   call_sync_resp_inline,
-  start_async_u32,
-  start_async_u32_2,
-  start_async_u32_str2,
-  start_async_str2,
-  start_async_str2_u32,
-  start_async_str3,
-  start_async_str3_u32,
-  start_async_str3_u32_2,
-  start_async_str3_u32_4,
-  start_async_u32_2_str2_u32,
   utf8_encode,
   utf8_encode_into,
   utf8_decode,
@@ -557,12 +542,26 @@ function _utf8EncodeInto(source, dest) {
   const destLen = _call(_TAGetByteLength, dest);
   const srcLen = source.length;
   if (srcLen === 0 || destLen === 0) return [0, 0];
-  const limit = destLen < srcLen * 3 ? destLen : srcLen * 3;
-  const res = utf8_encode_into(source, limit);
-  const written = res.length - 4;
+  if (destLen === 1) {
+    const first = _call(_StrCharCodeAt, source, 0);
+    if (first > 0x7f) return [0, 0];
+    dest[0] = first;
+    return [1, 1];
+  }
+  // Every UTF-16 code unit encodes to at least 1 UTF-8 byte; +1 preserves
+  // lookahead if the final code unit is a leading surrogate.
+  const slice = srcLen > destLen + 1 ? _call(_StrSlice, source, 0, destLen + 1) : source;
+  const res = utf8_encode_into(slice, destLen);
+  const resLen = _call(_TAGetByteLength, res);
+  const written = resLen - 4;
   const read = (res[0] | (res[1] << 8) | (res[2] << 16) | (res[3] << 24)) >>> 0;
   if (written > 0) {
-    _call(_TASet, dest, _call(_TASubarray, res, 4), 0);
+    const view = new _Uint8Array(
+      _call(_TAGetBuffer, res),
+      _call(_TAGetByteOffset, res) + 4,
+      written,
+    );
+    _call(_TASet, dest, view, 0);
   }
   return [read, written];
 }
@@ -697,7 +696,7 @@ function _encodeWireLeaf(w, val) {
 // Fast zero-allocation pre-flight budget check so expanding arguments (e.g. 600 MiB of repeated strings)
 // fail immediately with TypeError("op argument is too large") without growing a huge Uint8Array first.
 function _checkWireBudget(args, budget) {
-  let cost = 4;
+  let cost = 0;
   const ancestors = new _Set();
   const stack = new _Array(16);
   let sp = 0;
@@ -738,7 +737,7 @@ function _checkWireBudget(args, budget) {
       let pushed = false;
       while (f.idx < f.keys.length) {
         const k = f.keys[f.idx++];
-        cost += 16 + k.length;
+        cost += k.length;
         if (cost > budget) throw new _TypeError("op argument is too large");
         let v;
         try { v = f.obj[k]; } catch { continue; }
@@ -749,6 +748,8 @@ function _checkWireBudget(args, budget) {
           stack[sp++] = { kind: 0, val: v, depth: f.depth };
           pushed = true;
           break;
+        } else {
+          cost += 16;
         }
       }
       if (!pushed) sp--;
@@ -1330,6 +1331,12 @@ function _decodeStrErr(resp) {
 function _isI32(v) {
   return typeof v === "number" && (v | 0) === v && (v !== 0 || 1 / v > 0);
 }
+
+function _isWireInteger(v) {
+  return _isI32(v) || (typeof v === "number" && v > 0x7fffffff && (v >>> 0) === v);
+}
+
+/* direct op dispatch */
 
 function _flattenHeaderPairs(headers) {
   if (typeof headers !== "object" || headers === null || _isProxy(headers) || !_ArrayIsArray(headers)) {
@@ -2400,7 +2407,8 @@ function _makeSyncOp(opId, name) {
         if (flat !== null && (flat.length + body.length) * 2 <= _maxOpArgBytes) {
           const resp = call_sync_resp_inline(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0);
           const tag = resp[0];
-          if (tag !== "F" && tag !== "B") {
+          if (tag === "B") return _decodeSyncResult(call_sync(0x7fffffff, _emptyArgsWire));
+          if (tag !== "F") {
             return _decodeStrValue(resp);
           }
         }
@@ -2426,50 +2434,14 @@ function _makeSyncOp(opId, name) {
     fn = function () {
       const n = arguments.length;
       if (!useBinary) {
-        let resp = null;
-        if (n === 0) {
-          resp = call_sync_0(opId);
-        } else if (n === 1) {
-          const a0 = arguments[0];
-          if (_isI32(a0)) {
-            resp = call_sync_u32(opId, a0);
-          } else if (typeof a0 === "string" && a0.length * 2 <= _maxOpArgBytes) {
-            resp = call_sync_text(opId, a0);
-          }
-        } else if (n === 2) {
-          const a0 = arguments[0];
-          const a1 = arguments[1];
-          if (_isI32(a0) && typeof a1 === "string" && a1.length * 2 <= _maxOpArgBytes) {
-            resp = call_sync_u32_str(opId, a0, a1);
-          }
-        } else if (n === 3) {
-          const a0 = arguments[0];
-          const a1 = arguments[1];
-          const a2 = arguments[2];
-          if (
-            _isI32(a0)
-            && typeof a1 === "string"
-            && typeof a2 === "string"
-            && (a1.length + a2.length) * 2 <= _maxOpArgBytes
-          ) {
-            resp = call_sync_u32_str_str(opId, a0, a1, a2);
-          }
-        } else if (n === 4) {
-          const a0 = arguments[0];
-          const a1 = arguments[1];
-          const a2 = arguments[2];
-          const a3 = arguments[3];
-          if (_isI32(a0) && _isI32(a1) && _isI32(a2) && _isI32(a3)) {
-            resp = call_sync_u32_4(opId, a0, a1, a2, a3);
-          }
-        }
-        if (resp === null) {
+        let resp = _trySyncArgs(opId, arguments);
+        if (resp === undefined) {
           const jsonArgs = _tryEncodeStrArgs(arguments, n);
           if (jsonArgs !== null) {
             resp = call_sync_str(opId, jsonArgs);
           }
         }
-        if (resp !== null) {
+        if (resp !== undefined) {
           const tag = resp[0];
           if (tag === "B") { // binary fallback (op returned Bytes/BigInt/etc.)
             useBinary = true;
@@ -2511,105 +2483,7 @@ function _makeAsyncOp(opId, name) {
     if (!useBinary) {
       let resp;
       try {
-        if (n === 1) {
-          const a0 = arguments[0];
-          if (_isI32(a0)) {
-            resp = start_async_u32(opId, a0);
-          }
-        } else if (n === 2) {
-          const a0 = arguments[0];
-          const a1 = arguments[1];
-          if (_isI32(a0) && _isI32(a1)) {
-            resp = start_async_u32_2(opId, a0, a1);
-          } else if (typeof a0 === "string" && typeof a1 === "string" && (a0.length + a1.length) * 2 <= _maxOpArgBytes) {
-            resp = start_async_str2(opId, a0, a1);
-          }
-        } else if (n === 3) {
-          const a0 = arguments[0];
-          const a1 = arguments[1];
-          const a2 = arguments[2];
-          if (
-            _isI32(a0)
-            && typeof a1 === "string"
-            && typeof a2 === "string"
-            && (a1.length + a2.length) * 2 <= _maxOpArgBytes
-          ) {
-            resp = start_async_u32_str2(opId, a0, a1, a2);
-          } else if (
-            typeof a0 === "string"
-            && typeof a1 === "string"
-            && typeof a2 === "string"
-            && (a0.length + a1.length + a2.length) * 2 <= _maxOpArgBytes
-          ) {
-            resp = start_async_str3(opId, a0, a1, a2);
-          } else if (
-            typeof a0 === "string"
-            && typeof a1 === "string"
-            && _isI32(a2)
-            && (a0.length + a1.length) * 2 <= _maxOpArgBytes
-          ) {
-            resp = start_async_str2_u32(opId, a0, a1, a2);
-          }
-        } else if (n === 4) {
-          const a0 = arguments[0];
-          const a1 = arguments[1];
-          const a2 = arguments[2];
-          const a3 = arguments[3];
-          if (
-            typeof a0 === "string"
-            && typeof a1 === "string"
-            && typeof a2 === "string"
-            && _isI32(a3)
-            && (a0.length + a1.length + a2.length) * 2 <= _maxOpArgBytes
-          ) {
-            resp = start_async_str3_u32(opId, a0, a1, a2, a3);
-          }
-        } else if (n === 5) {
-          const a0 = arguments[0];
-          const a1 = arguments[1];
-          const a2 = arguments[2];
-          const a3 = arguments[3];
-          const a4 = arguments[4];
-          if (
-            _isI32(a0)
-            && _isI32(a1)
-            && typeof a2 === "string"
-            && typeof a3 === "string"
-            && _isI32(a4)
-            && (a2.length + a3.length) * 2 <= _maxOpArgBytes
-          ) {
-            resp = start_async_u32_2_str2_u32(opId, a0, a1, a2, a3, a4);
-          } else if (
-            typeof a0 === "string"
-            && typeof a1 === "string"
-            && typeof a2 === "string"
-            && _isI32(a3)
-            && _isI32(a4)
-            && (a0.length + a1.length + a2.length) * 2 <= _maxOpArgBytes
-          ) {
-            resp = start_async_str3_u32_2(opId, a0, a1, a2, a3, a4);
-          }
-        } else if (n === 7) {
-          const a0 = arguments[0];
-          const a1 = arguments[1];
-          const a2 = arguments[2];
-          const a3 = arguments[3];
-          const a4 = arguments[4];
-          const a5 = arguments[5];
-          const a6 = arguments[6];
-          if (
-            typeof a0 === "string"
-            && typeof a1 === "string"
-            && typeof a2 === "string"
-            && _isI32(a3)
-            && _isI32(a4)
-            && _isI32(a5)
-            && _isI32(a6)
-            && (a0.length + a1.length + a2.length) * 2 <= _maxOpArgBytes
-          ) {
-            resp = start_async_str3_u32_4(opId, a0, a1, a2, a3, a4, a5, a6);
-          }
-        }
+        resp = _tryAsyncArgs(opId, arguments);
         if (resp === undefined) {
           const jsonArgs = _tryEncodeStrArgs(arguments, n);
           if (jsonArgs !== null) {

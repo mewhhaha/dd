@@ -45,7 +45,12 @@ const readFetchBody = async (request, signal, current) => {
         handle = await op_upload_response(responseId, maxBytes);
       } else if (source.prepared > 0) {
         const preparedId = source.take();
-        handle = op_upload_store({ __proto__: null, prepared: preparedId }, maxBytes);
+        try {
+          handle = op_upload_store({ __proto__: null, prepared: preparedId }, maxBytes);
+        } catch (error) {
+          op_http_body_drop(preparedId);
+          throw error;
+        }
       } else {
         handle = op_upload_store({ __proto__: null, blob: source.blob }, maxBytes);
       }
@@ -56,8 +61,9 @@ const readFetchBody = async (request, signal, current) => {
       claim.finish();
       return handle;
     } catch (error) {
+      if (source.signal && AbortSignalPrototypeGetAborted(source.signal)) error = abortErrorForSignal(source.signal);
+      if (AbortSignalPrototypeGetAborted(signal)) error = abortErrorForSignal(signal);
       claim.finish(error);
-      if (AbortSignalPrototypeGetAborted(signal)) throw abortErrorForSignal(signal);
       throw error;
     } finally {
       if (stop) {

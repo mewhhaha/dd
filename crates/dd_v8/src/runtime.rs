@@ -12,7 +12,7 @@ use crate::platform;
 use crate::serde_v8::{
     self, WireValue, decode_json_args, decode_wire_args, encode_err_envelope, encode_ok_envelope,
     encode_pending_envelope, encode_str_err, encode_str_pending, encode_wire, str_to_utf16,
-    try_encode_str_ok, utf16_to_string_strict,
+    try_encode_str_ok, utf16_to_string_strict, wire_args_within_budget,
 };
 use crate::state::OpState;
 use crate::wasm_api::WasmHostState;
@@ -38,7 +38,7 @@ const MAX_OPS_PER_TICK: usize = 1024;
 #[repr(C, align(65536))]
 struct PageAligned<T: ?Sized>(T);
 
-const KERNEL_MJS: &str = include_str!("kernel.mjs");
+const KERNEL_MJS: &str = include_str!(concat!(env!("OUT_DIR"), "/kernel.mjs"));
 static PRECOMPILED_KERNEL_STORAGE: PageAligned<
     [u8; include_bytes!(concat!(env!("OUT_DIR"), "/dd_v8_kernel.wtmn")).len()],
 > = PageAligned(*include_bytes!(concat!(
@@ -122,19 +122,21 @@ impl JsValue {
 #[derive(Clone)]
 pub struct RuntimeHandle {
     interrupt: Option<wasmtime::InterruptHandle>,
+    active_guest_interrupt: Arc<Mutex<Option<wasmtime::InterruptHandle>>>,
     terminated: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     inspector: Arc<OnceLock<InspectorHandle>>,
 }
 
 impl RuntimeHandle {
-    pub(crate) fn from_interrupt(
-        interrupt: wasmtime::InterruptHandle,
+    pub(crate) fn for_guest(
+        active_guest_interrupt: Arc<Mutex<Option<wasmtime::InterruptHandle>>>,
         terminated: Arc<AtomicBool>,
         alive: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            interrupt: Some(interrupt),
+            interrupt: None,
+            active_guest_interrupt,
             terminated,
             alive,
             inspector: Arc::new(OnceLock::new()),
@@ -150,6 +152,13 @@ impl RuntimeHandle {
         self.terminated.store(true, Ordering::Release);
         if let Some(ref handle) = self.interrupt {
             handle.interrupt();
+        }
+        if let Some(ref guest) = *self
+            .active_guest_interrupt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            guest.interrupt();
         }
         if let Some(inspector) = self.inspector.get() {
             inspector.wake_for_termination();
@@ -564,6 +573,8 @@ struct RuntimeState {
     loader: Rc<dyn ModuleLoader>,
     modules: RefCell<ModuleMap>,
     wasm: RefCell<WasmHostState>,
+    terminated: Arc<AtomicBool>,
+    active_guest_interrupt: Arc<Mutex<Option<wasmtime::InterruptHandle>>>,
     inspector: Arc<OnceLock<InspectorHandle>>,
     last_wire_out: RefCell<Vec<u8>>,
     pending_bytes_fallback: RefCell<Option<Vec<u8>>>,
@@ -909,6 +920,7 @@ impl JsRuntime {
         };
         let terminated = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
+        let active_guest_interrupt = Arc::new(Mutex::new(None));
         let inspector_handle = Arc::new(OnceLock::new());
         let state = Rc::new(RuntimeState {
             op_state: Rc::new(RefCell::new(OpState::new(Arc::clone(&waker)))),
@@ -921,6 +933,8 @@ impl JsRuntime {
             loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
             modules: RefCell::new(ModuleMap::default()),
             wasm: RefCell::new(WasmHostState::new()),
+            terminated: Arc::clone(&terminated),
+            active_guest_interrupt,
             inspector: Arc::clone(&inspector_handle),
             last_wire_out: RefCell::new(Vec::new()),
             pending_bytes_fallback: RefCell::new(None),
@@ -992,6 +1006,7 @@ impl JsRuntime {
     pub fn handle(&mut self) -> RuntimeHandle {
         RuntimeHandle {
             interrupt: self.interrupt_handle.clone(),
+            active_guest_interrupt: Arc::clone(&self.state.active_guest_interrupt),
             terminated: Arc::clone(&self.terminated),
             alive: Arc::clone(&self.alive),
             inspector: Arc::clone(&self.inspector_handle),
@@ -2161,6 +2176,7 @@ impl JsRuntime {
         let waker = Arc::new(AtomicWaker::new());
         let terminated = Arc::new(AtomicBool::new(false));
         let alive = Arc::new(AtomicBool::new(true));
+        let active_guest_interrupt = Arc::new(Mutex::new(None));
         let inspector_handle = Arc::new(OnceLock::new());
         let op_state = match existing_op_state {
             Some(existing) => {
@@ -2180,6 +2196,8 @@ impl JsRuntime {
             loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
             modules: RefCell::new(module_map),
             wasm: RefCell::new(wasm_host_state),
+            terminated: Arc::clone(&terminated),
+            active_guest_interrupt,
             inspector: Arc::clone(&inspector_handle),
             last_wire_out: RefCell::new(Vec::new()),
             pending_bytes_fallback: RefCell::new(None),
@@ -2956,6 +2974,9 @@ fn register_dd_foreigns(
 
     // 2c-direct: Zero-JSON typed fast paths for the hottest dd sync/async ops.
     fn dispatch_sync_direct(state: &RuntimeState, op_id: usize, decoded: &[WireValue]) -> Vec<u16> {
+        if !wire_args_within_budget(decoded, state.max_op_argument_bytes) {
+            return encode_str_err(&OpError::type_error("op argument is too large"));
+        }
         let Some(op) = state.ops.get(op_id) else {
             return encode_str_err(&OpError::new(format!("unknown op id {op_id}")));
         };
@@ -2980,6 +3001,9 @@ fn register_dd_foreigns(
         op_id: usize,
         decoded: &[WireValue],
     ) -> Vec<u16> {
+        if !wire_args_within_budget(decoded, state.max_op_argument_bytes) {
+            return encode_str_err(&OpError::type_error("op argument is too large"));
+        }
         let Some(op) = state.ops.get(op_id) else {
             return encode_str_err(&OpError::new(format!("unknown op id {op_id}")));
         };
@@ -3025,144 +3049,49 @@ fn register_dd_foreigns(
         encode_str_pending(id)
     }
 
-    embedded
-        .register_foreign(linker, "dd", "call_sync_0", |caller, args| {
-            let [ForeignValue::Number(op_id_f)] = args.as_slice() else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            Ok(ForeignValue::StringUtf16(dispatch_sync_direct(
-                state,
-                *op_id_f as usize,
-                &[],
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign call_sync_0: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "call_sync_u32", |caller, args| {
-            let [ForeignValue::Number(op_id_f), ForeignValue::Number(a0)] = args.as_slice() else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            let decoded = [WireValue::I32(*a0 as i32)];
-            Ok(ForeignValue::StringUtf16(dispatch_sync_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign call_sync_u32: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "call_sync_text", |caller, args| {
-            let [ForeignValue::Number(op_id_f), ForeignValue::StringUtf16(u0)] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            if u0.len().saturating_mul(2) > state.max_op_argument_bytes {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            }
-            let Some(s0) = utf16_to_string_strict(u0) else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let decoded = [WireValue::String(s0)];
-            Ok(ForeignValue::StringUtf16(dispatch_sync_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign call_sync_text: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "call_sync_u32_str", |caller, args| {
-            let [
-                ForeignValue::Number(op_id_f),
-                ForeignValue::Number(a0),
-                ForeignValue::StringUtf16(u0),
-            ] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            if u0.len().saturating_mul(2) > state.max_op_argument_bytes {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            }
-            let Some(s0) = utf16_to_string_strict(u0) else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let decoded = [WireValue::I32(*a0 as i32), WireValue::String(s0)];
-            Ok(ForeignValue::StringUtf16(dispatch_sync_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign call_sync_u32_str: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "call_sync_u32_str_str", |caller, args| {
-            let [
-                ForeignValue::Number(op_id_f),
-                ForeignValue::Number(a0),
-                ForeignValue::StringUtf16(u0),
-                ForeignValue::StringUtf16(u1),
-            ] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            if u0.len().saturating_add(u1.len()).saturating_mul(2) > state.max_op_argument_bytes {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            }
-            let (Some(s0), Some(s1)) = (utf16_to_string_strict(u0), utf16_to_string_strict(u1))
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let decoded = [
-                WireValue::I32(*a0 as i32),
-                WireValue::String(s0),
-                WireValue::String(s1),
-            ];
-            Ok(ForeignValue::StringUtf16(dispatch_sync_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign call_sync_u32_str_str: {e}")))?;
+    for &(name, types) in crate::foreign::DIRECT_OPS {
+        let sync = name.starts_with("call_sync_");
+        embedded
+            .register_foreign(linker, "dd", name, move |caller, args| {
+                let Some((ForeignValue::Number(id), values)) = args.split_first() else {
+                    return Err(wasmtime::Error::msg("missing direct op ID"));
+                };
+                let ptr = caller
+                    .data()
+                    .user_data::<StatePtr>()
+                    .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
+                    .0;
+                // SAFETY: foreign calls execute synchronously inside the owning JsRuntime.
+                let state = unsafe { &*ptr };
+                let mut decoded = [const { WireValue::Undefined }; 7];
+                debug_assert_eq!(values.len(), types.len());
+                let args = &mut decoded[..values.len()];
+                for (dst, value) in args.iter_mut().zip(values) {
+                    *dst = match value {
+                        ForeignValue::Number(n) if f64::from(*n as i32) == *n => {
+                            WireValue::I32(*n as i32)
+                        }
+                        ForeignValue::Number(n) => WireValue::F64(*n),
+                        ForeignValue::StringUtf16(units)
+                            if units.len() <= state.max_op_argument_bytes =>
+                        {
+                            let Some(string) = utf16_to_string_strict(units) else {
+                                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+                            };
+                            WireValue::String(string)
+                        }
+                        _ => return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')])),
+                    };
+                }
+                let result = if sync {
+                    dispatch_sync_direct(state, *id as usize, args)
+                } else {
+                    dispatch_async_direct(state, *id as usize, args)
+                };
+                Ok(ForeignValue::StringUtf16(result))
+            })
+            .map_err(|error| Error::new(format!("register_foreign {name}: {error}")))?;
+    }
 
     embedded
         .register_foreign(linker, "dd", "call_sync_resp_inline", |caller, args| {
@@ -3233,446 +3162,7 @@ fn register_dd_foreigns(
         })
         .map_err(|e| Error::new(format!("register_foreign call_sync_resp_inline: {e}")))?;
 
-    embedded
-        .register_foreign(linker, "dd", "call_sync_u32_4", |caller, args| {
-            let [
-                ForeignValue::Number(op_id_f),
-                ForeignValue::Number(a0),
-                ForeignValue::Number(a1),
-                ForeignValue::Number(a2),
-                ForeignValue::Number(a3),
-            ] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            let decoded = [
-                WireValue::I32(*a0 as i32),
-                WireValue::I32(*a1 as i32),
-                WireValue::I32(*a2 as i32),
-                WireValue::I32(*a3 as i32),
-            ];
-            Ok(ForeignValue::StringUtf16(dispatch_sync_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign call_sync_u32_4: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "start_async_u32", |caller, args| {
-            let [ForeignValue::Number(op_id_f), ForeignValue::Number(a0)] = args.as_slice() else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            let decoded = [WireValue::I32(*a0 as i32)];
-            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign start_async_u32: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "start_async_u32_2", |caller, args| {
-            let [
-                ForeignValue::Number(op_id_f),
-                ForeignValue::Number(a0),
-                ForeignValue::Number(a1),
-            ] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            let decoded = [WireValue::I32(*a0 as i32), WireValue::I32(*a1 as i32)];
-            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign start_async_u32_2: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "start_async_u32_str2", |caller, args| {
-            let [
-                ForeignValue::Number(op_id_f),
-                ForeignValue::Number(a0),
-                ForeignValue::StringUtf16(u0),
-                ForeignValue::StringUtf16(u1),
-            ] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            if u0.len().saturating_add(u1.len()).saturating_mul(2) > state.max_op_argument_bytes {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            }
-            let (Some(s0), Some(s1)) = (utf16_to_string_strict(u0), utf16_to_string_strict(u1))
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let decoded = [
-                WireValue::I32(*a0 as i32),
-                WireValue::String(s0),
-                WireValue::String(s1),
-            ];
-            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign start_async_u32_str2: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "start_async_str2", |caller, args| {
-            let [
-                ForeignValue::Number(op_id_f),
-                ForeignValue::StringUtf16(u0),
-                ForeignValue::StringUtf16(u1),
-            ] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            if u0.len().saturating_add(u1.len()).saturating_mul(2) > state.max_op_argument_bytes {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            }
-            let (Some(s0), Some(s1)) = (utf16_to_string_strict(u0), utf16_to_string_strict(u1))
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let decoded = [WireValue::String(s0), WireValue::String(s1)];
-            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign start_async_str2: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "start_async_str3", |caller, args| {
-            let [
-                ForeignValue::Number(op_id_f),
-                ForeignValue::StringUtf16(u0),
-                ForeignValue::StringUtf16(u1),
-                ForeignValue::StringUtf16(u2),
-            ] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            if u0
-                .len()
-                .saturating_add(u1.len())
-                .saturating_add(u2.len())
-                .saturating_mul(2)
-                > state.max_op_argument_bytes
-            {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            }
-            let (Some(s0), Some(s1), Some(s2)) = (
-                utf16_to_string_strict(u0),
-                utf16_to_string_strict(u1),
-                utf16_to_string_strict(u2),
-            ) else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let decoded = [
-                WireValue::String(s0),
-                WireValue::String(s1),
-                WireValue::String(s2),
-            ];
-            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign start_async_str3: {e}")))?;
-
-    embedded
-        .register_foreign(
-            linker,
-            "dd",
-            "start_async_u32_2_str2_u32",
-            |caller, args| {
-                let [
-                    ForeignValue::Number(op_id_f),
-                    ForeignValue::Number(a0),
-                    ForeignValue::Number(a1),
-                    ForeignValue::StringUtf16(u0),
-                    ForeignValue::StringUtf16(u1),
-                    ForeignValue::Number(a2),
-                ] = args.as_slice()
-                else {
-                    return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-                };
-                let state_ptr = caller
-                    .data()
-                    .user_data::<StatePtr>()
-                    .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                    .0;
-                // SAFETY: Synchronous call inside `&mut JsRuntime`.
-                let state = unsafe { &*state_ptr };
-                if u0.len().saturating_add(u1.len()).saturating_mul(2) > state.max_op_argument_bytes
-                {
-                    return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-                }
-                let (Some(s0), Some(s1)) = (utf16_to_string_strict(u0), utf16_to_string_strict(u1))
-                else {
-                    return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-                };
-                let decoded = [
-                    WireValue::I32(*a0 as i32),
-                    WireValue::I32(*a1 as i32),
-                    WireValue::String(s0),
-                    WireValue::String(s1),
-                    WireValue::I32(*a2 as i32),
-                ];
-                Ok(ForeignValue::StringUtf16(dispatch_async_direct(
-                    state,
-                    *op_id_f as usize,
-                    &decoded,
-                )))
-            },
-        )
-        .map_err(|e| Error::new(format!("register_foreign start_async_u32_2_str2_u32: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "start_async_str2_u32", |caller, args| {
-            let [
-                ForeignValue::Number(op_id_f),
-                ForeignValue::StringUtf16(u0),
-                ForeignValue::StringUtf16(u1),
-                ForeignValue::Number(a0),
-            ] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            if u0.len().saturating_add(u1.len()).saturating_mul(2) > state.max_op_argument_bytes {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            }
-            let (Some(s0), Some(s1)) = (utf16_to_string_strict(u0), utf16_to_string_strict(u1))
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let decoded = [
-                WireValue::String(s0),
-                WireValue::String(s1),
-                WireValue::I32(*a0 as i32),
-            ];
-            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign start_async_str2_u32: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "start_async_str3_u32", |caller, args| {
-            let [
-                ForeignValue::Number(op_id_f),
-                ForeignValue::StringUtf16(u0),
-                ForeignValue::StringUtf16(u1),
-                ForeignValue::StringUtf16(u2),
-                ForeignValue::Number(a0),
-            ] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            if u0
-                .len()
-                .saturating_add(u1.len())
-                .saturating_add(u2.len())
-                .saturating_mul(2)
-                > state.max_op_argument_bytes
-            {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            }
-            let (Some(s0), Some(s1), Some(s2)) = (
-                utf16_to_string_strict(u0),
-                utf16_to_string_strict(u1),
-                utf16_to_string_strict(u2),
-            ) else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let decoded = [
-                WireValue::String(s0),
-                WireValue::String(s1),
-                WireValue::String(s2),
-                WireValue::I32(*a0 as i32),
-            ];
-            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign start_async_str3_u32: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "start_async_str3_u32_2", |caller, args| {
-            let [
-                ForeignValue::Number(op_id_f),
-                ForeignValue::StringUtf16(u0),
-                ForeignValue::StringUtf16(u1),
-                ForeignValue::StringUtf16(u2),
-                ForeignValue::Number(a0),
-                ForeignValue::Number(a1),
-            ] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            if u0
-                .len()
-                .saturating_add(u1.len())
-                .saturating_add(u2.len())
-                .saturating_mul(2)
-                > state.max_op_argument_bytes
-            {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            }
-            let (Some(s0), Some(s1), Some(s2)) = (
-                utf16_to_string_strict(u0),
-                utf16_to_string_strict(u1),
-                utf16_to_string_strict(u2),
-            ) else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let decoded = [
-                WireValue::String(s0),
-                WireValue::String(s1),
-                WireValue::String(s2),
-                WireValue::I32(*a0 as i32),
-                WireValue::I32(*a1 as i32),
-            ];
-            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign start_async_str3_u32_2: {e}")))?;
-
-    embedded
-        .register_foreign(linker, "dd", "start_async_str3_u32_4", |caller, args| {
-            let [
-                ForeignValue::Number(op_id_f),
-                ForeignValue::StringUtf16(u0),
-                ForeignValue::StringUtf16(u1),
-                ForeignValue::StringUtf16(u2),
-                ForeignValue::Number(a0),
-                ForeignValue::Number(a1),
-                ForeignValue::Number(a2),
-                ForeignValue::Number(a3),
-            ] = args.as_slice()
-            else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let state_ptr = caller
-                .data()
-                .user_data::<StatePtr>()
-                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
-                .0;
-            // SAFETY: Synchronous call inside `&mut JsRuntime`.
-            let state = unsafe { &*state_ptr };
-            if u0
-                .len()
-                .saturating_add(u1.len())
-                .saturating_add(u2.len())
-                .saturating_mul(2)
-                > state.max_op_argument_bytes
-            {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            }
-            let (Some(s0), Some(s1), Some(s2)) = (
-                utf16_to_string_strict(u0),
-                utf16_to_string_strict(u1),
-                utf16_to_string_strict(u2),
-            ) else {
-                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
-            };
-            let decoded = [
-                WireValue::String(s0),
-                WireValue::String(s1),
-                WireValue::String(s2),
-                WireValue::I32(*a0 as i32),
-                WireValue::I32(*a1 as i32),
-                WireValue::I32(*a2 as i32),
-                WireValue::I32(*a3 as i32),
-            ];
-            Ok(ForeignValue::StringUtf16(dispatch_async_direct(
-                state,
-                *op_id_f as usize,
-                &decoded,
-            )))
-        })
-        .map_err(|e| Error::new(format!("register_foreign start_async_str3_u32_4: {e}")))?;
-
-    // 2d. `dd.utf8_encode(text: StringUtf16) -> Bytes`
+    // Native UTF-8 encoding.
     embedded
         .register_foreign(linker, "dd", "utf8_encode", |_caller, args| {
             let [ForeignValue::StringUtf16(units)] = args.as_slice() else {
@@ -3710,13 +3200,29 @@ fn register_dd_foreigns(
                 (*max_f as usize).min(units.len().saturating_mul(3))
             };
             let ascii_limit = units.len().min(max_bytes);
-            if units[..ascii_limit].iter().all(|&u| u < 0x80) {
-                let mut out = Vec::with_capacity(4 + ascii_limit);
+            // Reduce one block at a time so the ASCII scan can use SIMD.
+            let (blocks, tail) = units[..ascii_limit].as_chunks::<32>();
+            let ascii = blocks
+                .iter()
+                .all(|block| block.iter().fold(0u16, |bits, unit| bits | unit) < 0x80)
+                && tail.iter().all(|&unit| unit < 0x80);
+            if ascii {
+                let mut out = Vec::new();
+                let cap = ascii_limit
+                    .checked_add(4)
+                    .ok_or_else(|| wasmtime::Error::msg("utf8_encode_into size overflow"))?;
+                out.try_reserve_exact(cap)
+                    .map_err(|_| wasmtime::Error::msg("utf8_encode_into allocation failed"))?;
                 out.extend_from_slice(&(ascii_limit as u32).to_le_bytes());
                 out.extend(units[..ascii_limit].iter().map(|&u| u as u8));
                 return Ok(ForeignValue::Bytes(out));
             }
-            let mut out = Vec::with_capacity(4 + max_bytes);
+            let mut out = Vec::new();
+            let cap = max_bytes
+                .checked_add(4)
+                .ok_or_else(|| wasmtime::Error::msg("utf8_encode_into size overflow"))?;
+            out.try_reserve_exact(cap)
+                .map_err(|_| wasmtime::Error::msg("utf8_encode_into allocation failed"))?;
             out.extend_from_slice(&0u32.to_le_bytes());
             let mut i = 0usize;
             let mut written = 0usize;
@@ -3884,6 +3390,8 @@ fn register_dd_foreigns(
                 *kind_f as u32,
                 payload,
                 state.max_op_argument_bytes,
+                &state.terminated,
+                &state.active_guest_interrupt,
             );
             Ok(ForeignValue::Bytes(out))
         })

@@ -48,6 +48,11 @@ impl<T> HandleTable<T> {
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
         self.values.retain(|_, value| keep(value));
     }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.values.len()
+    }
 }
 
 /// A value in an [`OwnedHandleTable`], which belongs to one request.

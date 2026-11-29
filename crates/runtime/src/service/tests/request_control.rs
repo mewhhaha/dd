@@ -95,7 +95,9 @@ async fn async_reply_timeout_surfaces_explicit_error() {
         max_isolates_per_worker: 1,
         max_inflight_per_isolate: 2,
         request_wall_timeout: Duration::from_millis(80),
-        scale_tick: Duration::from_millis(10),
+        // Exercise the binding's reply deadline before the periodic watchdog
+        // can retire the parent using the same wall-time limit.
+        scale_tick: Duration::from_secs(5),
         ..RuntimeConfig::default()
     })
     .await;

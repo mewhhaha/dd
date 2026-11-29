@@ -360,24 +360,34 @@ async fn drive(
 
     // Like importScripts in a worker: an error stops the scripts after it,
     // and reaches the harness as an `error` event.
-    let mut loaded = true;
+    // Scriptw evaluates each execute_script call in a fresh lexical scope.
+    // Helpers and the test share a classic worker's top-level bindings.
+    let mut source = String::new();
+    let mut load_error = None;
     for path in &scripts {
-        let name = format!("{origin}/{path}");
-        let result = checkout
-            .read_text(path)
-            .map_err(|error| Error::new(format!("NetworkError: could not load {name}: {error}")))
-            .and_then(|source| isolate.execute_script(&name, &source).map(drop));
-        if let Err(error) = result {
-            if error.is_terminated() {
-                return Ok(Some(Cut::Runaway));
+        match checkout.read_text(path) {
+            Ok(script) => {
+                source.push_str(&script);
+                source.push_str("\n;\n");
             }
-            report(isolate, "uncaughtError", error.message())?;
-            loaded = false;
-            break;
+            Err(error) => {
+                load_error = Some(format!(
+                    "NetworkError: could not load {origin}/{path}: {error}"
+                ));
+                break;
+            }
         }
     }
-    if loaded
-        && file.kind == Kind::Any
+    if let Err(error) = isolate.execute_script(&url, &source) {
+        if error.is_terminated() {
+            return Ok(Some(Cut::Runaway));
+        }
+        load_error = Some(error.message().to_string());
+    }
+    if let Some(error) = &load_error {
+        report(isolate, "uncaughtError", error)?;
+    }
+    if (file.kind == Kind::Any || load_error.is_some())
         && let Err(error) = isolate.execute_script("<wpt:done>", "done();")
     {
         if error.is_terminated() {
@@ -428,7 +438,9 @@ fn report(isolate: &mut WorkerIsolate, hook: &str, message: &str) -> Result<(), 
             if error.is_terminated() {
                 Ok(())
             } else {
-                Err(format!("could not report an error to the harness: {error}"))
+                Err(format!(
+                    "script error {message}; reporting it to the harness failed: {error}"
+                ))
             }
         })
 }
@@ -544,6 +556,44 @@ mod tests {
             origin_of("https://web-platform.test:8443/a/b.js"),
             "https://web-platform.test:8443"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the pinned WPT checkout from scripts/wpt/fetch.sh"]
+    async fn classic_worker_registers_every_subtest_and_shares_meta_helpers() {
+        let root = std::env::var_os("WPT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.cache/wpt"));
+        let checkout = Checkout::open(&root).unwrap();
+        for (path, count) in [
+            ("html/webappapis/atob/base64.any.js", 380),
+            ("encoding/encodeInto.any.js", 111),
+        ] {
+            let mut job = job(path, Kind::Any, "");
+            Arc::get_mut(&mut job.file).unwrap().meta =
+                crate::manifest::parse_meta(&checkout.read_text(path).unwrap());
+            let outcome = run_job(&job, &checkout, Duration::from_secs(60)).await;
+            assert_eq!(
+                outcome.harness,
+                HarnessStatus::Ok,
+                "{:?}",
+                outcome.harness_message
+            );
+            assert_eq!(outcome.subtests.len(), count, "{path}");
+            assert!(
+                outcome
+                    .subtests
+                    .iter()
+                    .any(|test| test.status == SubtestStatus::Pass)
+            );
+            assert!(outcome.subtests.iter().all(|test| {
+                !test
+                    .message
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("createBuffer is not defined")
+            }));
+        }
     }
 
     #[test]

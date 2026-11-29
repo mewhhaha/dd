@@ -1,6 +1,7 @@
 use super::*;
 pub(super) enum IsolateCommand {
     Execute {
+        wasm_cancel: Option<dd_v8::PureWasmCancellation>,
         runtime_request_id: String,
         completion_token: String,
         request_context: Box<RequestExecutionContext>,

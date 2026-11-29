@@ -499,6 +499,17 @@ fn a_new_isolate_reads_the_current_time() {
         )
         .expect("clock script should run");
     assert_eq!(string(&mut js_runtime, value), "[true,true,true]");
+    let value = execute_internal(
+        &mut js_runtime,
+        r#"
+        const start = performance.now();
+        const wall = Date.now();
+        __bootstrap.dd.setTime(wall + 10, start + 10);
+        __bootstrap.dd.setTime(wall, start);
+        return Date.now() === wall && performance.now() === start + 10;
+    "#,
+    );
+    assert_eq!(string(&mut js_runtime, value), "true");
 }
 
 #[test]
@@ -595,6 +606,14 @@ fn native_base64_and_text_encoding_edge_cases() {
               const rLone = enc.encodeInto("\uD800x", loneBuf);
               const asciiBuf = new Uint8Array(3);
               const rAscii = enc.encodeInto("hello", asciiBuf);
+              for (const offset of [31, 32, 63, 64]) {
+                const prefix = "a".repeat(offset);
+                const buf = new Uint8Array(offset + 2);
+                const { read, written } = enc.encodeInto(prefix + "éx", buf);
+                if (read !== offset + 1 || written !== buf.length || dec.decode(buf) !== prefix + "é") {
+                  throw Error("incorrect encoding at code unit " + offset);
+                }
+              }
 
               // TextDecoder("utf-8") BOM handling and non-zero byteOffset subarray
               const bomBacking = new Uint8Array([0x00, 0xef, 0xbb, 0xbf, 0x6f, 0x6b, 0x00]);
@@ -620,6 +639,27 @@ fn native_base64_and_text_encoding_edge_cases() {
             "#,
         )
         .expect("encoding script should run");
+    let edge_cases = js_runtime.execute_script("<dd:encoding-options>", r#"
+        (() => {
+            const decoder = new TextDecoder();
+            const shared = new Uint8Array(new SharedArrayBuffer(4), 1, 1);
+            shared[0] = 65;
+            if (decoder.decode(shared, {get stream(){shared[0] = 66; return false;}}) !== "B") return "early copy";
+            let called = false;
+            try { decoder.decode("invalid", { get stream(){ called = true; } }); } catch {}
+            if (called) return "early options";
+            const buffer = new ArrayBuffer(4);
+            const view = new DataView(buffer, 1, 1);
+            buffer.transfer();
+            if (decoder.decode(view) !== "") return "detached";
+            for (const fn of [btoa, atob]) {
+                try { fn(Symbol()); return "symbol accepted"; }
+                catch (error) { if (!(error instanceof TypeError)) return error.name; }
+            }
+            return "ok";
+        })()
+    "#).unwrap();
+    assert_eq!(string(&mut js_runtime, edge_cases), "ok");
     assert_eq!(
         string(&mut js_runtime, result),
         r#"{"roundtripOk":true,"loneSurrogateErr":"true:InvalidCharacterError","atobSurrogateErr":"true:InvalidCharacterError","r1":{"read":3,"written":6},"r1Bytes":[97,195,169,226,130,172],"r1Sentinels":[170,170,170],"rPair":{"read":2,"written":4},"pairBytes":[240,159,152,128],"rLone":{"read":2,"written":4},"loneBytes":[239,191,189,120],"rAscii":{"read":3,"written":3},"asciiBytes":[104,101,108],"decStripped":"ok","decKept":true}"#

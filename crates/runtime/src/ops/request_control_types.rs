@@ -17,27 +17,57 @@ impl WorkerSource {
     }
 }
 
+#[derive(Default)]
+struct ServiceFetchAbortsInner {
+    next_gen: u64,
+    entries: HashMap<u32, (u64, oneshot::Sender<()>)>,
+}
+
 /// Active per-call abort senders for in-flight `env.SERVICE.fetch` async ops,
-/// keyed by the caller-assigned `call_id`. Shared via `Rc<RefCell<...>>` so a
+/// keyed by the caller-assigned `call_id` with a monotonic generation token so
+/// drop guards cannot evict a reused ID. Shared via `Rc<RefCell<...>>` so a
 /// detached async op across hibernation wake accesses the same table.
 #[derive(Clone, Default)]
 pub struct ServiceFetchAborts {
-    entries: Rc<RefCell<HashMap<u32, oneshot::Sender<()>>>>,
+    inner: Rc<RefCell<ServiceFetchAbortsInner>>,
 }
 
 impl ServiceFetchAborts {
-    pub(crate) fn insert(&self, call_id: u32, cancel: oneshot::Sender<()>) {
-        self.entries.borrow_mut().insert(call_id, cancel);
+    pub(crate) fn insert(
+        &self,
+        call_id: u32,
+        cancel: oneshot::Sender<()>,
+    ) -> std::result::Result<u64, OpError> {
+        let mut inner = self.inner.borrow_mut();
+        inner.next_gen = inner.next_gen.wrapping_add(1);
+        let generation = inner.next_gen;
+        let std::collections::hash_map::Entry::Vacant(entry) = inner.entries.entry(call_id) else {
+            return Err(OpError::new("Service call ID already active"));
+        };
+        entry.insert((generation, cancel));
+        Ok(generation)
     }
 
     pub(crate) fn cancel(&self, call_id: u32) {
-        if let Some(cancel) = self.entries.borrow_mut().remove(&call_id) {
+        if let Some((_, cancel)) = self.inner.borrow_mut().entries.remove(&call_id) {
             let _ = cancel.send(());
         }
     }
 
-    pub(crate) fn remove(&self, call_id: u32) {
-        self.entries.borrow_mut().remove(&call_id);
+    pub(crate) fn remove_if_generation(&self, call_id: u32, generation: u64) {
+        let mut inner = self.inner.borrow_mut();
+        if inner
+            .entries
+            .get(&call_id)
+            .is_some_and(|(stored_gen, _)| *stored_gen == generation)
+        {
+            inner.entries.remove(&call_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_count(&self) -> usize {
+        self.inner.borrow().entries.len()
     }
 }
 

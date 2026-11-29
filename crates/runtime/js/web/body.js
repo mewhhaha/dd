@@ -11,7 +11,6 @@ return (() => {
   const c = idl.converters;
   const bytes = (value) => (typeof value === "string" ? core.encode(value) : value);
   const isStream = (value) => p.ObjectPrototypeIsPrototypeOf(S.ReadableStreamPrototype, value);
-  const origins = new p.SafeWeakMap();
   const noop = () => {};
   const done = async () => {};
   const staticData = (body, consumed = false) => ({ body, consumed });
@@ -60,7 +59,6 @@ return (() => {
           done,
           0,
         );
-        p.WeakMapPrototypeSet(origins, stream, { source: value.body, length: this.length });
       }
       this.streamOrStatic = stream;
       return stream;
@@ -161,13 +159,8 @@ return (() => {
     else if (isStream(value)) {
       if (value.locked || S.isReadableStreamDisturbed(value))
         throw new p.TypeError("ReadableStream is locked or disturbed");
-      const origin = p.WeakMapPrototypeGet(origins, value);
-      if (origin && (typeof origin.source === "string" || origin.length !== null))
-        source = origin.source;
-      else {
-        source = null;
-        stream = value;
-      }
+      source = null;
+      stream = value;
     } else if (p.ObjectPrototypeIsPrototypeOf(U.URLSearchParamsPrototype, value)) {
       source = value.toString();
       contentType = "application/x-www-form-urlencoded;charset=UTF-8";

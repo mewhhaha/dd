@@ -159,6 +159,7 @@
       if (standInAddEventListener) {
         delete global.addEventListener;
       }
+      global.setup({ explicit_done: true });
       harnessTimeout = global.timeout;
       global.add_result_callback((test) => {
         finished.push(testResult(test));

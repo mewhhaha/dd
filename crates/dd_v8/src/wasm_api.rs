@@ -251,17 +251,25 @@ impl WasmHostState {
             let snap_bytes = read_exact_err(buf, pos, snap_len)?;
             let snap = StoreSnapshot::from_bytes(snap_bytes)
                 .map_err(|e| Error::new(format!("hibernation wasm snapshot decode failed: {e}")))?;
-            let mut rec = instantiate_guest_module(mod_id, &compiled)
+            let mut rec = instantiate_guest_module(mod_id, &compiled, None)
                 .map_err(|e| Error::new(format!("hibernation wasm instantiate failed: {e}")))?;
             rec.store.restore_snapshot(&snap).map_err(|e| {
                 Error::new(format!("hibernation wasm restore_snapshot failed: {e}"))
             })?;
+            register_guest_memories(&mut rec).map_err(|error| Error::new(error.to_string()))?;
             instances.push(rec);
         }
         Ok(Self { modules, instances })
     }
 
-    pub(crate) fn dispatch(&mut self, kind: u32, payload: &[u8], max_bytes: usize) -> Vec<u8> {
+    pub(crate) fn dispatch(
+        &mut self,
+        kind: u32,
+        payload: &[u8],
+        max_bytes: usize,
+        terminated: &AtomicBool,
+        active_guest_interrupt: &Mutex<Option<wasmtime::InterruptHandle>>,
+    ) -> Vec<u8> {
         let args = match decode_wire_args(payload, max_bytes) {
             Ok(v) => v,
             Err(e) => return encode_err_envelope(&OpError::from(e)),
@@ -269,8 +277,8 @@ impl WasmHostState {
         let result = match kind {
             0 => self.op_validate(&args),
             1 => self.op_compile(&args),
-            2 => self.op_instantiate(&args),
-            3 => self.op_call(&args),
+            2 => self.op_instantiate(&args, terminated, active_guest_interrupt),
+            3 => self.op_call(&args, terminated, active_guest_interrupt),
             4 => self.op_read_global(&args),
             5 => self.op_read_memory(&args, max_bytes),
             6 => self.op_write_memory(&args),
@@ -312,12 +320,18 @@ impl WasmHostState {
         ]))
     }
 
-    fn op_instantiate(&mut self, args: &[WireValue]) -> Result<WireValue, OpError> {
+    fn op_instantiate(
+        &mut self,
+        args: &[WireValue],
+        terminated: &AtomicBool,
+        slot: &Mutex<Option<wasmtime::InterruptHandle>>,
+    ) -> Result<WireValue, OpError> {
         let mod_id = parse_handle_arg(args.first(), "invalid WebAssembly.Module handle")?;
         let Some(compiled) = self.modules.get(mod_id).cloned() else {
             return Err(OpError::type_error("unknown WebAssembly.Module handle"));
         };
-        let rec = instantiate_guest_module(mod_id, &compiled)?;
+        let mut rec = instantiate_guest_module(mod_id, &compiled, Some((terminated, slot)))?;
+        register_guest_memories(&mut rec)?;
         let exports = encode_export_list(&rec.exports);
         let id = self.instances.len() as i32;
         self.instances.push(rec);
@@ -327,7 +341,12 @@ impl WasmHostState {
         ]))
     }
 
-    fn op_call(&mut self, args: &[WireValue]) -> Result<WireValue, OpError> {
+    fn op_call(
+        &mut self,
+        args: &[WireValue],
+        terminated: &AtomicBool,
+        active_guest_interrupt: &Mutex<Option<wasmtime::InterruptHandle>>,
+    ) -> Result<WireValue, OpError> {
         let inst_id = parse_handle_arg(args.first(), "invalid WebAssembly.Instance handle")?;
         let Some(WireValue::String(name)) = args.get(1) else {
             return Err(OpError::type_error("missing export name"));
@@ -336,6 +355,12 @@ impl WasmHostState {
             Some(WireValue::Array(arr)) => arr.as_slice(),
             _ => &[],
         };
+        if terminated.load(Ordering::Acquire) {
+            return Err(OpError::custom(
+                "WebAssemblyRuntimeError",
+                "execution terminated",
+            ));
+        }
         let Some(rec) = self.instances.get_mut(inst_id) else {
             return Err(OpError::type_error("unknown WebAssembly.Instance handle"));
         };
@@ -352,6 +377,11 @@ impl WasmHostState {
             let js_val = call_args.get(i).unwrap_or(&WireValue::Undefined);
             wasm_args.push(wire_to_wasm(js_val, param_ty)?);
         }
+        let _guard = GuestInterruptGuard::enter(
+            active_guest_interrupt,
+            terminated,
+            rec.store.interrupt_handle(),
+        )?;
         let mut results = vec![Val::I32(0); results_ty.len()];
         func.call(&mut rec.store, &wasm_args, &mut results)
             .map_err(|e| OpError::custom("WebAssemblyRuntimeError", e.to_string()))?;
@@ -515,9 +545,37 @@ impl WasmHostState {
     }
 }
 
+struct GuestInterruptGuard<'a>(&'a Mutex<Option<wasmtime::InterruptHandle>>);
+
+impl<'a> GuestInterruptGuard<'a> {
+    fn enter(
+        slot: &'a Mutex<Option<wasmtime::InterruptHandle>>,
+        terminated: &AtomicBool,
+        handle: wasmtime::InterruptHandle,
+    ) -> Result<Self, OpError> {
+        let mut active = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if terminated.load(Ordering::Acquire) {
+            return Err(OpError::new("execution terminated"));
+        }
+        *active = Some(handle);
+        Ok(Self(slot))
+    }
+}
+
+impl Drop for GuestInterruptGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+            && handle.is_interrupted()
+        {
+            handle.cancel();
+        }
+    }
+}
+
 fn instantiate_guest_module(
     mod_id: usize,
     compiled: &CompiledGuestWasm,
+    execution: Option<(&AtomicBool, &Mutex<Option<wasmtime::InterruptHandle>>)>,
 ) -> Result<GuestInstanceRec, OpError> {
     let engine = guest_wasm_engine().map_err(|e| OpError::new(e.to_string()))?;
     if compiled.module.imports().len() > 0 {
@@ -537,6 +595,11 @@ fn instantiate_guest_module(
     let mut store = Store::new(engine, GuestStoreState { limits });
     store.limiter(|state| &mut state.limits);
     let linker = Linker::new(engine);
+    let _guard = execution
+        .map(|(terminated, slot)| {
+            GuestInterruptGuard::enter(slot, terminated, store.interrupt_handle())
+        })
+        .transpose()?;
     let instance = linker
         .instantiate(&mut store, &compiled.module)
         .map_err(|e| OpError::custom("WebAssemblyLinkError", e.to_string()))?;
@@ -546,6 +609,19 @@ fn instantiate_guest_module(
         instance,
         exports: compiled.exports.clone(),
     })
+}
+
+fn register_guest_memories(rec: &mut GuestInstanceRec) -> Result<(), OpError> {
+    for (name, kind) in &rec.exports {
+        if matches!(kind, GuestExportKind::Memory)
+            && let Some(memory) = rec.instance.get_memory(&mut rec.store, name)
+        {
+            rec.store
+                .interrupt_on_memory(&memory)
+                .map_err(|error| OpError::new(error.to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 fn encode_export_list(exports: &[(String, GuestExportKind)]) -> Vec<WireValue> {
@@ -757,7 +833,83 @@ impl PureWasmModule {
     }
 }
 
+/// Cancellation of one invocation, including time spent waiting for its input.
+#[derive(Clone)]
+pub struct PureWasmCancellation {
+    state: tokio::sync::watch::Sender<InvocationState>,
+}
+
+enum InvocationState {
+    Waiting,
+    Running(wasmtime::InterruptHandle),
+    Canceled,
+}
+
+impl Default for PureWasmCancellation {
+    fn default() -> Self {
+        Self {
+            state: tokio::sync::watch::channel(InvocationState::Waiting).0,
+        }
+    }
+}
+
+impl PureWasmCancellation {
+    /// Interrupts the active guest call or prevents it from starting.
+    pub fn cancel(&self) {
+        self.state.send_modify(|state| {
+            if let InvocationState::Running(handle) = state {
+                handle.interrupt();
+            }
+            *state = InvocationState::Canceled;
+        });
+    }
+
+    /// Resolves when the caller withdraws the request.
+    pub async fn cancelled(&self) {
+        let mut rx = self.state.subscribe();
+        let _ = rx
+            .wait_for(|state| matches!(state, InvocationState::Canceled))
+            .await;
+    }
+
+    fn call<T>(
+        &self,
+        interrupt: wasmtime::InterruptHandle,
+        call: impl FnOnce() -> wasmtime::Result<T>,
+    ) -> wasmtime::Result<T> {
+        let mut active = false;
+        self.state.send_if_modified(|state| {
+            if matches!(state, InvocationState::Waiting) {
+                *state = InvocationState::Running(interrupt.clone());
+                active = true;
+            }
+            false
+        });
+        if !active {
+            return Err(wasmtime::Error::msg("request was aborted"));
+        }
+        let result = call();
+        self.state.send_if_modified(|state| {
+            if matches!(state, InvocationState::Canceled) {
+                interrupt.cancel();
+                active = false;
+            } else {
+                *state = InvocationState::Waiting;
+            }
+            false
+        });
+        if active {
+            result
+        } else {
+            Err(wasmtime::Error::msg("request was aborted"))
+        }
+    }
+}
+
 struct PureWasmStoreData {
+    active: Arc<Mutex<Option<wasmtime::InterruptHandle>>>,
+    terminated: Arc<AtomicBool>,
+    request_cancel: Option<PureWasmCancellation>,
     limits: StoreLimits,
     now_ms: i64,
     log_cb: Option<PureWasmLogFn>,
@@ -796,9 +948,13 @@ impl PureWasmInstance {
             max_memory_bytes
         };
         let limits = StoreLimitsBuilder::new().memory_size(mem_limit).build();
+        let terminated = Arc::new(AtomicBool::new(false));
         let mut store = Store::new(
             engine,
             PureWasmStoreData {
+                active: Arc::default(),
+                terminated: terminated.clone(),
+                request_cancel: None,
                 limits,
                 now_ms: 0,
                 log_cb,
@@ -827,12 +983,26 @@ impl PureWasmInstance {
                         else {
                             return;
                         };
+                        // The logger reads the same pages protected by a guest interrupt.
+                        // Hold both admission locks until we have copied the message.
+                        let host = caller.data();
+                        let active = host.active.lock().unwrap_or_else(|e| e.into_inner());
+                        let request = host.request_cancel.as_ref().map(|c| c.state.borrow());
+                        if host.terminated.load(Ordering::Acquire)
+                            || request
+                                .as_deref()
+                                .is_some_and(|s| matches!(s, InvocationState::Canceled))
+                        {
+                            return;
+                        }
                         let data = mem.data(&caller);
                         let Some(slice) = ptr.checked_add(len).and_then(|end| data.get(ptr..end))
                         else {
                             return;
                         };
-                        let text = String::from_utf8_lossy(slice);
+                        let text = String::from_utf8_lossy(slice).into_owned();
+                        drop(request);
+                        drop(active);
                         cb(&text);
                     },
                 )
@@ -852,7 +1022,9 @@ impl PureWasmInstance {
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| Error::new("pure-Wasm missing `memory` export"))?;
-        let _ = store.interrupt_on_memory(&memory);
+        store
+            .interrupt_on_memory(&memory)
+            .map_err(|error| Error::new(error.to_string()))?;
         let alloc_fn = instance
             .get_typed_func::<i32, i32>(&mut store, "dd_alloc")
             .map_err(|e| Error::new(format!("pure-Wasm missing `dd_alloc`: {e}")))?;
@@ -880,7 +1052,7 @@ impl PureWasmInstance {
             alloc_fn,
             dealloc_fn,
             entry_fn,
-            terminated: Arc::new(AtomicBool::new(false)),
+            terminated,
             alive: Arc::new(AtomicBool::new(true)),
         })
     }
@@ -889,8 +1061,8 @@ impl PureWasmInstance {
     /// timeout, request abort, or isolate shutdown via `wtime-aot-host` fault
     /// interruption.
     pub fn handle(&self) -> RuntimeHandle {
-        RuntimeHandle::from_interrupt(
-            self.store.interrupt_handle(),
+        RuntimeHandle::for_guest(
+            self.store.data().active.clone(),
             Arc::clone(&self.terminated),
             Arc::clone(&self.alive),
         )
@@ -908,6 +1080,47 @@ impl PureWasmInstance {
         now_ms: i64,
         max_response_body_bytes: usize,
     ) -> Result<PureWasmResponse, Error> {
+        self.invoke_inner(request, now_ms, max_response_body_bytes, None)
+    }
+
+    /// Invokes the worker with cancellation scoped to this request's guest calls.
+    pub fn invoke_cancelable(
+        &mut self,
+        request: PureWasmRequest<'_>,
+        now_ms: i64,
+        max_response_body_bytes: usize,
+        cancel: &PureWasmCancellation,
+    ) -> Result<PureWasmResponse, Error> {
+        self.invoke_inner(request, now_ms, max_response_body_bytes, Some(cancel))
+    }
+
+    fn invoke_inner(
+        &mut self,
+        request: PureWasmRequest<'_>,
+        now_ms: i64,
+        max_response_body_bytes: usize,
+        cancel: Option<&PureWasmCancellation>,
+    ) -> Result<PureWasmResponse, Error> {
+        // Arm interruption only during a native guest call. Host-side copies use
+        // the same linear memory and must finish with normal page permissions.
+        let active = self.store.data().active.clone();
+        self.store.data_mut().request_cancel = cancel.cloned();
+        macro_rules! guest_call {
+            ($func:expr, $args:expr) => {{
+                let _guard = GuestInterruptGuard::enter(
+                    &active,
+                    &self.terminated,
+                    self.store.interrupt_handle(),
+                )
+                .map_err(|error| Error::new(error.to_string()))?;
+                match cancel {
+                    Some(token) => token.call(self.store.interrupt_handle(), || {
+                        $func.call(&mut self.store, $args)
+                    }),
+                    None => $func.call(&mut self.store, $args),
+                }
+            }};
+        }
         if self.terminated.load(Ordering::Acquire) {
             return Err(Error::new("pure-Wasm worker execution terminated"));
         }
@@ -922,9 +1135,7 @@ impl PureWasmInstance {
         let req_len = i32::try_from(encoded_req.len())
             .map_err(|_| Error::new("pure-Wasm request exceeds 2 GiB linear memory bound"))?;
         let req_ptr = if req_len > 0 {
-            let ptr = self
-                .alloc_fn
-                .call(&mut self.store, req_len)
+            let ptr = guest_call!(self.alloc_fn, req_len)
                 .map_err(|e| Error::new(format!("pure-Wasm dd_alloc failed: {e}")))?;
             let ptr_usize = usize::try_from(ptr)
                 .map_err(|_| Error::new("pure-Wasm dd_alloc returned negative pointer"))?;
@@ -936,27 +1147,21 @@ impl PureWasmInstance {
             0
         };
 
-        let packed = self
-            .entry_fn
-            .call(&mut self.store, (req_ptr, req_len))
-            .map_err(|e| {
-                if self.terminated.load(Ordering::Acquire) {
-                    Error::new("pure-Wasm worker execution terminated")
-                } else {
-                    Error::new(format!("pure-Wasm worker trapped: {e}"))
-                }
-            })?;
+        let packed = guest_call!(self.entry_fn, (req_ptr, req_len)).map_err(|e| {
+            if self.terminated.load(Ordering::Acquire) {
+                Error::new("pure-Wasm worker execution terminated")
+            } else {
+                Error::new(format!("pure-Wasm worker trapped: {e}"))
+            }
+        })?;
 
         let packed_u64 = packed as u64;
         let resp_ptr = (packed_u64 & 0xffff_ffff) as u32 as usize;
         let resp_len = (packed_u64 >> 32) as u32 as usize;
 
-        let max_frame = max_response_body_bytes
-            .saturating_add(256 * 1024)
-            .min(MAX_PURE_WASM_FRAME_BYTES);
-        if resp_len > max_frame {
+        if resp_len > MAX_PURE_WASM_FRAME_BYTES {
             return Err(Error::new(format!(
-                "pure-Wasm response of {resp_len} bytes exceeds limit {max_frame}"
+                "pure-Wasm response of {resp_len} bytes exceeds limit {MAX_PURE_WASM_FRAME_BYTES}"
             )));
         }
 
@@ -972,11 +1177,13 @@ impl PureWasmInstance {
                 ))
             })?;
             match self.module.entrypoint {
-                PureWasmEntrypoint::Fetch => {
-                    decode_pure_wasm_response(slice, max_response_body_bytes)?
-                }
+                PureWasmEntrypoint::Fetch => decode_pure_wasm_response(
+                    slice,
+                    max_response_body_bytes,
+                    request.method == "HEAD",
+                )?,
                 PureWasmEntrypoint::Handle => {
-                    if slice.len() > max_response_body_bytes {
+                    if request.method != "HEAD" && slice.len() > max_response_body_bytes {
                         return Err(Error::new(format!(
                             "pure-Wasm response body of {} bytes exceeds limit {max_response_body_bytes}",
                             slice.len()
@@ -988,7 +1195,11 @@ impl PureWasmInstance {
                             "content-type".to_string(),
                             "application/octet-stream".to_string(),
                         )],
-                        body: slice.to_vec(),
+                        body: if request.method == "HEAD" {
+                            Vec::new()
+                        } else {
+                            slice.to_vec()
+                        },
                     }
                 }
             }
@@ -996,12 +1207,12 @@ impl PureWasmInstance {
 
         if let Some(ref dealloc) = self.dealloc_fn {
             if req_len > 0 {
-                let _ = dealloc.call(&mut self.store, (req_ptr, req_len));
+                let _ = guest_call!(dealloc, (req_ptr, req_len));
             }
             if resp_len > 0
                 && let (Ok(rp), Ok(rl)) = (i32::try_from(resp_ptr), i32::try_from(resp_len))
             {
-                let _ = dealloc.call(&mut self.store, (rp, rl));
+                let _ = guest_call!(dealloc, (rp, rl));
             }
         }
 
@@ -1076,7 +1287,10 @@ impl PureWasmInstance {
             .store
             .restore_snapshot(&snap)
             .map_err(|e| Error::new(format!("pure-Wasm restore_snapshot failed: {e}")))?;
-        let _ = instance.store.interrupt_on_memory(&instance.memory);
+        instance
+            .store
+            .interrupt_on_memory(&instance.memory)
+            .map_err(|error| Error::new(error.to_string()))?;
         Ok(instance)
     }
 }
@@ -1118,7 +1332,11 @@ fn encode_pure_wasm_request(req: &PureWasmRequest<'_>) -> Result<Vec<u8>, Error>
     Ok(out)
 }
 
-fn decode_pure_wasm_response(buf: &[u8], max_body_bytes: usize) -> Result<PureWasmResponse, Error> {
+fn decode_pure_wasm_response(
+    buf: &[u8],
+    max_body_bytes: usize,
+    head: bool,
+) -> Result<PureWasmResponse, Error> {
     let mut pos = 0usize;
     let status_u32 = read_u32_err(buf, &mut pos)?;
     if !(100..=599).contains(&status_u32) {
@@ -1128,27 +1346,41 @@ fn decode_pure_wasm_response(buf: &[u8], max_body_bytes: usize) -> Result<PureWa
     }
     let headers_count = read_u32_err(buf, &mut pos)? as usize;
     let body_len = read_u32_err(buf, &mut pos)? as usize;
-    if body_len > max_body_bytes {
+    let omit_body = head || matches!(status_u32, 100..=199 | 204 | 205 | 304);
+    if !omit_body && body_len > max_body_bytes {
         return Err(Error::new(format!(
             "pure-Wasm response body ({body_len} bytes) exceeds limit {max_body_bytes}"
         )));
     }
-    if headers_count.saturating_mul(8) > buf.len().saturating_sub(pos) {
+    let header_end = buf
+        .len()
+        .checked_sub(body_len)
+        .ok_or_else(|| Error::new("pure-Wasm response body out of bounds"))?;
+    let max_frame = max_body_bytes.saturating_add(256 * 1024);
+    let charged_len = if omit_body { header_end } else { buf.len() };
+    if charged_len > max_frame {
+        return Err(Error::new(format!(
+            "pure-Wasm response of {charged_len} bytes exceeds limit {max_frame}"
+        )));
+    }
+    let frame_headers = &buf[..header_end];
+    if header_end < pos || headers_count > (header_end - pos) / 8 {
         return Err(Error::new("pure-Wasm response headers count out of bounds"));
     }
     let mut headers = Vec::with_capacity(headers_count);
     for _ in 0..headers_count {
-        let klen = read_u32_err(buf, &mut pos)? as usize;
-        let vlen = read_u32_err(buf, &mut pos)? as usize;
-        let k = std::str::from_utf8(read_exact_err(buf, &mut pos, klen)?)
+        let klen = read_u32_err(frame_headers, &mut pos)? as usize;
+        let vlen = read_u32_err(frame_headers, &mut pos)? as usize;
+        let k = std::str::from_utf8(read_exact_err(frame_headers, &mut pos, klen)?)
             .map_err(|_| Error::new("pure-Wasm response header name is not UTF-8"))?
             .to_string();
-        let v = std::str::from_utf8(read_exact_err(buf, &mut pos, vlen)?)
+        let v = std::str::from_utf8(read_exact_err(frame_headers, &mut pos, vlen)?)
             .map_err(|_| Error::new("pure-Wasm response header value is not UTF-8"))?
             .to_string();
         headers.push((k, v));
     }
-    let body = read_exact_err(buf, &mut pos, body_len)?.to_vec();
+    let data = read_exact_err(buf, &mut pos, body_len)?;
+    let body = if omit_body { Vec::new() } else { data.to_vec() };
     Ok(PureWasmResponse {
         status: status_u32 as u16,
         headers,
@@ -1235,5 +1467,34 @@ fn wasm_to_wire(v: &Val) -> WireValue {
         Val::F32(bits) => WireValue::F64(f64::from(f32::from_bits(*bits))),
         Val::F64(bits) => WireValue::F64(f64::from_bits(*bits)),
         _ => WireValue::Undefined,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminating_the_outer_runtime_interrupts_the_active_guest_store() {
+        let store = Store::new(guest_wasm_engine().unwrap(), ());
+        let slot = Arc::new(Mutex::new(None));
+        let terminated = Arc::new(AtomicBool::new(false));
+        let handle = RuntimeHandle::for_guest(
+            slot.clone(),
+            terminated.clone(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let guest = store.interrupt_handle();
+        {
+            let _guard = GuestInterruptGuard::enter(&slot, &terminated, guest.clone()).unwrap();
+            assert!(
+                std::thread::spawn(move || handle.terminate_execution())
+                    .join()
+                    .unwrap()
+            );
+            assert!(guest.is_interrupted());
+        }
+        assert!(!guest.is_interrupted());
+        assert!(GuestInterruptGuard::enter(&slot, &terminated, guest).is_err());
     }
 }

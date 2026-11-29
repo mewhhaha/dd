@@ -16,6 +16,7 @@ impl WorkerPool {
             memory_call,
             memory_route,
             dispatched_at,
+            wasm_cancel,
             profile_memory_atomic,
         } = command;
         IsolateCommand::Execute {
@@ -28,6 +29,7 @@ impl WorkerPool {
             memory_call: Box::new(memory_call),
             memory_route: Box::new(memory_route),
             dispatched_at,
+            wasm_cancel,
             profile_memory_atomic,
         }
     }

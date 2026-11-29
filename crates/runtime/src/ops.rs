@@ -1,5 +1,5 @@
 use crate::cache::{CacheLookup, CacheRequest, CacheResponse, CacheStore};
-use crate::kv::{KvEntry, KvProfileMetricKind, KvProfileSnapshot, KvStore};
+use crate::kv::{KvProfileMetricKind, KvProfileSnapshot, KvStore};
 use crate::memory::{
     MemoryBatchMutation, MemoryCommandResultWrite, MemoryOutboxEffectWrite,
     MemoryProfileMetricKind, MemoryStore,
@@ -305,13 +305,29 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_sync!(op_memory_profile_take),
         op_sync!(op_memory_profile_reset),
     ];
-    // The runtime's tests use this to fail a memory batch as storage would.
+    // The runtime's tests use these to observe host handle tables and fail a memory batch.
     #[cfg(test)]
     let ops = ops
         .into_iter()
-        .chain([op_sync!(op_test_memory_batch_begin_fail)])
+        .chain([
+            op_sync!(op_test_memory_batch_begin_fail),
+            op_sync!(op_test_host_handle_counts),
+        ])
         .collect();
     ops
+}
+
+#[cfg(test)]
+fn op_test_host_handle_counts(state: &mut OpState) -> (usize, usize, usize, usize) {
+    let bodies = state.borrow::<HttpPreparedBodies>();
+    let headers = state.borrow::<HttpPreparedHeaders>();
+    let aborts = state.borrow::<ServiceFetchAborts>();
+    (
+        bodies.active_count(),
+        bodies.retained_bytes(),
+        headers.active_count(),
+        aborts.active_count(),
+    )
 }
 
 pub fn register_request_body_stream(

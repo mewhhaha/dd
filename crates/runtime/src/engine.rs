@@ -476,12 +476,13 @@ pub fn dispatch_worker_request(
     let request_handle = {
         let op_state = runtime.op_state();
         let mut op_state = op_state.borrow_mut();
+        let request_body_handle = op_state
+            .borrow_mut::<crate::ops::HttpPreparedBodies>()
+            .try_insert(mem::take(&mut request.body))
+            .map_err(|error| PlatformError::runtime(error.to_string()))?;
         let request_headers_handle = op_state
             .borrow_mut::<crate::ops::HttpPreparedHeaders>()
             .insert(mem::take(&mut request.headers));
-        let request_body_handle = op_state
-            .borrow_mut::<crate::ops::HttpPreparedBodies>()
-            .insert(mem::take(&mut request.body));
         let payload = WorkerRequestPayload {
             request_id: request_id.to_string(),
             request_context_handle,

@@ -94,7 +94,7 @@ fn pure_wasm_handle_worker() -> Vec<u8> {
 
 /// Pure-Wasm `dd_fetch` HTTP worker:
 /// returns HTTP 201 with header `x-engine: pure-wasm` and body `wasm:<body_len_digit>`.
-fn pure_wasm_fetch_worker() -> Vec<u8> {
+fn pure_wasm_fetch_worker(status: u32) -> Vec<u8> {
     let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     let types = [
         2, 0x60, 1, 0x7f, 1, 0x7f, // 0: dd_alloc
@@ -118,7 +118,7 @@ fn pure_wasm_fetch_worker() -> Vec<u8> {
     // header 0: key="x-engine"(8), val="pure-wasm"(9)
     // body: "wasm:0" (byte at 4096+37+5 is patched with '0' + req_body_len)
     let mut frame = Vec::new();
-    frame.extend_from_slice(&201u32.to_le_bytes());
+    frame.extend_from_slice(&status.to_le_bytes());
     frame.extend_from_slice(&1u32.to_le_bytes());
     frame.extend_from_slice(&6u32.to_le_bytes());
     frame.extend_from_slice(&8u32.to_le_bytes());
@@ -326,7 +326,7 @@ async fn pure_wasm_fetch_worker_service_binding_and_restore_from_disk() {
     service
         .deploy_wasm_with_config(
             "wasm-compute".to_string(),
-            pure_wasm_fetch_worker(),
+            pure_wasm_fetch_worker(201),
             DeployConfig {
                 public: true,
                 ..DeployConfig::default()
@@ -585,4 +585,109 @@ async fn js_worker_aot_webassembly_survives_automatic_io_hibernation() {
 
     let _ = server.await;
     let _ = std::fs::remove_dir_all(&store_dir);
+}
+
+#[tokio::test]
+#[serial]
+async fn pure_wasm_suppresses_head_and_null_status_bytes_on_both_outputs() {
+    let service = test_service(RuntimeConfig {
+        max_response_body_bytes: 1,
+        ..RuntimeConfig::default()
+    })
+    .await;
+    for (status, method) in [
+        (201, "HEAD"),
+        (101, "GET"),
+        (204, "GET"),
+        (205, "GET"),
+        (304, "GET"),
+    ] {
+        let worker = format!("wasm-{status}");
+        service
+            .deploy_wasm(worker.clone(), pure_wasm_fetch_worker(status))
+            .await
+            .unwrap();
+        let req = WorkerInvocation {
+            method: method.into(),
+            ..test_invocation()
+        };
+        let output = service.invoke(worker.clone(), req.clone()).await.unwrap();
+        assert_eq!(u32::from(output.status), status);
+        assert!(output.body.is_empty());
+        let mut output = service.invoke_stream(worker, req).await.unwrap();
+        assert_eq!(u32::from(output.status), status);
+        assert!(output.body.recv().await.is_none());
+    }
+    let oversized = service
+        .invoke("wasm-201".into(), test_invocation())
+        .await
+        .unwrap_err();
+    assert!(
+        oversized.to_string().contains("exceeds limit"),
+        "{oversized}"
+    );
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+#[serial]
+async fn canceling_a_service_invocation_releases_the_wasm_child() {
+    let service = test_service(RuntimeConfig {
+        max_isolates_per_worker: 1,
+        max_inflight_per_isolate: 1,
+        request_wall_timeout: Duration::from_secs(20),
+        ..RuntimeConfig::default()
+    })
+    .await;
+    service
+        .deploy_wasm("child".into(), pure_wasm_handle_worker())
+        .await
+        .unwrap();
+    service
+        .deploy_with_config(
+            "parent".into(),
+            r#"export default {
+                fetch(_, env) {
+                    return env.CHILD.fetch("http://child/", { method: "POST", body: "SPIN" });
+                }
+            }"#
+            .into(),
+            DeployConfig {
+                bindings: vec![DeployBinding::Service {
+                    binding: "CHILD".into(),
+                    service: "child".into(),
+                }],
+                ..DeployConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+    let caller = service.clone();
+    let pending =
+        tokio::spawn(async move { caller.invoke("parent".into(), test_invocation()).await });
+    poll_until(
+        Duration::from_secs(4),
+        Duration::from_millis(10),
+        || async { service.stats("child".into()).await.unwrap().inflight_total == 1 },
+    )
+    .await
+    .unwrap();
+    pending.abort();
+    let _ = pending.await;
+    let recovered = timeout(
+        Duration::from_secs(4),
+        service.invoke(
+            "child".into(),
+            WorkerInvocation {
+                method: "POST".into(),
+                body: b"ok".to_vec(),
+                ..test_invocation()
+            },
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(recovered.body, b"1:ok");
+    service.shutdown().await.unwrap();
 }

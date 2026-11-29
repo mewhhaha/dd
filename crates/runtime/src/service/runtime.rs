@@ -628,7 +628,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             op_state.put(crate::ops::WorkerCacheNamespace(worker_name.clone()));
                             op_state.put(console.clone());
                             op_state.put(open_handle_registry.clone());
-                            op_state.put(crate::ops::HttpPreparedBodies::default());
+                            op_state.put(crate::ops::HttpPreparedBodies::with_max_bytes(execution_limits.max_isolate_heap_bytes));
                             op_state.put(crate::ops::HttpPreparedHeaders::default());
                             op_state.put(crate::ops::RequestInvocationHandles::default());
                             op_state.put(crate::ops::WorkerDeploymentHandles::default());
@@ -1019,6 +1019,7 @@ async fn handle_isolate_command(
 ) -> Result<bool> {
     match command {
         IsolateCommand::Execute {
+            wasm_cancel: _,
             runtime_request_id,
             completion_token,
             request_context,
@@ -1507,6 +1508,7 @@ async fn execute_pure_wasm_command(
 ) -> bool {
     match command {
         IsolateCommand::Execute {
+            wasm_cancel,
             runtime_request_id,
             completion_token,
             request,
@@ -1514,71 +1516,38 @@ async fn execute_pure_wasm_command(
             stream_response,
             ..
         } => {
+            let cancel = wasm_cancel.expect("pure Wasm dispatch carries a cancellation token");
             let mut request = *request;
-            if let Some(mut body_rx) = request_body {
-                let mut buffered = std::mem::take(&mut request.body);
-                while let Some(chunk_res) = body_rx.recv().await {
-                    match chunk_res {
-                        Ok(chunk) => {
-                            if buffered.len().saturating_add(chunk.len())
-                                > execution_limits.max_request_body_bytes
-                            {
-                                let _ = event_tx
-                                    .send(RuntimeEvent::RequestFinished {
-                                        worker_name: worker_name.to_string(),
-                                        generation,
-                                        isolate_id,
-                                        request_id: runtime_request_id,
-                                        completion_token,
-                                        finished_at: Instant::now(),
-                                        wait_until_count: 0,
-                                        result: Err(PlatformError::bad_request(
-                                            "request body exceeded limit",
-                                        )),
-                                    })
-                                    .await;
-                                return true;
-                            }
-                            buffered.extend_from_slice(&chunk);
+            let invoke_result = async {
+                if let Some(mut rx) = request_body {
+                    loop {
+                        let chunk = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(PlatformError::runtime("request was aborted")),
+                            chunk = rx.recv() => chunk,
+                        };
+                        let Some(chunk) = chunk else { break };
+                        let chunk = chunk.map_err(PlatformError::bad_request)?;
+                        if request.body.len().saturating_add(chunk.len()) > execution_limits.max_request_body_bytes {
+                            return Err(PlatformError::bad_request("request body exceeded limit"));
                         }
-                        Err(msg) => {
-                            let _ = event_tx
-                                .send(RuntimeEvent::RequestFinished {
-                                    worker_name: worker_name.to_string(),
-                                    generation,
-                                    isolate_id,
-                                    request_id: runtime_request_id,
-                                    completion_token,
-                                    finished_at: Instant::now(),
-                                    wait_until_count: 0,
-                                    result: Err(PlatformError::bad_request(msg)),
-                                })
-                                .await;
-                            return true;
-                        }
+                        request.body.extend_from_slice(&chunk);
                     }
                 }
-                request.body = buffered;
-            }
 
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            *active_request_id
-                .lock()
-                .expect("wasm request_id mutex poisoned") = runtime_request_id.clone();
-
-            let invoke_result = instance.invoke(
-                dd_v8::PureWasmRequest {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                *active_request_id.lock().expect("wasm request_id mutex poisoned") = runtime_request_id.clone();
+                instance.invoke_cancelable(dd_v8::PureWasmRequest {
                     method: &request.method,
                     url: &request.url,
                     headers: &request.headers,
                     body: &request.body,
-                },
-                now_ms,
-                execution_limits.max_response_body_bytes,
-            );
+                }, now_ms, execution_limits.max_response_body_bytes, &cancel)
+                .map_err(|error| PlatformError::runtime(error.to_string()))
+            }.await;
 
             active_request_id
                 .lock()
@@ -1655,7 +1624,7 @@ async fn execute_pure_wasm_command(
                             completion_token,
                             finished_at: Instant::now(),
                             wait_until_count: 0,
-                            result: Err(PlatformError::runtime(error.to_string())),
+                            result: Err(error),
                         })
                         .await;
                 }

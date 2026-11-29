@@ -51,13 +51,17 @@ pub(super) fn op_upload_append(
     Ok(())
 }
 
-pub(super) fn op_upload_finish(state: &mut OpState, id: u32, keep: bool) -> u32 {
+pub(super) fn op_upload_finish(
+    state: &mut OpState,
+    id: u32,
+    keep: bool,
+) -> std::result::Result<u32, OpError> {
     let upload = state.try_borrow_mut::<Uploads>().and_then(|t| t.remove(id));
     match upload {
         Some(upload) if keep => state
             .borrow_mut::<HttpPreparedBodies>()
-            .insert(upload.bytes),
-        _ => 0,
+            .try_insert(upload.bytes),
+        _ => Ok(0),
     }
 }
 
@@ -104,7 +108,7 @@ pub(super) fn op_upload_store(
         }
     };
     check_size(limit, 0, bytes.len())?;
-    Ok(state.borrow_mut::<HttpPreparedBodies>().insert(bytes))
+    state.borrow_mut::<HttpPreparedBodies>().try_insert(bytes)
 }
 
 pub(super) async fn op_upload_response(
@@ -134,7 +138,7 @@ pub(super) async fn op_upload_response(
             check_size(limit, bytes.len(), chunk.len())?;
             bytes.extend_from_slice(&chunk);
         }
-        Ok(bodies.insert(bytes))
+        bodies.try_insert(bytes)
     };
     tokio::select! {
         biased;
@@ -169,7 +173,9 @@ pub(super) async fn op_http_body_from_native(
                 return Err(OpError::range_error("Blob read exceeds isolate heap limit"));
             }
             let bytes = blob.collect()?;
-            Ok(op_state.borrow_mut::<HttpPreparedBodies>().insert(bytes))
+            op_state
+                .borrow_mut::<HttpPreparedBodies>()
+                .try_insert(bytes)
         }
         NativeBodySource::Response(id) => {
             let (mut read, mut bodies, heap_limit) = {
@@ -199,7 +205,7 @@ pub(super) async fn op_http_body_from_native(
                         }
                         bytes.extend_from_slice(&chunk);
                     }
-                    Ok(bodies.insert(bytes))
+                    bodies.try_insert(bytes)
                 };
             tokio::select! {
                 biased;
@@ -258,7 +264,7 @@ pub(super) async fn op_upload_incoming(
         check_size(limit, previous, chunk.len())?;
         bytes.extend_from_slice(&chunk);
     }
-    Ok(bodies.insert(bytes))
+    bodies.try_insert(bytes)
 }
 
 pub(super) fn op_http_body_drop(state: &mut OpState, id: u32) {

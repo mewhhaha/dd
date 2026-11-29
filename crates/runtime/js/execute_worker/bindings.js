@@ -1,4 +1,5 @@
 let nextServiceFetchId = 0;
+const activeServiceFetchIds = new SafeSet();
 
 const invokeServiceBindingFetch = async (
   bindingName,
@@ -9,7 +10,11 @@ const invokeServiceBindingFetch = async (
   if (signal && AbortSignalPrototypeGetAborted(signal)) {
     throw abortErrorForSignal(signal);
   }
-  const callId = (nextServiceFetchId = (nextServiceFetchId % 0x7fffffff) + 1);
+  do {
+    nextServiceFetchId = (nextServiceFetchId % 0x7fffffff) + 1;
+  } while (activeServiceFetchIds.has(nextServiceFetchId));
+  const callId = nextServiceFetchId;
+  activeServiceFetchIds.add(callId);
   let headersHandle = 0;
   let pending;
   try {
@@ -23,9 +28,10 @@ const invokeServiceBindingFetch = async (
       request.body,
       callId,
     );
-    headersHandle = 0;
-  } finally {
+  } catch (error) {
+    activeServiceFetchIds.delete(callId);
     if (headersHandle > 0) op_http_headers_take(headersHandle);
+    throw error;
   }
   const onAbort = () => op_service_binding_abort(callId);
   if (signal) AbortSignalPrototypeAddEventListener(signal, "abort", onAbort, ONCE);
@@ -41,14 +47,16 @@ const invokeServiceBindingFetch = async (
         if (b > 0) op_http_body_drop(b);
       }
     }, noop);
-    await syncFrozenTime();
+    if (headersHandle) op_http_headers_take(headersHandle);
+    syncFrozenTime();
     throw error;
   } finally {
+    activeServiceFetchIds.delete(callId);
     if (signal) AbortSignalPrototypeRemoveEventListener(signal, "abort", onAbort);
   }
   setTime(result.boundary_now_ms, result.boundary_perf_ms);
   const status = Number(result.status ?? 200);
-  const nullBody = request.method === "HEAD" || status === 204 || status === 205 || status === 304;
+  const nullBody = request.method === "HEAD" || status === 101 || status === 204 || status === 205 || status === 304;
   const headers = op_http_headers_take(toHandle(result.headers_handle));
   return preparedBodyResponse(status, headers, toHandle(result.body_handle), nullBody);
 };
@@ -484,6 +492,7 @@ const completeStreamOrAsyncResponse = async (
         : null;
       if (claim) {
         const source = claim.source;
+        let preparedHandle = 0;
         try {
           let forwardSource;
           if (source.response > 0) {
@@ -492,7 +501,8 @@ const completeStreamOrAsyncResponse = async (
             }
             forwardSource = { __proto__: null, response: source.response };
           } else if (source.prepared > 0) {
-            forwardSource = { __proto__: null, prepared: source.take() };
+            preparedHandle = source.take();
+            forwardSource = { __proto__: null, prepared: preparedHandle };
           } else if (source.incoming > 0) {
             forwardSource = { __proto__: null, incoming: source.incoming };
           } else {
@@ -505,9 +515,12 @@ const completeStreamOrAsyncResponse = async (
             maxResponseBodyBytes,
           );
         } catch (error) {
+          if (preparedHandle) op_http_body_drop(preparedHandle);
+          if (source.signal && AbortSignalPrototypeGetAborted(source.signal)) error = abortErrorForSignal(source.signal);
           claim.finish(error);
           throw error;
         } finally {
+          if (source.incoming > 0) op_request_body_close(source.incoming);
           if (typeof source.finish === "function") source.finish();
         }
         claim.finish();

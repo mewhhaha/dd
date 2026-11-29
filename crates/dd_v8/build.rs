@@ -8,6 +8,70 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+/// Scriptw lowers statically named foreign calls, so emit a direct call for
+/// each registered shape instead of dispatching through a JS function table.
+fn kernel_source() -> String {
+    use scriptw_ir::foreign::ForeignValueType;
+    use std::fmt::Write;
+    let imports = foreign::DIRECT_OPS
+        .iter()
+        .map(|(name, _)| *name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut dispatch = String::new();
+    for (prefix, function) in [
+        ("call_sync_", "_trySyncArgs"),
+        ("start_async_", "_tryAsyncArgs"),
+    ] {
+        writeln!(
+            dispatch,
+            "function {function}(id, args) {{\n  switch (args.length) {{"
+        )
+        .unwrap();
+        for len in 0..=7 {
+            let mut shapes = foreign::DIRECT_OPS
+                .iter()
+                .filter(|(name, types)| name.starts_with(prefix) && types.len() == len)
+                .peekable();
+            if shapes.peek().is_none() {
+                continue;
+            }
+            writeln!(dispatch, "    case {len}: {{").unwrap();
+            let mut arguments = String::from("id");
+            for i in 0..len {
+                writeln!(dispatch, "      const a{i} = args[{i}];").unwrap();
+                write!(arguments, ", a{i}").unwrap();
+            }
+            for (name, types) in shapes {
+                let checks = types
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ty)| match ty {
+                        ForeignValueType::Number => format!("_isWireInteger(a{i})"),
+                        ForeignValueType::StringUtf16 => {
+                            format!("typeof a{i} === 'string' && a{i}.length <= _maxOpArgBytes")
+                        }
+                        ForeignValueType::Bytes => {
+                            unreachable!("direct ops use numbers and strings")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" && ");
+                if checks.is_empty() {
+                    writeln!(dispatch, "      return {name}({arguments});").unwrap();
+                } else {
+                    writeln!(dispatch, "      if ({checks}) return {name}({arguments});").unwrap();
+                }
+            }
+            writeln!(dispatch, "      break;\n    }}").unwrap();
+        }
+        writeln!(dispatch, "  }}\n}}").unwrap();
+    }
+    include_str!("src/kernel.mjs")
+        .replace("/* direct op imports */", &format!("{imports},"))
+        .replace("/* direct op dispatch */", &dispatch)
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/kernel.mjs");
@@ -15,6 +79,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DD_SKIP_PRECOMPILE_KERNEL");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
+    let kernel_src = kernel_source();
+    fs::write(out_dir.join("kernel.mjs"), &kernel_src).expect("write kernel source");
     let out_path = out_dir.join("dd_v8_kernel.wtmn");
 
     let host = env::var("HOST").unwrap_or_default();
@@ -27,7 +93,6 @@ fn main() {
         return;
     }
 
-    let kernel_src = fs::read_to_string("src/kernel.mjs").expect("read src/kernel.mjs");
     let declarations = foreign::registry().expect("dd:host declarations");
 
     let mut config = wasmtime::Config::new();

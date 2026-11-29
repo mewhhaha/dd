@@ -500,21 +500,27 @@ pub(crate) fn op_http_body_take(state: &mut OpState, body_handle: u32) -> ToJsBu
     state
         .borrow_mut::<HttpPreparedBodies>()
         .take(body_handle)
-        .map(|body| body.to_vec())
+        .map(Vec::from)
         .unwrap_or_default()
         .into()
 }
 
-pub(crate) fn op_http_body_store(state: &mut OpState, body: JsBuffer) -> u32 {
+pub(crate) fn op_http_body_store(
+    state: &mut OpState,
+    body: JsBuffer,
+) -> std::result::Result<u32, OpError> {
     state
         .borrow_mut::<HttpPreparedBodies>()
-        .insert(Bytes::from(body.into_vec()))
+        .try_insert(Bytes::from(body.into_vec()))
 }
 
-pub(crate) fn op_http_body_store_text(state: &mut OpState, body: String) -> u32 {
+pub(crate) fn op_http_body_store_text(
+    state: &mut OpState,
+    body: String,
+) -> std::result::Result<u32, OpError> {
     state
         .borrow_mut::<HttpPreparedBodies>()
-        .insert(Bytes::from(body.into_bytes()))
+        .try_insert(Bytes::from(body.into_bytes()))
 }
 
 pub(crate) fn op_http_headers_store(state: &mut OpState, headers: Vec<(String, String)>) -> u32 {

@@ -4,8 +4,51 @@ use scriptw_ir::foreign::{
     ForeignModuleRegistry, ForeignResultType as ResultType, ForeignValueType,
 };
 
+use ForeignValueType::{Number, StringUtf16};
+
+/// Direct op imports. The first parameter (the op ID) is implicit here.
+/// The kernel and Rust register their adapters from these same shapes.
+pub(crate) const DIRECT_OPS: &[(&str, &[ForeignValueType])] = &[
+    ("call_sync_0", &[]),
+    ("call_sync_u32", &[Number]),
+    ("call_sync_text", &[StringUtf16]),
+    ("call_sync_u32_str", &[Number, StringUtf16]),
+    ("call_sync_u32_str_str", &[Number, StringUtf16, StringUtf16]),
+    ("call_sync_u32_4", &[Number, Number, Number, Number]),
+    ("start_async_u32", &[Number]),
+    ("start_async_u32_2", &[Number, Number]),
+    ("start_async_str2", &[StringUtf16, StringUtf16]),
+    ("start_async_u32_str2", &[Number, StringUtf16, StringUtf16]),
+    ("start_async_str3", &[StringUtf16, StringUtf16, StringUtf16]),
+    ("start_async_str2_u32", &[StringUtf16, StringUtf16, Number]),
+    (
+        "start_async_str3_u32",
+        &[StringUtf16, StringUtf16, StringUtf16, Number],
+    ),
+    (
+        "start_async_u32_2_str2_u32",
+        &[Number, Number, StringUtf16, StringUtf16, Number],
+    ),
+    (
+        "start_async_str3_u32_2",
+        &[StringUtf16, StringUtf16, StringUtf16, Number, Number],
+    ),
+    (
+        "start_async_str3_u32_4",
+        &[
+            StringUtf16,
+            StringUtf16,
+            StringUtf16,
+            Number,
+            Number,
+            Number,
+            Number,
+        ],
+    ),
+];
+
 pub(crate) fn registry() -> Result<ForeignModuleRegistry, ForeignDeclarationError> {
-    use ForeignValueType::{Bytes, Number, StringUtf16};
+    use ForeignValueType::Bytes;
 
     let signatures: &[(&str, &[ForeignValueType], ResultType)] = &[
         ("call_sync", &[Number, Bytes], ResultType::Bytes),
@@ -16,30 +59,8 @@ pub(crate) fn registry() -> Result<ForeignModuleRegistry, ForeignDeclarationErro
             ResultType::StringUtf16,
         ),
         (
-            "call_sync_text",
-            &[Number, StringUtf16],
-            ResultType::StringUtf16,
-        ),
-        (
             "start_async_str",
             &[Number, StringUtf16],
-            ResultType::StringUtf16,
-        ),
-        ("call_sync_0", &[Number], ResultType::StringUtf16),
-        ("call_sync_u32", &[Number, Number], ResultType::StringUtf16),
-        (
-            "call_sync_u32_str",
-            &[Number, Number, StringUtf16],
-            ResultType::StringUtf16,
-        ),
-        (
-            "call_sync_u32_str_str",
-            &[Number, Number, StringUtf16, StringUtf16],
-            ResultType::StringUtf16,
-        ),
-        (
-            "call_sync_u32_4",
-            &[Number, Number, Number, Number, Number],
             ResultType::StringUtf16,
         ),
         (
@@ -54,72 +75,6 @@ pub(crate) fn registry() -> Result<ForeignModuleRegistry, ForeignDeclarationErro
                 StringUtf16,
                 Number,
             ],
-            ResultType::StringUtf16,
-        ),
-        (
-            "start_async_u32",
-            &[Number, Number],
-            ResultType::StringUtf16,
-        ),
-        (
-            "start_async_u32_2",
-            &[Number, Number, Number],
-            ResultType::StringUtf16,
-        ),
-        (
-            "start_async_u32_str2",
-            &[Number, Number, StringUtf16, StringUtf16],
-            ResultType::StringUtf16,
-        ),
-        (
-            "start_async_str2",
-            &[Number, StringUtf16, StringUtf16],
-            ResultType::StringUtf16,
-        ),
-        (
-            "start_async_str2_u32",
-            &[Number, StringUtf16, StringUtf16, Number],
-            ResultType::StringUtf16,
-        ),
-        (
-            "start_async_str3",
-            &[Number, StringUtf16, StringUtf16, StringUtf16],
-            ResultType::StringUtf16,
-        ),
-        (
-            "start_async_str3_u32",
-            &[Number, StringUtf16, StringUtf16, StringUtf16, Number],
-            ResultType::StringUtf16,
-        ),
-        (
-            "start_async_str3_u32_2",
-            &[
-                Number,
-                StringUtf16,
-                StringUtf16,
-                StringUtf16,
-                Number,
-                Number,
-            ],
-            ResultType::StringUtf16,
-        ),
-        (
-            "start_async_str3_u32_4",
-            &[
-                Number,
-                StringUtf16,
-                StringUtf16,
-                StringUtf16,
-                Number,
-                Number,
-                Number,
-                Number,
-            ],
-            ResultType::StringUtf16,
-        ),
-        (
-            "start_async_u32_2_str2_u32",
-            &[Number, Number, Number, StringUtf16, StringUtf16, Number],
             ResultType::StringUtf16,
         ),
         ("utf8_encode", &[StringUtf16], ResultType::Bytes),
@@ -145,6 +100,18 @@ pub(crate) fn registry() -> Result<ForeignModuleRegistry, ForeignDeclarationErro
             name,
             params.to_vec(),
             result,
+        )?);
+    }
+    for &(name, args) in DIRECT_OPS {
+        let params = std::iter::once(Number)
+            .chain(args.iter().copied())
+            .collect();
+        functions.push(ForeignFunctionDeclaration::new(
+            name,
+            "dd",
+            name,
+            params,
+            ResultType::StringUtf16,
         )?);
     }
     ForeignModuleRegistry::new(vec![ForeignModuleDeclaration::new("dd:host", functions)?])

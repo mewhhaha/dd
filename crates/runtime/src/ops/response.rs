@@ -7,9 +7,7 @@ pub(crate) fn op_response_complete(
     headers_handle: u32,
     body_handle: u32,
 ) {
-    let Some(context) = active_request_context_for_completion(state, completion_handle) else {
-        return;
-    };
+    // Always consume transferred handles even when the completion handle is stale.
     let headers = state
         .borrow_mut::<HttpPreparedHeaders>()
         .take(headers_handle)
@@ -18,6 +16,9 @@ pub(crate) fn op_response_complete(
         .borrow_mut::<HttpPreparedBodies>()
         .take(body_handle)
         .unwrap_or_default();
+    let Some(context) = active_request_context_for_completion(state, completion_handle) else {
+        return;
+    };
     emit_completion_result(
         state,
         context.request_id,
@@ -183,13 +184,13 @@ pub(crate) fn op_response_start(
     status: u16,
     headers_handle: u32,
 ) {
-    let Some(context) = active_request_context_for_completion(state, completion_handle) else {
-        return;
-    };
     let headers = state
         .borrow_mut::<HttpPreparedHeaders>()
         .take(headers_handle)
         .unwrap_or_default();
+    let Some(context) = active_request_context_for_completion(state, completion_handle) else {
+        return;
+    };
     let _ = emit_isolate_event(
         state,
         IsolateEventPayload::ResponseStart {
@@ -252,17 +253,21 @@ impl ResponseSink {
         tokio::select! { biased; _ = notified => Err(canceled()), result = task => result }
     }
 
-    async fn write(&self, bytes: &[u8]) -> Result<()> {
-        for part in bytes.chunks(self.limits.max_buffered_response_bytes.min(64 * 1024)) {
+    async fn write(&self, mut bytes: Bytes) -> Result<()> {
+        let max_chunk = self.limits.max_buffered_response_bytes.min(64 * 1024);
+        while !bytes.is_empty() {
+            let len = bytes.len().min(max_chunk);
             let permit = self
                 .limits
                 .response_byte_budget
                 .clone()
-                .acquire_many_owned(part.len() as u32)
+                .acquire_many_owned(len as u32)
                 .await
                 .map_err(|_| PlatformError::internal("response byte budget closed"))?;
             let chunk = Bytes::from_owner(BufferedResponseChunk {
-                bytes: Bytes::copy_from_slice(part),
+                // A queued chunk must not keep a larger allocation alive on a small permit.
+                // Vec takes ownership directly when the original allocation is unique.
+                bytes: Bytes::from(Vec::from(bytes.split_to(len)).into_boxed_slice()),
                 _permit: permit,
             });
             let (reply, ack) = oneshot::channel();
@@ -290,7 +295,7 @@ pub(crate) async fn op_response_write(
     chunk: JsBuffer,
 ) -> std::result::Result<(), OpError> {
     let sink = ResponseSink::new(&state.borrow(), completion).map_err(js_error)?;
-    sink.until_canceled(sink.write(&chunk))
+    sink.until_canceled(sink.write(chunk.into_vec().into()))
         .await
         .map_err(js_error)
 }
@@ -333,7 +338,7 @@ pub(crate) async fn op_response_forward(
                     PlatformError::runtime(format!("error reading a host fetch body: {e}"))
                 })? {
                     if streaming {
-                        sink.write(&chunk).await?;
+                        sink.write(chunk).await?;
                     } else {
                         if chunk.len() > limit - buffered.len() {
                             return Err(PlatformError::runtime(format!(
@@ -346,7 +351,9 @@ pub(crate) async fn op_response_forward(
                 Ok(if streaming {
                     0
                 } else {
-                    bodies.insert(buffered)
+                    bodies
+                        .try_insert(buffered)
+                        .map_err(|error| PlatformError::runtime(error.to_string()))?
                 })
             };
             sink.until_canceled(async {
@@ -365,7 +372,7 @@ pub(crate) async fn op_response_forward(
                 .ok_or_else(|| OpError::new("Prepared body is unavailable"))?;
             sink.until_canceled(async {
                 if streaming {
-                    sink.write(&bytes).await?;
+                    sink.write(bytes).await?;
                     Ok(0)
                 } else {
                     if bytes.len() > limit {
@@ -373,7 +380,9 @@ pub(crate) async fn op_response_forward(
                             "response body exceeded max_response_body_bytes ({limit} bytes)"
                         )));
                     }
-                    Ok(bodies.insert(bytes))
+                    bodies
+                        .try_insert(bytes)
+                        .map_err(|error| PlatformError::runtime(error.to_string()))
                 }
             })
             .await
@@ -387,7 +396,7 @@ pub(crate) async fn op_response_forward(
                     while offset < blob.len {
                         let chunk = blob.chunk(offset);
                         offset += chunk.len();
-                        sink.write(&chunk).await?;
+                        sink.write(chunk).await?;
                     }
                     Ok(0)
                 } else {
@@ -399,7 +408,9 @@ pub(crate) async fn op_response_forward(
                     let bytes = blob
                         .collect()
                         .map_err(|error| PlatformError::runtime(error.to_string()))?;
-                    Ok(bodies.insert(bytes))
+                    bodies
+                        .try_insert(bytes)
+                        .map_err(|error| PlatformError::runtime(error.to_string()))
                 }
             })
             .await
@@ -437,7 +448,7 @@ pub(crate) async fn op_response_forward(
                         )));
                     }
                     if streaming {
-                        sink.write(&chunk).await?;
+                        sink.write(chunk).await?;
                     } else {
                         if chunk.len() > limit - buffered.len() {
                             return Err(PlatformError::runtime(format!(
@@ -450,7 +461,9 @@ pub(crate) async fn op_response_forward(
                 Ok(if streaming {
                     0
                 } else {
-                    bodies.insert(buffered)
+                    bodies
+                        .try_insert(buffered)
+                        .map_err(|error| PlatformError::runtime(error.to_string()))?
                 })
             };
             sink.until_canceled(forward).await.map_err(js_error)

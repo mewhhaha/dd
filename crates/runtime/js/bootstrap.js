@@ -202,7 +202,7 @@ const RuntimeWritableStream = requireRuntimeFunction("WritableStream", WritableS
 const RuntimeTransformStream = requireRuntimeFunction("TransformStream", TransformStream);
 
 let frozenNowMs = DateNow();
-let frozenPerfMs = globalThis.performance?.now?.() ?? 0;
+let frozenPerfMs = 0;
 
 function ensureAbortGlobals() {
   define("AbortSignal", AbortSignal);
@@ -216,7 +216,7 @@ function setFrozenTime(nowMs, perfMs = nowMs) {
   }
   const nextPerfMs = Number(perfMs);
   if (NumberIsFinite(nextPerfMs)) {
-    frozenPerfMs = nextPerfMs;
+    frozenPerfMs = primordials.MathMax(frozenPerfMs, nextPerfMs);
   }
 }
 
@@ -247,10 +247,6 @@ function applyTimeBoundary(boundary) {
 }
 
 function syncFrozenTimeBoundary() {
-  applyTimeBoundary(op_time_now());
-}
-
-function syncFrozenTimeBoundaryNow() {
   applyTimeBoundary(op_time_now());
 }
 
@@ -344,17 +340,18 @@ function ensureEncodingGlobals() {
 
   // HTML's forgiving base64 (the encoding ops implement it). Both throw an
   // InvalidCharacterError DOMException for input they cannot take.
+  const { DOMString } = core.loadExtScript("ext:web/idl.js").converters;
   define("btoa", function btoa(data) {
     if (arguments.length === 0) {
       throw new TypeError("btoa requires 1 argument");
     }
-    return op_base64_btoa(String(data));
+    return op_base64_btoa(DOMString(data));
   });
   define("atob", function atob(data) {
     if (arguments.length === 0) {
       throw new TypeError("atob requires 1 argument");
     }
-    return op_base64_atob(String(data));
+    return op_base64_atob(DOMString(data));
   });
 }
 
@@ -557,6 +554,9 @@ async function cachedResponseParts(response) {
         claim.finish();
         return new CachedResponseParts(bodyHandle, headers, status);
       } catch (error) {
+        if (source.signal && AbortSignalPrototypeGetAborted(source.signal)) {
+          error = AbortSignalPrototypeGetReason(source.signal);
+        }
         claim.finish(error);
         throw error;
       } finally {
@@ -573,11 +573,13 @@ async function cachedResponseParts(response) {
   if (typeof response?.arrayBuffer !== "function") {
     throw new TypeError("cache.put expects a Response");
   }
+  const status = Number(response.status ?? 200);
+  const rawHeaders = response.headers;
+  const headers = ObjectPrototypeIsPrototypeOf(HeadersPrototype, rawHeaders)
+    ? headerPairs(rawHeaders)
+    : headerPairs(new RuntimeHeaders(ArrayFrom(rawHeaders.entries())));
   const bytes = new Uint8Array(await response.arrayBuffer());
-  const headers = ObjectPrototypeIsPrototypeOf(HeadersPrototype, response.headers)
-    ? headerPairs(response.headers)
-    : ArrayFrom(response.headers.entries());
-  return new CachedResponseParts(op_http_body_store(bytes), headers, Number(response.status ?? 200));
+  return new CachedResponseParts(op_http_body_store(bytes), headers, status);
 }
 
 class Cache {
@@ -590,20 +592,15 @@ class Cache {
     const method = RequestPrototypeGetMethod(normalizedRequest);
     const url = RequestPrototypeGetUrl(normalizedRequest);
     const requestHeaders = headerPairs(RequestPrototypeGetHeaders(normalizedRequest));
-    const pending = op_cache_match(
-      this.name,
-      method,
-      url,
-      op_http_headers_store(requestHeaders),
-      dd.cacheBypassStale() ? 1 : 0,
-    );
-    // The cache ops throw what storage failed with; the frozen clock syncs
-    // once each settles, either way.
+    const inputHandle = op_http_headers_store(requestHeaders);
     let result;
     try {
-      result = await pending;
+      result = await op_cache_match(this.name, method, url, inputHandle, dd.cacheBypassStale() ? 1 : 0);
+    } catch (error) {
+      if (inputHandle) op_http_headers_take(inputHandle);
+      throw error;
     } finally {
-      await syncFrozenTimeBoundary();
+      syncFrozenTimeBoundary();
     }
 
     if (result === null) {
@@ -611,13 +608,17 @@ class Cache {
     }
 
     if (result.should_revalidate === true) {
-      op_cache_revalidate(
-        this.name,
-        method,
-        url,
-        op_http_headers_store(requestHeaders),
-      );
-      await syncFrozenTimeBoundary();
+      let handle = 0;
+      try {
+        handle = op_http_headers_store(requestHeaders);
+        op_cache_revalidate(this.name, method, url, handle);
+        syncFrozenTimeBoundary();
+      } catch (error) {
+        if (handle) op_http_headers_take(handle);
+        op_http_headers_take(result.headers_handle);
+        op_http_body_drop(result.body_handle);
+        throw error;
+      }
     }
 
     const headers = op_http_headers_take(Number(result.headers_handle ?? 0));
@@ -632,16 +633,15 @@ class Cache {
   async put(request, response) {
     const normalizedRequest = toRequest(request);
     const parts = await cachedResponseParts(response);
-    let bodyHandle = parts.bodyHandle;
+    const bodyHandle = parts.bodyHandle;
     let requestHeadersHandle = 0;
     let responseHeadersHandle = 0;
-    let pending;
     try {
       requestHeadersHandle = op_http_headers_store(
         headerPairs(RequestPrototypeGetHeaders(normalizedRequest)),
       );
       responseHeadersHandle = op_http_headers_store(parts.headers);
-      pending = op_cache_put(
+      await op_cache_put(
         this.name,
         RequestPrototypeGetMethod(normalizedRequest),
         RequestPrototypeGetUrl(normalizedRequest),
@@ -650,36 +650,32 @@ class Cache {
         responseHeadersHandle,
         bodyHandle,
       );
-      bodyHandle = 0;
-      requestHeadersHandle = 0;
-      responseHeadersHandle = 0;
+    } catch (error) {
+      if (bodyHandle) op_http_body_drop(bodyHandle);
+      if (requestHeadersHandle) op_http_headers_take(requestHeadersHandle);
+      if (responseHeadersHandle) op_http_headers_take(responseHeadersHandle);
+      throw error;
     } finally {
-      if (bodyHandle > 0) op_http_body_drop(bodyHandle);
-      if (requestHeadersHandle > 0) op_http_headers_take(requestHeadersHandle);
-      if (responseHeadersHandle > 0) op_http_headers_take(responseHeadersHandle);
-    }
-    try {
-      await pending;
-    } finally {
-      await syncFrozenTimeBoundary();
+      syncFrozenTimeBoundary();
     }
   }
 
   async delete(request, _options = undefined) {
     const normalizedRequest = toRequest(request);
-    const pending = op_cache_delete(
-      this.name,
-      RequestPrototypeGetMethod(normalizedRequest),
-      RequestPrototypeGetUrl(normalizedRequest),
-      op_http_headers_store(headerPairs(RequestPrototypeGetHeaders(normalizedRequest))),
-    );
-    let deleted;
+    const inputHandle = op_http_headers_store(headerPairs(RequestPrototypeGetHeaders(normalizedRequest)));
     try {
-      deleted = await pending;
+      return await op_cache_delete(
+        this.name,
+        RequestPrototypeGetMethod(normalizedRequest),
+        RequestPrototypeGetUrl(normalizedRequest),
+        inputHandle,
+      );
+    } catch (error) {
+      if (inputHandle) op_http_headers_take(inputHandle);
+      throw error;
     } finally {
-      await syncFrozenTimeBoundary();
+      syncFrozenTimeBoundary();
     }
-    return deleted;
   }
 }
 
@@ -756,7 +752,7 @@ define("caches", new CacheStorage());
 dd.setTime = setFrozenTime;
 dd.frozenPerfNow = () => frozenPerfMs;
 dd.syncTimeBoundary = syncFrozenTimeBoundary;
-dd.syncTimeBoundaryNow = syncFrozenTimeBoundaryNow;
+dd.syncTimeBoundaryNow = syncFrozenTimeBoundary;
 dd.RECORD = RECORD;
 dd.record = record;
 dd.ResponseInit = ResponseInit;

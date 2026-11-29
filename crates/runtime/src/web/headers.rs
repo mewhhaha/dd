@@ -10,16 +10,23 @@ pub(super) fn op_normalize_headers(
     _state: &mut OpState,
     mut list: List,
 ) -> Result<Option<List>, OpError> {
+    let changed = normalize_headers(&mut list)?;
+    Ok(changed.then_some(list))
+}
+
+pub(crate) fn normalize_headers(list: &mut List) -> Result<bool, OpError> {
     let mut changed = false;
     let mut spellings = HashMap::new();
-    for (name, value) in &mut list {
+    for (name, value) in list {
         if !super::mime::token(name) {
             return Err(OpError::type_error(format!(
                 "Invalid header name: \"{name}\""
             )));
         }
         let trimmed = value.trim_matches([' ', '\t', '\n', '\r']);
-        if trimmed.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        if trimmed.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0))
+            || (!trimmed.is_ascii() && trimmed.chars().any(|ch| u32::from(ch) > 255))
+        {
             return Err(OpError::type_error(format!(
                 "Invalid header value: \"{value}\""
             )));
@@ -36,7 +43,7 @@ pub(super) fn op_normalize_headers(
             changed = true;
         }
     }
-    Ok(changed.then_some(list))
+    Ok(changed)
 }
 
 pub(super) fn op_sorted_headers(_state: &mut OpState, list: List) -> List {

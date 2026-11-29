@@ -40,11 +40,13 @@ fn service_binding_owner_for_request(
 struct ServiceFetchAbortGuard {
     aborts: ServiceFetchAborts,
     call_id: u32,
+    generation: u64,
 }
 
 impl Drop for ServiceFetchAbortGuard {
     fn drop(&mut self) {
-        self.aborts.remove(self.call_id);
+        self.aborts
+            .remove_if_generation(self.call_id, self.generation);
     }
 }
 
@@ -116,7 +118,7 @@ pub(super) async fn op_service_binding_fetch(
             method,
             url,
             headers,
-            body: body.to_vec(),
+            body: Vec::from(body),
             request_id: subrequest_id,
         };
         (
@@ -137,8 +139,12 @@ pub(super) async fn op_service_binding_fetch(
 
     let (cancel_tx, cancel_rx) = oneshot::channel();
     let (reply_tx, reply_rx) = oneshot::channel();
-    aborts.insert(call_id, cancel_tx);
-    let _abort_guard = ServiceFetchAbortGuard { aborts, call_id };
+    let generation = aborts.insert(call_id, cancel_tx)?;
+    let _abort_guard = ServiceFetchAbortGuard {
+        aborts,
+        call_id,
+        generation,
+    };
     let cancellation = ServiceFetchCancellation::new(cancel_rx, parent_canceled, parent_notify);
 
     if command_sender
@@ -157,12 +163,13 @@ pub(super) async fn op_service_binding_fetch(
         return Err(OpError::new("service binding runtime is unavailable"));
     }
 
-    let output = reply_rx
+    let mut output = reply_rx
         .await
         .map_err(|_| OpError::new("service binding invoke response channel closed"))?
         .map_err(js_error)?;
+    crate::web::normalize_headers(&mut output.headers)?;
+    let body_handle = prepared_bodies.try_insert(output.body)?;
     let headers_handle = prepared_headers.insert(output.headers);
-    let body_handle = prepared_bodies.insert(output.body);
     let boundary = current_time_boundary();
     Ok(ServiceFetchReply {
         status: output.status,

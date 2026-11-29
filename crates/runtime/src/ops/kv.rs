@@ -22,29 +22,36 @@ pub(crate) async fn op_kv_get(
     binding: String,
     key: String,
 ) -> std::result::Result<Option<KvValue>, OpError> {
-    let worker_name = state.borrow().borrow::<WorkerCacheNamespace>().0.clone();
+    let (worker_name, store, mut bodies) = {
+        let op_state = state.borrow();
+        (
+            op_state.borrow::<WorkerCacheNamespace>().0.clone(),
+            op_state.borrow::<KvStore>().clone(),
+            op_state.borrow::<HttpPreparedBodies>().clone(),
+        )
+    };
     let started = Instant::now();
-    let store = state.borrow().borrow::<KvStore>().clone();
     let result = match store.get(&worker_name, &binding, &key).await {
-        Ok(value) => Ok(value.map(|value| {
+        Ok(Some(value)) => {
             if value.encoding == "utf8"
                 && let Ok(text) = std::str::from_utf8(&value.value)
             {
-                return KvValue {
+                Ok(Some(KvValue {
                     text: Some(text.to_owned()),
                     value_handle: 0,
                     encoding: value.encoding,
-                };
+                }))
+            } else {
+                bodies.try_insert(value.value).map(|value_handle| {
+                    Some(KvValue {
+                        text: None,
+                        value_handle,
+                        encoding: value.encoding,
+                    })
+                })
             }
-            KvValue {
-                text: None,
-                value_handle: state
-                    .borrow_mut()
-                    .borrow_mut::<HttpPreparedBodies>()
-                    .insert(value.value),
-                encoding: value.encoding,
-            }
-        })),
+        }
+        Ok(None) => Ok(None),
         Err(error) => Err(OpError::new(format!("kv get {key}: {error}"))),
     };
     store.record_profile(
@@ -131,25 +138,34 @@ pub(crate) async fn op_kv_list(
     prefix: String,
     limit: u32,
 ) -> std::result::Result<Vec<KvListItem>, OpError> {
-    let worker_name = state.borrow().borrow::<WorkerCacheNamespace>().0.clone();
-    let store = state.borrow().borrow::<KvStore>().clone();
+    let (worker_name, store, mut bodies) = {
+        let op_state = state.borrow();
+        (
+            op_state.borrow::<WorkerCacheNamespace>().0.clone(),
+            op_state.borrow::<KvStore>().clone(),
+            op_state.borrow::<HttpPreparedBodies>().clone(),
+        )
+    };
     let clamped_limit = limit.clamp(1, 1000) as usize;
     let values = store
         .list(&worker_name, &binding, &prefix, clamped_limit)
         .await
         .map_err(|error| OpError::new(format!("kv list {prefix}: {error}")))?;
-    let mut op_state = state.borrow_mut();
-    let bodies = op_state.borrow_mut::<HttpPreparedBodies>();
-    Ok(values
-        .into_iter()
-        .map(|entry| to_list_item(entry, bodies))
-        .collect())
-}
-
-fn to_list_item(entry: KvEntry, bodies: &mut HttpPreparedBodies) -> KvListItem {
-    KvListItem {
-        key: entry.key,
-        value_handle: bodies.insert(entry.value),
-        encoding: entry.encoding,
+    let mut items = Vec::with_capacity(values.len());
+    for entry in values {
+        match bodies.try_insert(entry.value) {
+            Ok(value_handle) => items.push(KvListItem {
+                key: entry.key,
+                value_handle,
+                encoding: entry.encoding,
+            }),
+            Err(error) => {
+                for item in items {
+                    bodies.take(item.value_handle);
+                }
+                return Err(error);
+            }
+        }
     }
+    Ok(items)
 }

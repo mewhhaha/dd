@@ -10,6 +10,10 @@ export interface DdRuntimeWorkerStats {
   inflight_total: number;
   wait_until_total: number;
   isolates_total: number;
+  hibernated_isolates: number;
+  hibernated_bytes: number;
+  hibernate_count: number;
+  wake_count: number;
   spawn_count: number;
   reuse_count: number;
   scale_down_count: number;

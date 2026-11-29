@@ -474,7 +474,11 @@ impl WorkerManager {
                             aborted_stream = true;
                         }
                         pending_reply.canceled = true;
-                        abort_commands.push((*generation, isolate.id, isolate.sender.clone()));
+                        if let Some(cancel) = &pending_reply.wasm_cancel {
+                            cancel.cancel();
+                        } else {
+                            abort_commands.push((*generation, isolate.id, isolate.sender.clone()));
+                        }
                         generation_touched = true;
                         matched = true;
                     }

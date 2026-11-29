@@ -486,6 +486,7 @@ impl PendingReplyKind {
 }
 
 pub(super) struct PendingReply {
+    pub(super) wasm_cancel: Option<dd_v8::PureWasmCancellation>,
     pub(super) completion_token: String,
     pub(super) canceled: bool,
     pub(super) memory_key: Option<String>,
@@ -587,6 +588,7 @@ pub(super) struct TraceForwardRequest {
 }
 
 pub(super) struct BuildExecuteCommand {
+    pub(super) wasm_cancel: Option<dd_v8::PureWasmCancellation>,
     pub(super) runtime_request_id: String,
     pub(super) completion_token: String,
     pub(super) request: WorkerInvocation,

@@ -189,7 +189,10 @@ impl WorkerManager {
                     (Some(route), Some(epoch)) => Some(route.with_owner_epoch(epoch)),
                     (route, _) => route,
                 };
+                let wasm_cancel = matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
+                    .then(dd_v8::PureWasmCancellation::default);
                 let command = pool.build_execute_command(BuildExecuteCommand {
+                    wasm_cancel: wasm_cancel.clone(),
                     runtime_request_id: runtime_request_id.clone(),
                     completion_token: completion_token.clone(),
                     request: pending_invoke.request,
@@ -206,6 +209,7 @@ impl WorkerManager {
                 isolate.pending_replies.insert(
                     runtime_request_id.clone(),
                     PendingReply {
+                        wasm_cancel,
                         completion_token,
                         canceled: false,
                         memory_key: pending_memory_key,

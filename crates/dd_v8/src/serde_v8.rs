@@ -258,7 +258,9 @@ pub fn utf16_to_string_strict(units: &[u16]) -> Option<String> {
 
 /// Decodes a JSON array encoded as UTF-16 code units into `Vec<WireValue>`.
 pub fn decode_json_args(units: &[u16], max_bytes: usize) -> Result<Vec<WireValue>> {
-    if units.len().saturating_mul(2) > max_bytes {
+    // A canonical JSON string may use six UTF-16 units for one escaped byte.
+    // Bound the transport before parsing, then charge the decoded values below.
+    if units.len() > max_bytes.saturating_mul(6).saturating_add(2) {
         return Err(Error::new("op argument exceeds maximum size"));
     }
     let text = if units.iter().all(|&u| u < 0x80) {
@@ -277,7 +279,52 @@ pub fn decode_json_args(units: &[u16], max_bytes: usize) -> Result<Vec<WireValue
     for item in items {
         out.push(json_to_wire(item));
     }
+    if !wire_args_within_budget(&out, max_bytes) {
+        return Err(Error::new("op argument is too large"));
+    }
     Ok(out)
+}
+
+/// Checks whether `args` fits within `max_bytes` using the same per-value and
+/// payload-byte accounting as [`decode_wire_args`].
+pub fn wire_args_within_budget(args: &[WireValue], max_bytes: usize) -> bool {
+    fn account(v: &WireValue, budget: &mut usize) -> bool {
+        let Some(rem) = budget.checked_sub(VALUE_COST) else {
+            return false;
+        };
+        *budget = rem;
+        match v {
+            WireValue::String(s) | WireValue::BigInt(s) | WireValue::Error(s) => {
+                let Some(rem) = budget.checked_sub(s.len()) else {
+                    return false;
+                };
+                *budget = rem;
+                true
+            }
+            WireValue::Bytes(b) => {
+                let Some(rem) = budget.checked_sub(b.len()) else {
+                    return false;
+                };
+                *budget = rem;
+                true
+            }
+            WireValue::Array(items) => items.iter().all(|item| account(item, budget)),
+            WireValue::Object(entries) => entries.iter().all(|(k, val)| {
+                let Some(rem) = budget.checked_sub(k.len()) else {
+                    return false;
+                };
+                *budget = rem;
+                account(val, budget)
+            }),
+            WireValue::Undefined
+            | WireValue::Null
+            | WireValue::Bool(_)
+            | WireValue::I32(_)
+            | WireValue::F64(_) => true,
+        }
+    }
+    let mut budget = max_bytes;
+    args.iter().all(|arg| account(arg, &mut budget))
 }
 
 fn json_to_wire(v: serde_json::Value) -> WireValue {

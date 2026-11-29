@@ -73,7 +73,7 @@ pub(crate) use blob::{BlobStore, get_blob};
 pub(crate) use crypto::CryptoKeys;
 pub(crate) use encoding::Decoders;
 use encoding::*;
-pub(crate) use headers::sorted_headers;
+pub(crate) use headers::{normalize_headers, sorted_headers};
 use headers::{op_normalize_headers, op_request_method, op_sorted_headers};
 use mime::*;
 use multipart::*;

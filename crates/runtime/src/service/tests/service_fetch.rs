@@ -799,3 +799,35 @@ export default {
     );
     service.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+#[serial]
+async fn cache_rejection_releases_prepared_handles_and_response_stream_has_one_owner() {
+    let service = service_fetch_workers("export default {fetch(){return new Response()}}", r#"
+export default {async fetch() {
+    const counts = __dd_internals.core.ops.op_test_host_handle_counts;
+    const before = counts();
+    const key = new Request("https://local/item", {headers: {"x-key": "a"}});
+    const headers = new Headers({"x-test": "yes"});
+    for (const status of [-1, 65536]) {
+        try { await caches.default.put(key, {headers, status, async arrayBuffer(){return new Uint8Array([1,2,3]).buffer}}); }
+        catch (_) { continue; }
+        throw Error("accepted invalid status");
+    }
+    const original = new Response("hello");
+    const proxy = new Response(original.body);
+    const same = proxy.body === original.body;
+    const text = await proxy.text();
+    return Response.json({before, after: counts(), same, used: original.bodyUsed, text});
+}};"#).await;
+    let output = service
+        .invoke("fetch-parent".into(), test_invocation())
+        .await
+        .unwrap();
+    let probe: Value = serde_json::from_slice(&output.body).unwrap();
+    assert_eq!(probe["before"], probe["after"]);
+    assert_eq!(probe["text"], "hello");
+    assert_eq!(probe["used"], true);
+    assert_eq!(probe["same"], true);
+    service.shutdown().await.unwrap();
+}

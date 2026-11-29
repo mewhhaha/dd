@@ -50,13 +50,13 @@ pub(crate) async fn op_cache_match(
             &mut prepared_bodies,
             response,
             false,
-        )),
+        )?),
         CacheLookup::StaleWhileRevalidate(response) => Some(cache_match_hit(
             &mut prepared_headers,
             &mut prepared_bodies,
             response,
             true,
-        )),
+        )?),
         CacheLookup::StaleIfError(_) | CacheLookup::Miss => None,
     })
 }
@@ -64,17 +64,18 @@ pub(crate) async fn op_cache_match(
 fn cache_match_hit(
     prepared_headers: &mut HttpPreparedHeaders,
     prepared_bodies: &mut HttpPreparedBodies,
-    response: CacheResponse,
+    mut response: CacheResponse,
     should_revalidate: bool,
-) -> CacheMatch {
+) -> std::result::Result<CacheMatch, OpError> {
+    crate::web::normalize_headers(&mut response.headers)?;
+    let body_handle = prepared_bodies.try_insert(response.body)?;
     let headers_handle = prepared_headers.insert(response.headers);
-    let body_handle = prepared_bodies.insert(response.body);
-    CacheMatch {
+    Ok(CacheMatch {
         should_revalidate,
         status: response.status,
         headers_handle,
         body_handle,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -18,19 +18,24 @@ return (() => {
   const abandoned = new p.SafeFinalizationRegistry((id) => ops.op_encoding_drop_decoder(id));
 
   function bytes(input) {
-    if (
-      p.TypedArrayPrototypeGetSymbolToStringTag(input) === "Uint8Array" &&
-      !core.isSharedArrayBuffer(p.TypedArrayPrototypeGetBuffer(input))
-    )
-      return input;
-    input = idl.converters.BufferSource(input, "TextDecoder.decode", "input", shared);
+    const buffer = core.isDataView(input)
+      ? p.DataViewPrototypeGetBuffer(input)
+      : core.isTypedArray(input) ? p.TypedArrayPrototypeGetBuffer(input) : input;
+    const isShared = core.isSharedArrayBuffer(buffer);
+    if (!isShared && p.ArrayBufferPrototypeGetByteLength(buffer) === 0) return empty;
+    if (!isShared && p.TypedArrayPrototypeGetSymbolToStringTag(input) === "Uint8Array") return input;
     let view;
     if (core.isDataView(input)) {
-      view = new p.Uint8Array(
-        p.DataViewPrototypeGetBuffer(input),
-        p.DataViewPrototypeGetByteOffset(input),
-        p.DataViewPrototypeGetByteLength(input),
-      );
+      let offset;
+      let length;
+      try {
+        offset = p.DataViewPrototypeGetByteOffset(input);
+        length = p.DataViewPrototypeGetByteLength(input);
+      } catch {
+        // A fixed-length view may have gone out of bounds during option conversion.
+        return empty;
+      }
+      view = new p.Uint8Array(buffer, offset, length);
     } else if (core.isTypedArray(input)) {
       view = new p.Uint8Array(
         p.TypedArrayPrototypeGetBuffer(input),
@@ -40,9 +45,7 @@ return (() => {
     } else {
       view = new p.Uint8Array(input);
     }
-    return core.isSharedArrayBuffer(p.TypedArrayPrototypeGetBuffer(view))
-      ? new p.Uint8Array(view)
-      : view;
+    return isShared ? new p.Uint8Array(view) : view;
   }
 
   class TextDecoder {
@@ -71,8 +74,9 @@ return (() => {
     }
     decode(input = empty, options = undefined) {
       const { fatal, ignoreBOM } = this.#options;
-      const data = bytes(input);
+      input = idl.converters.BufferSource(input, "TextDecoder.decode", "input", shared);
       const stream = options !== undefined && decodeOptions(options).stream;
+      const data = bytes(input);
       if (this.#handle === null) {
         if (!stream) {
           return this.#encoding === "utf-8" && !fatal
@@ -133,7 +137,8 @@ return (() => {
       const decoder = (this.#decoder = new TextDecoder(label, options));
       this.#transform = new TransformStream({
         transform(chunk, controller) {
-          const output = decode(decoder, bytes(chunk), { stream: true });
+          const input = idl.converters.BufferSource(chunk, "TextDecoderStream", "chunk", shared);
+          const output = decode(decoder, input, { stream: true });
           if (output.length) controller.enqueue(output);
         },
         flush(controller) {

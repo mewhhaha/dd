@@ -716,3 +716,51 @@ fn op_arguments_copy_within_a_budget() {
         (3 << 20).to_string()
     );
 }
+
+#[test]
+fn op_bridge_charges_each_argument_once_before_dispatch() {
+    fn op_once(state: &mut OpState, value: String) -> ToJsBuffer {
+        let calls = state.borrow_mut::<u32>();
+        *calls += 1;
+        vec![*calls as u8, value.len() as u8].into()
+    }
+    let mut runtime = JsRuntime::new(RuntimeOptions {
+        ops: vec![op_sync!(op_once)],
+        max_op_argument_bytes: 64,
+        ..Default::default()
+    })
+    .unwrap();
+    runtime.op_state().borrow_mut().put(0u32);
+    runtime
+        .execute_with_ops("<ops>", "globalThis.ops = ops;")
+        .unwrap();
+    // First call returns its binary result through B. Subsequent calls use the wire path.
+    assert_eq!(
+        eval(&mut runtime, "String(ops.op_once('x'.repeat(48)))"),
+        "1,48"
+    );
+    assert_eq!(
+        eval(&mut runtime, "String(ops.op_once('x'.repeat(48)))"),
+        "2,48"
+    );
+    assert_eq!(
+        eval(
+            &mut runtime,
+            "try { ops.op_once('x'.repeat(49)); false } catch { true }"
+        ),
+        "true"
+    );
+    assert_eq!(*runtime.op_state().borrow().borrow::<u32>(), 2);
+    // A lone surrogate requests F before dispatch on a fresh direct adapter.
+    let mut retry = JsRuntime::new(RuntimeOptions {
+        ops: vec![op_sync!(op_once)],
+        max_op_argument_bytes: 64,
+        ..Default::default()
+    })
+    .unwrap();
+    retry.op_state().borrow_mut().put(0u32);
+    retry
+        .execute_with_ops("<ops>", "globalThis.ops = ops;")
+        .unwrap();
+    assert_eq!(eval(&mut retry, r"String(ops.op_once('\uD800'))"), "1,3");
+}
