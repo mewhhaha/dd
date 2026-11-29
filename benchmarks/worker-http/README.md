@@ -11,11 +11,11 @@ taskset -c 4-7 python3 -B benchmarks/worker-http/run.py \
   --workerd workerd --celld celld --rounds 6 --requests 500 --output /tmp/worker-http.json
 ```
 
-The November 29, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `0d07457` (Scriptw `a2d73da8`, wtime `0f53b2c`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
+The November 29, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `41078aa` (Scriptw `16a7439f`, wtime `0f53b2c`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
 
 Each round starts fresh processes and rotates runtime order. Each route gets 50 warmups followed by 500 sequential requests on one persistent HTTP/1.1 connection. Timing includes the client, loopback, routing and worker response. The chart reports the median across rounds for each percentile. The p95 is the time within which 95% of requests completed in that round. Celld runs through `celld dev --no-watch`; its deployed service can have different costs. Startup, saturation throughput and hibernation require separate measurements.
 
-The first request is timed after deployment and TCP readiness, using a fresh connection. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. The six rounds are recorded in [results.json](results.json). Use Matplotlib to plot a new run.
+The first request is timed after deployment and TCP readiness, using a fresh connection. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. The host's one-minute load averages at the start and end of the chart run were 9.9 and 10.2 on 16 logical CPUs. The six rounds are recorded in [results.json](results.json). Use Matplotlib to plot a new run.
 
 ```sh
 python3 -B benchmarks/worker-http/plot.py /tmp/worker-http.json /tmp/worker-http.svg
@@ -29,7 +29,7 @@ A second trace on `0eb55cc` measured smaller intervals inside the isolate. Recei
 
 dd combines headers, a small static text body, and request completion into one host call. That replaces separate encoding, header staging, response start, and completion calls. Eight paired release runs against `0eb55cc` reduced warm text p50 from 300 to 216 µs and warm JSON p50 from 331 to 252 µs. The paired runs used 500 measured requests per route and alternated which build ran first.
 
-dd now canonicalizes request URLs and normalizes headers before sending the request into JavaScript. Small static response bodies can share the response-start event when space is available in the shared byte budget. Other bodies use the streaming writer's existing backpressure.
+dd canonicalizes request URLs and normalizes headers before sending the request into JavaScript. A small static response can carry its completed body with the terminal event. Hyper then writes the body directly. Larger and incremental bodies still use the streaming writer's backpressure.
 
 The earlier metadata and body admission changes in `3941dc8` also improved latency. Alternating against `2402c8d` over eight rounds gave these results. Both builds used the same Scriptw and wtime revisions, CPU affinity, worker and request count.
 
@@ -38,7 +38,27 @@ The earlier metadata and body admission changes in `3941dc8` also improved laten
 | Text | 400 µs | 346 µs | 978 µs | 695 µs |
 | JSON | 442 µs | 383 µs | 1,120 µs | 747 µs |
 
-The three-runtime chart comes from a separate run. The host's one-minute load averages at its start and end were 5.4 and 4.8 on 16 logical CPUs.
+### Dispatch and HTTP delivery
+
+A socket and runtime trace on `0db24a6` used the same listener and keep-alive connection for the health endpoint, two native handlers matching the worker's text response, and the worker. The native full body took 52 µs and the native chunked body took 64 µs. Both wrote to the socket once. The worker also wrote once. On the worker route, dispatch to isolate entry took 21 µs, isolate entry to the response op took 84 µs, and response op to scheduler delivery took 32 µs. The timestamps include probe overhead. These are interval medians.
+
+The terminal event removes the body-channel handoff for completed responses. Ordinary requests send the invocation descriptor directly into JavaScript, skipping the staged request lookup and host callback. The worker also avoids allocating a dispatch callback and eagerly constructing a consumed body for each static text response.
+
+Eight paired runs on the same host, alternating build order, took text p50 from 246 to 227 µs and JSON p50 from 285 to 262 µs between `0db24a6` and `41078aa`. Text p95 varied across comparisons. In this run it went from 401 to 411 µs, and JSON p95 fell from 441 to 417 µs. The paired runs and the three-runtime chart used separate samples.
+
+A separate `/proc` thread CPU sample on the updated path used four rounds of 3,000 requests per route. The isolate used about 104 µs of CPU per text request and 146 µs per JSON request. The scheduler used 25–26 µs and HTTP threads used 42–43 µs. These are median CPU totals per request across rounds.
+
+Splitting the JSON fixture into parse, prebuilt traversal and stringify routes put the largest incremental cost in parsing. In six rotated rounds, parse-only added 31 µs over dd's control route, and traversal and stringify each added about 5 µs. The route totals include HTTP delivery and ordinary response construction.
+
+Scriptw's AOT-generated parser reuses the next code unit from its whitespace scan. With dd's pinned wtime and the same 128-row document, parser CPU time fell from 19.51 to 18.07 µs per parse across nine paired rounds. Small-object and unique-key fixtures also improved. An earlier key cache slowed small objects and was dropped.
+
+### Outbound I/O, scheduler and cold paths
+
+- Reusing the outbound pool cut median fetch latency from 4.96 ms to 0.97 ms and connections from 220 to one per round on an HTTP/1.1 keep-alive origin on loopback. dd resolves and validates every destination before looking up a pool. Empty request bodies skip the upload producer task.
+- Publishing idle state only on change improved throughput from about 9,585 to 11,115 requests per second for four workers and 14,889 to 15,649 for 24 workers in one repeated scheduler comparison. The 24-worker quiet tenant's p99 rose from 7.14 to 7.60 ms while its median fell from 896 to 726 µs. A two-thread scheduler improved one 24-worker tail measurement and regressed the four-worker case, so dd keeps one scheduler thread.
+- With prepared host linkage and the scheduler change, the direct service fixture's first response fell from 2.77 to 2.64 ms and its I/O wake fell from 14.30 to 13.65 ms. The compressed I/O image was about 951 KB. An uncompressed image was about 4.4 MB and took 22.2 ms to wake in a separate comparison. A separate first-request fixture sent an explicit warmup request and moved the first real request from 6.02 to 1.43 ms. The warmup executes worker code, so dd keeps deployment and prewarming separate.
+- A 75 ms upstream wait stayed live at the 250 ms hibernation threshold. Over a 750 ms wait, memory hibernation at that threshold freed about 5.4 MiB of process RSS for roughly 477 ms, or 2.6 MiB-seconds. Time from upstream release to response rose from 1.4 ms live to 12.7 ms with a memory image and 13.1 ms with a disk image. This was a single blocked isolate on local I/O.
+- In the local bulk-stream fixture, changing acknowledgement chunks from 64 to 256 KiB improved completion from 34.8 to 33.4 ms for 8 MiB, and raised time to first byte from 30.9 to 31.3 ms. Completion also rose from 11.65 to 11.83 ms for 1 MiB. dd keeps 64 KiB.
 
 ## Comparing wtime revisions inside dd
 
