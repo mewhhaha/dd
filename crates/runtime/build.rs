@@ -2,32 +2,16 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Must match the exact list and order in `src/web/mod.rs::EXT_SCRIPTS`.
-const EXT_SCRIPT_PATHS: &[&str] = &[
-    "vendor/webidl/00_webidl.js",
-    "vendor/web/00_infra.js",
-    "vendor/web/00_url.js",
-    "web/console.js",
-    "vendor/web/01_dom_exception.js",
-    "vendor/web/01_mimesniff.js",
-    "vendor/web/01_urlpattern.js",
-    "vendor/web/02_event.js",
-    "vendor/web/02_structured_clone.js",
-    "vendor/web/03_abort_signal.js",
-    "vendor/web/06_streams.js",
-    "vendor/web/08_text_encoding.js",
-    "vendor/web/09_file.js",
-    "vendor/web/15_performance.js",
-    "vendor/fetch/20_headers.js",
-    "vendor/fetch/21_formdata.js",
-    "vendor/fetch/22_body.js",
-    "vendor/fetch/23_request.js",
-    "vendor/fetch/23_response.js",
-    "vendor/crypto/00_crypto.js",
-];
+macro_rules! ext_scripts {
+    ($($path:literal),* $(,)?) => {
+        const EXT_SCRIPT_PATHS: &[&str] = &[$($path),*];
+    };
+}
+include!("src/web/scripts.rs");
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=src/web/scripts.rs");
     let execute_worker_js = generate_execute_worker_bundle();
     precompile_bootstrap_bundle(&execute_worker_js);
 }

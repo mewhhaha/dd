@@ -24,6 +24,7 @@ sparse_paths=(
   "/fetch/api/request/"
   "/fetch/api/response/"
   "/fetch/api/body/"
+  "/fetch/range/blob.any.js"
   "/fetch/api/resources/"
   "/fetch/data-urls/resources/"
   "/url/"

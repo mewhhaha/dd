@@ -531,3 +531,55 @@ async fn recording_an_idempotent_response_keeps_its_body_readable() {
         assert_eq!(response.body, b"committed body");
     }
 }
+
+#[tokio::test]
+#[serial]
+async fn stored_nonextractable_key_and_file_survive_worker_redeployment() {
+    let service = test_service(test_pool_config(0, 1, 1)).await;
+    let config = || DeployConfig {
+        bindings: vec![DeployBinding::Memory {
+            binding: "STATE".into(),
+        }],
+        ..DeployConfig::default()
+    };
+    let store = r#"export default { async fetch(_, env) {
+      const key = await crypto.subtle.generateKey({name:'AES-GCM',length:128},false,['encrypt','decrypt']);
+      const iv = new Uint8Array(12);
+      const ciphertext = await crypto.subtle.encrypt({name:'AES-GCM', iv},key,new Uint8Array([123]));
+      const file = new File([new Blob(['abc','def']).slice(1,-1)],'test.bin',{lastModified:17});
+      await env.STATE.get('test').atomic(tx => tx.put('record',{key, ciphertext, file}));
+      return new Response('stored');
+    }}"#;
+    service
+        .deploy_with_config("portable".into(), store.into(), config())
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .invoke("portable".into(), test_invocation())
+            .await
+            .unwrap()
+            .body,
+        b"stored"
+    );
+    let read = r#"export default { async fetch(_, env) {
+      const {key,ciphertext,file} = await env.STATE.get('test').atomic(tx => tx.get('record'));
+      const subtle = crypto.subtle;
+      let denial;
+      try { await subtle.exportKey('raw',key); } catch(e) { denial=e.name; }
+      const plain = await subtle.decrypt({name:'AES-GCM',iv:new Uint8Array(12)},key,ciphertext);
+      return new Response([denial,new Uint8Array(plain)[0],file.name,file.lastModified,await file.text()].join('|'));
+    }}"#;
+    service
+        .deploy_with_config("portable".into(), read.into(), config())
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .invoke("portable".into(), test_invocation())
+            .await
+            .unwrap()
+            .body,
+        b"InvalidAccessError|123|test.bin|17|bcde"
+    );
+}

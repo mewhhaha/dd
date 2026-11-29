@@ -28,7 +28,7 @@ mime_guess = "2.0.5"
 regex = "1.13.1"
 encoding_rs = "0.8.35"
 rustls = "0.23.45"
-url = { workspace = true, features = ["expose_internals"] }
+url.workspace = true
 urlpattern = "=0.4.2"
 # WebCrypto, ported from deno_crypto 0.253, on one major of the RustCrypto crates.
 aes = "0.9.3"

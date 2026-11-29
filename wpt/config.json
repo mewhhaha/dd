@@ -5,6 +5,7 @@
     "fetch/api/request",
     "fetch/api/response",
     "fetch/api/body",
+    "fetch/range/blob.any.js",
     "url",
     "urlpattern",
     "encoding",

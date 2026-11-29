@@ -92,6 +92,29 @@ fn fetch_classes_work_from_bootstrap_snapshot() {
         r#"{"fetch":true,"request":true,"headers":true,"response":true,"formData":true}"#
     );
 
+    let iteration = execute_internal(
+        &mut js_runtime,
+        r#"
+        const h = __bootstrap.core.loadExtScript("ext:web/headers.js");
+        const first = new Headers([["b", "old"], ["a", "first"]]);
+        const alias = h.headersFromHeaderList(h.headerListFromHeaders(first), "request");
+        const sorted = h.iterableHeaders(first);
+        const shared = sorted === h.iterableHeaders(alias);
+        const iter = first.entries();
+        const a = iter.next().value;
+        alias.set("b", "new");
+        alias.append("set-cookie", "one");
+        alias.append("set-cookie", "two");
+        const b = iter.next().value;
+        alias.delete("a");
+        return JSON.stringify([shared, a, b, [...first]]);
+    "#,
+    );
+    assert_eq!(
+        string(&mut js_runtime, iteration),
+        r#"[true,["a","first"],["b","new"],[["b","new"],["set-cookie","one"],["set-cookie","two"]]]"#
+    );
+
     let mut eval = |source: &str| {
         let value = js_runtime
             .execute_script("<dd:test>", source)
@@ -115,6 +138,20 @@ fn fetch_classes_work_from_bootstrap_snapshot() {
     );
     assert_eq!(eval("globalThis.__dd_test_headers.get('x-dd')"), "ok");
     assert_eq!(eval("globalThis.__dd_test_form_data.get('name')"), "value");
+    assert_eq!(
+        eval(
+            r#"(async () => {
+          const fd = new FormData();
+          fd.append("tag", "first");
+          fd.append("tag", "two\nlines");
+          fd.append("file", new Blob([new Uint8Array([0, 255])]), "a;=é.txt");
+          const decoded = await new Response(fd).formData();
+          const f = decoded.get("file");
+          return JSON.stringify([decoded.getAll("tag"), f.name, f.type, [...await f.bytes()]]);
+        })()"#
+        ),
+        r#"[["first","two\r\nlines"],"a;=é.txt","application/octet-stream",[0,255]]"#
+    );
 }
 
 #[test]
@@ -149,7 +186,22 @@ fn teed_and_piped_streams_deliver_every_chunk() {
               const piped = await new Response(
                 new Response("piped").body.pipeThrough(new TransformStream()),
               ).text();
-              return [...teed, ...plain, piped].join(",");
+              const queued = new ReadableStream({
+                type: "bytes",
+                start(controller) {
+                  controller.enqueue(new Uint8Array([1]));
+                  controller.enqueue(new Uint8Array([2, 3, 4, 5]));
+                  controller.close();
+                }
+              });
+              const reader = queued.getReader({ mode: "byob" });
+              const target = new Uint16Array(6);
+              const filled = (await reader.read(target, { min: 2 })).value;
+              const tail = (await reader.read(new Uint8Array(3))).value;
+              const end = await reader.read(new Uint8Array(1));
+              if (target.byteLength || filled.byteLength !== 4 || !end.done) throw Error("BYOB state");
+              const bytes = [...new Uint8Array(filled.buffer, 0, 4), ...tail];
+              return [...teed, ...plain, piped, bytes.join("")].join(",");
             })()
             "#,
         )
@@ -159,7 +211,7 @@ fn teed_and_piped_streams_deliver_every_chunk() {
         .expect("streams should deliver");
     assert_eq!(
         string(&mut js_runtime, result),
-        "hello,hello,plain,plain,piped"
+        "hello,hello,plain,plain,piped,12345"
     );
 }
 
@@ -624,6 +676,28 @@ fn web_crypto_covers_common_algorithms() {
                 results.push(error instanceof DOMException && error.name === "OperationError");
               }
 
+              const cloned = structuredClone(other);
+              if (cloned.extractable || cloned.usages.join() !== "decrypt") throw Error("cloned permissions");
+              cloned.algorithm.name = "HMAC";
+              try {
+                await subtle.exportKey("raw", cloned);
+                throw Error("export succeeded");
+              } catch (error) {
+                if (error.name !== "InvalidAccessError") throw error;
+              }
+              const rsaAlgorithm = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+              for (const format of ["jwk", "spki"]) {
+                const encoded = await subtle.exportKey(format, rsa.publicKey);
+                const key = await subtle.importKey(format, encoded, rsaAlgorithm, true, ["verify"]);
+                if (!await subtle.verify(rsaAlgorithm, key, rsaSignature, data)) throw Error("RSA round trip");
+              }
+              const ecAlgorithm = { name: "ECDSA", namedCurve: "P-256" };
+              const ec = await subtle.generateKey(ecAlgorithm, true, ["sign", "verify"]);
+              const signing = { name: "ECDSA", hash: "SHA-256" };
+              const signature = await subtle.sign(signing, ec.privateKey, data);
+              const publicJwk = await subtle.exportKey("jwk", ec.publicKey);
+              const imported = await subtle.importKey("jwk", publicJwk, ecAlgorithm, true, ["verify"]);
+              if (!await subtle.verify(signing, imported, signature, data)) throw Error("EC round trip");
               return results.join(",");
             })()
             "#,
@@ -973,12 +1047,33 @@ fn worker_fetch_hibernates_and_resumes_across_real_http_io() {
                 const key = {{ url: request.url }};
                 const meta = new WeakMap();
                 meta.set(key, {{ label: "steam-deck", arr: new Uint8Array([3, 5, 7]) }});
+                const url = new URL("https://example.org/a?x=1");
+                const params = url.searchParams;
+                const decoder = new TextDecoder("utf-8", {{ fatal: true }});
+                decoder.decode(new Uint8Array([0xe2]), {{ stream: true }});
+                const queued = new ReadableStream({{
+                  type: "bytes",
+                  start(controller) {{
+                    controller.enqueue(new Uint8Array([41, 42]));
+                    controller.close();
+                  }}
+                }});
+                let blob = new Blob(["xy", "z"]);
+                for (let i = 0; i < 27; i++) blob = new Blob([blob, blob]);
+                const objectURL = URL.createObjectURL(blob.slice(-5, -1, "text/plain"));
+                const held = new Request(objectURL, {{ headers: {{range: "bytes=1-2"}} }});
+                const cryptoKey = structuredClone(await crypto.subtle.importKey("raw", new Uint8Array(32),
+                  {{name:"HMAC",hash:"SHA-256"}}, false, ["sign"]));
                 let stage = 1;
 
                 const res1 = await fetch("http://{address}/step1", {{
                   headers: {{ "x-hop": "1" }},
                 }});
                 const body1 = await res1.text();
+                params.append("x", "2");
+                decoder.decode(new Uint8Array([0x82]), {{ stream: true }});
+                const full = await fetch(objectURL);
+                URL.revokeObjectURL(objectURL);
                 stage += 10;
 
                 const res2 = await fetch("http://{address}/step2", {{
@@ -987,9 +1082,13 @@ fn worker_fetch_hibernates_and_resumes_across_real_http_io() {
                 const body2 = await res2.text();
                 stage += 100;
 
+                const sig = await crypto.subtle.sign("HMAC",cryptoKey,new Uint8Array());
+                if (sig.byteLength !== 32 || cryptoKey.extractable) throw Error("hibernated key");
                 const saved = meta.get(key);
                 return new Response(
-                  `${{saved.label}}|${{saved.arr[2]}}|${{stage}}|${{body1}}|${{body2}}`,
+                  [url.search, decoder.decode(new Uint8Array([0xac])), (await new Response(queued).bytes())[1],
+                   saved.label, saved.arr[2], stage, body1, body2, await full.text(),
+                   await (await fetch(held)).text()].join("|"),
                   {{ status: 201, headers: {{ "x-hibernated": "2-hops" }} }},
                 );
               }},
@@ -1175,7 +1274,7 @@ fn worker_fetch_hibernates_and_resumes_across_real_http_io() {
         );
         assert_eq!(
             String::from_utf8(output.body).expect("utf8 body"),
-            "steam-deck|7|111|first-response|second-response"
+            "?x=1&x=2|€|42|steam-deck|7|111|first-response|second-response|yzxy|zx"
         );
 
         eprintln!(

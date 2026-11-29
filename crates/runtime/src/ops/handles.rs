@@ -33,11 +33,6 @@ impl<T> HandleTable<T> {
         }
     }
 
-    /// Puts back a value an op took out of `handle` while it awaited.
-    pub(crate) fn restore(&mut self, handle: u32, value: T) {
-        self.values.insert(handle, value);
-    }
-
     pub(crate) fn get(&self, handle: u32) -> Option<&T> {
         self.values.get(&handle)
     }

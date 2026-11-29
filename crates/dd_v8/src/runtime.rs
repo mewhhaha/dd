@@ -24,10 +24,6 @@ use scriptw_engine::{
     JsValue as ScriptwJsValue, NativeCompilationPolicy, RealmBuilder, WasmStoreState,
     configure_wasm_runtime,
 };
-use scriptw_ir::foreign::{
-    ForeignFunctionDeclaration, ForeignModuleDeclaration, ForeignModuleRegistry, ForeignResultType,
-    ForeignValueType,
-};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
@@ -213,225 +209,6 @@ fn shared_engine() -> Result<&'static wasmtime::Engine, Error> {
         .map_err(|e| Error::new(e.clone()))
 }
 
-fn dd_foreign_registry() -> Result<ForeignModuleRegistry, Error> {
-    ForeignModuleRegistry::new(vec![
-        ForeignModuleDeclaration::new(
-            "dd:host",
-            vec![
-                ForeignFunctionDeclaration::new(
-                    "call_sync",
-                    "dd",
-                    "call_sync",
-                    vec![ForeignValueType::Number, ForeignValueType::Bytes],
-                    ForeignResultType::Bytes,
-                )
-                .map_err(|e| Error::new(format!("foreign decl call_sync: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "start_async",
-                    "dd",
-                    "start_async",
-                    vec![ForeignValueType::Number, ForeignValueType::Bytes],
-                    ForeignResultType::Bytes,
-                )
-                .map_err(|e| Error::new(format!("foreign decl start_async: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "call_sync_str",
-                    "dd",
-                    "call_sync_str",
-                    vec![ForeignValueType::Number, ForeignValueType::StringUtf16],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl call_sync_str: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "start_async_str",
-                    "dd",
-                    "start_async_str",
-                    vec![ForeignValueType::Number, ForeignValueType::StringUtf16],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl start_async_str: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "call_sync_0",
-                    "dd",
-                    "call_sync_0",
-                    vec![ForeignValueType::Number],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl call_sync_0: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "call_sync_u32",
-                    "dd",
-                    "call_sync_u32",
-                    vec![ForeignValueType::Number, ForeignValueType::Number],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl call_sync_u32: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "call_sync_u32_str",
-                    "dd",
-                    "call_sync_u32_str",
-                    vec![
-                        ForeignValueType::Number,
-                        ForeignValueType::Number,
-                        ForeignValueType::StringUtf16,
-                    ],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl call_sync_u32_str: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "call_sync_u32_str_str",
-                    "dd",
-                    "call_sync_u32_str_str",
-                    vec![
-                        ForeignValueType::Number,
-                        ForeignValueType::Number,
-                        ForeignValueType::StringUtf16,
-                        ForeignValueType::StringUtf16,
-                    ],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl call_sync_u32_str_str: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "call_sync_resp_inline",
-                    "dd",
-                    "call_sync_resp_inline",
-                    vec![
-                        ForeignValueType::Number,
-                        ForeignValueType::Number,
-                        ForeignValueType::Number,
-                        ForeignValueType::Number,
-                        ForeignValueType::Number,
-                        ForeignValueType::StringUtf16,
-                        ForeignValueType::StringUtf16,
-                        ForeignValueType::Number,
-                    ],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl call_sync_resp_inline: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "start_async_u32",
-                    "dd",
-                    "start_async_u32",
-                    vec![ForeignValueType::Number, ForeignValueType::Number],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl start_async_u32: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "start_async_u32_2",
-                    "dd",
-                    "start_async_u32_2",
-                    vec![
-                        ForeignValueType::Number,
-                        ForeignValueType::Number,
-                        ForeignValueType::Number,
-                    ],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl start_async_u32_2: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "start_async_u32_str2",
-                    "dd",
-                    "start_async_u32_str2",
-                    vec![
-                        ForeignValueType::Number,
-                        ForeignValueType::Number,
-                        ForeignValueType::StringUtf16,
-                        ForeignValueType::StringUtf16,
-                    ],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl start_async_u32_str2: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "start_async_str2",
-                    "dd",
-                    "start_async_str2",
-                    vec![
-                        ForeignValueType::Number,
-                        ForeignValueType::StringUtf16,
-                        ForeignValueType::StringUtf16,
-                    ],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl start_async_str2: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "start_async_str3",
-                    "dd",
-                    "start_async_str3",
-                    vec![
-                        ForeignValueType::Number,
-                        ForeignValueType::StringUtf16,
-                        ForeignValueType::StringUtf16,
-                        ForeignValueType::StringUtf16,
-                    ],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl start_async_str3: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "start_async_u32_2_str2_u32",
-                    "dd",
-                    "start_async_u32_2_str2_u32",
-                    vec![
-                        ForeignValueType::Number,
-                        ForeignValueType::Number,
-                        ForeignValueType::Number,
-                        ForeignValueType::StringUtf16,
-                        ForeignValueType::StringUtf16,
-                        ForeignValueType::Number,
-                    ],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl start_async_u32_2_str2_u32: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "utf8_encode",
-                    "dd",
-                    "utf8_encode",
-                    vec![ForeignValueType::StringUtf16],
-                    ForeignResultType::Bytes,
-                )
-                .map_err(|e| Error::new(format!("foreign decl utf8_encode: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "utf8_decode",
-                    "dd",
-                    "utf8_decode",
-                    vec![ForeignValueType::Bytes, ForeignValueType::Number],
-                    ForeignResultType::StringUtf16,
-                )
-                .map_err(|e| Error::new(format!("foreign decl utf8_decode: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "load_module",
-                    "dd",
-                    "load_module",
-                    vec![
-                        ForeignValueType::StringUtf16,
-                        ForeignValueType::StringUtf16,
-                        ForeignValueType::StringUtf16,
-                    ],
-                    ForeignResultType::Bytes,
-                )
-                .map_err(|e| Error::new(format!("foreign decl load_module: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "wasm_op",
-                    "dd",
-                    "wasm_op",
-                    vec![ForeignValueType::Number, ForeignValueType::Bytes],
-                    ForeignResultType::Bytes,
-                )
-                .map_err(|e| Error::new(format!("foreign decl wasm_op: {e}")))?,
-                ForeignFunctionDeclaration::new(
-                    "inspector_op",
-                    "dd",
-                    "inspector_op",
-                    vec![ForeignValueType::Number, ForeignValueType::Bytes],
-                    ForeignResultType::Bytes,
-                )
-                .map_err(|e| Error::new(format!("foreign decl inspector_op: {e}")))?,
-            ],
-        )
-        .map_err(|e| Error::new(format!("foreign module dd:host: {e}")))?,
-    ])
-    .map_err(|e| Error::new(format!("foreign registry: {e}")))
-}
-
 static PRECOMPILED_BUNDLES: LazyLock<Mutex<HashMap<[u8; 32], &'static [u8]>>> =
     LazyLock::new(|| {
         let mut map = HashMap::new();
@@ -546,7 +323,8 @@ pub fn has_precompiled_bundle(source_sha256: [u8; 32]) -> bool {
 /// program bytes (for use in `build.rs`) and returns `(source_sha256, bytes)`.
 pub fn precompile_snapshot_bundle(source: &str) -> Result<([u8; 32], Vec<u8>), Error> {
     let engine = shared_engine()?;
-    let declarations = dd_foreign_registry()?;
+    let declarations =
+        crate::foreign::registry().map_err(|e| Error::new(format!("dd:host declarations: {e}")))?;
     let compiler = ScriptwCompiler::new(RealmBuilder::new().build());
     let artifact = compiler
         .compile_and_emit_module_native_host_cached(
@@ -568,7 +346,8 @@ pub fn precompile_snapshot_bundle(source: &str) -> Result<([u8; 32], Vec<u8>), E
 
 fn compile_embedded_module(source: &str) -> Result<Arc<EmbeddedRuntime>, Error> {
     let engine = shared_engine()?;
-    let declarations = dd_foreign_registry()?;
+    let declarations =
+        crate::foreign::registry().map_err(|e| Error::new(format!("dd:host declarations: {e}")))?;
     let digest = bundle_source_sha256(source);
     let precompiled = PRECOMPILED_BUNDLES
         .lock()
@@ -3286,6 +3065,34 @@ fn register_dd_foreigns(
             )))
         })
         .map_err(|e| Error::new(format!("register_foreign call_sync_u32: {e}")))?;
+
+    embedded
+        .register_foreign(linker, "dd", "call_sync_text", |caller, args| {
+            let [ForeignValue::Number(op_id_f), ForeignValue::StringUtf16(u0)] = args.as_slice()
+            else {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            };
+            let state_ptr = caller
+                .data()
+                .user_data::<StatePtr>()
+                .ok_or_else(|| wasmtime::Error::msg("missing RuntimeState"))?
+                .0;
+            // SAFETY: Synchronous call inside `&mut JsRuntime`.
+            let state = unsafe { &*state_ptr };
+            if u0.len().saturating_mul(2) > state.max_op_argument_bytes {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            }
+            let Some(s0) = utf16_to_string_strict(u0) else {
+                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+            };
+            let decoded = [WireValue::String(s0)];
+            Ok(ForeignValue::StringUtf16(dispatch_sync_direct(
+                state,
+                *op_id_f as usize,
+                &decoded,
+            )))
+        })
+        .map_err(|e| Error::new(format!("register_foreign call_sync_text: {e}")))?;
 
     embedded
         .register_foreign(linker, "dd", "call_sync_u32_str", |caller, args| {

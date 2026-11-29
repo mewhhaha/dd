@@ -37,9 +37,9 @@ pub enum ExportKeyError {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportKeyOptions {
-    format: ExportKeyFormat,
+    pub(super) format: ExportKeyFormat,
     #[serde(flatten)]
-    algorithm: ExportKeyAlgorithm,
+    pub(super) algorithm: ExportKeyAlgorithm,
 }
 
 #[derive(Deserialize)]
@@ -50,7 +50,6 @@ pub enum ExportKeyFormat {
     Spki,
     JwkPublic,
     JwkPrivate,
-    JwkSecret,
 }
 
 #[derive(Deserialize)]
@@ -66,10 +65,6 @@ pub enum ExportKeyAlgorithm {
     Ecdsa { named_curve: EcNamedCurve },
     #[serde(rename = "ECDH", rename_all = "camelCase")]
     Ecdh { named_curve: EcNamedCurve },
-    #[serde(rename = "AES")]
-    Aes {},
-    #[serde(rename = "HMAC")]
-    Hmac {},
 }
 
 #[derive(Serialize)]
@@ -78,9 +73,6 @@ pub enum ExportKeyResult {
     Raw(ToJsBuffer),
     Pkcs8(ToJsBuffer),
     Spki(ToJsBuffer),
-    JwkSecret {
-        k: String,
-    },
     JwkPublicRsa {
         n: String,
         e: String,
@@ -117,9 +109,6 @@ pub fn op_crypto_export_key(
         | ExportKeyAlgorithm::RsaOaep {} => export_key_rsa(opts.format, key_data),
         ExportKeyAlgorithm::Ecdh { named_curve } | ExportKeyAlgorithm::Ecdsa { named_curve } => {
             export_key_ec(opts.format, key_data, opts.algorithm, named_curve)
-        }
-        ExportKeyAlgorithm::Aes {} | ExportKeyAlgorithm::Hmac {} => {
-            export_key_symmetric(opts.format, key_data)
         }
     }
 }
@@ -211,22 +200,6 @@ fn export_key_rsa(
                 dp: uint_to_b64(private_key.exponent1),
                 dq: uint_to_b64(private_key.exponent2),
                 qi: uint_to_b64(private_key.coefficient),
-            })
-        }
-        _ => Err(SharedError::UnsupportedFormat.into()),
-    }
-}
-
-fn export_key_symmetric(
-    format: ExportKeyFormat,
-    key_data: V8RawKeyData,
-) -> Result<ExportKeyResult, ExportKeyError> {
-    match format {
-        ExportKeyFormat::JwkSecret => {
-            let bytes = key_data.as_secret_key()?;
-
-            Ok(ExportKeyResult::JwkSecret {
-                k: bytes_to_b64(bytes),
             })
         }
         _ => Err(SharedError::UnsupportedFormat.into()),
@@ -417,7 +390,6 @@ fn export_key_ec(
                 }
             }
         }
-        ExportKeyFormat::JwkSecret => Err(SharedError::UnsupportedFormat.into()),
     }
 }
 

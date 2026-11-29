@@ -9,7 +9,6 @@ matches="$(
     . \
     -g '!target/**' \
     -g '!.git/**' \
-    -g '!crates/runtime/js/vendor/**' \
   || true
 )"
 

@@ -54,7 +54,10 @@ fetch cancels its child invocation through the cancellation lane; cancellation
 of the parent request also cancels its outstanding children.
 Service and outbound fetches share native `Request` normalization and a bounded,
 abortable body reader. FormData, Blob, URLSearchParams and stream bodies use the
-standard encodings; aborts preserve the caller's reason and cancel the producer.
+standard encodings. Rust retains the prepared outbound headers and bytes through
+redirects and pins a client for each destination. Blob URLs resolve inside the
+issuing isolate. A Request retains the blob it resolved even after the URL is
+revoked. The registry follows the isolate through hibernation.
 
 JSON control-plane requests reserve their maximum payload size from a shared
 byte budget before reading. The reservation remains held through parsing and
@@ -241,10 +244,9 @@ record that `asyncContext` carries. `just check-js` fails if `bootstrap.js`,
 added to `Object.prototype`, values the worker hands over) is listed at the top
 of `execute_worker/core.js`.
 
-Worker `console` output is formatted in JavaScript (`js/web/console.js`, the
-Node/Deno `util.inspect` conventions; objects customize theirs through Node's
-`Symbol.for("nodejs.util.inspect.custom")`) and handed to the host one call at
-a time. The host logs it as a `dd::worker` tracing event carrying the worker
+Worker `console` inspects properties and runs `Symbol.for("nodejs.util.inspect.custom")`
+hooks in JavaScript. Rust renders the inspection records, including string quoting,
+compound values, indentation and tables. The host logs it as a `dd::worker` tracing event carrying the worker
 name and runtime request id, cut at 16 KiB, and passes it to
 `RuntimeService::subscribe_console` subscribers. The development runtime
 forwards those as `{"event":"console",...}` lines, which dd-vite prints

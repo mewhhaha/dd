@@ -313,7 +313,10 @@ fn decrypt_aes_gcm(
         return Err(DecryptError::InvalidTagLength);
     }
 
-    let sep = data.len() - (tag_length / 8);
+    let sep = data
+        .len()
+        .checked_sub(tag_length / 8)
+        .ok_or(DecryptError::Failed)?;
     let tag = &data[sep..];
 
     let tag = <&aes_gcm::Tag>::try_from(tag).map_err(|_| DecryptError::InvalidTagLength)?;
@@ -359,7 +362,10 @@ fn decrypt_aes_ocb(
     let nonce = <&ocb3::Nonce<U12>>::try_from(iv.as_slice())
         .map_err(|_| DecryptError::UnsupportedOcbNonce)?;
 
-    let sep = data.len() - (tag_length / 8);
+    let sep = data
+        .len()
+        .checked_sub(tag_length / 8)
+        .ok_or(DecryptError::Failed)?;
     let tag =
         <&ocb3::Tag<U16>>::try_from(&data[sep..]).map_err(|_| DecryptError::InvalidTagLength)?;
 

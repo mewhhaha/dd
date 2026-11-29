@@ -1,0 +1,203 @@
+// A buffered response keeps its bytes or string until a worker actually asks
+// for the body stream. The dispatcher can consume it directly.
+return (() => {
+  const { core, primordials: p } = __bootstrap;
+  const idl = core.loadExtScript("ext:web/idl.js");
+  const H = core.loadExtScript("ext:web/headers.js");
+  const B = core.loadExtScript("ext:web/body.js");
+  const { privateCustomInspect, inspectFields } = core.loadExtScript("ext:web/console.js");
+  const c = idl.converters;
+  const body = p.Symbol("response body");
+  const mime = p.Symbol("response MIME");
+  const slot = p.Symbol("response state");
+  const empty = new p.Uint8Array();
+  const defaults = { __proto__: null, status: 200, statusText: "" };
+  const initOf = idl.createDictionaryConverter("ResponseInit", [
+    { key: "headers", converter: c.HeadersInit },
+    { key: "status", converter: c["unsigned short"], defaultValue: 200 },
+    { key: "statusText", converter: c.ByteString, defaultValue: "" },
+  ]);
+  function nullBodyStatus(status) {
+    return status === 101 || status === 204 || status === 205 || status === 304;
+  }
+  function newInnerResponse(status = 200, statusMessage = "") {
+    return {
+      __proto__: null,
+      status,
+      statusMessage,
+      type: "default",
+      urlList: [],
+      headerList: [],
+      body: null,
+    };
+  }
+  function state(self) {
+    idl.assertBranded(self, Response.prototype);
+    return self[slot];
+  }
+  function wrap(self, inner, guard) {
+    self[idl.brand] = idl.brand;
+    self[slot] = { __proto__: null, inner, guard, headers: null, text: null };
+    return self;
+  }
+  function fromInnerResponse(inner, guard) {
+    return wrap(idl.createBranded(Response), inner, guard);
+  }
+  function content(s) {
+    if (s.text !== null) {
+      s.inner.body = B.extractBody(s.text).body;
+      s.text = null;
+    }
+    return s.inner.body;
+  }
+  function initialize(self, value, init, type) {
+    const options = init == null ? defaults : initOf(init);
+    const status = options.status;
+    if (status !== 101 && (status < 200 || status > 599))
+      throw new p.RangeError("Response status must be 101 or between 200 and 599");
+    if (p.RegExpPrototypeTest(/[^\t\x20-\x7e\x80-\xff]/, options.statusText))
+      throw new p.TypeError("Invalid response status text");
+    const inner = newInnerResponse(status, options.statusText);
+    wrap(self, inner, "response");
+    if (options.headers !== undefined) H.appendConvertedHeaders(inner.headerList, options.headers);
+    if (value !== null) {
+      if (nullBodyStatus(status))
+        throw new p.TypeError("Response with null body status cannot have body");
+      if (typeof value === "string") {
+        self[slot].text = value;
+        type ??= "text/plain;charset=UTF-8";
+      } else {
+        const result = B.extractBody(value);
+        inner.body = result.body;
+        type ??= result.contentType;
+      }
+      if (
+        type !== null &&
+        (!inner.headerList.length || H.getHeader(inner.headerList, "content-type") === null)
+      )
+        H.appendHeader(inner.headerList, ["content-type", type]);
+    }
+    return self;
+  }
+  class Response {
+    constructor(value = null, init = undefined) {
+      initialize(this, c["BodyInit_DOMString?"](value), init, null);
+    }
+    static error() {
+      const inner = newInnerResponse(0);
+      inner.type = "error";
+      return fromInnerResponse(inner, "immutable");
+    }
+    static redirect(url, status = 302) {
+      idl.requiredArguments(arguments.length, 1, "Response.redirect");
+      url = c.USVString(url);
+      status = c["unsigned short"](status);
+      url = core.ops.op_request_url(url);
+      if (!(status === 301 || status === 302 || status === 303 || status === 307 || status === 308))
+        throw new p.RangeError("Invalid redirect status code: " + status);
+      const inner = newInnerResponse(status);
+      H.appendHeader(inner.headerList, ["location", url]);
+      return fromInnerResponse(inner, "immutable");
+    }
+    static json(data, init = undefined) {
+      const text = p.JSONStringify(data);
+      if (text === undefined) throw new p.TypeError("Value is not JSON serializable");
+      return initialize(idl.createBranded(Response), text, init, "application/json");
+    }
+    get [mime]() {
+      const header = H.getHeader(this[slot].inner.headerList, "content-type");
+      return header === null ? null : core.ops.op_body_mime(header);
+    }
+    get [body]() {
+      return content(this[slot]);
+    }
+    get type() {
+      return state(this).inner.type;
+    }
+    get url() {
+      const urls = state(this).inner.urlList;
+      if (!urls.length) return "";
+      const url = core.ops.op_request_url(urls[urls.length - 1]);
+      const index = p.StringPrototypeIndexOf(url, "#");
+      return index < 0 ? url : p.StringPrototypeSlice(url, 0, index);
+    }
+    get redirected() {
+      return state(this).inner.urlList.length > 1;
+    }
+    get status() {
+      return state(this).inner.status;
+    }
+    get ok() {
+      const n = state(this).inner.status;
+      return n >= 200 && n < 300;
+    }
+    get statusText() {
+      return state(this).inner.statusMessage;
+    }
+    get headers() {
+      const s = state(this);
+      return (s.headers ??= H.headersFromHeaderList(s.inner.headerList, s.guard));
+    }
+    clone() {
+      const s = state(this);
+      const original = s.inner;
+      if (original.body?.unusable()) throw new p.TypeError("Body is unusable");
+      const inner = newInnerResponse(original.status, original.statusMessage);
+      inner.type = original.type;
+      inner.headerList = p.ArrayPrototypeMap(original.headerList, (pair) => [pair[0], pair[1]]);
+      inner.urlList = p.ArrayPrototypeSlice(original.urlList);
+      inner.body = original.body?.clone() ?? null;
+      const result = fromInnerResponse(inner, s.guard);
+      result[slot].text = s.text;
+      return result;
+    }
+    [privateCustomInspect](inspect, options) {
+      return inspect(
+        inspectFields({
+          object: this,
+          evaluate: p.ObjectPrototypeIsPrototypeOf(Response.prototype, this),
+          keys: [
+            "body",
+            "bodyUsed",
+            "headers",
+            "ok",
+            "redirected",
+            "status",
+            "statusText",
+            "type",
+            "url",
+          ],
+        }),
+        options,
+      );
+    }
+  }
+  idl.configureInterface(Response);
+  B.mixinBody(Response.prototype, body, mime);
+  c.Response = idl.createInterfaceConverter("Response", Response.prototype);
+  function getResponseHeaderPairs(response) {
+    // Capture the list at response settlement. The native HTTP sink sorts and
+    // combines it as part of the existing response call.
+    return p.ArrayPrototypeSlice(response[slot].inner.headerList);
+  }
+  function tryTakeStaticResponseBody(response) {
+    const s = response[slot];
+    if (s.text !== null) {
+      const text = s.text;
+      s.text = null;
+      s.inner.body = new B.InnerBody({ body: empty, consumed: true });
+      return text;
+    }
+    const inner = s.inner.body;
+    if (inner === null) return null;
+    return inner.takeStatic();
+  }
+  return {
+    Response,
+    newInnerResponse,
+    fromInnerResponse,
+    getResponseHeaderPairs,
+    tryTakeStaticResponseBody,
+    nullBodyStatus,
+  };
+})();

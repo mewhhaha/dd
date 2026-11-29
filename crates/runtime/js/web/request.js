@@ -1,0 +1,250 @@
+// Fetch request metadata belongs to the guest, including lazy sources which
+// may outlive a fetch suspension. The native URL parser owns canonicalization.
+return (() => {
+  const { core, primordials: p } = __bootstrap;
+  const idl = core.loadExtScript("ext:web/idl.js");
+  const H = core.loadExtScript("ext:web/headers.js");
+  const { resolveObjectURL } = core.loadExtScript("ext:web/blob.js");
+  const B = core.loadExtScript("ext:web/body.js");
+  const A = core.loadExtScript("ext:web/abort.js");
+  const { privateCustomInspect, inspectFields } = core.loadExtScript("ext:web/console.js");
+  const c = idl.converters;
+  const slot = p.Symbol("request state");
+  const body = p.Symbol("request body");
+  const mime = p.Symbol("request MIME");
+  const modes = {
+    cache: ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"],
+    credentials: ["omit", "same-origin", "include"],
+    mode: ["navigate", "same-origin", "no-cors", "cors"],
+    redirect: ["follow", "error", "manual"],
+    priority: ["high", "low", "auto"],
+    referrerPolicy: [
+      "",
+      "no-referrer",
+      "no-referrer-when-downgrade",
+      "same-origin",
+      "origin",
+      "strict-origin",
+      "origin-when-cross-origin",
+      "strict-origin-when-cross-origin",
+      "unsafe-url",
+    ],
+  };
+  const members = p.ArrayPrototypeMap(p.ObjectKeys(modes), (key) => ({
+    key,
+    converter: idl.createEnumConverter(key, modes[key]),
+  }));
+  const asInit = idl.createDictionaryConverter("RequestInit", members, [
+    { key: "method", converter: c.ByteString },
+    { key: "headers", converter: c.HeadersInit },
+    { key: "body", converter: c["BodyInit_DOMString?"] },
+    { key: "referrer", converter: c.USVString },
+    { key: "integrity", converter: c.DOMString },
+    { key: "keepalive", converter: c.boolean },
+    { key: "signal", converter: idl.createNullableConverter(c.AbortSignal) },
+  ]);
+  const parseURL = core.ops.op_request_url;
+  const common = {
+    __proto__: null,
+    GET: "GET",
+    HEAD: "HEAD",
+    DELETE: "DELETE",
+    PUT: "PUT",
+    POST: "POST",
+    OPTIONS: "OPTIONS",
+    PATCH: "PATCH",
+  };
+  const methodOf = (m) => common[m] ?? core.ops.op_request_method(m);
+  function defaults(url, method) {
+    return {
+      __proto__: null,
+      url,
+      method,
+      blob: p.StringPrototypeStartsWith(url, "blob:") ? resolveObjectURL(url) : undefined,
+      redirect: "follow",
+      cache: "default",
+      mode: "cors",
+      credentials: "same-origin",
+      referrerPolicy: "",
+      referrer: "about:client",
+      integrity: "",
+      keepalive: false,
+      headers: null,
+      list: [],
+      body: null,
+      makeBody: null,
+      signal: null,
+      makeSignal: null,
+    };
+  }
+  function copyState(old) {
+    const s = { __proto__: null, ...old };
+    s.headers = s.body = s.makeBody = s.signal = s.makeSignal = null;
+    s.list = p.ArrayPrototypeMap(old.list, (pair) => [pair[0], pair[1]]);
+    return s;
+  }
+  function dependent(signal) {
+    return A.createDependentAbortSignal(new p.SafeArrayIterator([signal]), "Request");
+  }
+  function signalOf(s) {
+    if (s.signal === null) {
+      s.signal = s.makeSignal ? dependent(s.makeSignal()) : A.newSignal();
+      s.makeSignal = null;
+    }
+    return s.signal;
+  }
+  function bodyOf(s) {
+    if (s.makeBody) {
+      s.body = B.extractBody(s.makeBody()).body;
+      s.makeBody = null;
+    }
+    return s.body;
+  }
+  function state(self) {
+    idl.assertBranded(self, Request.prototype);
+    return self[slot];
+  }
+  function wrap(s) {
+    const request = idl.createBranded(Request);
+    request[slot] = s;
+    return request;
+  }
+  class Request {
+    constructor(input, init = undefined) {
+      idl.requiredArguments(arguments.length, 1, "Request");
+      const original = p.ObjectPrototypeIsPrototypeOf(Request.prototype, input)
+        ? state(input)
+        : null;
+      const url = original === null ? c.USVString(input) : null;
+      const opts = asInit(init);
+      const s = original === null ? defaults(parseURL(url), "GET") : copyState(original);
+      if (opts.method !== undefined) s.method = methodOf(opts.method);
+      for (const key of new p.SafeArrayIterator([
+        "redirect",
+        "cache",
+        "mode",
+        "credentials",
+        "referrerPolicy",
+        "integrity",
+        "keepalive",
+      ])) {
+        if (opts[key] !== undefined) s[key] = opts[key];
+      }
+      if (s.mode === "navigate") throw new p.TypeError("Request mode 'navigate' is not allowed");
+      if (s.cache === "only-if-cached" && s.mode !== "same-origin")
+        throw new p.TypeError("only-if-cached requires same-origin mode");
+      if (opts.referrer !== undefined)
+        s.referrer = opts.referrer === "" ? "" : parseURL(opts.referrer);
+      if (opts.headers !== undefined) {
+        s.list = [];
+        s.headers = H.headersFromHeaderList(s.list, "request");
+        H.fillHeaders(s.headers, opts.headers);
+      }
+      if (opts.signal) s.signal = dependent(opts.signal);
+      else if (opts.signal === undefined && original !== null)
+        s.signal = dependent(signalOf(original));
+      const hasInput = original !== null && (original.body !== null || original.makeBody !== null);
+      if ((s.method === "GET" || s.method === "HEAD") && (opts.body != null || hasInput))
+        throw new p.TypeError("Request with GET/HEAD method cannot have body");
+      if (opts.body != null) {
+        const extracted = B.extractBody(opts.body);
+        s.body = extracted.body;
+        if (extracted.contentType !== null && H.getHeader(s.list, "content-type") === null)
+          H.appendHeader(s.list, ["content-type", extracted.contentType]);
+      } else if (hasInput) {
+        const inherited = bodyOf(original);
+        if (inherited.unusable()) throw new p.TypeError("Input request's body is unusable");
+        s.body = inherited.createProxy();
+      }
+      this[slot] = s;
+      this[idl.brand] = idl.brand;
+    }
+    get [body]() {
+      return bodyOf(this[slot]);
+    }
+    get [mime]() {
+      const header = H.getHeader(this[slot].list, "content-type");
+      return header === null ? null : core.ops.op_body_mime(header);
+    }
+    get method() {
+      return state(this).method;
+    }
+    get url() {
+      return state(this).url;
+    }
+    get headers() {
+      const s = state(this);
+      return (s.headers ??= H.headersFromHeaderList(s.list, "request"));
+    }
+    get redirect() {
+      return state(this).redirect;
+    }
+    get cache() {
+      return state(this).cache;
+    }
+    get credentials() {
+      return state(this).credentials;
+    }
+    get integrity() {
+      return state(this).integrity;
+    }
+    get keepalive() {
+      return state(this).keepalive;
+    }
+    get mode() {
+      return state(this).mode;
+    }
+    get referrer() {
+      return state(this).referrer;
+    }
+    get referrerPolicy() {
+      return state(this).referrerPolicy;
+    }
+    get signal() {
+      return signalOf(state(this));
+    }
+    clone() {
+      const old = state(this);
+      const content = bodyOf(old);
+      if (content?.unusable()) throw new p.TypeError("Body is unusable");
+      const s = copyState(old);
+      s.body = content?.clone() ?? null;
+      s.signal = dependent(signalOf(old));
+      return wrap(s);
+    }
+    [privateCustomInspect](inspect, options) {
+      return inspect(
+        inspectFields({
+          object: this,
+          evaluate: p.ObjectPrototypeIsPrototypeOf(Request.prototype, this),
+          keys: ["bodyUsed", "headers", "method", "redirect", "url"],
+        }),
+        options,
+      );
+    }
+  }
+  idl.configureInterface(Request);
+  B.mixinBody(Request.prototype, body, mime);
+  c.Request = idl.createInterfaceConverter("Request", Request.prototype);
+  function fromHostRequest(url, method, makeBody, headers, makeSignal, urlIsCanonical) {
+    // Direct dispatch canonicalizes the URL before crossing into the worker.
+    const s = defaults(urlIsCanonical ? url : parseURL(url), methodOf(method));
+    if ((s.method === "GET" || s.method === "HEAD") && makeBody != null)
+      throw new p.TypeError("Request with GET/HEAD method cannot have body");
+    if (headers?.length) s.list = H.normalizeHostHeaders(headers);
+    s.makeBody = makeBody ?? null;
+    s.makeSignal = makeSignal ?? null;
+    return wrap(s);
+  }
+  function takeStaticRequest(request) {
+    const inner = bodyOf(state(request));
+    if (!inner) return null;
+    return inner.takeStatic();
+  }
+  return {
+    Request,
+    takeStaticRequest,
+    fromHostRequest,
+    requestBlob: (request) => state(request).blob,
+  };
+})();

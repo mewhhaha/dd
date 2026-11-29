@@ -280,7 +280,12 @@ pub fn transfer_hibernated_host_state(
     }
     let mut src = from.borrow_mut();
     let mut dst = to.borrow_mut();
-    move_if_present::<crate::ops::HttpClients>(&mut src, &mut dst);
+    move_if_present::<crate::web::StreamBuffers>(&mut src, &mut dst);
+    move_if_present::<crate::web::CryptoKeys>(&mut src, &mut dst);
+    move_if_present::<crate::web::BlobStore>(&mut src, &mut dst);
+    move_if_present::<crate::web::Decoders>(&mut src, &mut dst);
+    move_if_present::<crate::ops::Uploads>(&mut src, &mut dst);
+    move_if_present::<crate::ops::PreparedFetches>(&mut src, &mut dst);
     move_if_present::<crate::ops::HttpResponseBodies>(&mut src, &mut dst);
     move_if_present::<crate::ops::HttpPreparedBodies>(&mut src, &mut dst);
     move_if_present::<crate::ops::HttpPreparedHeaders>(&mut src, &mut dst);
@@ -439,6 +444,7 @@ pub fn dispatch_worker_request(
         && request_body_stream_handle == 0
         && !stream_response
         && let Some(method_code) = direct_method_code(&request.method)
+        && let Ok(url) = Url::parse(&request.url)
     {
         let (max_response_body_bytes, max_request_body_bytes, execute_direct) = {
             let op_state = runtime.op_state();
@@ -464,7 +470,7 @@ pub fn dispatch_worker_request(
                 time.perf_ms,
                 method_code,
                 request_id,
-                &request.url,
+                url.as_str(),
                 &request.request_id,
             )
             .map_err(|e| {

@@ -5,9 +5,9 @@ pub type RequestBodyReceiver = mpsc::Receiver<RequestBodyChunk>;
 
 /// Bodies passed between ops by handle. An empty body takes no entry: it is
 /// handle 0.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct HttpPreparedBodies {
-    bodies: HandleTable<Bytes>,
+    bodies: Rc<RefCell<HandleTable<Bytes>>>,
 }
 
 impl HttpPreparedBodies {
@@ -16,14 +16,14 @@ impl HttpPreparedBodies {
         if body.is_empty() {
             return 0;
         }
-        self.bodies.insert(body)
+        self.bodies.borrow_mut().insert(body)
     }
 
     pub(crate) fn take(&mut self, handle: u32) -> Option<Bytes> {
         if handle == 0 {
             return Some(Bytes::new());
         }
-        self.bodies.remove(handle)
+        self.bodies.borrow_mut().remove(handle)
     }
 }
 

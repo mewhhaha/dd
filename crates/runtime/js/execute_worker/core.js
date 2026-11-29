@@ -98,6 +98,7 @@ const {
   StringPrototypeLocaleCompare,
   StringPrototypeSlice,
   StringPrototypeToLowerCase,
+  StringPrototypeStartsWith,
   StringPrototypeToUpperCase,
   StringPrototypeToWellFormed,
   StringPrototypeTrim,
@@ -145,10 +146,8 @@ const {
   ResponsePrototypeGetHeaders,
   ResponsePrototypeGetStatus,
   ResponsePrototypeGetStatusText,
-  ResponsePrototypeGetUrl,
   URLPrototypeGetHref,
-  URLPrototypeGetOrigin,
-  URLPrototypeGetProtocol,
+
 } = dd.webPrimordials;
 const {
   RECORD,
@@ -159,10 +158,15 @@ const {
   clearTimeout,
   consoleWarn,
   fromHostRequest,
+  fromBlobRef,
+  takeStaticRequest,
   frozenPerfNow,
   getResponseHeaderPairs,
   headerPairs,
   hostFetchResponse,
+  claimNativeStream,
+  nativeStream,
+  blobFetchResponse,
   record,
   setTime,
   setTimeout,
@@ -172,13 +176,22 @@ const {
 } = dd;
 const {
   op_http_body_store,
+  op_http_body_drop,
+  op_upload_store,
+  op_upload_begin,
+  op_upload_append,
+  op_upload_finish,
+  op_upload_incoming,
+  op_blob_take_http_body,
   op_http_body_take,
   op_http_fetch,
   op_http_headers_store,
   op_http_headers_take,
   op_http_prepare,
   op_http_response_close,
-  op_http_url_check,
+  op_response_forward,
+  op_http_redirect,
+  op_http_fetch_close,
   op_kv_delete,
   op_kv_get,
   op_kv_list,
@@ -287,7 +300,7 @@ const DirectWorkerInvocation = record(function DirectWorkerInvocation(
   this.method = method;
   this.url = url;
   this.input_request_id = inputRequestId;
-  this.body = EMPTY_BYTES;
+  this.body = null;
 });
 // The store asyncContext carries for a request. memory.js runs each memory
 // call under a copy with its own memory scope. The request's handles here
@@ -385,10 +398,6 @@ const NormalizedFetch = record(function NormalizedFetch(method, url, headers, bo
   this.body = body;
   this.signal = signal;
   this.redirect = redirect;
-});
-const CheckedFetchUrl = record(function CheckedFetchUrl(url, clientRid) {
-  this.url = url;
-  this.clientRid = clientRid;
 });
 // A memory key's state for the request; storageState is made on first use.
 const MemoryEntry = record(function MemoryEntry(binding, memoryKey) {
@@ -646,7 +655,7 @@ const hasCacheBypassStaleHeader = (headers) => {
 
 // The worker's request body, read from the host stream `handle` as the
 // worker reads it.
-const createRequestBodyStream = (handle) => new ReadableStream({
+const createRequestBodyStream = (handle) => nativeStream({ __proto__: null, incoming: handle }, () => new ReadableStream({
   __proto__: null,
   async pull(controller) {
     let chunk;
@@ -665,4 +674,4 @@ const createRequestBodyStream = (handle) => new ReadableStream({
     await op_request_body_close(handle);
     await syncFrozenTime();
   },
-}, STREAM_PULL_ON_READ);
+}, STREAM_PULL_ON_READ));

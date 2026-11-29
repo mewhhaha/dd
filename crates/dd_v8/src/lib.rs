@@ -8,6 +8,7 @@
 
 pub mod builtins;
 mod error;
+mod foreign;
 mod inspector;
 mod instrument;
 mod modules;

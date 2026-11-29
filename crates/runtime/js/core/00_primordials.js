@@ -70,7 +70,7 @@
   const AsyncGeneratorPrototype = Reflect.getPrototypeOf(async function* () {}).prototype;
 
   // Directly capture every built-in and uncurried prototype method used by the
-  // runtime and vendored web scripts without reflecting ~1,000 unused keys and
+  // runtime and Web API bindings without reflecting ~1,000 unused keys and
   // allocating ~800 dead BoundFunctions on every isolate cold start.
   primordials.globalThis = globalThis;
   primordials.Proxy = Proxy;

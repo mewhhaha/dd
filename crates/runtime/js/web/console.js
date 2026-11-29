@@ -1,1038 +1,559 @@
-// Copyright 2018-2026 the Deno authors. MIT license.
-
-// dd's console and value inspector. Formats values the way Node and Deno do
-// and hands each console call to the runtime as one message. The web layer's
-// classes inspect themselves through the privateCustomInspect symbol exported
-// here, createFilteredInspectProxy, and the `inspect` they are handed.
-//
-// Everything here runs on primordials and op-backed type checks, so worker
-// code that replaces globals or prototype methods cannot change what is
-// logged or reach the sink.
-return (function () {
-const { core, primordials } = __bootstrap;
-const {
-  ArrayIsArray,
-  ArrayPrototypeConcat,
-  ArrayPrototypeFilter,
-  ArrayPrototypeIncludes,
-  ArrayPrototypeIndexOf,
-  ArrayPrototypeJoin,
-  ArrayPrototypeMap,
-  ArrayPrototypePop,
-  ArrayPrototypePush,
-  ArrayPrototypeSlice,
-  ArrayBufferPrototypeGetByteLength,
-  BigIntPrototypeToString,
-  BigIntPrototypeValueOf,
-  BooleanPrototypeValueOf,
-  DatePrototypeGetTime,
-  DatePrototypeToISOString,
-  ErrorCaptureStackTrace,
-  FunctionPrototypeToString,
-  JSONStringify,
-  MapPrototypeDelete,
-  MapPrototypeForEach,
-  MapPrototypeGet,
-  MapPrototypeGetSize,
-  MapPrototypeHas,
-  MapPrototypeSet,
-  MathFloor,
-  MathMax,
-  NumberIsNaN,
-  NumberParseFloat,
-  NumberParseInt,
-  Number,
-  NumberPrototypeToFixed,
-  NumberPrototypeToString,
-  NumberPrototypeValueOf,
-  ObjectDefineProperty,
-  ObjectGetOwnPropertyDescriptor,
-  ObjectGetPrototypeOf,
-  ObjectIs,
-  ObjectPrototypeHasOwnProperty,
-  ObjectPrototypePropertyIsEnumerable,
-  ReflectApply,
-  ReflectGetOwnPropertyDescriptor,
-  ReflectGetPrototypeOf,
-  ReflectOwnKeys,
-  RegExpPrototypeExec,
-  RegExpPrototypeToString,
-  SafeMap,
-  SetPrototypeForEach,
-  SetPrototypeGetSize,
-  String,
-  StringPrototypeCharCodeAt,
-  StringPrototypeIncludes,
-  StringPrototypeIndexOf,
-  StringPrototypePadEnd,
-  StringPrototypeRepeat,
-  StringPrototypeReplaceAll,
-  StringPrototypeSlice,
-  StringPrototypeStartsWith,
-  StringPrototypeValueOf,
-  Symbol,
-  SymbolFor,
-  SymbolPrototypeToString,
-  SymbolPrototypeValueOf,
-  SymbolToStringTag,
-  TypedArrayPrototypeGetLength,
-  TypedArrayPrototypeGetSymbolToStringTag,
-  Uint8Array,
-} = primordials;
-const { op_own_non_index_keys, op_promise_state, op_proxy_details } = core.ops;
-
-// console.table prints at most this many rows of an array.
-const TABLE_MAX_ROWS = 1000;
-
-// The web classes' own inspect hook. It is not in the global symbol registry,
-// so it is no hook for worker code, which customizes inspection the way npm
-// packages do for Node: through util.inspect.custom, the registry symbol
-// below.
-const privateCustomInspect = Symbol("dd.privateCustomInspect");
-const nodeCustomInspect = SymbolFor("nodejs.util.inspect.custom");
-
-const DEFAULT_OPTIONS = {
-  __proto__: null,
-  depth: 4,
-  breakLength: 80,
-  maxArrayLength: 100,
-  maxStringLength: 10_000,
-};
-
-const IDENTIFIER = /^[a-zA-Z_$][a-zA-Z_$0-9]*$/;
-
-/** Formats `value` for display, as Node's `util.inspect` does. */
-function inspect(value, options = undefined) {
-  const ctx = {
-    __proto__: null,
-    depth: options?.depth ?? DEFAULT_OPTIONS.depth,
-    breakLength: options?.breakLength ?? DEFAULT_OPTIONS.breakLength,
-    maxArrayLength: options?.maxArrayLength ?? DEFAULT_OPTIONS.maxArrayLength,
-    maxStringLength: options?.maxStringLength ?? DEFAULT_OPTIONS.maxStringLength,
-    seen: [],
-    circular: new SafeMap(),
-  };
-  return formatValue(ctx, value, 0);
-}
-
-function inspectOptions(ctx, recurseTimes) {
-  return {
-    depth: ctx.depth === null ? null : MathMax(0, ctx.depth - recurseTimes),
-    breakLength: ctx.breakLength,
-    maxArrayLength: ctx.maxArrayLength,
-    maxStringLength: ctx.maxStringLength,
-  };
-}
-
-function quoteString(ctx, value) {
-  let text = value;
-  let trailer = "";
-  if (ctx.maxStringLength !== null && text.length > ctx.maxStringLength) {
-    const remaining = text.length - ctx.maxStringLength;
-    text = StringPrototypeSlice(text, 0, ctx.maxStringLength);
-    trailer = `... ${remaining} more character${remaining > 1 ? "s" : ""}`;
+// The guest walks live JS values and invokes inspection hooks. Postorder
+// records let Rust lay out a whole message, including nested collections.
+return (() => {
+  const { core, primordials: p } = __bootstrap;
+  const ops = core.ops;
+  const push = p.ArrayPrototypePush;
+  const privateCustomInspect = p.Symbol("dd.privateCustomInspect");
+  const custom = p.SymbolFor("nodejs.util.inspect.custom");
+  function number(n) {
+    return p.ObjectIs(n, -0) ? "-0" : p.String(n);
   }
-  let quote = "'";
-  if (StringPrototypeIncludes(text, "'")) {
-    if (!StringPrototypeIncludes(text, '"')) {
-      quote = '"';
-    } else if (!StringPrototypeIncludes(text, "`") && !StringPrototypeIncludes(text, "${")) {
-      quote = "`";
-    }
+  function atom(v) {
+    if (typeof v === "number") return number(v);
+    if (typeof v === "bigint") return p.BigIntPrototypeToString(v) + "n";
+    return p.String(v);
   }
-  let escaped = "";
-  for (let i = 0; i < text.length; i++) {
-    const code = StringPrototypeCharCodeAt(text, i);
-    const char = text[i];
-    if (char === quote || char === "\\") {
-      escaped += `\\${char}`;
-    } else if (code < 0x20 || code === 0x7f) {
-      escaped += ESCAPES[code] ?? `\\x${code < 0x10 ? "0" : ""}${NumberPrototypeToString(code, 16)}`;
-    } else {
-      escaped += char;
-    }
-  }
-  return `${quote}${escaped}${quote}${trailer}`;
-}
-
-const ESCAPES = {
-  __proto__: null,
-  8: "\\b",
-  9: "\\t",
-  10: "\\n",
-  11: "\\v",
-  12: "\\f",
-  13: "\\r",
-};
-
-function formatNumber(value) {
-  return ObjectIs(value, -0) ? "-0" : `${value}`;
-}
-
-function formatPrimitive(ctx, value) {
-  switch (typeof value) {
-    case "string":
-      return quoteString(ctx, value);
-    case "number":
-      return formatNumber(value);
-    case "bigint":
-      return `${BigIntPrototypeToString(value)}n`;
-    case "boolean":
-      return value ? "true" : "false";
-    case "undefined":
-      return "undefined";
-    case "symbol":
-      return SymbolPrototypeToString(value);
-  }
-  return String(value);
-}
-
-function formatKey(key) {
-  if (typeof key === "symbol") {
-    return `[${SymbolPrototypeToString(key)}]`;
-  }
-  return RegExpPrototypeExec(IDENTIFIER, key) !== null ? key : quoteString(DEFAULT_OPTIONS, key);
-}
-
-function formatValue(ctx, value, recurseTimes) {
-  if (value === null) {
-    return "null";
-  }
-  if (typeof value !== "object" && typeof value !== "function") {
-    return formatPrimitive(ctx, value);
-  }
-  if (core.isProxy(value)) {
-    const details = op_proxy_details(value);
-    if (details === null || details[0] === null) {
-      return "<Revoked Proxy>";
-    }
-    return formatValue(ctx, details[0], recurseTimes);
-  }
-  const custom = customInspection(ctx, value, recurseTimes);
-  if (custom !== undefined) {
-    return custom;
-  }
-  const seenAt = ArrayPrototypeIndexOf(ctx.seen, value);
-  if (seenAt !== -1) {
-    let index = MapPrototypeGet(ctx.circular, value);
-    if (index === undefined) {
-      index = MapPrototypeGetSize(ctx.circular) + 1;
-      MapPrototypeSet(ctx.circular, value, index);
-    }
-    return `[Circular *${index}]`;
-  }
-  return formatRaw(ctx, value, recurseTimes);
-}
-
-function customInspection(ctx, value, recurseTimes) {
-  let inspector;
-  try {
-    inspector = value[privateCustomInspect];
-    if (typeof inspector === "function") {
-      return ReflectApply(inspector, value, [inspect, inspectOptions(ctx, recurseTimes)]);
-    }
-    inspector = value[nodeCustomInspect];
-    if (typeof inspector === "function") {
-      const depth = ctx.depth === null ? null : ctx.depth - recurseTimes;
-      const result = ReflectApply(inspector, value, [depth, inspectOptions(ctx, recurseTimes), inspect]);
-      if (result === value) {
-        return undefined;
-      }
-      return typeof result === "string" ? result : formatValue(ctx, result, recurseTimes);
-    }
-  } catch (error) {
-    return `[Inspection threw: ${safeMessage(error)}]`;
-  }
-  return undefined;
-}
-
-function safeMessage(error) {
-  try {
-    return core.isNativeError(error) ? String(error.message) : String(error);
-  } catch {
-    return "unprintable error";
-  }
-}
-
-/** The name of the constructor whose prototype `value` inherits from. */
-function constructorName(value) {
-  let object = value;
-  while (object !== null) {
-    const descriptor = ObjectGetOwnPropertyDescriptor(object, "constructor");
-    if (
-      descriptor !== undefined &&
-      typeof descriptor.value === "function" &&
-      typeof descriptor.value.name === "string" &&
-      descriptor.value.name !== ""
-    ) {
-      return descriptor.value.name;
-    }
-    object = ObjectGetPrototypeOf(object);
-  }
-  return null;
-}
-
-function prefix(name, tag, fallback, size = "") {
-  if (name === null) {
-    return `[${fallback}${size}: null prototype]${tag !== "" && tag !== fallback ? ` [${tag}]` : ""} `;
-  }
-  if (tag !== "" && tag !== name) {
-    return `${name}${size} [${tag}] `;
-  }
-  return `${name}${size} `;
-}
-
-function ownKeys(value, skipIndices) {
-  if (skipIndices) {
-    // Listing indices would create a string per element.
-    return op_own_non_index_keys(value);
-  }
-  const keys = [];
-  const all = ReflectOwnKeys(value);
-  for (let i = 0; i < all.length; i++) {
-    const key = all[i];
-    if (ObjectPrototypePropertyIsEnumerable(value, key)) {
-      ArrayPrototypePush(keys, key);
-    }
-  }
-  return keys;
-}
-
-function formatProperty(ctx, value, key, recurseTimes) {
-  const descriptor = ReflectGetOwnPropertyDescriptor(value, key);
-  let shown;
-  if (descriptor === undefined) {
-    shown = "undefined";
-  } else if (descriptor.get !== undefined || descriptor.set !== undefined) {
-    shown = descriptor.get !== undefined
-      ? descriptor.set !== undefined ? "[Getter/Setter]" : "[Getter]"
-      : "[Setter]";
-  } else {
-    shown = formatValue(ctx, descriptor.value, recurseTimes + 1);
-  }
-  return `${formatKey(key)}: ${shown}`;
-}
-
-function toStringTag(value) {
-  try {
-    const tag = value[SymbolToStringTag];
-    return typeof tag === "string" ? tag : "";
-  } catch {
-    return "";
-  }
-}
-
-function formatRaw(ctx, value, recurseTimes) {
-  const name = constructorName(value);
-  const tag = toStringTag(value);
-  let keys;
-  let base = "";
-  let braces;
-  let entries = [];
-  let formatEntries = () => entries;
-  let skipIndices = false;
-
-  if (ArrayIsArray(value)) {
-    skipIndices = true;
-    const head = name !== "Array" || tag !== "" ? prefix(name, tag, "Array", `(${value.length})`) : "";
-    braces = [`${head}[`, "]"];
-    formatEntries = () => formatArrayEntries(ctx, value, recurseTimes);
-  } else if (core.isTypedArray(value)) {
-    skipIndices = true;
-    const length = TypedArrayPrototypeGetLength(value);
-    const typedName = TypedArrayPrototypeGetSymbolToStringTag(value);
-    braces = [`${prefix(name, tag === typedName ? "" : tag, typedName, `(${length})`)}[`, "]"];
-    formatEntries = () => formatTypedArrayEntries(ctx, value, length);
-  } else if (core.isMap(value)) {
-    const size = MapPrototypeGetSize(value);
-    braces = [`${prefix(name, tag === "Map" ? "" : tag, "Map", `(${size})`)}{`, "}"];
-    formatEntries = () => {
-      const output = [];
-      MapPrototypeForEach(value, (entry, key) => {
-        ArrayPrototypePush(
-          output,
-          `${formatValue(ctx, key, recurseTimes + 1)} => ${formatValue(ctx, entry, recurseTimes + 1)}`,
-        );
-      });
-      return output;
-    };
-  } else if (core.isSet(value)) {
-    const size = SetPrototypeGetSize(value);
-    braces = [`${prefix(name, tag === "Set" ? "" : tag, "Set", `(${size})`)}{`, "}"];
-    formatEntries = () => {
-      const output = [];
-      SetPrototypeForEach(value, (entry) => {
-        ArrayPrototypePush(output, formatValue(ctx, entry, recurseTimes + 1));
-      });
-      return output;
-    };
-  } else if (typeof value === "function") {
-    base = formatFunction(value, name);
-    braces = ["{", "}"];
-    if (ownKeys(value, false).length === 0) {
-      return base;
-    }
-  } else if (core.isRegExp(value)) {
-    base = RegExpPrototypeToString(value);
-    braces = ["{", "}"];
-    if (ownKeys(value, false).length === 0) {
-      return base;
-    }
-  } else if (core.isDate(value)) {
-    const time = DatePrototypeGetTime(value);
-    base = NumberIsNaN(time) ? "Invalid Date" : DatePrototypeToISOString(value);
-    braces = ["{", "}"];
-    if (ownKeys(value, false).length === 0) {
-      return base;
-    }
-  } else if (core.isNativeError(value)) {
-    return formatError(ctx, value, recurseTimes);
-  } else if (core.isAnyArrayBuffer(value)) {
-    const kind = core.isArrayBuffer(value) ? "ArrayBuffer" : "SharedArrayBuffer";
-    braces = [`${prefix(name, tag === kind ? "" : tag, kind)}{`, "}"];
-    formatEntries = () => formatArrayBuffer(ctx, value);
-  } else if (core.isPromise(value)) {
-    braces = [`${prefix(name, tag === "Promise" ? "" : tag, "Promise")}{`, "}"];
-    formatEntries = () => {
-      const state = op_promise_state(value);
-      if (state[0] === 0) {
-        return ["<pending>"];
-      }
-      const shown = formatValue(ctx, state[1], recurseTimes + 1);
-      return [state[0] === 2 ? `<rejected> ${shown}` : shown];
-    };
-  } else if (core.isBoxedPrimitive(value)) {
-    base = formatBoxed(ctx, value);
-    braces = ["{", "}"];
-    if (core.isStringObject(value)) {
-      skipIndices = true;
-    }
-    if (ownKeys(value, skipIndices).length === 0) {
-      return base;
-    }
-  } else if (tag === "WeakMap" || tag === "WeakSet" || tag === "WeakRef") {
-    return `${tag} { <items unknown> }`;
-  } else {
-    const head = name === "Object" ? (tag !== "" ? `Object [${tag}] ` : "") : prefix(name, tag, "Object");
-    braces = [`${head}{`, "}"];
-  }
-
-  if (ctx.depth !== null && recurseTimes > ctx.depth) {
-    return `[${name ?? (tag || "Object")}]`;
-  }
-
-  ArrayPrototypePush(ctx.seen, value);
-  let output;
-  try {
-    output = formatEntries();
-    keys ??= ownKeys(value, skipIndices);
-    for (let i = 0; i < keys.length; i++) {
-      ArrayPrototypePush(output, formatProperty(ctx, value, keys[i], recurseTimes));
-    }
-  } catch (error) {
-    output = [`[Inspection threw: ${safeMessage(error)}]`];
-  }
-  ArrayPrototypePop(ctx.seen);
-
-  let result = reduceToSingleString(ctx, output, base, braces);
-  const index = MapPrototypeGet(ctx.circular, value);
-  if (index !== undefined) {
-    result = `<ref *${index}> ${result}`;
-  }
-  return result;
-}
-
-function formatArrayEntries(ctx, value, recurseTimes) {
-  const output = [];
-  const length = value.length;
-  const limit = ctx.maxArrayLength === null ? length : Math_min(length, ctx.maxArrayLength);
-  let holes = 0;
-  const flushHoles = () => {
-    if (holes > 0) {
-      ArrayPrototypePush(output, `<${holes} empty item${holes > 1 ? "s" : ""}>`);
-      holes = 0;
-    }
-  };
-  for (let i = 0; i < limit; i++) {
-    if (!ObjectPrototypeHasOwnProperty(value, i)) {
-      holes++;
-      continue;
-    }
-    flushHoles();
-    ArrayPrototypePush(output, formatArrayElement(ctx, value, i, recurseTimes));
-  }
-  flushHoles();
-  if (length > limit) {
-    const remaining = length - limit;
-    ArrayPrototypePush(output, `... ${remaining} more item${remaining > 1 ? "s" : ""}`);
-  }
-  return output;
-}
-
-function formatArrayElement(ctx, value, index, recurseTimes) {
-  const descriptor = ReflectGetOwnPropertyDescriptor(value, index);
-  if (descriptor.get !== undefined || descriptor.set !== undefined) {
-    return descriptor.get !== undefined
-      ? descriptor.set !== undefined ? "[Getter/Setter]" : "[Getter]"
-      : "[Setter]";
-  }
-  return formatValue(ctx, descriptor.value, recurseTimes + 1);
-}
-
-function Math_min(a, b) {
-  return a < b ? a : b;
-}
-
-function formatTypedArrayEntries(ctx, value, length) {
-  const output = [];
-  const limit = ctx.maxArrayLength === null ? length : Math_min(length, ctx.maxArrayLength);
-  for (let i = 0; i < limit; i++) {
-    const element = value[i];
-    ArrayPrototypePush(
-      output,
-      typeof element === "bigint" ? `${BigIntPrototypeToString(element)}n` : formatNumber(element),
-    );
-  }
-  if (length > limit) {
-    const remaining = length - limit;
-    ArrayPrototypePush(output, `... ${remaining} more item${remaining > 1 ? "s" : ""}`);
-  }
-  return output;
-}
-
-function formatArrayBuffer(ctx, value) {
-  let byteLength;
-  try {
-    byteLength = core.isArrayBuffer(value)
-      ? ArrayBufferPrototypeGetByteLength(value)
-      : new Uint8Array(value).length;
-  } catch {
-    return ["(detached)"];
-  }
-  const bytes = new Uint8Array(value);
-  const limit = Math_min(byteLength, 50);
-  let contents = "";
-  for (let i = 0; i < limit; i++) {
-    const hex = NumberPrototypeToString(bytes[i], 16);
-    contents += `${i === 0 ? "" : " "}${hex.length === 1 ? "0" : ""}${hex}`;
-  }
-  if (byteLength > limit) {
-    contents += ` ... ${byteLength - limit} more byte${byteLength - limit > 1 ? "s" : ""}`;
-  }
-  return [`[Uint8Contents]: <${contents}>`, `byteLength: ${byteLength}`];
-}
-
-function formatFunction(value, name) {
-  let source = "";
-  try {
-    source = FunctionPrototypeToString(value);
-  } catch {
-    // A revoked or exotic function still prints by name.
-  }
-  const fnName = typeof value.name === "string" && value.name !== "" ? value.name : null;
-  if (StringPrototypeStartsWith(source, "class") && StringPrototypeIncludes(source, "{")) {
-    const parent = ObjectGetPrototypeOf(value);
-    const extendsName = parent !== null && typeof parent.name === "string" && parent.name !== ""
-      ? ` extends ${parent.name}`
-      : "";
-    return `[class ${fnName ?? "(anonymous)"}${extendsName}]`;
-  }
-  let kind = "Function";
-  if (name === "AsyncFunction" || name === "GeneratorFunction" || name === "AsyncGeneratorFunction") {
-    kind = name;
-  }
-  return `[${kind}${fnName === null ? " (anonymous)" : `: ${fnName}`}]`;
-}
-
-function formatBoxed(ctx, value) {
-  if (core.isStringObject(value)) {
-    return `[String: ${quoteString(ctx, StringPrototypeValueOf(value))}]`;
-  }
-  try {
-    return `[Number: ${formatNumber(NumberPrototypeValueOf(value))}]`;
-  } catch {
-    // Not a Number wrapper.
-  }
-  try {
-    return `[Boolean: ${BooleanPrototypeValueOf(value)}]`;
-  } catch {
-    // Not a Boolean wrapper.
-  }
-  try {
-    return `[BigInt: ${BigIntPrototypeToString(BigIntPrototypeValueOf(value))}n]`;
-  } catch {
-    // Not a BigInt wrapper.
-  }
-  return `[Symbol: ${SymbolPrototypeToString(SymbolPrototypeValueOf(value))}]`;
-}
-
-function formatError(ctx, error, recurseTimes) {
-  let stack;
-  try {
-    stack = error.stack;
-  } catch {
-    stack = undefined;
-  }
-  let base;
-  if (typeof stack === "string" && stack !== "") {
-    base = stack;
-  } else {
-    let name = "Error";
-    let message = "";
+  function message(e) {
     try {
-      name = String(error.name ?? "Error");
-      message = String(error.message ?? "");
+      return p.String(core.isNativeError(e) ? e.message : e);
     } catch {
-      // Keep the defaults.
+      return "unprintable error";
     }
-    base = `[${message === "" ? name : `${name}: ${message}`}]`;
   }
-  if (ctx.depth !== null && recurseTimes > ctx.depth) {
-    return base;
+  function ctor(v) {
+    for (let obj = v; obj !== null; obj = p.ObjectGetPrototypeOf(obj)) {
+      const fn = p.ObjectGetOwnPropertyDescriptor(obj, "constructor")?.value;
+      if (typeof fn === "function" && typeof fn.name === "string" && fn.name) return fn.name;
+    }
+    return null;
   }
-  ArrayPrototypePush(ctx.seen, error);
-  const output = [];
-  try {
-    const keys = ArrayPrototypeFilter(
-      ownKeys(error, false),
-      (key) => key !== "stack" && key !== "message",
+  function tagOf(v) {
+    try {
+      const t = v[p.SymbolToStringTag];
+      return typeof t === "string" ? t : "";
+    } catch {
+      return "";
+    }
+  }
+  function title(name, tag, fallback, size = "") {
+    const head = name === null ? "[" + fallback + size + ": null prototype]" : name + size;
+    return head + (tag && tag !== (name ?? fallback) ? " [" + tag + "] " : " ");
+  }
+  function keysOf(v, indexed) {
+    return indexed
+      ? ops.op_own_non_index_keys(v)
+      : p.ArrayPrototypeFilter(p.ReflectOwnKeys(v), (k) =>
+          p.ObjectPrototypePropertyIsEnumerable(v, k),
+        );
+  }
+  function functionName(v, kind) {
+    const name = typeof v.name === "string" ? v.name : "";
+    if (p.StringPrototypeStartsWith(p.FunctionPrototypeToString(v), "class")) {
+      const parent = p.ObjectGetPrototypeOf(v)?.name;
+      return "[class " + (name || "(anonymous)") + (parent ? " extends " + parent : "") + "]";
+    }
+    const label =
+      kind === "AsyncFunction" || kind === "GeneratorFunction" || kind === "AsyncGeneratorFunction"
+        ? kind
+        : "Function";
+    return "[" + label + (name ? ": " + name : " (anonymous)") + "]";
+  }
+  function quoted(out, value, limit) {
+    const short =
+      limit !== null && value.length > limit ? p.StringPrototypeSlice(value, 0, limit) : value;
+    push(out, { quote: [short, value.length - short.length] });
+  }
+  function descriptor(out, ctx, d, depth) {
+    if (d?.get || d?.set) push(out, d.get ? (d.set ? "[Getter/Setter]" : "[Getter]") : "[Setter]");
+    else visit(out, ctx, d?.value, depth + 1);
+  }
+  function visit(out, ctx, v, depth) {
+    if (typeof v === "string") {
+      quoted(out, v, ctx.opts.maxStringLength);
+      return;
+    }
+    if (v === null || (typeof v !== "object" && typeof v !== "function")) {
+      push(out, atom(v));
+      return;
+    }
+    if (core.isProxy(v)) {
+      const details = ops.op_proxy_details(v);
+      if (!details || details[0] === null) push(out, "<Revoked Proxy>");
+      else visit(out, ctx, details[0], depth);
+      return;
+    }
+    if (ctx.active.has(v)) {
+      if (!ctx.refs.has(v)) ctx.refs.set(v, ctx.refs.size + 1);
+      push(out, "[Circular *" + ctx.refs.get(v) + "]");
+      return;
+    }
+    ctx.active.add(v);
+    const start = out.length;
+    try {
+      const internal = v[privateCustomInspect];
+      const hook = typeof internal === "function" ? internal : v[custom];
+      if (typeof hook === "function") {
+        const remaining = ctx.opts.depth === null ? null : ctx.opts.depth - depth;
+        const opts = { ...ctx.opts, depth: remaining === null ? null : p.MathMax(0, remaining) };
+        const args = hook === internal ? [inspect, opts] : [remaining, opts, inspect];
+        const result = p.ReflectApply(hook, v, args);
+        if (result !== v) {
+          if (typeof result === "string") push(out, result);
+          else visit(out, ctx, result, depth);
+          return;
+        }
+      }
+      describe(out, ctx, v, depth);
+    } catch (e) {
+      out.length = start;
+      push(out, "[Inspection threw: " + message(e) + "]");
+    } finally {
+      ctx.active.delete(v);
+    }
+  }
+  function describe(out, ctx, v, depth) {
+    const name = ctor(v);
+    const tag = tagOf(v);
+    const array = p.ArrayIsArray(v);
+    const typed = core.isTypedArray(v);
+    const map = core.isMap(v);
+    const set = core.isSet(v);
+    const error = core.isNativeError(v);
+    const indexed = array || typed || core.isStringObject(v);
+    let base = "",
+      open = "{",
+      close = "}",
+      count = 0;
+    if (array || typed) {
+      const type = array ? "Array" : p.TypedArrayPrototypeGetSymbolToStringTag(v);
+      const n = array ? v.length : p.TypedArrayPrototypeGetLength(v);
+      open = (array && name === "Array" && !tag ? "" : title(name, tag, type, "(" + n + ")")) + "[";
+      close = "]";
+    } else if (map || set) {
+      const n = map ? p.MapPrototypeGetSize(v) : p.SetPrototypeGetSize(v);
+      open = title(name, tag, map ? "Map" : "Set", "(" + n + ")") + "{";
+    } else if (error) {
+      let stack;
+      try {
+        stack = v.stack;
+      } catch {
+        /* use name and message */
+      }
+      base =
+        typeof stack === "string" && stack
+          ? stack
+          : "[" + (v.name ?? "Error") + (v.message ? ": " + v.message : "") + "]";
+    } else if (typeof v === "function") base = functionName(v, name);
+    else if (core.isDate(v))
+      base = p.NumberIsNaN(p.DatePrototypeGetTime(v))
+        ? "Invalid Date"
+        : p.DatePrototypeToISOString(v);
+    else if (core.isRegExp(v)) base = p.RegExpPrototypeToString(v);
+    else if (core.isBoxedPrimitive(v)) {
+      if (core.isStringObject(v))
+        base = "[String: " + inspect(p.StringPrototypeValueOf(v), ctx.opts) + "]";
+      else {
+        const kinds = [
+          ["Number", p.NumberPrototypeValueOf],
+          ["Boolean", p.BooleanPrototypeValueOf],
+          ["BigInt", p.BigIntPrototypeValueOf],
+          ["Symbol", p.SymbolPrototypeValueOf],
+        ];
+        for (let i = 0; i < kinds.length; i++) {
+          try {
+            base = "[" + kinds[i][0] + ": " + atom(kinds[i][1](v)) + "]";
+            break;
+          } catch {
+            /* try the next internal slot */
+          }
+        }
+      }
+    } else if (tag === "WeakMap" || tag === "WeakSet" || tag === "WeakRef") {
+      push(out, tag + " { <items unknown> }");
+      return;
+    } else if (name !== "Object" || tag) open = title(name, tag, "Object") + "{";
+    if (ctx.opts.depth !== null && depth > ctx.opts.depth) {
+      push(
+        out,
+        base && (error || keysOf(v, indexed).length === 0)
+          ? base
+          : "[" + (name ?? (tag || "Object")) + "]",
+      );
+      return;
+    }
+    if (array || typed) {
+      const n = array ? v.length : p.TypedArrayPrototypeGetLength(v);
+      const limit = p.MathMin(n, ctx.opts.maxArrayLength ?? n);
+      let holes = 0;
+      const flush = () => {
+        if (holes) {
+          push(out, "<" + holes + " empty item" + (holes === 1 ? ">" : "s>"));
+          count++;
+          holes = 0;
+        }
+      };
+      for (let i = 0; i < limit; i++) {
+        if (array && !p.ObjectHasOwn(v, i)) {
+          holes++;
+          continue;
+        }
+        flush();
+        if (typed) push(out, atom(v[i]));
+        else descriptor(out, ctx, p.ObjectGetOwnPropertyDescriptor(v, i), depth);
+        count++;
+      }
+      flush();
+      if (n > limit) {
+        push(out, "... " + (n - limit) + " more item" + (n - limit === 1 ? "" : "s"));
+        count++;
+      }
+    } else if (map) {
+      p.MapPrototypeForEach(v, (value, key) => {
+        visit(out, ctx, key, depth + 1);
+        push(out, " => ");
+        visit(out, ctx, value, depth + 1);
+        push(out, { join: 3 });
+        count++;
+      });
+    } else if (set) {
+      p.SetPrototypeForEach(v, (value) => {
+        visit(out, ctx, value, depth + 1);
+        count++;
+      });
+    } else if (core.isPromise(v)) {
+      const state = ops.op_promise_state(v);
+      if (state[0] === 0) push(out, "<pending>");
+      else {
+        if (state[0] === 2) push(out, "<rejected> ");
+        visit(out, ctx, state[1], depth + 1);
+        if (state[0] === 2) push(out, { join: 2 });
+      }
+      count++;
+    } else if (core.isAnyArrayBuffer(v)) {
+      try {
+        const bytes = new p.Uint8Array(v);
+        const n = p.TypedArrayPrototypeGetLength(bytes);
+        let hex = "";
+        for (let i = 0; i < p.MathMin(n, 50); i++)
+          hex +=
+            (i ? " " : "") + (bytes[i] < 16 ? "0" : "") + p.NumberPrototypeToString(bytes[i], 16);
+        if (n > 50) hex += " ... " + (n - 50) + " more byte" + (n === 51 ? "" : "s");
+        push(out, "[Uint8Contents]: <" + hex + ">", "byteLength: " + n);
+        count += 2;
+      } catch {
+        push(out, "(detached)");
+        count++;
+      }
+    }
+    const keys = keysOf(v, indexed);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (error && (k === "stack" || k === "message")) continue;
+      push(
+        out,
+        typeof k === "symbol" ? "[" + p.SymbolPrototypeToString(k) + "]" : { key: k },
+        ": ",
+      );
+      descriptor(out, ctx, p.ObjectGetOwnPropertyDescriptor(v, k), depth);
+      push(out, { join: 3 });
+      count++;
+    }
+    if (error)
+      for (const k of new p.SafeArrayIterator(["cause", "errors"])) {
+        if (p.ObjectHasOwn(v, k) && !p.ArrayPrototypeIncludes(keys, k)) {
+          push(out, "[" + k + "]: ");
+          descriptor(out, ctx, p.ObjectGetOwnPropertyDescriptor(v, k), depth);
+          push(out, { join: 2 });
+          count++;
+        }
+      }
+    push(out, {
+      group: {
+        count,
+        open,
+        close,
+        base,
+        width: p.MathMax(0, p.MathMin(p.Number(ctx.opts.breakLength) || 0, 0x1fffffffffffff)),
+        reference: ctx.refs.get(v) ?? 0,
+      },
+    });
+  }
+  function collect(out, v, options, depth = 0) {
+    const opts = {
+      depth: options?.depth ?? 4,
+      breakLength: options?.breakLength ?? 80,
+      maxStringLength: options?.maxStringLength ?? 10000,
+      maxArrayLength: options?.maxArrayLength ?? 100,
+    };
+    visit(out, { opts, refs: new p.SafeMap(), active: new p.SafeSet() }, v, depth);
+  }
+  function inspect(v, opts) {
+    const out = [];
+    collect(out, v, opts);
+    return ops.op_console_inspect(out);
+  }
+  // Run JS conversions in argument order, before sending the inspection
+  // records to Rust. A custom hook may observe or mutate the next argument.
+  function argsDoc(args, prefix = "", suffix = "") {
+    if (args.length === 1 && typeof args[0] === "string") return prefix + args[0] + suffix;
+    const out = [prefix];
+    let i = 0;
+    if (typeof args[0] === "string") {
+      const fmt = args[i++];
+      let from = 0;
+      for (let j = 0; args.length > 1 && j + 1 < fmt.length; j++) {
+        if (fmt[j] !== "%") continue;
+        const spec = fmt[j + 1];
+        if (spec !== "%" && (i >= args.length || !p.StringPrototypeIncludes("sdifjoOc", spec)))
+          continue;
+        push(out, p.StringPrototypeSlice(fmt, from, j));
+        from = j + 2;
+        j++;
+        if (spec === "%") {
+          push(out, "%");
+          continue;
+        }
+        const v = args[i++];
+        if (spec === "o" || spec === "O") collect(out, v);
+        else if (spec === "s") {
+          if (v !== null && (typeof v === "object" || typeof v === "function"))
+            collect(out, v, { depth: 1 });
+          else push(out, atom(v));
+        } else if (spec === "j") {
+          try {
+            const json = p.JSONStringify(v);
+            if (json === undefined) {
+              i--;
+              push(out, "%j");
+            } else push(out, json);
+          } catch (e) {
+            if (!p.StringPrototypeIncludes(message(e), "circular")) throw e;
+            push(out, "[Circular]");
+          }
+        } else if (spec !== "c") {
+          if (typeof v === "bigint" && spec !== "f") push(out, atom(v));
+          else if (typeof v === "symbol" || (spec !== "f" && typeof v === "object" && v !== null))
+            push(out, "NaN");
+          else
+            push(
+              out,
+              number(
+                spec === "f"
+                  ? p.NumberParseFloat(v)
+                  : spec === "i"
+                    ? p.NumberParseInt(v)
+                    : p.MathFloor(p.Number(v)),
+              ),
+            );
+        }
+      }
+      push(out, p.StringPrototypeSlice(fmt, from));
+    }
+    for (; i < args.length; i++) {
+      if (i) push(out, " ");
+      if (typeof args[i] === "string") push(out, args[i]);
+      else collect(out, args[i]);
+    }
+    push(out, suffix);
+    return out;
+  }
+  function table(data, properties) {
+    const rows = [],
+      columns = [],
+      limit = 1000;
+    let omitted = 0,
+      hasValues = false;
+    const isMap = core.isMap(data),
+      isSet = core.isSet(data);
+    const column = (k) => {
+      if (!p.ArrayPrototypeIncludes(columns, k)) push(columns, k);
+    };
+    const cell = (v) => {
+      const tokens = [];
+      collect(tokens, v, { depth: 1 }, 1);
+      return tokens;
+    };
+    function row(index, v, mapKey) {
+      const fields = { __proto__: null };
+      if (isMap) {
+        column("Key");
+        fields.Key = cell(mapKey);
+      }
+      if (v !== null && typeof v === "object" && !core.isNativeError(v)) {
+        const keys = p.ArrayIsArray(properties) ? properties : tableKeys(v)[0];
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i];
+          if (typeof k === "symbol") continue;
+          column(k);
+          if (p.ObjectHasOwn(v, k)) fields[k] = cell(v[k]);
+        }
+      } else {
+        hasValues = true;
+        fields.Values = cell(v);
+      }
+      fields["(index)"] = index;
+      push(rows, fields);
+    }
+    function tableKeys(v) {
+      if (!p.ArrayIsArray(v) && !core.isTypedArray(v)) {
+        const keys = keysOf(v, false);
+        return [p.ArrayPrototypeSlice(keys, 0, limit), p.MathMax(0, keys.length - limit)];
+      }
+      const keys = [];
+      for (let i = 0; i < p.MathMin(v.length, limit); i++)
+        if (p.ObjectHasOwn(v, i)) push(keys, p.String(i));
+      return [p.ArrayPrototypeConcat(keys, keysOf(v, true)), p.MathMax(0, v.length - limit)];
+    }
+    if (isMap) {
+      let i = 0;
+      p.MapPrototypeForEach(data, (v, k) => row(p.String(i++), v, k));
+    } else if (isSet) {
+      let i = 0;
+      p.SetPrototypeForEach(data, (v) => row(p.String(i++), v));
+    } else {
+      const listed = tableKeys(data);
+      const keys = listed[0];
+      omitted = listed[1];
+      for (let i = 0; i < keys.length; i++)
+        if (typeof keys[i] === "string") row(keys[i], data[keys[i]]);
+    }
+    if (hasValues) push(columns, "Values");
+    const keys = p.ArrayPrototypeConcat(["(index)"], columns);
+    const headers = p.ArrayPrototypeConcat(
+      [isSet || isMap ? "(iteration index)" : "(index)"],
+      columns,
     );
-    for (let i = 0; i < keys.length; i++) {
-      ArrayPrototypePush(output, formatProperty(ctx, error, keys[i], recurseTimes));
-    }
-    if (ObjectPrototypeHasOwnProperty(error, "cause") && !ArrayPrototypeIncludes(keys, "cause")) {
-      const cause = ReflectGetOwnPropertyDescriptor(error, "cause");
-      ArrayPrototypePush(output, `[cause]: ${formatValue(ctx, cause.value, recurseTimes + 1)}`);
-    }
-    if (ObjectPrototypeHasOwnProperty(error, "errors") && !ArrayPrototypeIncludes(keys, "errors")) {
-      const errors = ReflectGetOwnPropertyDescriptor(error, "errors");
-      ArrayPrototypePush(output, `[errors]: ${formatValue(ctx, errors.value, recurseTimes + 1)}`);
-    }
-  } catch (inspectionError) {
-    ArrayPrototypePush(output, `[Inspection threw: ${safeMessage(inspectionError)}]`);
-  }
-  ArrayPrototypePop(ctx.seen);
-  if (output.length === 0) {
-    return base;
-  }
-  return reduceToSingleString(ctx, output, base, ["{", "}"]);
-}
-
-function reduceToSingleString(ctx, output, base, braces) {
-  const head = base === "" ? braces[0] : `${base} ${braces[0]}`;
-  if (output.length === 0) {
-    return base === "" ? `${braces[0]}${braces[1]}` : base;
-  }
-  let length = head.length + braces[1].length;
-  let multiline = false;
-  for (let i = 0; i < output.length; i++) {
-    length += output[i].length + 2;
-    if (StringPrototypeIncludes(output[i], "\n")) {
-      multiline = true;
-    }
-  }
-  if (!multiline && !StringPrototypeIncludes(base, "\n") && length <= ctx.breakLength) {
-    return `${head} ${ArrayPrototypeJoin(output, ", ")} ${braces[1]}`;
-  }
-  const lines = ArrayPrototypeMap(
-    output,
-    (entry) => `  ${StringPrototypeReplaceAll(entry, "\n", "\n  ")}`,
-  );
-  return `${head}\n${ArrayPrototypeJoin(lines, ",\n")}\n${braces[1]}`;
-}
-
-/** Formats console arguments: printf-style substitutions in a leading string,
- * then every remaining argument, strings as is and other values inspected. */
-function formatArgs(args, options = undefined) {
-  if (args.length === 0) {
-    return "";
-  }
-  const first = args[0];
-  let index = 0;
-  let text = "";
-  if (typeof first === "string") {
-    index = 1;
-    if (args.length > 1 && StringPrototypeIncludes(first, "%")) {
-      let last = 0;
-      for (let i = 0; i < first.length - 1; i++) {
-        if (first[i] !== "%") {
-          continue;
-        }
-        const specifier = first[i + 1];
-        let replacement;
-        if (specifier === "%") {
-          replacement = "%";
-        } else if (index < args.length) {
-          const arg = args[index];
-          switch (specifier) {
-            case "s":
-              replacement = formatStringSubstitution(arg, options);
-              break;
-            case "d":
-            case "i":
-              replacement = formatInteger(arg, specifier === "i");
-              break;
-            case "f":
-              replacement = typeof arg === "symbol" ? "NaN" : formatNumber(NumberParseFloat(arg));
-              break;
-            case "j":
-              replacement = formatJson(arg);
-              break;
-            case "o":
-            case "O":
-              replacement = inspect(arg, options);
-              break;
-            case "c":
-              // CSS styling has no meaning in a log line.
-              replacement = "";
-              break;
-          }
-          if (replacement !== undefined && specifier !== "%") {
-            index++;
-          }
-        }
-        if (replacement !== undefined) {
-          text += StringPrototypeSlice(first, last, i) + replacement;
-          last = i + 2;
-          i++;
-        }
-      }
-      text += StringPrototypeSlice(first, last);
-    } else {
-      text = first;
-    }
-  }
-  for (; index < args.length; index++) {
-    const arg = args[index];
-    const shown = typeof arg === "string" ? arg : inspect(arg, options);
-    text = text === "" && index === 0 ? shown : `${text} ${shown}`;
-  }
-  return text;
-}
-
-function formatStringSubstitution(value, options) {
-  switch (typeof value) {
-    case "string":
-      return value;
-    case "number":
-      return formatNumber(value);
-    case "bigint":
-      return `${BigIntPrototypeToString(value)}n`;
-    case "symbol":
-      return SymbolPrototypeToString(value);
-    case "object":
-    case "function":
-      return value === null ? "null" : inspect(value, { ...options, depth: 1 });
-  }
-  return String(value);
-}
-
-function formatInteger(value, truncate) {
-  if (typeof value === "bigint") {
-    return `${BigIntPrototypeToString(value)}n`;
-  }
-  if (typeof value === "symbol" || (typeof value === "object" && value !== null)) {
-    return "NaN";
-  }
-  return formatNumber(truncate ? NumberParseInt(value) : MathFloor(Number(value)));
-}
-
-function formatJson(value) {
-  try {
-    return JSONStringify(value);
-  } catch (error) {
-    if (StringPrototypeIncludes(safeMessage(error), "circular")) {
-      return "[Circular]";
-    }
-    throw error;
-  }
-}
-
-/** An object's own enumerable keys for console.table, as
- * `[keys, omitted]`: at most TABLE_MAX_ROWS of an array's indices (never all
- * of them), then its other keys; `omitted` counts the indices left out. */
-function tableKeys(value) {
-  if (!ArrayIsArray(value) && !core.isTypedArray(value)) {
-    const keys = ownKeys(value, false);
-    return keys.length > TABLE_MAX_ROWS
-      ? [ArrayPrototypeSlice(keys, 0, TABLE_MAX_ROWS), keys.length - TABLE_MAX_ROWS]
-      : [keys, 0];
-  }
-  const keys = [];
-  const length = ArrayIsArray(value) ? value.length : TypedArrayPrototypeGetLength(value);
-  const limit = Math_min(length, TABLE_MAX_ROWS);
-  for (let i = 0; i < limit; i++) {
-    if (ObjectPrototypeHasOwnProperty(value, i)) {
-      ArrayPrototypePush(keys, `${i}`);
-    }
-  }
-  const named = ownKeys(value, true);
-  for (let i = 0; i < named.length; i++) {
-    ArrayPrototypePush(keys, named[i]);
-  }
-  return [keys, length - limit];
-}
-
-function formatTable(data, properties) {
-  let omittedRows = 0;
-  const rows = [];
-  const columns = [];
-  const addColumn = (name) => {
-    if (!ArrayPrototypeIncludes(columns, name)) {
-      ArrayPrototypePush(columns, name);
-    }
-  };
-  const cell = (value) => formatValue({ ...DEFAULT_OPTIONS, depth: 1, seen: [], circular: new SafeMap() }, value, 1);
-  let hasValues = false;
-  const addRow = (index, value) => {
-    const row = { __proto__: null, "(index)": index };
-    if (value !== null && typeof value === "object" && !core.isNativeError(value)) {
-      const keys = properties ?? tableKeys(value)[0];
-      for (let i = 0; i < keys.length; i++) {
-        const key = keys[i];
-        if (typeof key === "symbol") {
-          continue;
-        }
-        addColumn(key);
-        if (ObjectPrototypeHasOwnProperty(value, key)) {
-          row[key] = cell(value[key]);
-        }
-      }
-    } else {
-      hasValues = true;
-      row.Values = cell(value);
-    }
-    ArrayPrototypePush(rows, row);
-  };
-  let indexHeader = "(index)";
-  if (core.isMap(data)) {
-    indexHeader = "(iteration index)";
-    addColumn("Key");
-    let i = 0;
-    MapPrototypeForEach(data, (value, key) => {
-      addRow(`${i++}`, value);
-      rows[rows.length - 1].Key = cell(key);
-    });
-  } else if (core.isSet(data)) {
-    indexHeader = "(iteration index)";
-    let i = 0;
-    SetPrototypeForEach(data, (value) => addRow(`${i++}`, value));
-  } else {
-    const listed = tableKeys(data);
-    const keys = listed[0];
-    for (let i = 0; i < keys.length; i++) {
-      if (typeof keys[i] === "string") {
-        addRow(keys[i], data[keys[i]]);
-      }
-    }
-    omittedRows = listed[1];
-  }
-  const headers = ArrayPrototypeConcat([indexHeader], columns);
-  if (hasValues) {
-    ArrayPrototypePush(headers, "Values");
-  }
-  const keysFor = ArrayPrototypeConcat(["(index)"], columns);
-  if (hasValues) {
-    ArrayPrototypePush(keysFor, "Values");
-  }
-  const widths = ArrayPrototypeMap(headers, (header) => header.length + 2);
-  const table = ArrayPrototypeMap(rows, (row) =>
-    ArrayPrototypeMap(keysFor, (key, column) => {
-      const value = row[key] ?? "";
-      widths[column] = MathMax(widths[column], value.length + 2);
-      return value;
-    }));
-  const line = (left, middle, right) =>
-    `${left}${ArrayPrototypeJoin(ArrayPrototypeMap(widths, (width) => StringPrototypeRepeat("─", width)), middle)}${right}`;
-  const renderRow = (cells) =>
-    `│${ArrayPrototypeJoin(ArrayPrototypeMap(cells, (value, column) => ` ${StringPrototypePadEnd(value, widths[column] - 1)}`), "│")}│`;
-  const out = [line("┌", "┬", "┐"), renderRow(headers), line("├", "┼", "┤")];
-  for (let i = 0; i < table.length; i++) {
-    ArrayPrototypePush(out, renderRow(table[i]));
-  }
-  ArrayPrototypePush(out, line("└", "┴", "┘"));
-  if (omittedRows > 0) {
-    ArrayPrototypePush(out, `... ${omittedRows} more row${omittedRows > 1 ? "s" : ""}`);
-  }
-  return ArrayPrototypeJoin(out, "\n");
-}
-
-const LEVEL_DEBUG = 0;
-const LEVEL_INFO = 1;
-const LEVEL_WARN = 2;
-const LEVEL_ERROR = 3;
-
-/**
- * A console whose output goes to `write(level, message)`, one call per
- * console call (levels: 0 debug, 1 info, 2 warn, 3 error). `now()` times
- * console.time.
- */
-function createConsole(write, now) {
-  const counts = new SafeMap();
-  const timers = new SafeMap();
-  let indent = "";
-  const print = (level, message) => {
-    const text = indent === "" ? message : `${indent}${StringPrototypeReplaceAll(message, "\n", `\n${indent}`)}`;
-    write(level, text);
-  };
-  // The trace starts below `trace` itself; the runtime may wrap the console
-  // method, so it is named here rather than read off the console.
-  const stackTrace = () => {
-    const holder = {};
-    ErrorCaptureStackTrace(holder, trace);
-    const stack = typeof holder.stack === "string" ? holder.stack : "";
-    const firstNewline = StringPrototypeIndexOf(stack, "\n");
-    return firstNewline === -1 ? "" : StringPrototypeSlice(stack, firstNewline);
-  };
-  const trace = (...args) => {
-    const message = args.length === 0 ? "Trace" : `Trace: ${formatArgs(args)}`;
-    print(LEVEL_ERROR, `${message}${stackTrace()}`);
-  };
-  const console = {
-    log: (...args) => print(LEVEL_INFO, formatArgs(args)),
-    info: (...args) => print(LEVEL_INFO, formatArgs(args)),
-    debug: (...args) => print(LEVEL_DEBUG, formatArgs(args)),
-    warn: (...args) => print(LEVEL_WARN, formatArgs(args)),
-    error: (...args) => print(LEVEL_ERROR, formatArgs(args)),
-    dirxml: (...args) => print(LEVEL_INFO, formatArgs(args)),
-    dir: (value, options = undefined) => print(LEVEL_INFO, inspect(value, options)),
-    trace,
-    assert: (condition = false, ...args) => {
-      if (condition) {
-        return;
-      }
-      if (args.length === 0) {
-        print(LEVEL_ERROR, "Assertion failed");
-      } else if (typeof args[0] === "string") {
-        print(LEVEL_ERROR, `Assertion failed: ${formatArgs(args)}`);
-      } else {
-        print(LEVEL_ERROR, `Assertion failed ${formatArgs(args)}`);
-      }
-    },
-    table: (data, properties = undefined) => {
-      if (data === null || typeof data !== "object") {
-        print(LEVEL_INFO, formatArgs([data]));
-        return;
-      }
-      const columns = ArrayIsArray(properties) ? ArrayPrototypeSlice(properties) : undefined;
-      print(LEVEL_INFO, formatTable(data, columns));
-    },
-    count: (label = "default") => {
-      const key = `${label}`;
-      const count = (MapPrototypeGet(counts, key) ?? 0) + 1;
-      MapPrototypeSet(counts, key, count);
-      print(LEVEL_INFO, `${key}: ${count}`);
-    },
-    countReset: (label = "default") => {
-      const key = `${label}`;
-      if (MapPrototypeHas(counts, key)) {
-        MapPrototypeSet(counts, key, 0);
-      } else {
-        print(LEVEL_WARN, `Count for '${key}' does not exist`);
-      }
-    },
-    time: (label = "default") => {
-      const key = `${label}`;
-      if (MapPrototypeHas(timers, key)) {
-        print(LEVEL_WARN, `Timer '${key}' already exists`);
-        return;
-      }
-      MapPrototypeSet(timers, key, now());
-    },
-    timeLog: (label = "default", ...args) => {
-      const key = `${label}`;
-      if (!MapPrototypeHas(timers, key)) {
-        print(LEVEL_WARN, `Timer '${key}' does not exist`);
-        return;
-      }
-      const elapsed = formatElapsed(now() - MapPrototypeGet(timers, key));
-      print(LEVEL_INFO, args.length === 0 ? `${key}: ${elapsed}` : `${key}: ${elapsed} ${formatArgs(args)}`);
-    },
-    timeEnd: (label = "default") => {
-      const key = `${label}`;
-      if (!MapPrototypeHas(timers, key)) {
-        print(LEVEL_WARN, `Timer '${key}' does not exist`);
-        return;
-      }
-      const elapsed = formatElapsed(now() - MapPrototypeGet(timers, key));
-      MapPrototypeDelete(timers, key);
-      print(LEVEL_INFO, `${key}: ${elapsed}`);
-    },
-    group: (...label) => {
-      if (label.length > 0) {
-        print(LEVEL_INFO, formatArgs(label));
-      }
-      indent += "  ";
-    },
-    groupCollapsed: (...label) => {
-      if (label.length > 0) {
-        print(LEVEL_INFO, formatArgs(label));
-      }
-      indent += "  ";
-    },
-    groupEnd: () => {
-      indent = StringPrototypeSlice(indent, 0, MathMax(0, indent.length - 2));
-    },
-    clear: () => {},
-    profile: () => {},
-    profileEnd: () => {},
-    timeStamp: () => {},
-  };
-  ObjectDefineProperty(console, SymbolToStringTag, {
-    __proto__: null,
-    value: "console",
-    configurable: true,
-  });
-  return console;
-}
-
-function formatElapsed(ms) {
-  if (ms >= 1000) {
-    return `${NumberPrototypeToFixed(ms / 1000, 3)}s`;
-  }
-  return `${NumberPrototypeToFixed(ms, 3)}ms`;
-}
-
-function createFilteredInspectProxy({ object, keys, evaluate }) {
-  const cls = class {};
-  if (object.constructor?.name) {
-    ObjectDefineProperty(cls, "name", {
-      __proto__: null,
-      value: object.constructor.name,
-    });
-  }
-
-  const result = new cls();
-  for (let i = 0; i < keys.length; i++) {
-    const key = keys[i];
-    const descriptor = evaluate
-      ? getEvaluatedDescriptor(object, key)
-      : (getDescendantPropertyDescriptor(object, key) ??
-        getEvaluatedDescriptor(object, key));
-    ObjectDefineProperty(result, key, { __proto__: null, ...descriptor });
-  }
-  return result;
-
-  function getDescendantPropertyDescriptor(object, key) {
-    let propertyDescriptor = ReflectGetOwnPropertyDescriptor(object, key);
-    if (!propertyDescriptor) {
-      const prototype = ReflectGetPrototypeOf(object);
-      if (prototype) {
-        propertyDescriptor = getDescendantPropertyDescriptor(prototype, key);
-      }
-    }
-    return propertyDescriptor;
-  }
-
-  function getEvaluatedDescriptor(object, key) {
     return {
-      __proto__: null,
-      configurable: true,
-      enumerable: true,
-      value: object[key],
+      headers,
+      cells: p.ArrayPrototypeMap(rows, (r) => p.ArrayPrototypeMap(keys, (k) => r[k] ?? "")),
+      omitted,
     };
   }
-}
-
-return { createConsole, createFilteredInspectProxy, privateCustomInspect };
+  function createConsole(write, now, writeTable) {
+    let indent = "";
+    const counts = new p.SafeMap(),
+      timers = new p.SafeMap();
+    const print = (level, args, before, after) =>
+      write(level, argsDoc(args, before, after), indent);
+    const method =
+      (level) =>
+      (...args) =>
+        print(level, args);
+    function group(...label) {
+      if (label.length) print(1, label);
+      indent += "  ";
+    }
+    function timer(label, args, end) {
+      const key = `${label}`;
+      if (!timers.has(key)) {
+        print(2, ["Timer '" + key + "' does not exist"]);
+        return;
+      }
+      const ms = now() - timers.get(key);
+      if (end) timers.delete(key);
+      const elapsed =
+        ms >= 1000
+          ? p.NumberPrototypeToFixed(ms / 1000, 3) + "s"
+          : p.NumberPrototypeToFixed(ms, 3) + "ms";
+      print(1, args, key + ": " + elapsed + (args.length ? " " : ""));
+    }
+    function trace(...args) {
+      const holder = {};
+      p.ErrorCaptureStackTrace(holder, trace);
+      const stack = holder.stack ?? "";
+      const i = p.StringPrototypeIndexOf(stack, "\n");
+      print(
+        3,
+        args,
+        args.length ? "Trace: " : "Trace",
+        i < 0 ? "" : p.StringPrototypeSlice(stack, i),
+      );
+    }
+    const console = {
+      log: method(1),
+      info: method(1),
+      warn: method(2),
+      error: method(3),
+      debug: method(0),
+      dirxml: method(1),
+      trace,
+      dir(value, options) {
+        const out = [];
+        collect(out, value, options);
+        write(1, out, indent);
+      },
+      assert(condition, ...args) {
+        if (!condition)
+          print(
+            3,
+            args,
+            args.length
+              ? typeof args[0] === "string"
+                ? "Assertion failed: "
+                : "Assertion failed "
+              : "Assertion failed",
+          );
+      },
+      group,
+      groupCollapsed: group,
+      groupEnd() {
+        indent = p.StringPrototypeSlice(indent, 2);
+      },
+      table(data, props) {
+        if (data !== null && typeof data === "object") writeTable(table(data, props), indent);
+        else print(1, [data]);
+      },
+      count(label = "default") {
+        const key = `${label}`;
+        const n = (counts.get(key) ?? 0) + 1;
+        counts.set(key, n);
+        print(1, [key + ": " + n]);
+      },
+      countReset(label = "default") {
+        const key = `${label}`;
+        if (counts.has(key)) counts.set(key, 0);
+        else print(2, ["Count for '" + key + "' does not exist"]);
+      },
+      time(label = "default") {
+        const key = `${label}`;
+        if (timers.has(key)) print(2, ["Timer '" + key + "' already exists"]);
+        else timers.set(key, now());
+      },
+      timeLog(label = "default", ...args) {
+        timer(label, args, false);
+      },
+      timeEnd(label = "default") {
+        timer(label, [], true);
+      },
+      clear() {},
+      profile() {},
+      profileEnd() {},
+      timeStamp() {},
+    };
+    p.ObjectDefineProperty(console, p.SymbolToStringTag, {
+      __proto__: null,
+      value: "console",
+      configurable: true,
+    });
+    return console;
+  }
+  function inspectFields({ object, keys, evaluate }) {
+    const fields = p.ObjectCreate(null);
+    p.ObjectDefineProperty(fields, "constructor", { __proto__: null, value: object.constructor });
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      let d;
+      if (!evaluate)
+        for (let obj = object; obj !== null && !d; obj = p.ObjectGetPrototypeOf(obj))
+          d = p.ObjectGetOwnPropertyDescriptor(obj, key);
+      p.ObjectDefineProperty(
+        fields,
+        key,
+        d ?? { __proto__: null, value: object[key], enumerable: true },
+      );
+    }
+    return fields;
+  }
+  return { createConsole, privateCustomInspect, inspectFields };
 })();

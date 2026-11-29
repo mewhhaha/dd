@@ -1,5 +1,5 @@
 import { readdir, readFile } from "node:fs/promises";
-import { dirname, join, relative } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ESLint } from "eslint";
 import globals from "globals";
@@ -59,19 +59,12 @@ await lint("execute_worker", sources.join("\n"), (line) => {
   }
   return [units[index], line];
 });
-const scripts = ["bootstrap.js", "web/init.js", "web/console.js"];
-for (const script of scripts) {
-  await lint(script, await readFile(join(jsDir, script), "utf8"), (line) => [script, line]);
-}
-// The vendored web layer holds itself to the same rule: it takes its
-// built-ins from primordials and the web classes it uses from the scripts
-// that define them, never from the global worker code can replace.
-const vendor = (await readdir(join(jsDir, "vendor"), { recursive: true }))
-  .filter((path) => path.endsWith(".js"))
-  .map((path) => relative(jsDir, join(jsDir, "vendor", path)))
+const web = (await readdir(join(jsDir, "web")))
+  .filter((name) => name.endsWith(".js"))
+  .map((name) => `web/${name}`)
   .sort();
-for (const script of vendor) {
+for (const script of ["bootstrap.js", ...web]) {
   await lint(script, await readFile(join(jsDir, script), "utf8"), (line) => [script, line]);
 }
 if (errors > 0) process.exitCode = 1;
-else console.log(`runtime JavaScript: ${units.length} worker units, ${scripts.join(", ")} and ${vendor.length} vendored scripts name no globals and leave no unused bindings`);
+else console.log(`runtime JavaScript: bootstrap, ${units.length} worker units and ${web.length} Web API scripts passed`);

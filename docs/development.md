@@ -59,17 +59,17 @@ Runtime response declarations are generated from the serialized Rust structs.
 After changing those structs, run `pnpm generate:runtime-types`; `just check-js`
 verifies that the checked-in declarations match.
 
-The JavaScript runtime is `crates/dd_v8`, dd's embedding of V8 through
-`rusty_v8`: isolates, startup snapshots, ops, ES modules, and the event loop.
-The web platform layer (`URL`, `fetch`'s classes, streams, encoding, events,
-Web Crypto) runs on it. Its JavaScript lives under `crates/runtime/js/vendor`
-(ported from Deno, MIT; its README says from where) and
-`crates/runtime/js/web`, its ops under `crates/runtime/src/web`, and
-`crates/runtime/js/core` holds the `core` object those scripts are written
-against. Each runtime script runs under the specifier `ext:` plus its path
-under `crates/runtime/js`, such as `ext:vendor/web/06_streams.js`; the
-execute-worker units run together as `ext:execute_worker`. These files are
-dd's own code; edit them in place.
+JavaScript workers run on `scriptw` and `wtime-aot-host` through
+`crates/dd_v8`. The worker platform bindings live in `crates/runtime/js/web`.
+Their Rust operations live in `crates/runtime/src/web`. The guest keeps JS
+object identity, callbacks and promises. Rust handles the URL parser,
+character encodings, multipart framing, backing bytes and cryptography.
+
+`crates/runtime/src/web/scripts.rs` lists the bindings used both to compile
+the startup snapshot and to load individual scripts. The specifier is
+`ext:` followed by the path under `crates/runtime/js`, for example
+`ext:web/streams.js`. The execute-worker units run together as
+`ext:execute_worker`.
 
 Optional tracing env:
 

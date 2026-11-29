@@ -43,15 +43,7 @@
     "Origin of Blob URL matches our origin",
     "Origin of Blob URL matches our origin for Files"
   ] },
-  "FileAPI/url/url-with-fetch.any.js": { "subtests": 16, "pass": 9, "fail": [
-    "Blob URLs can be used in fetch",
-    "Only exact matches should revoke URLs, using fetch",
-    "Revoke blob URL after calling fetch, fetch should succeed",
-    "Revoke blob URL after creating Request, then clone Request, will fetch",
-    "Revoke blob URL after creating Request, will fetch",
-    "fetch should return Content-Type from Blob",
-    "fetch with a fragment should succeed"
-  ] },
+  "FileAPI/url/url-with-fetch.any.js": { "subtests": 16, "pass": 16 },
   "WebCryptoAPI/crypto_key_cached_slots.https.any.js": { "subtests": 2, "pass": 2 },
   "WebCryptoAPI/derive_bits_keys/argon2.tentative.https.any.js": { "subtests": 1, "pass": 0 },
   "WebCryptoAPI/derive_bits_keys/cfrg_curves_bits_curve25519.https.any.js": { "subtests": 19, "pass": 19 },
@@ -6836,6 +6828,7 @@
     "Attempt to inject {done: false, value: bye} via Object.prototype.then.",
     "intercepting arraybuffer to text conversion via Object.prototype.then should not be possible"
   ] },
+  "fetch/range/blob.any.js": { "subtests": 35, "pass": 35 },
   "hr-time/basic.any.js": { "subtests": 5, "pass": 5 },
   "hr-time/idlharness.any.js": { "subtests": 12, "pass": 11, "fail": [
     "idl_test setup"

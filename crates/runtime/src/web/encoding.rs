@@ -9,7 +9,7 @@ use dd_v8::{JsBuffer, OpError, OpState, ToJsBuffer};
 use encoding_rs::{CoderResult, Decoder, DecoderResult, Encoding};
 
 /// Streaming decoders, each with whether it is fatal.
-type Decoders = HandleTable<(Decoder, bool)>;
+pub(crate) type Decoders = HandleTable<(Decoder, bool)>;
 
 pub(super) fn op_encoding_normalize_label(
     _state: &mut OpState,
@@ -35,17 +35,6 @@ pub(super) fn op_encoding_decode_utf8(
         &bytes
     };
     Ok(String::from_utf8_lossy(slice).into_owned())
-}
-
-/// `op_encoding_decode_utf8_ascii_only(bytes) -> string | null`
-pub(super) fn op_encoding_decode_utf8_ascii_only(
-    _state: &mut OpState,
-    bytes: JsBuffer,
-) -> Option<String> {
-    if !bytes.is_ascii() {
-        return None;
-    }
-    String::from_utf8(bytes.into_vec()).ok()
 }
 
 fn decode(decoder: &mut Decoder, fatal: bool, data: &[u8], last: bool) -> Result<String, OpError> {

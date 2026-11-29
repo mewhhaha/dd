@@ -5,6 +5,7 @@ import {
   start_async,
   call_sync_str,
   start_async_str,
+  call_sync_text,
   call_sync_0,
   call_sync_u32,
   call_sync_u32_str,
@@ -1513,7 +1514,7 @@ function _throwCloneError(msg, errorCallback) {
   throw new _TypeError(msg);
 }
 
-function _scSerialize(value, hostObjects, _transferred, forStorage, errorCallback) {
+function _scSerialize(value, hostObjects, _transferred, forStorage, errorCallback, serializerFor) {
   if (hostObjects !== undefined && hostObjects !== null && !_ArrayIsArray(hostObjects)) {
     throw new _TypeError("hostObjects not an array");
   }
@@ -1596,7 +1597,7 @@ function _scSerialize(value, hostObjects, _transferred, forStorage, errorCallbac
       }
       // Check branded host object.
       if (_HOST_BRAND in v) {
-        const brandVal = v[_HOST_BRAND];
+        const brandVal = serializerFor ? serializerFor(v) : v[_HOST_BRAND];
         if (typeof brandVal === "function") {
           const id = nextId++;
           _call(_MapSet, seen, v, id);
@@ -2264,11 +2265,11 @@ const _BUILTIN_OPS = {
   },
   op_serialize: _scSerialize,
   op_deserialize: _scDeserialize,
-  op_structured_clone(value, deserializers) {
+  op_structured_clone(value, deserializers, serializerFor) {
     if (deserializers !== undefined && deserializers !== null && typeof deserializers !== "object") {
       throw new _TypeError("deserializers not an object");
     }
-    const bytes = _scSerialize(value, undefined, undefined, false, undefined);
+    const bytes = _scSerialize(value, undefined, undefined, false, undefined, serializerFor);
     return _scDeserialize(bytes, undefined, undefined, deserializers, false);
   },
   op_get_async_context() { return _asyncContextFn ? _asyncContextFn() : _asyncContext; },
@@ -2401,61 +2402,9 @@ const _BUILTIN_OPS = {
   },
 };
 
-function _writeU32Buf(buf, values) {
-  if (_ArrayIsArray(buf)) {
-    const count = _MathMin(values.length, buf.length);
-    for (let i = 0; i < count; i++) buf[i] = values[i] >>> 0;
-    return;
-  }
-  if (!_isArrayBufferView(buf)) return;
-  const isDv = _isDataView(buf);
-  const ab = _call(isDv ? _DVGetBuffer : _TAGetBuffer, buf);
-  const off = _call(isDv ? _DVGetByteOffset : _TAGetByteOffset, buf);
-  const len = _call(isDv ? _DVGetByteLength : _TAGetByteLength, buf);
-  const dv = new _DataView(ab, off, len);
-  const count = _MathMin(values.length, (len / 4) | 0);
-  for (let i = 0; i < count; i++) {
-    _call(_DVSetUint32, dv, i * 4, values[i] >>> 0, true);
-  }
-}
-
 function _makeSyncOp(opId, name) {
   let fn;
-  if (name === "op_url_parse") {
-    fn = function op_url_parse(href, componentsBuf) {
-      const val = _decodeStrValue(call_sync_str(opId, _JSONStringify([_String(href)])));
-      const status = val[0];
-      const comps = val[1];
-      if (comps) _writeU32Buf(componentsBuf, comps);
-      return status;
-    };
-  } else if (name === "op_url_parse_with_base") {
-    fn = function op_url_parse_with_base(href, baseHref, componentsBuf) {
-      const val = _decodeStrValue(call_sync_str(opId, _JSONStringify([_String(href), _String(baseHref)])));
-      const status = val[0];
-      const comps = val[1];
-      if (comps) _writeU32Buf(componentsBuf, comps);
-      return status;
-    };
-  } else if (name === "op_url_reparse") {
-    fn = function op_url_reparse(href, setter, value, componentsBuf) {
-      const val = _decodeStrValue(call_sync_str(opId, _JSONStringify([_String(href), setter >>> 0, _String(value)])));
-      const status = val[0];
-      const comps = val[1];
-      if (comps) _writeU32Buf(componentsBuf, comps);
-      return status;
-    };
-  } else if (name === "op_urlpattern_process_match_input") {
-    fn = function op_urlpattern_process_match_input(input, baseURL, offsetsBuf) {
-      const env = _decodeEnvelope(call_sync(opId, _encodeWireArgs([input, baseURL])));
-      if (!env.ok) throw env.error;
-      if (env.value === null || env.value === undefined) return null;
-      const concat = env.value[0];
-      const offsets = env.value[1];
-      _writeU32Buf(offsetsBuf, offsets);
-      return concat;
-    };
-  } else if (name === "op_crypto_get_random_values") {
+  if (name === "op_crypto_get_random_values") {
     fn = function op_crypto_get_random_values(view) {
       if (!_isArrayBufferView(view) || _isProxy(view)) {
         throw new _TypeError("expected an integer TypedArray");
@@ -2516,6 +2465,8 @@ function _makeSyncOp(opId, name) {
           const a0 = arguments[0];
           if (_isI32(a0)) {
             resp = call_sync_u32(opId, a0);
+          } else if (typeof a0 === "string" && a0.length * 2 <= _maxOpArgBytes) {
+            resp = call_sync_text(opId, a0);
           }
         } else if (n === 2) {
           const a0 = arguments[0];

@@ -119,18 +119,21 @@ fn is_helper_dir(name: &str) -> bool {
     matches!(name, "resources" | "support" | "tools")
 }
 
-/// Every test under `area` (a directory relative to `root`) that runs in a
+/// Every selected test (a file or directory relative to `root`) that runs in a
 /// worker scope, sorted by path.
 pub fn discover(root: &Path, area: &str) -> Result<Vec<TestFile>, String> {
     let dir = root.join(area);
-    if !dir.is_dir() {
+    let mut paths = BTreeSet::new();
+    if dir.is_dir() {
+        collect(&dir, area, &mut paths)?;
+    } else if dir.is_file() && (area.ends_with(".any.js") || area.ends_with(".worker.js")) {
+        paths.insert(area.to_string());
+    } else {
         return Err(format!(
             "{area} is not in the WPT checkout at {}; is scripts/wpt/fetch.sh's sparse list in sync with wpt/config.json?",
             root.display()
         ));
     }
-    let mut paths = BTreeSet::new();
-    collect(&dir, area, &mut paths)?;
     let mut tests = Vec::new();
     for path in paths {
         let kind = if path.ends_with(".any.js") {

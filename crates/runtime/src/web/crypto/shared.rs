@@ -89,7 +89,6 @@ pub enum V8RawKeyData {
 #[derive(Serialize)]
 #[serde(rename_all = "lowercase", tag = "type", content = "data")]
 pub enum RustRawKeyData {
-    Secret(ToJsBuffer),
     Private(ToJsBuffer),
     Public(ToJsBuffer),
 }

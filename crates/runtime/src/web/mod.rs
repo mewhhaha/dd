@@ -1,13 +1,14 @@
-//! The web platform layer: the scripts behind `URL`, `fetch`'s classes,
-//! streams, encoding, events, and WebCrypto (vendored from Deno and owned by
-//! dd), and the ops they call.
+//! Worker Web API bindings and their native operations.
 
-use dd_v8::{OpDecl, op_async, op_sync};
+use dd_v8::{OpDecl, op_sync};
 
 mod blob;
 mod crypto;
 mod encoding;
-mod time;
+mod headers;
+mod mime;
+mod multipart;
+mod streams;
 mod url_parse;
 mod urlpattern;
 
@@ -20,43 +21,20 @@ macro_rules! ext_scripts {
     };
 }
 
-ext_scripts! {
-    "vendor/webidl/00_webidl.js",
-    "vendor/web/00_infra.js",
-    "vendor/web/00_url.js",
-    "web/console.js",
-    "vendor/web/01_dom_exception.js",
-    "vendor/web/01_mimesniff.js",
-    "vendor/web/01_urlpattern.js",
-    "vendor/web/02_event.js",
-    "vendor/web/02_structured_clone.js",
-    "vendor/web/03_abort_signal.js",
-    "vendor/web/06_streams.js",
-    "vendor/web/08_text_encoding.js",
-    "vendor/web/09_file.js",
-    "vendor/web/15_performance.js",
-    "vendor/fetch/20_headers.js",
-    "vendor/fetch/21_formdata.js",
-    "vendor/fetch/22_body.js",
-    "vendor/fetch/23_request.js",
-    "vendor/fetch/23_response.js",
-    "vendor/crypto/00_crypto.js",
-}
+include!("scripts.rs");
 
 pub(crate) fn ops() -> Vec<OpDecl> {
     vec![
         OpDecl::builtin_js("op_load_ext_script"),
-        op_sync!(op_url_parse),
-        op_sync!(op_url_parse_with_base),
-        op_sync!(op_url_reparse),
-        op_sync!(op_url_get_serialization),
+        op_sync!(op_url_record),
+        op_sync!(op_request_url),
+        op_sync!(op_request_method),
         op_sync!(op_url_parse_search_params),
         op_sync!(op_url_stringify_search_params),
         op_sync!(op_urlpattern_parse),
         op_sync!(op_urlpattern_process_match_input),
         op_sync!(op_encoding_normalize_label),
         op_sync!(op_encoding_decode_utf8),
-        op_sync!(op_encoding_decode_utf8_ascii_only),
         op_sync!(op_encoding_decode_single),
         op_sync!(op_encoding_new_decoder),
         op_sync!(op_encoding_decode),
@@ -65,20 +43,41 @@ pub(crate) fn ops() -> Vec<OpDecl> {
         op_sync!(op_base64_decode),
         op_sync!(op_base64_encode_from_buffer),
         op_sync!(op_blob_create_part),
-        op_sync!(op_blob_slice_part),
-        op_async!(op_blob_read_part),
+        op_sync!(op_blob_read_range),
         op_sync!(op_blob_remove_part),
-        op_sync!(op_blob_clone_part),
+        op_sync!(op_blob_compose),
+        op_sync!(op_blob_take_http_body),
+        op_sync!(op_blob_slice),
         op_sync!(op_blob_create_object_url),
-        op_sync!(op_now),
+        op_sync!(op_blob_resolve_object_url),
+        op_sync!(op_blob_revoke_object_url),
+        op_sync!(op_blob_read_reference),
+        op_sync!(op_blob_byte_range),
+        op_sync!(op_body_mime),
+        op_sync!(op_multipart_parse),
+        op_sync!(op_multipart_encode),
+        op_sync!(op_normalize_headers),
+        op_sync!(op_sorted_headers),
+        op_sync!(op_stream_buffer_push),
+        op_sync!(op_stream_buffer_read),
+        op_sync!(op_stream_buffer_drop),
     ]
     .into_iter()
     .chain(crypto::ops())
     .collect()
 }
 
+use blob::object_url::*;
 use blob::*;
+pub(crate) use blob::{BlobStore, get_blob};
+pub(crate) use crypto::CryptoKeys;
+pub(crate) use encoding::Decoders;
 use encoding::*;
-use time::*;
+pub(crate) use headers::sorted_headers;
+use headers::{op_normalize_headers, op_request_method, op_sorted_headers};
+use mime::*;
+use multipart::*;
+pub(crate) use streams::StreamBuffers;
+use streams::*;
 use url_parse::*;
 use urlpattern::*;

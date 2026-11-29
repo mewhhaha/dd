@@ -65,8 +65,6 @@ pub enum ImportKeyError {
     CurveMismatch,
     #[error("Unsupported named curve")]
     UnsupportedNamedCurve,
-    #[error("invalid key data")]
-    InvalidKeyData,
     #[error("invalid JWK private key")]
     InvalidJWKPrivateKey,
     #[error(transparent)]
@@ -87,9 +85,6 @@ pub enum KeyData {
     Spki(JsBuffer),
     Pkcs8(JsBuffer),
     Raw(JsBuffer),
-    JwkSecret {
-        k: String,
-    },
     JwkPublicRsa {
         n: String,
         e: String,
@@ -108,8 +103,9 @@ pub enum KeyData {
         x: String,
         y: String,
     },
-    // JavaScript checks that the JWK has `x` and `y`; the key is built from `d`.
     JwkPrivateEc {
+        x: String,
+        y: String,
         d: String,
     },
 }
@@ -127,10 +123,6 @@ pub enum ImportKeyOptions {
     Ecdsa { named_curve: EcNamedCurve },
     #[serde(rename = "ECDH", rename_all = "camelCase")]
     Ecdh { named_curve: EcNamedCurve },
-    #[serde(rename = "AES", rename_all = "camelCase")]
-    Aes {},
-    #[serde(rename = "HMAC", rename_all = "camelCase")]
-    Hmac {},
 }
 
 #[derive(Serialize)]
@@ -144,10 +136,6 @@ pub enum ImportKeyResult {
     },
     #[serde(rename_all = "camelCase")]
     Ec { raw_data: RustRawKeyData },
-    #[serde(rename_all = "camelCase")]
-    Aes { raw_data: RustRawKeyData },
-    #[serde(rename_all = "camelCase")]
-    Hmac { raw_data: RustRawKeyData },
 }
 
 pub fn op_crypto_import_key(
@@ -162,12 +150,10 @@ pub fn op_crypto_import_key(
         ImportKeyOptions::Ecdsa { named_curve } | ImportKeyOptions::Ecdh { named_curve } => {
             import_key_ec(key_data, named_curve)
         }
-        ImportKeyOptions::Aes {} => import_key_aes(key_data),
-        ImportKeyOptions::Hmac {} => import_key_hmac(key_data),
     }
 }
 
-const BASE64_URL_SAFE_FORGIVING: base64::engine::general_purpose::GeneralPurpose =
+pub(super) const BASE64_URL_SAFE_FORGIVING: base64::engine::general_purpose::GeneralPurpose =
     base64::engine::general_purpose::GeneralPurpose::new(
         &base64::alphabet::URL_SAFE,
         base64::engine::general_purpose::GeneralPurposeConfig::new()
@@ -538,11 +524,16 @@ fn import_key_ec_jwk(
                 raw_data: RustRawKeyData::Public(point_bytes.into()),
             })
         }
-        KeyData::JwkPrivateEc { d } => {
+        KeyData::JwkPrivateEc { x, y, d } => {
+            use elliptic_curve::sec1::ToSec1Point;
+            let point = import_key_ec_jwk_to_point(x, y, named_curve)?;
             let pkcs8_der = match named_curve {
                 EcNamedCurve::P256 => {
                     let d = decode_b64url_to_field_bytes::<p256::NistP256>(&d)?;
                     let pk = p256::SecretKey::from_bytes(&d)?;
+                    if pk.public_key().to_sec1_point(false).as_bytes() != point {
+                        return Err(ImportKeyError::InvalidJWKPrivateKey);
+                    }
 
                     pk.to_pkcs8_der()
                         .map_err(|_| ImportKeyError::InvalidJWKPrivateKey)?
@@ -550,6 +541,9 @@ fn import_key_ec_jwk(
                 EcNamedCurve::P384 => {
                     let d = decode_b64url_to_field_bytes::<p384::NistP384>(&d)?;
                     let pk = p384::SecretKey::from_bytes(&d)?;
+                    if pk.public_key().to_sec1_point(false).as_bytes() != point {
+                        return Err(ImportKeyError::InvalidJWKPrivateKey);
+                    }
 
                     pk.to_pkcs8_der()
                         .map_err(|_| ImportKeyError::InvalidJWKPrivateKey)?
@@ -557,6 +551,9 @@ fn import_key_ec_jwk(
                 EcNamedCurve::P521 => {
                     let d = decode_b64url_to_field_bytes::<p521::NistP521>(&d)?;
                     let pk = p521::SecretKey::from_bytes(&d)?;
+                    if pk.public_key().to_sec1_point(false).as_bytes() != point {
+                        return Err(ImportKeyError::InvalidJWKPrivateKey);
+                    }
 
                     pk.to_pkcs8_der()
                         .map_err(|_| ImportKeyError::InvalidJWKPrivateKey)?
@@ -747,34 +744,6 @@ fn import_key_ec(
         }
         _ => Err(SharedError::UnsupportedFormat.into()),
     }
-}
-
-fn import_key_aes(key_data: KeyData) -> Result<ImportKeyResult, ImportKeyError> {
-    Ok(match key_data {
-        KeyData::JwkSecret { k } => {
-            let data = BASE64_URL_SAFE_FORGIVING
-                .decode(k)
-                .map_err(|_| ImportKeyError::InvalidKeyData)?;
-            ImportKeyResult::Aes {
-                raw_data: RustRawKeyData::Secret(data.into()),
-            }
-        }
-        _ => return Err(SharedError::UnsupportedFormat.into()),
-    })
-}
-
-fn import_key_hmac(key_data: KeyData) -> Result<ImportKeyResult, ImportKeyError> {
-    Ok(match key_data {
-        KeyData::JwkSecret { k } => {
-            let data = BASE64_URL_SAFE_FORGIVING
-                .decode(k)
-                .map_err(|_| ImportKeyError::InvalidKeyData)?;
-            ImportKeyResult::Hmac {
-                raw_data: RustRawKeyData::Secret(data.into()),
-            }
-        }
-        _ => return Err(SharedError::UnsupportedFormat.into()),
-    })
 }
 
 impl From<ImportKeyError> for OpError {

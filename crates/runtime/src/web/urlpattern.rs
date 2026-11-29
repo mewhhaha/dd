@@ -113,38 +113,13 @@ pub(super) fn op_urlpattern_parse(
     })
 }
 
-/// `op_urlpattern_process_match_input(input, baseURL) -> [concat, offsets] | null`
+/// Canonical components consumed by the guest's ECMAScript regexps.
 pub(super) fn op_urlpattern_process_match_input(
     _state: &mut OpState,
     input: StringOrInit,
     base_url: Option<String>,
-) -> Result<Option<(String, [u32; 9])>, OpError> {
-    let Some((input, _)) = quirks::process_match_input(input, base_url.as_deref())
-        .map_err(|error| OpError::type_error(error.to_string()))?
-    else {
-        return Ok(None);
-    };
-    let Some(input) = quirks::parse_match_input(input) else {
-        return Ok(None);
-    };
-    let fields = [
-        &input.protocol,
-        &input.username,
-        &input.password,
-        &input.hostname,
-        &input.port,
-        &input.pathname,
-        &input.search,
-        &input.hash,
-    ];
-    let mut offsets = [0u32; 9];
-    let mut concat = String::with_capacity(fields.iter().map(|field| field.len()).sum());
-    let mut offset = 0u32;
-    for (index, field) in fields.iter().enumerate() {
-        offsets[index] = offset;
-        offset += field.len() as u32;
-        concat.push_str(field);
-    }
-    offsets[8] = offset;
-    Ok(Some((concat, offsets)))
+) -> Result<Option<quirks::MatchInput>, OpError> {
+    let parsed = quirks::process_match_input(input, base_url.as_deref())
+        .map_err(|error| OpError::type_error(error.to_string()))?;
+    Ok(parsed.and_then(|(input, _)| quirks::parse_match_input(input)))
 }

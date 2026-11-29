@@ -20,23 +20,20 @@ const invokeServiceBindingFetch = async (
     invokeLabel,
     () => {
       let headersHandle = 0;
-      let bodyHandle = 0;
       try {
         headersHandle = storeResponseHeaders(request.headers);
-        bodyHandle = op_http_body_store(request.body);
         return op_service_binding_fetch_start(
           requestContextHandle,
           bindingName,
           request.method,
           request.url,
           headersHandle,
-          bodyHandle,
+          request.body,
         );
       } finally {
         // The start op consumes these handles; a thrown preparation/start op
         // must release any handles that it did not consume.
         if (headersHandle > 0) op_http_headers_take(headersHandle);
-        if (bodyHandle > 0) op_http_body_take(bodyHandle);
       }
     },
     30_000,
@@ -59,14 +56,20 @@ const invokeServiceBindingFetch = async (
 const createServiceBinding = (bindingName, targetWorker) => ObjectFreeze({
   worker: targetWorker,
   async fetch(inputValue, initValue = undefined) {
-    const request = await normalizeFetchInput(inputValue, initValue, true);
-    return await invokeServiceBindingFetch(
-      bindingName,
-      targetWorker,
-      request,
-      activeRequestContextHandle(),
-      request.signal,
-    );
+    const input = ObjectPrototypeIsPrototypeOf(RequestPrototype, inputValue)
+      ? inputValue : URLPrototypeGetHref(new URL(String(inputValue ?? "/"), "http://worker"));
+    const request = await normalizeFetchInput(new Request(input, initValue));
+    try {
+      return await invokeServiceBindingFetch(
+        bindingName,
+        targetWorker,
+        request,
+        activeRequestContextHandle(),
+        request.signal,
+      );
+    } finally {
+      op_http_body_drop(request.body);
+    }
   },
 });
 
@@ -605,6 +608,7 @@ const completeStreamOrAsyncResponse = async (
     const maxResponseBodyBytes = invocation.max_response_body_bytes;
     const bodyChunks = streamResponse ? null : [];
     let bodyLength = 0;
+    let forwarded;
     if (streamResponse) {
       emitResponseStart(requestContext, status, storeResponseHeaders(headers));
     }
@@ -629,7 +633,23 @@ const completeStreamOrAsyncResponse = async (
       }
     } else {
       const responseBody = isWebSocketAcceptResponse ? null : ResponsePrototypeGetBody(response);
-      if (responseBody !== null && invocation.method === "HEAD") {
+      const claim = responseBody !== null && invocation.method !== "HEAD"
+        ? claimNativeStream(responseBody, (source) => source.response > 0) : null;
+      if (claim) {
+        try {
+          const source = claim.source;
+          if (source.signal && AbortSignalPrototypeGetAborted(source.signal)) throw abortErrorForSignal(source.signal);
+          forwarded = await op_response_forward(
+            requestContext.completionHandle, source.response, streamResponse, maxResponseBodyBytes,
+          );
+        } catch (error) {
+          claim.finish(error);
+          throw error;
+        } finally {
+          claim.source.finish();
+        }
+        claim.finish();
+      } else if (responseBody !== null && invocation.method === "HEAD") {
         // A HEAD reply exposes the same headers but must not consume a producer.
         ignoreRejection(ReadableStreamPrototypeCancel(responseBody));
       } else if (responseBody !== null) {
@@ -686,7 +706,7 @@ const completeStreamOrAsyncResponse = async (
       0,
     );
     if (!streamResponse) {
-      result.bodyHandle = op_http_body_store(
+      result.bodyHandle = forwarded ?? op_http_body_store(
         concatByteChunks(bodyChunks, bodyLength),
       );
     }
@@ -719,9 +739,6 @@ const completeSettledResponse = (requestContext, invocation, response) => {
     let headers;
     if (!isWebSocketAcceptResponse) {
       headers = getResponseHeaderPairs(response);
-      if (headers === null) {
-        headers = headerPairs(ResponsePrototypeGetHeaders(response));
-      }
     } else if (ObjectPrototypeIsPrototypeOf(HeadersPrototype, response.headers)) {
       headers = headerPairs(response.headers);
     } else {
@@ -829,7 +846,7 @@ ExecutionContextPrototype.sleep = sleep;
 
 // One request: its context, the worker run under it, and the report of how
 // it went.
-const executeWorker = (invocation) => {
+const executeWorker = (invocation, urlIsCanonical = false) => {
   const deployment = workerDeployment;
   if (deployment === null) {
     throw new Error("Worker deployment config is not installed");
@@ -858,17 +875,18 @@ const executeWorker = (invocation) => {
       if (invocation.memory_call) {
         outcome = invokeMemoryCall(invocation.memory_call, env, worker);
       } else {
-        const requestBody = invocation.request_body_stream_handle > 0
-          ? createRequestBodyStream(invocation.request_body_stream_handle)
-          : byteLength(invocation.body) > 0
-            ? new Uint8Array(invocation.body)
-            : undefined;
+        const streamHandle = invocation.request_body_stream_handle;
+        const body = invocation.body;
+        const requestBody = streamHandle > 0
+          ? () => createRequestBodyStream(streamHandle)
+          : body ? () => body : undefined;
         const request = fromHostRequest(
           invocation.url,
           String(invocation.method || "GET"),
           requestBody,
           invocation.headers,
           () => requestSignalOf(requestContext),
+          urlIsCanonical,
         );
         const ctx = new ExecutionContext(invocation.input_request_id, requestContext);
         outcome = worker.fetch(request, env, ctx);
@@ -916,7 +934,7 @@ dd.executeWorkerHandle = (requestHandle) => {
   }
   setTime(descriptor[14], descriptor[15]);
   const bodyHandle = descriptor[6];
-  const body = bodyHandle > 0 ? op_http_body_take(bodyHandle) : EMPTY_BYTES;
+  const body = bodyHandle > 0 ? fromBlobRef(op_blob_take_http_body(bodyHandle), "") : null;
   executeWorker(new WorkerInvocation(descriptor, body));
 };
 
@@ -944,7 +962,7 @@ dd.executeWorkerDirect = (
     DIRECT_METHODS[methodCode],
     url,
     inputRequestId,
-  ));
+  ), true);
 };
 
 const listOf = (input) => (ArrayIsArray(input) ? input : []);

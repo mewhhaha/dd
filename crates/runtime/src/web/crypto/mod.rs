@@ -14,8 +14,6 @@ use aws_lc_rs::hkdf;
 use aws_lc_rs::hmac::Algorithm as HmacAlgorithm;
 use aws_lc_rs::hmac::Key as HmacKey;
 use aws_lc_rs::pbkdf2;
-use base64::Engine;
-use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use dd_v8::JsBuffer;
 use dd_v8::OpState;
 use dd_v8::ToJsBuffer;
@@ -48,6 +46,11 @@ use signature::hazmat::PrehashSigner;
 use signature::hazmat::PrehashVerifier;
 use tokio::task::spawn_blocking;
 
+mod managed;
+pub(crate) use managed::CryptoKeys;
+use managed::*;
+mod asymmetric;
+use asymmetric::{op_crypto_export_asymmetric, op_crypto_import_asymmetric};
 mod decrypt;
 mod ed25519;
 mod encrypt;
@@ -55,16 +58,18 @@ mod export_key;
 mod generate_key;
 mod import_key;
 mod key;
+mod okp;
+mod secret;
+use okp::{op_crypto_export_okp, op_crypto_import_okp};
 mod shared;
+use secret::{op_crypto_export_secret_jwk, op_crypto_import_secret};
 mod x25519;
 mod x448;
 
 use self::decrypt::op_crypto_decrypt;
 use self::ed25519::*;
 use self::encrypt::op_crypto_encrypt;
-use self::export_key::op_crypto_export_key;
 use self::generate_key::op_crypto_generate_key;
-use self::import_key::op_crypto_import_key;
 use self::key::Algorithm;
 use self::key::CryptoHash;
 use self::key::CryptoNamedCurve;
@@ -79,41 +84,18 @@ use dd_v8::{OpDecl, op_async, op_sync};
 pub(crate) fn ops() -> Vec<OpDecl> {
     vec![
         op_sync!(op_crypto_get_random_values),
-        op_async!(op_crypto_generate_key),
-        op_async!(op_crypto_sign_key),
-        op_async!(op_crypto_verify_key),
-        op_async!(op_crypto_derive_bits),
-        op_sync!(op_crypto_import_key),
-        op_sync!(op_crypto_export_key),
-        op_async!(op_crypto_encrypt),
-        op_async!(op_crypto_decrypt),
         op_async!(op_crypto_subtle_digest),
         op_sync!(op_crypto_random_uuid),
-        op_sync!(op_crypto_wrap_key),
-        op_sync!(op_crypto_unwrap_key),
-        op_sync!(op_crypto_base64url_decode),
-        op_sync!(op_crypto_base64url_encode),
-        op_sync!(op_crypto_generate_x25519_keypair),
-        op_sync!(op_crypto_x25519_public_key),
-        op_sync!(op_crypto_derive_bits_x25519),
-        op_sync!(op_crypto_import_spki_x25519),
-        op_sync!(op_crypto_import_pkcs8_x25519),
-        op_sync!(op_crypto_export_spki_x25519),
-        op_sync!(op_crypto_export_pkcs8_x25519),
-        op_sync!(op_crypto_generate_x448_keypair),
-        op_sync!(op_crypto_derive_bits_x448),
-        op_sync!(op_crypto_import_spki_x448),
-        op_sync!(op_crypto_import_pkcs8_x448),
-        op_sync!(op_crypto_export_spki_x448),
-        op_sync!(op_crypto_export_pkcs8_x448),
-        op_sync!(op_crypto_generate_ed25519_keypair),
-        op_sync!(op_crypto_import_spki_ed25519),
-        op_sync!(op_crypto_import_pkcs8_ed25519),
-        op_sync!(op_crypto_sign_ed25519),
-        op_sync!(op_crypto_verify_ed25519),
-        op_sync!(op_crypto_export_spki_ed25519),
-        op_sync!(op_crypto_export_pkcs8_ed25519),
-        op_sync!(op_crypto_jwk_x_ed25519),
+        op_sync!(op_key_import),
+        op_async!(op_key_generate),
+        op_sync!(op_key_export),
+        op_async!(op_key_run),
+        op_async!(op_key_derive),
+        op_async!(op_key_wrap),
+        op_async!(op_key_unwrap),
+        op_sync!(op_key_serialize),
+        op_sync!(op_key_restore),
+        op_sync!(op_key_drop),
     ]
 }
 
@@ -175,19 +157,6 @@ pub enum CryptoError {
     ArrayBufferViewLengthExceeded(usize),
     #[error(transparent)]
     Other(#[from] OpError),
-}
-
-pub fn op_crypto_base64url_decode(
-    _state: &mut OpState,
-    data: String,
-) -> Result<ToJsBuffer, CryptoError> {
-    let data: Vec<u8> = BASE64_URL_SAFE_NO_PAD.decode(data)?;
-    Ok(data.into())
-}
-
-pub fn op_crypto_base64url_encode(_state: &mut OpState, data: JsBuffer) -> String {
-    let data: String = BASE64_URL_SAFE_NO_PAD.encode(data);
-    data
 }
 
 /// `op_crypto_get_random_values(len)`: returns `len` random bytes (copied into

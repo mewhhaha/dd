@@ -2,6 +2,66 @@ use super::*;
 
 #[tokio::test]
 #[serial]
+async fn response_paths_preserve_canonical_urls_and_repeated_headers() {
+    let service = test_service(test_pool_config(0, 1, 1)).await;
+    let worker = "response-headers";
+    service
+        .deploy(
+            worker.into(),
+            r#"
+        export default {
+          fetch(request) {
+            const bytes = new TextEncoder().encode(request.url);
+            const body = request.url.endsWith("/inline") ? bytes : new ReadableStream({
+              start(controller) {
+                controller.enqueue(bytes);
+                controller.close();
+              }
+            });
+            return new Response(body, { headers: [
+              ["X-Test", "one"], ["Set-Cookie", "a=1"], ["x-test", "two"], ["set-cookie", "b=2"]
+            ] });
+          }
+        };
+    "#
+            .into(),
+        )
+        .await
+        .expect("deploy");
+    let expected_headers = vec![
+        ("set-cookie".into(), "a=1".into()),
+        ("set-cookie".into(), "b=2".into()),
+        ("x-test".into(), "one, two".into()),
+    ];
+    let request = |path: &str| WorkerInvocation {
+        url: format!("https://EXAMPLE.org:443/a/../{path}"),
+        ..test_invocation()
+    };
+    for path in ["inline", "buffered"] {
+        let output = service
+            .invoke(worker.into(), request(path))
+            .await
+            .expect("buffered response");
+        assert_eq!(output.headers, expected_headers);
+        assert_eq!(
+            output.body,
+            format!("https://example.org/{path}").as_bytes()
+        );
+    }
+    let mut stream = service
+        .invoke_stream(worker.into(), request("stream"))
+        .await
+        .expect("stream response");
+    assert_eq!(stream.headers, expected_headers);
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.body.recv().await {
+        body.extend_from_slice(&chunk.expect("body chunk"));
+    }
+    assert_eq!(body, b"https://example.org/stream");
+}
+
+#[tokio::test]
+#[serial]
 async fn buffered_response_limit_cancels_endless_producer_before_completion() {
     let service = test_service(RuntimeConfig {
         max_isolates_per_worker: 1,
@@ -676,4 +736,48 @@ async fn invoke_with_request_body_stream_delivers_chunks_to_worker() {
         .expect("join")
         .expect("invoke should succeed");
     assert_eq!(String::from_utf8(output.body).expect("utf8"), "hello");
+}
+
+#[tokio::test]
+#[serial]
+async fn blob_url_reads_are_local_to_the_creating_isolate() {
+    let service = test_service(test_pool_config(1, 1, 1)).await;
+    service
+        .deploy(
+            "blob-owner".into(),
+            r#"
+        export default { fetch() {
+          return new Response(URL.createObjectURL(new Blob(["local"])));
+        } };
+    "#
+            .into(),
+        )
+        .await
+        .unwrap();
+    let url = service
+        .invoke("blob-owner".into(), test_invocation())
+        .await
+        .unwrap()
+        .body;
+    service
+        .deploy(
+            "blob-reader".into(),
+            r#"
+        export default { async fetch(request) {
+          const url = await request.text();
+          try { return new Response(await (await fetch(url)).text()); }
+          catch (e) { return new Response(e.name); }
+        } };
+    "#
+            .into(),
+        )
+        .await
+        .unwrap();
+    let request = WorkerInvocation {
+        method: "POST".into(),
+        body: url,
+        ..test_invocation()
+    };
+    let result = service.invoke("blob-reader".into(), request).await.unwrap();
+    assert_eq!(result.body, b"TypeError");
 }

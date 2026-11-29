@@ -1,5 +1,5 @@
 // The runtime's `core` object: the op functions plus the helpers the web
-// layer (vendored from Deno) and dd's own scripts are written against. Runs
+// bindings and dd's request machinery use. Runs
 // once while the bootstrap snapshot is built, as the body of a function
 // whose parameter `ops` holds every op function by name, and returns the
 // bootstrap object every later runtime script receives as `__bootstrap`.
@@ -65,14 +65,29 @@ function loadExtScript(specifier) {
 }
 
 const hostObjectBrand = SymbolFor("dd.hostObject");
+const cloneableSerializers = new SafeMap();
+const resourceInstances = new primordials.SafeWeakMap();
 const cloneableDeserializers = { __proto__: null };
 
-function registerCloneableResource(name, deserialize) {
+function serializerFor(object) {
+  return primordials.WeakMapPrototypeGet(resourceInstances, object)?.serialize;
+}
+
+function registerCloneableResource(name, prototype, serialize, deserialize, clone) {
   if (cloneableDeserializers[name]) {
     throw new Error(`${name} is already registered`);
   }
+  primordials.ObjectDefineProperty(prototype, hostObjectBrand, { __proto__: null, value: name });
+  MapPrototypeSet(cloneableSerializers, prototype, { serialize, clone });
   cloneableDeserializers[name] = deserialize;
 }
+
+// A stored key can be the first use of WebCrypto in a fresh isolate.
+const portableDeserializers = primordials.ObjectCreate(cloneableDeserializers);
+portableDeserializers.CryptoKey = (record) => {
+  loadExtScript("ext:web/crypto.js");
+  return cloneableDeserializers.CryptoKey(record);
+};
 
 let nextTimerId = 1;
 
@@ -91,15 +106,34 @@ const core = {
   loadExtScript,
   hostObjectBrand,
   registerCloneableResource,
+  markCloneableResource(object, prototype) {
+    primordials.WeakMapPrototypeSet(resourceInstances, object, MapPrototypeGet(cloneableSerializers, prototype));
+  },
   encode: (text) => op_encode(text),
   decode: (buffer) => op_decode(buffer),
   // The runtime lists no host objects and transfers no buffers when it
   // serializes; `forStorage` words the errors for values bound for storage.
   serialize: (value, options) =>
-    op_serialize(value, undefined, undefined, options?.forStorage ?? false),
+    op_serialize(value, undefined, undefined, options?.forStorage ?? false, undefined, serializerFor),
   deserialize: (buffer, options) =>
-    op_deserialize(buffer, undefined, undefined, undefined, options?.forStorage ?? false),
-  structuredClone: (value) => op_structured_clone(value, cloneableDeserializers),
+    op_deserialize(buffer, undefined, undefined, portableDeserializers, options?.forStorage ?? false),
+  structuredClone(value) {
+    const local = [];
+    const deserializers = primordials.ObjectCreate(cloneableDeserializers);
+    deserializers.LocalResource = ({ index }) => {
+      const { object, clone } = local[index];
+      return primordials.ReflectApply(clone, object, []);
+    };
+    return op_structured_clone(value, deserializers, (object) => {
+      const resource = primordials.WeakMapPrototypeGet(resourceInstances, object);
+      if (!resource?.clone) return resource?.serialize;
+      return () => {
+        const index = local.length;
+        primordials.ArrayPrototypePush(local, { object, clone: resource.clone });
+        return { __proto__: null, type: "LocalResource", index };
+      };
+    });
+  },
   isAnyArrayBuffer: (value) => op_is_any_array_buffer(value),
   isArrayBuffer: (value) => op_is_array_buffer(value),
   isBoxedPrimitive: (value) => op_is_boxed_primitive(value),

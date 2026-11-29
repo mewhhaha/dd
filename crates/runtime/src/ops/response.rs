@@ -26,8 +26,8 @@ pub(crate) fn op_response_complete(
         context.wait_until_count,
         Ok(WorkerOutput {
             status,
-            headers,
-            body: body.to_vec(),
+            headers: crate::web::sorted_headers(headers),
+            body: Vec::from(body),
         }),
     );
 }
@@ -52,7 +52,7 @@ fn complete_response_inline(
             context.wait_until_count,
             Ok(WorkerOutput {
                 status,
-                headers,
+                headers: crate::web::sorted_headers(headers),
                 body,
             }),
         );
@@ -196,7 +196,7 @@ pub(crate) fn op_response_start(
             request_id: context.request_id,
             completion_token: context.completion_token,
             status,
-            headers,
+            headers: crate::web::sorted_headers(headers),
         },
     );
 }
@@ -212,67 +212,130 @@ impl AsRef<[u8]> for BufferedResponseChunk {
     }
 }
 
-pub(crate) async fn op_response_write(
-    state: Rc<RefCell<OpState>>,
-    completion_handle: u32,
-    chunk: JsBuffer,
-) -> std::result::Result<(), OpError> {
-    let result: Result<()> = async {
-        let (context, limits, canceled, canceled_notify) = {
-            let op_state = state.borrow();
-            let context = active_request_context_for_completion(&op_state, completion_handle)
-                .ok_or_else(|| PlatformError::runtime("response request context is unavailable"))?;
-            let request = op_state.borrow::<RequestSecretContexts>()
-                .get(context.request_context_handle)
-                .ok_or_else(|| PlatformError::runtime("response request context is unavailable"))?;
-            (
-                context,
-                op_state.borrow::<RuntimeExecutionLimits>().clone(),
-                Arc::clone(&request.canceled),
-                Arc::clone(&request.canceled_notify),
-            )
-        };
-        let cancellation = canceled_notify.notified();
-        tokio::pin!(cancellation);
-        cancellation.as_mut().enable();
-        let chunk_size = limits.max_buffered_response_bytes.min(64 * 1024);
-        for bytes in chunk.as_ref().chunks(chunk_size) {
-            if canceled.load(Ordering::SeqCst) {
-                return Err(PlatformError::runtime("response request was canceled"));
-            }
-            let permit = tokio::select! {
-                biased;
-                _ = &mut cancellation => return Err(PlatformError::runtime("response request was canceled")),
-                permit = Arc::clone(&limits.response_byte_budget).acquire_many_owned(bytes.len() as u32) => {
-                    permit.map_err(|_| PlatformError::internal("response byte budget closed"))?
-                }
-            };
-            if canceled.load(Ordering::SeqCst) {
-                return Err(PlatformError::runtime("response request was canceled"));
-            }
+struct ResponseSink {
+    context: ActiveRequestContext,
+    limits: RuntimeExecutionLimits,
+    sender: Rc<dyn Fn(IsolateEventPayload) -> bool>,
+    canceled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl ResponseSink {
+    fn new(state: &OpState, completion: u32) -> Result<Self> {
+        let missing = || PlatformError::runtime("response request context is unavailable");
+        let context =
+            active_request_context_for_completion(state, completion).ok_or_else(missing)?;
+        let request = state
+            .borrow::<RequestSecretContexts>()
+            .get(context.request_context_handle)
+            .ok_or_else(missing)?;
+        Ok(Self {
+            context,
+            limits: state.borrow::<RuntimeExecutionLimits>().clone(),
+            sender: state.borrow::<IsolateEventSender>().0.clone(),
+            canceled: request.canceled.clone(),
+            notify: request.canceled_notify.clone(),
+        })
+    }
+
+    async fn until_canceled<T>(
+        &self,
+        task: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let canceled = || PlatformError::runtime("response request was canceled");
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.canceled.load(Ordering::SeqCst) {
+            return Err(canceled());
+        }
+        tokio::select! { biased; _ = notified => Err(canceled()), result = task => result }
+    }
+
+    async fn write(&self, bytes: &[u8]) -> Result<()> {
+        for part in bytes.chunks(self.limits.max_buffered_response_bytes.min(64 * 1024)) {
+            let permit = self
+                .limits
+                .response_byte_budget
+                .clone()
+                .acquire_many_owned(part.len() as u32)
+                .await
+                .map_err(|_| PlatformError::internal("response byte budget closed"))?;
             let chunk = Bytes::from_owner(BufferedResponseChunk {
-                bytes: Bytes::copy_from_slice(bytes),
+                bytes: Bytes::copy_from_slice(part),
                 _permit: permit,
             });
-            let (reply_tx, reply_rx) = oneshot::channel();
-            emit_isolate_event_from_rc(
-                &state,
-                IsolateEventPayload::ResponseChunk {
-                    request_id: context.request_id.clone(),
-                    completion_token: context.completion_token.clone(),
-                    chunk,
-                    reply: reply_tx,
-                },
-            ).map_err(|_| PlatformError::internal("runtime response stream is unavailable"))?;
-            tokio::select! {
-                biased;
-                _ = &mut cancellation => return Err(PlatformError::runtime("response request was canceled")),
-                result = reply_rx => {
-                    result.map_err(|_| PlatformError::internal("response stream acknowledgment channel closed"))??;
-                }
+            let (reply, ack) = oneshot::channel();
+            if !(self.sender)(IsolateEventPayload::ResponseChunk {
+                request_id: self.context.request_id.clone(),
+                completion_token: self.context.completion_token.clone(),
+                chunk,
+                reply,
+            }) {
+                return Err(PlatformError::internal(
+                    "runtime response stream is unavailable",
+                ));
             }
+            ack.await.map_err(|_| {
+                PlatformError::internal("response stream acknowledgment channel closed")
+            })??;
         }
         Ok(())
-    }.await;
-    result.map_err(js_error)
+    }
+}
+
+pub(crate) async fn op_response_write(
+    state: Rc<RefCell<OpState>>,
+    completion: u32,
+    chunk: JsBuffer,
+) -> std::result::Result<(), OpError> {
+    let sink = ResponseSink::new(&state.borrow(), completion).map_err(js_error)?;
+    sink.until_canceled(sink.write(&chunk))
+        .await
+        .map_err(js_error)
+}
+
+pub(crate) async fn op_response_forward(
+    state: Rc<RefCell<OpState>>,
+    completion: u32,
+    handle: u32,
+    streaming: bool,
+    limit: usize,
+) -> std::result::Result<u32, OpError> {
+    let (mut read, sink, mut bodies) = {
+        let state = state.borrow();
+        let read = ResponseRead::begin(&state, handle)
+            .ok_or_else(|| OpError::new("Upstream response is unavailable"))?;
+        (
+            read,
+            ResponseSink::new(&state, completion).map_err(js_error)?,
+            state.borrow::<HttpPreparedBodies>().clone(),
+        )
+    };
+    let limit = limit.min(sink.limits.max_response_body_bytes);
+    let upstream = read.upstream.as_mut().unwrap();
+    let forward =
+        async {
+            let mut buffered = Vec::new();
+            while let Some(chunk) = upstream.chunk().await.map_err(|e| {
+                PlatformError::runtime(format!("error reading a host fetch body: {e}"))
+            })? {
+                if streaming {
+                    sink.write(&chunk).await?;
+                } else {
+                    if chunk.len() > limit - buffered.len() {
+                        return Err(PlatformError::runtime(format!(
+                            "response body exceeded max_response_body_bytes ({limit} bytes)"
+                        )));
+                    }
+                    buffered.extend_from_slice(&chunk);
+                }
+            }
+            Ok(bodies.insert(buffered))
+        };
+    sink.until_canceled(async {
+        tokio::select! { biased; _ = &mut read.canceled => Err(PlatformError::runtime("Host fetch body was canceled")), result = forward => result }
+    })
+    .await
+    .map_err(js_error)
 }

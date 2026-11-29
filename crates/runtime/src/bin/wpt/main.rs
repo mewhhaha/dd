@@ -312,7 +312,7 @@ fn skip_reason<'a>(skip: &'a BTreeMap<String, String>, job: &Job) -> Option<(&'a
 fn area_of<'a>(areas: &'a [String], file: &TestFile) -> &'a str {
     areas
         .iter()
-        .filter(|area| file.path.starts_with(&format!("{area}/")))
+        .filter(|area| file.path == **area || file.path.starts_with(&format!("{area}/")))
         .max_by_key(|area| area.len())
         .map_or("", String::as_str)
 }

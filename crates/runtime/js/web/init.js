@@ -11,14 +11,12 @@ const {
   ArrayPrototypePush,
   ObjectDefineProperty,
   ObjectFreeze,
-  ObjectGetOwnPropertySymbols,
   ObjectPrototypeIsPrototypeOf,
   ReflectGetOwnPropertyDescriptor,
   ReflectOwnKeys,
   StringPrototypeSlice,
   StringPrototypeToLowerCase,
   StringPrototypeToUpperCase,
-  SymbolPrototypeGetDescription,
   TypeError,
   Uint8Array,
   uncurryThis,
@@ -26,14 +24,14 @@ const {
 let loadedCryptoRuntime = null;
 function loadCryptoRuntime() {
   if (loadedCryptoRuntime === null) {
-    loadedCryptoRuntime = core.loadExtScript("ext:vendor/crypto/00_crypto.js");
+    loadedCryptoRuntime = core.loadExtScript("ext:web/crypto.js");
   }
   return loadedCryptoRuntime;
 }
 let loadedUrlPattern = null;
 function loadUrlPattern() {
   if (loadedUrlPattern === null) {
-    loadedUrlPattern = core.loadExtScript("ext:vendor/web/01_urlpattern.js").URLPattern;
+    loadedUrlPattern = core.loadExtScript("ext:web/url_pattern.js").URLPattern;
   }
   return loadedUrlPattern;
 }
@@ -47,12 +45,12 @@ const {
   ProgressEvent,
   PromiseRejectionEvent,
   reportError,
-} = core.loadExtScript("ext:vendor/web/02_event.js");
-const { AbortController, AbortSignal } = core.loadExtScript("ext:vendor/web/03_abort_signal.js");
-const { DOMException } = core.loadExtScript("ext:vendor/web/01_dom_exception.js");
+} = core.loadExtScript("ext:web/events.js");
+const { AbortController, AbortSignal } = core.loadExtScript("ext:web/abort.js");
+const { DOMException } = core.loadExtScript("ext:web/dom_exception.js");
 // Ops fail with these classes (WebCrypto above all); throw them as the
 // DOMExceptions they name.
-const domExceptionErrors = ["DataError", "NotSupportedError", "OperationError", "QuotaExceededError"];
+const domExceptionErrors = ["DataError", "NotSupportedError", "OperationError", "QuotaExceededError", "SyntaxError", "InvalidAccessError"];
 for (let i = 0; i < domExceptionErrors.length; i++) {
   const name = domExceptionErrors[i];
   core.ops.op_register_error_builder(
@@ -65,6 +63,8 @@ const {
   CountQueuingStrategy,
   ReadableByteStreamController,
   ReadableStream,
+  nativeStream,
+  claimNativeStream,
   ReadableStreamBYOBReader,
   ReadableStreamBYOBRequest,
   ReadableStreamDefaultController,
@@ -74,20 +74,20 @@ const {
   WritableStream,
   WritableStreamDefaultController,
   WritableStreamDefaultWriter,
-} = core.loadExtScript("ext:vendor/web/06_streams.js");
-const { structuredClone } = core.loadExtScript("ext:vendor/web/02_structured_clone.js");
+} = core.loadExtScript("ext:web/streams.js");
+const { structuredClone } = core.loadExtScript("ext:web/structured_clone.js");
 const {
   TextDecoder,
   TextDecoderStream,
   TextEncoder,
   TextEncoderStream,
-} = core.loadExtScript("ext:vendor/web/08_text_encoding.js");
-const { Blob, File } = core.loadExtScript("ext:vendor/web/09_file.js");
-const { URL, URLSearchParams } = core.loadExtScript("ext:vendor/web/00_url.js");
-const { performance } = core.loadExtScript("ext:vendor/web/15_performance.js");
-const { Headers } = core.loadExtScript("ext:vendor/fetch/20_headers.js");
-const { FormData } = core.loadExtScript("ext:vendor/fetch/21_formdata.js");
-const { fromHostRequest, Request } = core.loadExtScript("ext:vendor/fetch/23_request.js");
+} = core.loadExtScript("ext:web/encoding.js");
+const { Blob, File, fromBlobRef } = core.loadExtScript("ext:web/blob.js");
+const { URL, URLSearchParams } = core.loadExtScript("ext:web/url.js");
+const { performance } = core.loadExtScript("ext:web/performance.js");
+const { Headers, iterableHeaders } = core.loadExtScript("ext:web/headers.js");
+const { FormData } = core.loadExtScript("ext:web/form_data.js");
+const { fromHostRequest, requestBlob, Request, takeStaticRequest } = core.loadExtScript("ext:web/request.js");
 const {
   fromInnerResponse,
   getResponseHeaderPairs,
@@ -95,8 +95,8 @@ const {
   nullBodyStatus,
   Response,
   tryTakeStaticResponseBody,
-} = core.loadExtScript("ext:vendor/fetch/23_response.js");
-const { InnerBody } = core.loadExtScript("ext:vendor/fetch/22_body.js");
+} = core.loadExtScript("ext:web/response.js");
+const { InnerBody } = core.loadExtScript("ext:web/body.js");
 const {
   op_http_fetch_unscoped,
   op_http_response_close,
@@ -138,6 +138,8 @@ copyWebPrototype("AbortController", AbortController.prototype);
 copyWebPrototype("AbortSignal", AbortSignal.prototype);
 copyWebPrototype("Headers", Headers.prototype);
 copyWebPrototype("ReadableStream", ReadableStream.prototype);
+copyWebPrototype("ReadableByteStreamController", ReadableByteStreamController.prototype);
+copyWebPrototype("ReadableStreamBYOBRequest", ReadableStreamBYOBRequest.prototype);
 copyWebPrototype("ReadableStreamDefaultController", ReadableStreamDefaultController.prototype);
 copyWebPrototype("ReadableStreamDefaultReader", ReadableStreamDefaultReader.prototype);
 copyWebPrototype("Request", Request.prototype);
@@ -145,19 +147,7 @@ copyWebPrototype("Response", Response.prototype);
 copyWebPrototype("URL", URL.prototype);
 webPrimordials.AbortSignalAny = AbortSignal.any;
 
-// Headers keep their combined, sorted entries (what iterating them yields)
-// behind a symbol-keyed getter on the prototype; take that one too.
-const headersSymbols = ObjectGetOwnPropertySymbols(Headers.prototype);
-for (let i = 0; i < headersSymbols.length; i++) {
-  if (SymbolPrototypeGetDescription(headersSymbols[i]) === "iterable headers") {
-    webPrimordials.HeadersPrototypeGetIterableHeaders = uncurryThis(
-      ReflectGetOwnPropertyDescriptor(Headers.prototype, headersSymbols[i]).get,
-    );
-  }
-}
-if (webPrimordials.HeadersPrototypeGetIterableHeaders === undefined) {
-  throw new TypeError("dd bootstrap cannot find the Headers entries getter");
-}
+webPrimordials.HeadersPrototypeGetIterableHeaders = iterableHeaders;
 ObjectFreeze(webPrimordials);
 
 const {
@@ -208,32 +198,99 @@ function appendHeaderPairs(headers, pairs) {
 // pull reads one chunk when the reader asks for it, so nothing is read ahead.
 const STREAM_PULL_ON_READ = ObjectFreeze({ __proto__: null, highWaterMark: 0 });
 
+function closeFetchBody(lease) {
+  if (lease.signal) webPrimordials.AbortSignalPrototypeRemoveEventListener(lease.signal, "abort", lease.abort);
+  op_http_response_close(lease.id);
+}
+const fetchBodies = new primordials.SafeFinalizationRegistry(closeFetchBody);
+function fetchLease(id, signal) {
+  const abort = () => op_http_response_close(id);
+  if (signal) {
+    webPrimordials.AbortSignalPrototypeAddEventListener(signal, "abort", abort, { __proto__: null, once: true });
+    if (webPrimordials.AbortSignalPrototypeGetAborted(signal)) abort();
+  }
+  return { __proto__: null, signal, abort, id };
+}
+
 // A Response for a host fetch result, its body read from Rust as it arrives.
-function hostFetchResponse(fetched, url, method) {
+function hostFetchResponse(fetched, url, method, firstUrl = undefined, signal = undefined) {
   const inner = newInnerResponse(fetched.status, fetched.status_text);
   inner.headerList = fetched.headers;
-  inner.urlList = [url];
+  inner.urlList = firstUrl === undefined ? [url] : [firstUrl, url];
   const bodyHandle = fetched.body_handle;
   if (bodyHandle > 0) {
     if (nullBodyStatus(fetched.status) || method === "HEAD") {
       op_http_response_close(bodyHandle);
     } else {
-      inner.body = new InnerBody(new ReadableStream({
+      const lease = fetchLease(bodyHandle, signal);
+      const source = { __proto__: null, response: bodyHandle, signal, finish() {
+        fetchBodies.unregister(source);
+        closeFetchBody(lease);
+      }};
+      fetchBodies.register(source, lease, source);
+      inner.body = new InnerBody(nativeStream(source, () => new ReadableStream({
         __proto__: null,
         async pull(controller) {
-          const chunk = await op_http_response_read(bodyHandle);
-          if (chunk === null) {
-            ReadableStreamDefaultControllerPrototypeClose(controller);
-          } else {
-            ReadableStreamDefaultControllerPrototypeEnqueue(controller, chunk);
+          try {
+            if (signal) webPrimordials.AbortSignalPrototypeThrowIfAborted(signal);
+            const chunk = await op_http_response_read(bodyHandle);
+            if (signal) webPrimordials.AbortSignalPrototypeThrowIfAborted(signal);
+            if (chunk === null) {
+              source.finish();
+              ReadableStreamDefaultControllerPrototypeClose(controller);
+            } else {
+              ReadableStreamDefaultControllerPrototypeEnqueue(controller, chunk);
+            }
+          } catch (error) {
+            source.finish();
+            if (signal) webPrimordials.AbortSignalPrototypeThrowIfAborted(signal);
+            throw error;
           }
         },
-        cancel() {
-          op_http_response_close(bodyHandle);
-        },
-      }, STREAM_PULL_ON_READ));
+        cancel: source.finish,
+      }, STREAM_PULL_ON_READ)));
     }
   }
+  return fromInnerResponse(inner, "immutable");
+}
+
+// Only the Request that resolved an object URL (or its clone) holds this
+// reference. Revocation prevents future resolutions while open reads finish.
+function blobFetchResponse(request, signal) {
+  const ref = requestBlob(request);
+  if (ref === undefined) return null;
+  const { AbortSignalPrototypeThrowIfAborted, ReadableByteStreamControllerPrototypeClose,
+    ReadableByteStreamControllerPrototypeEnqueue, ReadableByteStreamControllerPrototypeGetByobRequest,
+    ReadableStreamBYOBRequestPrototypeRespond } = webPrimordials;
+  AbortSignalPrototypeThrowIfAborted(signal);
+  if (!ref || RequestPrototypeGetMethod(request) !== "GET") throw new TypeError("Cannot fetch blob URL");
+  const range = HeadersPrototypeGet(RequestPrototypeGetHeaders(request), "range");
+  const bounds = range === null ? [0, ref.size] : core.ops.op_blob_byte_range(range, ref.size);
+  let offset = bounds[0];
+  const end = bounds[1];
+  const inner = newInnerResponse(range === null ? 200 : 206, range === null ? "OK" : "Partial Content");
+  inner.type = "basic";
+  inner.urlList = [RequestPrototypeGetUrl(request)];
+  inner.headerList = [["content-type", ref.mime], ["content-length", primordials.String(end - offset)]];
+  if (range !== null) ArrayPrototypePush(inner.headerList, ["content-range", `bytes ${offset}-${end - 1}/${ref.size}`]);
+  inner.body = new InnerBody(new ReadableStream({
+    __proto__: null,
+    type: "bytes",
+    pull(controller) {
+      AbortSignalPrototypeThrowIfAborted(signal);
+      if (offset < end) {
+        const n = primordials.MathMin(65536, end - offset);
+        const bytes = core.ops.op_blob_read_reference(ref.id, offset, n);
+        offset += n;
+        ReadableByteStreamControllerPrototypeEnqueue(controller, bytes);
+      }
+      if (offset === end) {
+        ReadableByteStreamControllerPrototypeClose(controller);
+        const byob = ReadableByteStreamControllerPrototypeGetByobRequest(controller);
+        if (byob) ReadableStreamBYOBRequestPrototypeRespond(byob, 0);
+      }
+    },
+  }));
   return fromInnerResponse(inner, "immutable");
 }
 
@@ -242,6 +299,8 @@ function hostFetchResponse(fetched, url, method) {
 // and rejects with a TypeError when the fetch gets no response.
 async function unscopedFetch(input, init = undefined) {
   const request = new Request(input, init);
+  const local = blobFetchResponse(request, webPrimordials.RequestPrototypeGetSignal(request));
+  if (local !== null) return local;
   const method = RequestPrototypeGetMethod(request);
   const url = RequestPrototypeGetUrl(request);
   const body = RequestPrototypeGetBody(request) === null
@@ -381,11 +440,16 @@ ObjectDefineProperty(ddRuntime, "URLPattern", {
 
 dd.web = ddRuntime;
 dd.webPrimordials = webPrimordials;
+dd.nativeStream = nativeStream;
+dd.claimNativeStream = claimNativeStream;
+dd.fromBlobRef = fromBlobRef;
+dd.takeStaticRequest = takeStaticRequest;
 dd.fromHostRequest = fromHostRequest;
 dd.getResponseHeaderPairs = getResponseHeaderPairs;
 dd.tryTakeStaticResponseBody = tryTakeStaticResponseBody;
 dd.headerPairs = headerPairs;
 dd.appendHeaderPairs = appendHeaderPairs;
+dd.blobFetchResponse = blobFetchResponse;
 dd.hostFetchResponse = hostFetchResponse;
 dd.unscopedFetch = unscopedFetch;
 dd.STREAM_PULL_ON_READ = STREAM_PULL_ON_READ;

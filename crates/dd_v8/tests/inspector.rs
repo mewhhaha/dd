@@ -269,15 +269,17 @@ fn terminating_lets_go_of_an_isolate_waiting_for_a_debugger() {
 
 #[test]
 fn busy_isolates_still_take_messages() {
-    let isolate = isolate_thread("let n = 0;\nwhile (true) { n++; }");
+    let isolate = isolate_thread("let n = 0; console.log('entering loop');\nwhile (true) { n++; }");
     let mut session = isolate.inspector.connect();
     block_on(async {
-        send(&session, 1, "Debugger.enable", json!({}));
-        send(&session, 2, "Runtime.runIfWaitingForDebugger", json!({}));
+        send(&session, 1, "Runtime.enable", json!({}));
+        send(&session, 2, "Debugger.enable", json!({}));
         response(&mut session, 2).await;
-        // Once the loop runs, only an interrupt can dispatch this.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        send(&session, 3, "Debugger.pause", json!({}));
+        send(&session, 3, "Runtime.runIfWaitingForDebugger", json!({}));
+        // AOT compilation can take longer than a fixed sleep. Wait until the
+        // script itself runs, then interrupt the loop on the following line.
+        notification(&mut session, "Runtime.consoleAPICalled").await;
+        send(&session, 4, "Debugger.pause", json!({}));
         let paused = notification(&mut session, "Debugger.paused").await;
         assert_eq!(
             paused["params"]["callFrames"][0]["location"]["lineNumber"],

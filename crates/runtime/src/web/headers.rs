@@ -1,0 +1,73 @@
+//! Fetch header-list operations shared by Request, Response and Headers.
+
+use dd_v8::{OpError, OpState};
+use std::collections::HashMap;
+
+type List = Vec<(String, String)>;
+
+// A null result lets the guest reuse an already normalized header list.
+pub(super) fn op_normalize_headers(
+    _state: &mut OpState,
+    mut list: List,
+) -> Result<Option<List>, OpError> {
+    let mut changed = false;
+    let mut spellings = HashMap::new();
+    for (name, value) in &mut list {
+        if !super::mime::token(name) {
+            return Err(OpError::type_error(format!(
+                "Invalid header name: \"{name}\""
+            )));
+        }
+        let trimmed = value.trim_matches([' ', '\t', '\n', '\r']);
+        if trimmed.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+            return Err(OpError::type_error(format!(
+                "Invalid header value: \"{value}\""
+            )));
+        }
+        if trimmed.len() != value.len() {
+            *value = trimmed.to_owned();
+            changed = true;
+        }
+        let first = spellings
+            .entry(name.to_ascii_lowercase())
+            .or_insert_with(|| name.clone());
+        if name != first {
+            name.clone_from(first);
+            changed = true;
+        }
+    }
+    Ok(changed.then_some(list))
+}
+
+pub(super) fn op_sorted_headers(_state: &mut OpState, list: List) -> List {
+    sorted_headers(list)
+}
+
+/// Produce the Fetch sort-and-combine order for iteration or the HTTP response.
+pub(crate) fn sorted_headers(mut list: List) -> List {
+    for (name, _) in &mut list {
+        name.make_ascii_lowercase();
+    }
+    list.sort_by(|a, b| a.0.cmp(&b.0));
+    list.dedup_by(|next, previous| {
+        if next.0 != previous.0 || next.0 == "set-cookie" {
+            return false;
+        }
+        previous.1.push_str(", ");
+        previous.1.push_str(&next.1);
+        true
+    });
+    list
+}
+
+pub(super) fn op_request_method(_state: &mut OpState, method: String) -> Result<String, OpError> {
+    if !super::mime::token(&method) {
+        return Err(OpError::type_error("Method is not valid"));
+    }
+    let upper = method.to_ascii_uppercase();
+    match upper.as_str() {
+        "CONNECT" | "TRACE" | "TRACK" => Err(OpError::type_error("Method is forbidden")),
+        "DELETE" | "GET" | "HEAD" | "OPTIONS" | "POST" | "PUT" => Ok(upper),
+        _ => Ok(method),
+    }
+}

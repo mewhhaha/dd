@@ -46,11 +46,12 @@ mod response_ops;
 
 use self::cache_ops::*;
 pub(crate) use self::console_ops::WorkerConsoleSink;
-use self::console_ops::op_console_write;
 pub use self::console_ops::{WorkerConsoleLevel, WorkerConsoleLine};
+use self::console_ops::{op_console_inspect, op_console_table, op_console_write};
 pub(crate) use self::handles::{HandleTable, OwnedHandle, OwnedHandleTable};
 use self::http_ops::*;
-pub(crate) use self::http_ops::{HttpClients, HttpResponseBodies, UnscopedFetch};
+mod upload;
+pub(crate) use self::http_ops::{HttpResponseBodies, PreparedFetches, UnscopedFetch};
 use self::kv_ops::*;
 pub(crate) use self::memory_ops::clear_memory_handles;
 use self::memory_ops::*;
@@ -60,6 +61,8 @@ pub(crate) use self::request_control_types::*;
 use self::request_ops::*;
 pub(crate) use self::request_types::*;
 use self::response_ops::*;
+pub(crate) use upload::Uploads;
+use upload::*;
 
 static PROCESS_MONO_START: OnceLock<Instant> = OnceLock::new();
 
@@ -224,6 +227,8 @@ fn op_time_now(_state: &mut OpState) -> TimeBoundary {
 pub(crate) fn runtime_ops() -> Vec<OpDecl> {
     let ops = vec![
         op_sync!(op_console_write),
+        op_sync!(op_console_inspect),
+        op_sync!(op_console_table),
         op_async!(op_time_sleep),
         op_sync!(op_time_now),
         op_sync!(op_worker_deployment_take),
@@ -238,6 +243,7 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_sync!(op_request_wait_until_finish),
         op_sync!(op_response_start),
         op_async!(op_response_write),
+        op_async!(op_response_forward),
         op_sync!(op_response_complete),
         op_sync!(op_response_complete_inline),
         op_sync!(op_response_complete_inline_bytes),
@@ -247,7 +253,14 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_sync!(op_http_headers_store),
         op_sync!(op_http_headers_take),
         op_async!(op_http_prepare),
-        op_async!(op_http_url_check),
+        op_sync!(op_upload_store),
+        op_sync!(op_upload_begin),
+        op_sync!(op_upload_append),
+        op_sync!(op_upload_finish),
+        op_async!(op_upload_incoming),
+        op_sync!(op_http_body_drop),
+        op_async!(op_http_redirect),
+        op_sync!(op_http_fetch_close),
         op_async!(op_http_fetch),
         op_async!(op_http_fetch_unscoped),
         op_async!(op_http_response_read),
@@ -431,6 +444,8 @@ pub fn clear_memory_request_scope(state: &mut OpState, memory_scope_handle: u32)
 }
 
 pub fn clear_request_secret_context(state: &mut OpState, request_context_handle: u32) {
+    clear_uploads(state, request_context_handle);
+    clear_prepared_fetches(state, request_context_handle);
     state
         .borrow_mut::<MemoryRequestScopes>()
         .retain(|scope| scope.request_context_handle != request_context_handle);

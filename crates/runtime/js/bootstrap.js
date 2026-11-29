@@ -110,6 +110,7 @@ const {
   op_cache_revalidate,
   op_call_console,
   op_console_write,
+  op_console_table,
   op_http_body_store,
   op_http_body_take,
   op_http_headers_store,
@@ -466,7 +467,7 @@ function ensureAsyncContextGlobal() {
   }));
 }
 
-// Each console call is formatted here and handed to the host as one line,
+// The guest inspects console arguments and Rust formats them as one line,
 // tagged with the request it ran under (dd.runtimeRequestId, which the
 // execute-worker bundle installs); console.time reads the same frozen
 // clock as performance.now. Each method is op_call_console bound to V8's
@@ -478,8 +479,9 @@ function ensureAsyncContextGlobal() {
 function ensureConsoleGlobal() {
   const { createConsole } = core.loadExtScript("ext:web/console.js");
   const console = createConsole(
-    (level, message) => op_console_write(level, message, dd.runtimeRequestId()),
+    (level, message, indent) => op_console_write(level, message, indent, dd.runtimeRequestId()),
     () => frozenPerfMs,
+    (table, indent) => op_console_table(table, indent, dd.runtimeRequestId()),
   );
   if (inspectorConsole !== null && typeof inspectorConsole === "object") {
     const names = ObjectKeys(console);

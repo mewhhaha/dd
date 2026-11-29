@@ -284,6 +284,12 @@ impl<T: Serialize + 'static, E: Into<OpError> + 'static> OpResult<Fallible> for 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JsBuffer(Vec<u8>);
 
+impl From<Vec<u8>> for JsBuffer {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
 impl JsBuffer {
     pub fn into_vec(self) -> Vec<u8> {
         self.0
