@@ -122,41 +122,39 @@ pub(crate) fn op_try_response_complete_stream_inline(
     finish_wait_until: bool,
 ) -> Option<(u64, f64)> {
     let context = active_request_context_for_completion(state, completion_handle)?;
-    let first_chunk = if body.is_empty() {
-        None
+    let body = if body.is_empty() {
+        Bytes::new()
     } else {
-        Some(try_admit_response_chunk(state, body.into_bytes())?)
+        try_admit_response_chunk(state, body.into_bytes())?
     };
     emit_isolate_event(
         state,
-        IsolateEventPayload::ResponseStart {
-            request_id: context.request_id.clone(),
-            completion_token: context.completion_token.clone(),
-            status,
-            headers: crate::web::sorted_headers(headers),
-            first_chunk,
+        IsolateEventPayload::Completion {
+            request_id: context.request_id,
+            completion_token: context.completion_token,
+            wait_until_count: context.wait_until_count,
+            completed_stream_body: Some(body),
+            result: Ok(WorkerOutput {
+                status,
+                headers: crate::web::sorted_headers(headers),
+                body: Vec::new(),
+            }),
         },
     )
     .ok()?;
-    emit_completion_result(
-        state,
-        context.request_id,
-        context.completion_token,
-        context.request_context_handle,
-        context.wait_until_count,
-        Ok(WorkerOutput {
-            status,
-            headers: Vec::new(),
-            body: Vec::new(),
-        }),
-    );
-    Some(finish_inline_response(
-        state,
-        completion_handle,
-        request_context_handle,
-        memory_scope_handle,
-        finish_wait_until,
-    ))
+    if context.wait_until_count == 0 {
+        clear_memory_handles(state, context.request_context_handle);
+    }
+    if finish_wait_until {
+        if memory_scope_handle > 0 {
+            clear_memory_request_scope(state, memory_scope_handle);
+        }
+        if request_context_handle > 0 {
+            clear_request_secret_context(state, request_context_handle);
+        }
+    }
+    let time = current_time_boundary();
+    Some((time.now_ms, time.perf_ms))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -218,6 +216,7 @@ fn emit_completion_result(
             request_id,
             completion_token,
             wait_until_count,
+            completed_stream_body: None,
             result,
         },
     );

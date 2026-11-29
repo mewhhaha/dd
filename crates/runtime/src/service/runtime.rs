@@ -262,6 +262,7 @@ fn runtime_event_from_isolate_payload(
             request_id,
             completion_token,
             wait_until_count,
+            completed_stream_body,
             result,
         } => RuntimeEvent::RequestFinished {
             worker_name: worker_name.to_string(),
@@ -271,6 +272,7 @@ fn runtime_event_from_isolate_payload(
             completion_token,
             finished_at: Instant::now(),
             wait_until_count,
+            completed_stream_body,
             result,
         },
         IsolateEventPayload::WaitUntilDone {
@@ -1137,6 +1139,7 @@ async fn handle_isolate_command(
                             completion_token,
                             finished_at: Instant::now(),
                             wait_until_count: 0,
+                            completed_stream_body: None,
                             result: Err(error),
                         })
                         .await;
@@ -1591,6 +1594,7 @@ async fn execute_pure_wasm_command(
                             completion_token,
                             finished_at: Instant::now(),
                             wait_until_count: 0,
+                            completed_stream_body: None,
                             result: Ok(WorkerOutput {
                                 status,
                                 headers: Vec::new(),
@@ -1609,6 +1613,7 @@ async fn execute_pure_wasm_command(
                             completion_token,
                             finished_at: Instant::now(),
                             wait_until_count: 0,
+                            completed_stream_body: None,
                             result: Ok(WorkerOutput {
                                 status: resp.status,
                                 headers: resp.headers,
@@ -1627,6 +1632,7 @@ async fn execute_pure_wasm_command(
                             completion_token,
                             finished_at: Instant::now(),
                             wait_until_count: 0,
+                            completed_stream_body: None,
                             result: Err(error),
                         })
                         .await;

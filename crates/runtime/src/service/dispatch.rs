@@ -15,7 +15,6 @@ pub(super) enum RequestTimeoutScope {
 
 const PRE_CANCELED_TTL: Duration = Duration::from_secs(60);
 const MAX_PRE_CANCELED_REQUESTS_PER_WORKER: usize = 1024;
-const RESPONSE_STREAM_CHANNEL_CAPACITY: usize = 16;
 
 fn take_pre_canceled_request(
     pre_canceled: &mut HashMap<String, HashMap<String, Instant>>,

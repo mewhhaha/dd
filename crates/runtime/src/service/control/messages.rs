@@ -114,6 +114,7 @@ pub(in crate::service) enum RuntimeEvent {
         completion_token: String,
         finished_at: Instant,
         wait_until_count: usize,
+        completed_stream_body: Option<Bytes>,
         result: Result<WorkerOutput>,
     },
     WaitUntilFinished {

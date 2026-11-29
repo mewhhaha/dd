@@ -9,19 +9,15 @@ impl WorkerManager {
         runtime_request_id: String,
         ready: oneshot::Sender<Result<WorkerStreamOutput>>,
     ) {
-        let (body_sender, body_receiver) = mpsc::channel(RESPONSE_STREAM_CHANNEL_CAPACITY);
-        let (completion, completed) = oneshot::channel();
         self.stream_registrations.insert(
             runtime_request_id,
             StreamRegistration {
                 worker_name,
                 completion_token: None,
                 ready: Some(ready),
-                body_sender,
-                body_receiver: Some((body_receiver, completed)),
-                completion: Some(completion),
+                body_sender: None,
+                completion: None,
                 pending_send: None,
-                started: false,
                 bytes_sent: 0,
                 max_bytes: self.config.max_response_body_bytes,
             },
@@ -41,6 +37,7 @@ impl WorkerManager {
             completion_token,
             finished_at,
             wait_until_count,
+            completed_stream_body,
             mut result,
         } = finish;
         let completion_started_at = Instant::now();
@@ -287,6 +284,7 @@ impl WorkerManager {
                     request_id,
                     completion_token,
                     stream_result,
+                    completed_stream_body,
                 );
             }
         }

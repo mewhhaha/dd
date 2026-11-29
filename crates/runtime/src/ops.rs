@@ -132,6 +132,7 @@ pub enum IsolateEventPayload {
         request_id: String,
         completion_token: String,
         wait_until_count: usize,
+        completed_stream_body: Option<Bytes>,
         result: Result<WorkerOutput>,
     },
     WaitUntilDone {

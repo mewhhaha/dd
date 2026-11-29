@@ -3,6 +3,8 @@
 use super::*;
 use crate::service::dispatch::estimate_pending_invoke_bytes;
 
+const RESPONSE_STREAM_CHANNEL_CAPACITY: usize = 16;
+
 impl WorkerManager {
     pub(crate) fn handle_response_start(
         &mut self,
@@ -16,32 +18,29 @@ impl WorkerManager {
         let Some(registration) = self.stream_registrations.get_mut(request_id) else {
             return;
         };
-        if registration.started || registration.worker_name != worker_name {
+        if registration.body_sender.is_some() || registration.worker_name != worker_name {
             return;
         }
         if registration.completion_token.as_deref() != Some(completion_token) {
             return;
         }
+        let (sender, body) = mpsc::channel(RESPONSE_STREAM_CHANNEL_CAPACITY);
         if let Some(chunk) = first_chunk {
-            // The start event carries pre-admitted bytes. Enqueue them before
-            // exposing headers so the caller sees the chunk on its first poll.
-            let len = chunk.len();
-            if registration.body_sender.try_send(chunk).is_err() {
+            // Pre-admitted bytes fit in the empty channel before headers are exposed.
+            registration.bytes_sent = chunk.len();
+            if sender.try_send(chunk).is_err() {
                 return;
             }
-            registration.bytes_sent = len;
         }
-        registration.started = true;
+        let (completion, completed) = oneshot::channel();
+        registration.body_sender = Some(sender);
+        registration.completion = Some(completion);
         if let Some(ready) = registration.ready.take() {
-            if let Some((body, completion)) = registration.body_receiver.take() {
-                let _ = ready.send(Ok(WorkerStreamOutput {
-                    status,
-                    headers,
-                    body: WorkerStreamBody::new(body, completion),
-                }));
-            } else {
-                let _ = ready.send(Err(PlatformError::internal("stream body receiver missing")));
-            }
+            let _ = ready.send(Ok(WorkerStreamOutput {
+                status,
+                headers,
+                body: WorkerStreamBody::new(body, completed),
+            }));
         }
     }
 
@@ -81,7 +80,10 @@ impl WorkerManager {
                 )))
             } else {
                 registration.bytes_sent = next_bytes;
-                Ok(registration.body_sender.clone())
+                registration
+                    .body_sender
+                    .clone()
+                    .ok_or_else(|| PlatformError::internal("response chunk arrived before headers"))
             }
         };
 
@@ -275,6 +277,7 @@ impl WorkerManager {
         request_id: &str,
         completion_token: &str,
         result: Result<WorkerOutput>,
+        completed_stream_body: Option<Bytes>,
     ) {
         let Some(mut registration) = self.stream_registrations.remove(request_id) else {
             return;
@@ -291,7 +294,19 @@ impl WorkerManager {
         }
 
         let completion_result = match result {
-            Ok(_) if registration.started => Ok(()),
+            Ok(output) if completed_stream_body.is_some() && registration.ready.is_some() => {
+                if let (Some(body), Some(ready)) =
+                    (completed_stream_body, registration.ready.take())
+                {
+                    let _ = ready.send(Ok(WorkerStreamOutput {
+                        status: output.status,
+                        headers: output.headers,
+                        body: WorkerStreamBody::completed(body),
+                    }));
+                }
+                return;
+            }
+            Ok(_) if registration.body_sender.is_some() => Ok(()),
             Ok(_) => Err(PlatformError::internal(format!(
                 "worker {worker_name} completed streamed request {request_id} without response headers"
             ))),

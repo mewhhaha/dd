@@ -288,6 +288,7 @@ impl WorkerManager {
                 completion_token,
                 finished_at,
                 wait_until_count,
+                completed_stream_body,
                 result,
             } => {
                 self.finish_request(
@@ -299,6 +300,7 @@ impl WorkerManager {
                         completion_token,
                         finished_at,
                         wait_until_count,
+                        completed_stream_body,
                         result,
                     },
                     event_tx,

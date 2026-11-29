@@ -243,9 +243,16 @@ pub struct WorkerStreamOutput {
 }
 
 pub struct WorkerStreamBody {
-    receiver: mpsc::Receiver<Bytes>,
-    completion: Option<oneshot::Receiver<Result<()>>>,
+    source: WorkerStreamSource,
     cancel_guard: Option<InvokeCancelGuard>,
+}
+
+enum WorkerStreamSource {
+    Complete(Option<Bytes>),
+    Streaming {
+        receiver: mpsc::Receiver<Bytes>,
+        completion: Option<oneshot::Receiver<Result<()>>>,
+    },
 }
 
 impl std::fmt::Debug for WorkerStreamBody {
@@ -263,21 +270,52 @@ impl WorkerStreamBody {
         completion: oneshot::Receiver<Result<()>>,
     ) -> Self {
         Self {
-            receiver,
-            completion: Some(completion),
+            source: WorkerStreamSource::Streaming {
+                receiver,
+                completion: Some(completion),
+            },
             cancel_guard: None,
         }
     }
 
-    pub(super) fn attach_cancel_guard(&mut self, cancel_guard: InvokeCancelGuard) {
-        self.cancel_guard = Some(cancel_guard);
+    pub(in crate::service) fn completed(body: Bytes) -> Self {
+        Self {
+            source: WorkerStreamSource::Complete(Some(body)),
+            cancel_guard: None,
+        }
+    }
+
+    /// Take the response body when the producer has already completed.
+    pub fn take_completed(&mut self) -> Option<Bytes> {
+        match &mut self.source {
+            WorkerStreamSource::Complete(body) => body.take(),
+            WorkerStreamSource::Streaming { .. } => None,
+        }
+    }
+
+    pub(super) fn attach_cancel_guard(&mut self, mut cancel_guard: InvokeCancelGuard) {
+        if matches!(self.source, WorkerStreamSource::Complete(_)) {
+            cancel_guard.disarm();
+        } else {
+            self.cancel_guard = Some(cancel_guard);
+        }
     }
 
     pub async fn recv(&mut self) -> Option<Result<Bytes>> {
-        if let Some(chunk) = self.receiver.recv().await {
+        let WorkerStreamSource::Streaming {
+            receiver,
+            completion,
+        } = &mut self.source
+        else {
+            return self
+                .take_completed()
+                .filter(|body| !body.is_empty())
+                .map(Ok);
+        };
+        if let Some(chunk) = receiver.recv().await {
             return Some(Ok(chunk));
         }
-        let completion = match self.completion.take() {
+        let completion = match completion.take() {
             Some(completion) => completion.await.unwrap_or_else(|_| {
                 Err(PlatformError::internal("stream completion channel closed"))
             }),

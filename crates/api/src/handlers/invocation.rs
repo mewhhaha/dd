@@ -885,19 +885,28 @@ where
 }
 
 fn build_worker_stream_response(
-    worker_response: runtime::WorkerStreamOutput,
+    mut worker_response: runtime::WorkerStreamOutput,
 ) -> ApiResult<Response<ResponseBody>> {
-    let stream = futures_util::stream::unfold(worker_response.body, |mut body| async move {
-        body.recv().await.map(|chunk| (chunk, body))
-    })
-    .map(|chunk| {
-        chunk
-            .map(Frame::data)
-            .map_err(|error| -> BoxError { std::io::Error::other(error.to_string()).into() })
-    });
+    let body = if let Some(bytes) = worker_response
+        .body
+        .take_completed()
+        .filter(|body| !body.is_empty())
+    {
+        full_body(bytes)
+    } else {
+        let stream = futures_util::stream::unfold(worker_response.body, |mut body| async move {
+            body.recv().await.map(|chunk| (chunk, body))
+        })
+        .map(|chunk| {
+            chunk
+                .map(Frame::data)
+                .map_err(|error| -> BoxError { std::io::Error::other(error.to_string()).into() })
+        });
+        BodyExt::boxed(StreamBody::new(stream))
+    };
     let mut response = Response::builder()
         .status(worker_response.status)
-        .body(BodyExt::boxed(StreamBody::new(stream)))
+        .body(body)
         .map_err(|error| PlatformError::internal(error.to_string()))?;
 
     append_safe_worker_headers(response.headers_mut(), worker_response.headers);

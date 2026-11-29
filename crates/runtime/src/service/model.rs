@@ -251,11 +251,9 @@ pub(super) struct StreamRegistration {
     pub(super) worker_name: String,
     pub(super) completion_token: Option<String>,
     pub(super) ready: Option<oneshot::Sender<Result<WorkerStreamOutput>>>,
-    pub(super) body_sender: mpsc::Sender<Bytes>,
-    pub(super) body_receiver: Option<(mpsc::Receiver<Bytes>, oneshot::Receiver<Result<()>>)>,
+    pub(super) body_sender: Option<mpsc::Sender<Bytes>>,
     pub(super) completion: Option<oneshot::Sender<Result<()>>>,
     pub(super) pending_send: Option<tokio::task::JoinHandle<()>>,
-    pub(super) started: bool,
     pub(super) bytes_sent: usize,
     pub(super) max_bytes: usize,
 }
@@ -571,6 +569,7 @@ pub(super) struct FinishRequest {
     pub(super) completion_token: String,
     pub(super) finished_at: Instant,
     pub(super) wait_until_count: usize,
+    pub(super) completed_stream_body: Option<Bytes>,
     pub(super) result: Result<WorkerOutput>,
 }
 
