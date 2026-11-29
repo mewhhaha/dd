@@ -26,6 +26,35 @@ def port():
         return s.getsockname()[1]
 
 
+def process_tree_pss_kib(pid):
+    """Linux proportional resident memory, including child processes."""
+    pending = [pid]
+    visited = set()
+    total = 0
+    while pending:
+        current = pending.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        root = Path("/proc") / str(current)
+        try:
+            for line in (root / "smaps_rollup").read_text().splitlines():
+                if line.startswith("Pss:"):
+                    total += int(line.split()[1])
+                    break
+            for children in (root / "task").glob("*/children"):
+                try:
+                    pending.extend(map(int, children.read_text().split()))
+                except FileNotFoundError:
+                    pass  # A helper thread finished while sampling.
+        except ProcessLookupError:
+            pass
+        except FileNotFoundError:
+            if current == pid:
+                raise
+    return total
+
+
 def request(conn, path):
     conn.request("GET", path, headers={"Host": HOST})
     response = conn.getresponse()
@@ -75,8 +104,10 @@ def serve(name, bins, work):
                                stdout=log, stderr=log, timeout=60)
             conn = http.client.HTTPConnection("127.0.0.1", public, timeout=20)
             try:
+                start = time.perf_counter_ns()
                 request(conn, "/text")
-                yield conn
+                first_us = (time.perf_counter_ns() - start) / 1000
+                yield conn, first_us, proc.pid
             finally:
                 conn.close()
         except Exception:
@@ -97,12 +128,14 @@ def measure(conn, path, count):
     for _ in range(50):
         request(conn, path)
     samples = []
+    batch_start = time.perf_counter_ns()
     for _ in range(count):
         start = time.perf_counter_ns()
         request(conn, path)
         samples.append((time.perf_counter_ns() - start) / 1000)
+    elapsed = time.perf_counter_ns() - batch_start
     samples.sort()
-    return [statistics.median(samples), samples[math.ceil(0.95 * count) - 1]]
+    return [statistics.median(samples), samples[math.ceil(0.95 * count) - 1], count * 1e9 / elapsed]
 
 
 def main():
@@ -121,18 +154,27 @@ def main():
             parser.error(f"{tool} binary not found")
         bins[tool] = str(Path(exe).resolve())
     results = {name: {path: [] for path in EXPECTED} for name in ("dd", "workerd", "celld")}
+    first_results = {name: [] for name in results}
+    memory_results = {name: [] for name in results}
     for i in range(args.rounds):
         order = list(results)
         for name in order[i % 3:] + order[:i % 3]:
-            with tempfile.TemporaryDirectory() as tmp, serve(name, bins, Path(tmp)) as conn:
+            with tempfile.TemporaryDirectory() as tmp, serve(name, bins, Path(tmp)) as server:
+                conn, first_us, pid = server
+                first_results[name].append(first_us)
                 for path in EXPECTED:
                     pair = measure(conn, path, args.requests)
                     results[name][path].append(pair)
                     print(f"round {i+1} {name} {path} {pair}", flush=True)
+                conn.close()
+                time.sleep(0.25)
+                memory_results[name].append(process_tree_pss_kib(pid))
     for name, routes in results.items():
+        print(f"{name} first {statistics.median(first_results[name]):.1f} µs, "
+              f"idle {statistics.median(memory_results[name]) / 1024:.1f} MiB PSS")
         for path, rounds in routes.items():
-            p50, p95 = map(statistics.median, zip(*rounds))
-            print(f"{name} {path}: p50 {p50:.1f} µs, p95 {p95:.1f} µs")
+            p50, p95, rps = map(statistics.median, zip(*rounds))
+            print(f"{name} {path}: p50 {p50:.1f} µs, p95 {p95:.1f} µs, {rps:.0f} req/s")
 
 
 if __name__ == "__main__":

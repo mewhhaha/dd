@@ -14,3 +14,23 @@ taskset -c 4-7 python3 -B benchmarks/worker-http/run.py \
 The published run used Linux x86-64, a Ryzen 7 7800X3D, workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
 
 Each round starts fresh processes and rotates runtime order. Each route gets 50 warmups followed by 500 sequential requests on one persistent HTTP/1.1 connection. Timing includes the client, loopback, routing and worker response. The table reports the median across rounds for each percentile. Celld runs through `celld dev --no-watch`; its deployed service can have different costs. Startup, saturation throughput and hibernation require separate measurements.
+
+The first request is timed after deployment and TCP readiness, using a fresh connection. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. For the JSON route the measured sequential rates were 2,116 requests/s for dd, 7,765 for workerd, and 6,509 for celld. The machine was shared during measurement, and scheduling affects the tail.
+
+## Comparing wtime revisions inside dd
+
+Use the [Rust example](../../crates/runtime/examples/bench_engine_revision.rs) to measure the worker service directly. For this comparison dd was `358beaa` and Scriptw was `d8083e4c`. Each build used the same benchmark source, Rust 1.99.0, release flags and CPU set. Six runs per revision, with order rotated, gave these medians.
+
+| wtime | First JSON request | Warm JSON p50 | Idle RSS per worker | Wake to response |
+| --- | ---: | ---: | ---: | ---: |
+| v0.1.17 (`8a33097`) | 3.20 ms | 143 µs | 4.84 MiB | 24.0 ms |
+| main (`c9eec1e`) | 2.90 ms | 147 µs | 4.84 MiB | 20.9 ms |
+| performance branch (`2869b04`) | 2.99 ms | 144 µs | 4.84 MiB | 14.0 ms |
+
+First and warm latency measure `RuntimeService::invoke` after deployment. The idle figure is the server’s RSS increase after invoking 24 predeployed workers, each verified to have one idle, live isolate. The wake measurement releases a blocked HTTP response only after the server reports the worker hibernated. It ends when the worker delivers its response. The compressed image was about 920 KiB on all three revisions.
+
+```sh
+cargo run --locked --release -p runtime --example bench_engine_revision
+```
+
+To compare against another revision, check it out separately. In a scratch dd checkout, add a Cargo patch pointing `wtime-aot-host` at the local host crate, then run `cargo tree -i wtime-aot-host` to verify the source for both Scriptw and dd. Run the same example in release mode and record the exact commit.

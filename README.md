@@ -29,15 +29,15 @@ See the [worker examples](examples/), [architecture](docs/architecture.md), [Vit
 
 ## Benchmarks
 
-Warm HTTP latency on one Ryzen 7 7800X3D, in microseconds (p50 / p95). All three served the same JavaScript worker over loopback with one request in flight.
+Local HTTP on one Ryzen 7 7800X3D. All three served the same JavaScript worker with one request in flight. Warm latency is p50 / p95 in microseconds.
 
-| Runtime | Text response | Parse 128 JSON rows and respond |
-| --- | ---: | ---: |
-| dd (`358beaa`, release) | 350 / 526 | 375 / 596 |
-| workerd (2026-11-23) | 67 / 149 | 90 / 174 |
-| celld (v0.6.3, local dev server) | 91 / 184 | 112 / 217 |
+| Runtime | First text request | Warm text (µs) | Warm JSON¹ (µs) | Idle server PSS² |
+| --- | ---: | ---: | ---: | ---: |
+| dd (`358beaa`, release) | 4.16 ms | 390 / 583 | 447 / 646 | 202 MiB |
+| workerd (2026-11-23) | 0.84 ms | 87 / 192 | 115 / 216 | 64 MiB |
+| celld (v0.6.3, local dev server) | 1.04 ms | 117 / 222 | 142 / 242 | 128 MiB |
 
-Median of six runs on November 29, 2026, with 500 timed requests per route per run. [Workload and reproduction instructions](benchmarks/worker-http/)
+¹ Parse 128 rows and return their aggregate. ² Proportional resident memory of the whole server process tree after serving one worker. First requests start after the server is ready. Median of six runs on November 29, 2026, with 500 warm requests per route. [Method and engine revision comparison](benchmarks/worker-http/)
 
 ## Prior art
 
