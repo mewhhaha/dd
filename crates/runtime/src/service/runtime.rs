@@ -608,13 +608,25 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                 let pending_isolate_events = Rc::clone(&pending_isolate_events);
                                 let worker_name = worker_name.clone();
                                 let event_loop_notify = Arc::clone(&event_loop_notify);
+                                let event_tx = event_tx.clone();
                                 IsolateEventSender(Rc::new(move |payload| {
-                                    let event = runtime_event_from_isolate_payload(
+                                    let mut event = runtime_event_from_isolate_payload(
                                         &worker_name,
                                         generation,
                                         isolate_id,
                                         payload,
                                     );
+                                    // A completed body is ready to deliver. Keep older events
+                                    // ahead of it and use the local queue for backpressure.
+                                    if matches!(event, RuntimeEvent::RequestFinished { completed_stream_body: Some(_), .. })
+                                        && pending_isolate_events.borrow().is_empty()
+                                    {
+                                        event = match event_tx.try_send(event) {
+                                            Ok(()) => return true,
+                                            Err(mpsc::error::TrySendError::Full(event)) => event,
+                                            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                                        };
+                                    }
                                     let accepted = enqueue_pending_isolate_event(&pending_isolate_events, event);
                                     if accepted {
                                         // Async ops can emit after the main loop has finished polling V8.
