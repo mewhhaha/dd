@@ -15,7 +15,7 @@ The published run used Linux x86-64, a Ryzen 7 7800X3D, workerd 2026-11-23, cell
 
 Each round starts fresh processes and rotates runtime order. Each route gets 50 warmups followed by 500 sequential requests on one persistent HTTP/1.1 connection. Timing includes the client, loopback, routing and worker response. The table reports the median across rounds for each percentile. Celld runs through `celld dev --no-watch`; its deployed service can have different costs. Startup, saturation throughput and hibernation require separate measurements.
 
-The first request is timed after deployment and TCP readiness, using a fresh connection. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. For the JSON route the measured sequential rates were 2,116 requests/s for dd, 7,765 for workerd, and 6,509 for celld. The machine was shared during measurement, and scheduling affects the tail.
+The first request is timed after deployment and TCP readiness, using a fresh connection. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. On dd `7f95467`, the JSON route sustained 657 requests/s, compared with 2,090 for workerd and 1,693 for celld. Other builds were running on the shared host. Its one-minute load average was about 44 on 16 logical CPUs shortly after the run. First-request and tail latency include that scheduling delay.
 
 ## Comparing wtime revisions inside dd
 
@@ -30,6 +30,13 @@ Use the [Rust example](../../crates/runtime/examples/bench_engine_revision.rs) t
 First and warm latency measure `RuntimeService::invoke` after deployment. The idle figure is the server’s RSS increase after invoking 24 predeployed workers, each verified to have one idle, live isolate. The wake measurement releases a blocked HTTP response only after the server reports the worker hibernated. It ends when the worker delivers its response. The compressed image was about 920 KiB on all three revisions.
 
 In a separate six-run comparison, the build with accelerated SHA-256 for module identity and snapshot checksums woke in 14.1 ms against 23.6 ms on v0.1.17. First requests took 3.47 and 2.91 ms respectively, and warm JSON p50 was 146 and 156 µs. dd selected those two hashing changes from the performance branch.
+
+The final dd build (`7f95467`, Scriptw `c4617c8e`, wtime `3eab156`) was also measured end to end against the original dd build (`358beaa`, wtime v0.1.17). Alternating the two builds for six runs each on the loaded host gave these medians.
+
+| dd build | First JSON request | Warm JSON p50 | Idle RSS per worker | Wake to response |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 7.23 ms | 238 µs | 4.84 MiB | 41.6 ms |
+| Final | 8.79 ms | 263 µs | 4.90 MiB | 33.6 ms |
 
 For a register-only Wasm checksum, adding a cancellation check at each native loop header changed the median CPU time for five million iterations from 4.138 to 4.148 ms (+0.25%). A longer, finite checksum took another 80 ms to finish on the old engine after cancellation was requested. The new engine trapped within 1 µs at the timer’s resolution, and the same Store ran its next call. Both builds used the same input and CPU.
 

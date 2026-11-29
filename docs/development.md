@@ -517,7 +517,8 @@ Of those, 232 passed.
 In 197 cases the harness itself calls `eval` to construct a test object
 and encounters the worker's code-generation restriction. The separate
 `encodeInto` suite passes 110 of 111 cases. Its detached-output case uses
-`MessageChannel`, which dd does not yet expose.
+`MessageChannel`, which dd does not yet expose. This run used two isolates and
+`--timeout-multiplier 20` on the shared benchmark host.
 
 ### Fuzzing dd_v8
 
