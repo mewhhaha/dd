@@ -10,6 +10,7 @@ return (() => {
   const body = p.Symbol("response body");
   const mime = p.Symbol("response MIME");
   const slot = p.Symbol("response state");
+  const consumedText = p.Symbol("consumed response text");
   const empty = new p.Uint8Array();
   const defaults = { __proto__: null, status: 200, statusText: "" };
   const initOf = idl.createDictionaryConverter("ResponseInit", [
@@ -45,7 +46,9 @@ return (() => {
   }
   function content(s) {
     if (s.text !== null) {
-      s.inner.body = B.extractBody(s.text).body;
+      s.inner.body = s.text === consumedText
+        ? new B.InnerBody({ body: empty, consumed: true })
+        : B.extractBody(s.text).body;
       s.text = null;
     }
     return s.inner.body;
@@ -55,7 +58,7 @@ return (() => {
     const status = options.status;
     if (status !== 101 && (status < 200 || status > 599))
       throw new p.RangeError("Response status must be 101 or between 200 and 599");
-    if (p.RegExpPrototypeTest(/[^\t\x20-\x7e\x80-\xff]/, options.statusText))
+    if (options.statusText !== "" && p.RegExpPrototypeTest(/[^\t\x20-\x7e\x80-\xff]/, options.statusText))
       throw new p.TypeError("Invalid response status text");
     const inner = newInnerResponse(status, options.statusText);
     wrap(self, inner, "response");
@@ -141,7 +144,7 @@ return (() => {
     clone() {
       const s = state(this);
       const original = s.inner;
-      if (original.body?.unusable()) throw new p.TypeError("Body is unusable");
+      if (s.text === consumedText || original.body?.unusable()) throw new p.TypeError("Body is unusable");
       const inner = newInnerResponse(original.status, original.statusMessage);
       inner.type = original.type;
       inner.headerList = p.ArrayPrototypeMap(original.headerList, (pair) => [pair[0], pair[1]]);
@@ -182,10 +185,10 @@ return (() => {
   }
   function tryTakeStaticResponseBody(response) {
     const s = response[slot];
+    if (s.text === consumedText) return undefined;
     if (s.text !== null) {
       const text = s.text;
-      s.text = null;
-      s.inner.body = new B.InnerBody({ body: empty, consumed: true });
+      s.text = consumedText;
       return text;
     }
     const inner = s.inner.body;

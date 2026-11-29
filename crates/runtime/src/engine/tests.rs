@@ -469,6 +469,20 @@ fn response_constructor_works_after_loading_worker_into_runtime() {
         .execute_script("<dd:test>", r#"String(new Response("ok").status)"#)
         .expect("response constructor should execute");
     assert_eq!(string(&mut js_runtime, response_value), "200");
+
+    let consumed = execute_internal(
+        &mut js_runtime,
+        r#"
+        const response = new Response("payload");
+        if (__bootstrap.dd.tryTakeStaticResponseBody(response) !== "payload") return false;
+        if (__bootstrap.dd.tryTakeStaticResponseBody(response) !== undefined) return false;
+        try { response.clone(); return false; } catch (error) {
+          if (!(error instanceof TypeError)) return false;
+        }
+        return response.bodyUsed && response.body !== null;
+        "#,
+    );
+    assert_eq!(string(&mut js_runtime, consumed), "true");
 }
 
 #[test]

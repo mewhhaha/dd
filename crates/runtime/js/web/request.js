@@ -55,7 +55,7 @@ return (() => {
     PATCH: "PATCH",
   };
   const methodOf = (m) => common[m] ?? core.ops.op_request_method(m);
-  function defaults(url, method) {
+  function defaults(url, method, list = []) {
     return {
       __proto__: null,
       url,
@@ -70,7 +70,7 @@ return (() => {
       integrity: "",
       keepalive: false,
       headers: null,
-      list: [],
+      list,
       body: null,
       makeBody: null,
       signal: null,
@@ -227,10 +227,9 @@ return (() => {
   B.mixinBody(Request.prototype, body, mime);
   c.Request = idl.createInterfaceConverter("Request", Request.prototype);
   function fromHostRequest(url, method, makeBody, headers, makeSignal) {
-    const s = defaults(url, methodOf(method));
+    const s = defaults(url, methodOf(method), headers?.length ? headers : undefined);
     if ((s.method === "GET" || s.method === "HEAD") && makeBody != null)
       throw new p.TypeError("Request with GET/HEAD method cannot have body");
-    if (headers?.length) s.list = headers;
     s.makeBody = makeBody ?? null;
     s.makeSignal = makeSignal ?? null;
     return wrap(s);

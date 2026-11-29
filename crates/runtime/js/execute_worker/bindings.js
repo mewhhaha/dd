@@ -778,46 +778,47 @@ const executeWorker = (invocation) => {
   if (invocation.request_context_handle > 0) {
     inflightRequests.set(invocation.request_context_handle, requestContext);
   }
-  asyncContext.run(requestContext, () => {
-    try {
-      const env = workerEnv(worker, deployment);
-      let outcome;
-      if (invocation.memory_call) {
-        outcome = invokeMemoryCall(invocation.memory_call, env, worker);
-      } else {
-        const streamHandle = invocation.request_body_stream_handle;
-        const body = invocation.body;
-        const requestBody = streamHandle > 0
-          ? () => createRequestBodyStream(streamHandle)
-          : body ? () => body : undefined;
-        const request = fromHostRequest(
-          invocation.url,
-          String(invocation.method || "GET"),
-          requestBody,
-          invocation.headers,
-          () => requestSignalOf(requestContext),
-        );
-        const ctx = new ExecutionContext(invocation.input_request_id, requestContext);
-        outcome = worker.fetch(request, env, ctx);
-      }
-      if (
-        outcome !== null
-        && (typeof outcome === "object" || typeof outcome === "function")
-        && typeof outcome.then === "function"
-      ) {
-        const promise = core.isPromise(outcome) ? outcome : PromiseResolve(outcome);
-        PromisePrototypeThen(
-          promise,
-          (response) => completeSettledResponse(requestContext, invocation, response),
-          (error) => failRequestOutcome(requestContext, invocation, error),
-        );
-      } else {
-        completeSettledResponse(requestContext, invocation, outcome);
-      }
-    } catch (error) {
-      failRequestOutcome(requestContext, invocation, error);
+  const previous = asyncContext.enterRequest(requestContext);
+  try {
+    const env = workerEnv(worker, deployment);
+    let outcome;
+    if (invocation.memory_call) {
+      outcome = invokeMemoryCall(invocation.memory_call, env, worker);
+    } else {
+      const streamHandle = invocation.request_body_stream_handle;
+      const body = invocation.body;
+      const requestBody = streamHandle > 0
+        ? () => createRequestBodyStream(streamHandle)
+        : body ? () => body : undefined;
+      const request = fromHostRequest(
+        invocation.url,
+        String(invocation.method || "GET"),
+        requestBody,
+        invocation.headers,
+        () => requestSignalOf(requestContext),
+      );
+      const ctx = new ExecutionContext(invocation.input_request_id, requestContext);
+      outcome = worker.fetch(request, env, ctx);
     }
-  });
+    if (
+      outcome !== null
+      && (typeof outcome === "object" || typeof outcome === "function")
+      && typeof outcome.then === "function"
+    ) {
+      const promise = core.isPromise(outcome) ? outcome : PromiseResolve(outcome);
+      PromisePrototypeThen(
+        promise,
+        (response) => completeSettledResponse(requestContext, invocation, response),
+        (error) => failRequestOutcome(requestContext, invocation, error),
+      );
+    } else {
+      completeSettledResponse(requestContext, invocation, outcome);
+    }
+  } catch (error) {
+    failRequestOutcome(requestContext, invocation, error);
+  } finally {
+    asyncContext.restoreRequest(previous);
+  }
 };
 
 // Takes the worker module's namespace once it has evaluated.

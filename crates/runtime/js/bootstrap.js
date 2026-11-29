@@ -393,6 +393,11 @@ function ensureAsyncContextGlobal() {
   };
   const withRequestStore = (context, store) =>
     new AsyncContextFrame(store ?? null, frameFor(context).asyncLocalStores);
+  const enterRequest = (store) => {
+    const previous = getAsyncContext() ?? null;
+    setAsyncContext(withRequestStore(previous, store));
+    return previous;
+  };
 
   const asyncContext = {
     __proto__: null,
@@ -403,12 +408,13 @@ function ensureAsyncContextGlobal() {
       setAsyncContext(withRequestStore(getAsyncContext(), store));
       return store ?? null;
     },
+    enterRequest,
+    restoreRequest: setAsyncContext,
     run(store, callback, ...args) {
       if (typeof callback !== "function") {
         throw new TypeError("asyncContext.run(store, callback) requires a function");
       }
-      const previous = getAsyncContext() ?? null;
-      setAsyncContext(withRequestStore(previous, store));
+      const previous = enterRequest(store);
       try {
         return ReflectApply(callback, undefined, args);
       } finally {
