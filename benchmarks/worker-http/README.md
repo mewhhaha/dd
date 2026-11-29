@@ -11,11 +11,11 @@ taskset -c 4-7 python3 -B benchmarks/worker-http/run.py \
   --workerd workerd --celld celld --rounds 6 --requests 500 --output /tmp/worker-http.json
 ```
 
-The November 29, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `46b08cf` (Scriptw `16a7439f`, wtime `0f53b2c`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
+The November 29, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `bd0c89c` (Scriptw `44972966`, wtime `fbf56fc7`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
 
 Each round starts fresh processes and rotates runtime order. Each route gets 50 warmups followed by 500 sequential requests on one persistent HTTP/1.1 connection. Timing includes the client, loopback, routing and worker response. The chart reports the median across rounds for each percentile. The p95 is the time within which 95% of requests completed in that round. Celld runs through `celld dev --no-watch`; its deployed service can have different costs. Startup, saturation throughput and hibernation require separate measurements.
 
-The first request is timed after deployment and TCP readiness, using a fresh connection. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. The host's one-minute load averages at the start and end of the chart run were 6.3 and 5.6 on 16 logical CPUs. The six rounds are recorded in [results.json](results.json). Use Matplotlib to plot a new run.
+The first request is timed after deployment and TCP readiness, using a fresh connection. dd uses its default lazy startup in the chart. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. The host's one-minute load averages at the start and end of the chart run were 12.8 and 12.3 on 16 logical CPUs. The paired runs below estimate changes between dd revisions under shared conditions. The six chart rounds are recorded in [results.json](results.json). Use Matplotlib to plot a new run.
 
 ```sh
 python3 -B benchmarks/worker-http/plot.py /tmp/worker-http.json /tmp/worker-http.svg
@@ -54,13 +54,25 @@ Splitting the JSON fixture into parse, prebuilt traversal and stringify routes p
 
 Scriptw's AOT-generated parser reuses the next code unit from its whitespace scan. With dd's pinned wtime and the same 128-row document, parser CPU time fell from 19.51 to 18.07 µs per parse across nine paired rounds. Small-object and unique-key fixtures also improved. An earlier key cache slowed small objects and was dropped.
 
+### Typed HTTP and body transfers
+
+Against `46b08cf`, eight alternating release runs of `bd0c89c` reduced warm text p50 from 201 to 189 µs and JSON p50 from 249 to 225 µs. An earlier comparison measured 163 to 159 µs and 204 to 199 µs, respectively. A separate allocator probe counted 121 to 109 calls per text request and 143 to 131 per JSON request across the Rust server process, excluding allocations inside the Wasm GC heap.
+
+Rust passes a compact request descriptor into the guest. Headers stay encoded until JavaScript uses them. At identical engine revisions, the typed descriptor and the JSON descriptor produced similar text and JSON latency. Keeping headers in Rust until the first read added about 23 µs of isolate CPU for that read, so the deployed path transfers them with the descriptor.
+
+Body chunks stay in Rust until the worker reads them. In six alternating runs, a worker that reads an 8 MiB POST as an `ArrayBuffer`, modifies one byte and returns the buffer improved from 59.1 to 46.2 ms. Streaming the same request body straight back took 4.69 to 5.13 ms. Each comparison checked the entire response body. Exact-size owned response buffers can be forwarded while holding a budget for the whole allocation. Slices of unknown backing size still get copied into bounded chunks.
+
 ### Outbound I/O, scheduler and cold paths
 
 - Reusing the outbound pool cut median fetch latency from 4.96 ms to 0.97 ms and connections from 220 to one per round on an HTTP/1.1 keep-alive origin on loopback. dd resolves and validates every destination before looking up a pool. Empty request bodies skip the upload producer task.
 - Publishing idle state only on change improved throughput from about 9,585 to 11,115 requests per second for four workers and 14,889 to 15,649 for 24 workers in one repeated scheduler comparison. The 24-worker quiet tenant's p99 rose from 7.14 to 7.60 ms while its median fell from 896 to 726 µs. A two-thread scheduler improved one 24-worker tail measurement and regressed the four-worker case, so dd keeps one scheduler thread.
-- With prepared host linkage and the scheduler change, the direct service fixture's first response fell from 2.77 to 2.64 ms and its I/O wake fell from 14.30 to 13.65 ms. The compressed I/O image was about 951 KB. An uncompressed image was about 4.4 MB and took 22.2 ms to wake in a separate comparison. A separate first-request fixture sent an explicit warmup request and moved the first real request from 6.02 to 1.43 ms. The warmup executes worker code, so dd keeps deployment and prewarming separate.
+- With prepared host linkage and the scheduler change, the direct service fixture's first response fell from 2.77 to 2.64 ms and its I/O wake fell from 14.30 to 13.65 ms. The compressed I/O image was about 951 KB. An uncompressed image was about 4.4 MB and took 22.2 ms to wake in a separate comparison.
 - A 75 ms upstream wait stayed live at the 250 ms hibernation threshold. Over a 750 ms wait, memory hibernation at that threshold freed about 5.4 MiB of process RSS for roughly 477 ms, or 2.6 MiB-seconds. Time from upstream release to response rose from 1.4 ms live to 12.7 ms with a memory image and 13.1 ms with a disk image. This was a single blocked isolate on local I/O.
 - In the local bulk-stream fixture, changing acknowledgement chunks from 64 to 256 KiB improved completion from 34.8 to 33.4 ms for 8 MiB, and raised time to first byte from 30.9 to 31.3 ms. Completion also rose from 11.65 to 11.83 ms for 1 MiB. dd keeps 64 KiB.
+
+In a separate startup experiment, the same `bd0c89c` binary with `DD_RUNTIME_PREWARM_WORKERS=hello` reduced the median first HTTP response after deployment from 3.19 to 1.08 ms. Deployment took about 84 ms in both cases. With a 50 ms top-level `await`, the first response fell from 54.57 to 0.86 ms, and deployment plus first response fell from 191 to 134 ms. Each case used eight rotated release runs. Prewarming uses an ordinary isolate admission slot.
+
+A repeated Rust module-loader fixture measured 53.3 to 0.22 µs for the 410-byte benchmark worker and 5.00 ms to 8.58 µs for a generated 47,390-byte module once the immutable transform was cached. This measures the loader and source transform. Each isolate still resolves and evaluates its modules in its own Store.
 
 ## Comparing wtime revisions inside dd
 

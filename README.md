@@ -31,9 +31,9 @@ See the [worker examples](examples/), [architecture](docs/architecture.md), [Vit
 
 Six runs of the same JavaScript worker on a Ryzen 7 7800X3D, with one local HTTP request in flight. Lower is better. The first request starts after the server is ready. Idle memory covers the server and its children.
 
-![Worker HTTP benchmark. Median text and JSON latency in microseconds for dd is 160 and 192, for workerd 60 and 75, and for celld 70 and 90. The chart also shows p95 latency, first request time and idle memory.](benchmarks/worker-http/comparison.svg)
+![Worker HTTP benchmark. Median text and JSON latency in microseconds for dd is 246 and 291, for workerd 109 and 132, and for celld 136 and 148. The chart also shows p95 latency, first request time and idle memory.](benchmarks/worker-http/comparison.svg)
 
-Sending completed responses directly to the scheduler cut median text latency by 5–9% and JSON latency by 4–6% in two paired runs. The chart uses a separate November 29, 2026 run of dd `46b08cf` (release), workerd 2026-11-23 and celld v0.6.3 (`dev --no-watch`). [Method and measurements](benchmarks/worker-http/)
+The chart uses the November 29, 2026 run of dd `bd0c89c` (release), workerd 2026-11-23 and celld v0.6.3 (`dev --no-watch`). Separate paired runs measured the effect of typed HTTP transfers and deploy-time prewarming. [Method and measurements](benchmarks/worker-http/)
 
 ## Prior art
 
