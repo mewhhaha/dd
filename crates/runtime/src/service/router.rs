@@ -823,6 +823,7 @@ async fn run_worker_scheduler(
     tokio::pin!(deadline_timer);
     let mut manager = WorkerManager::new(init);
     let mut shutdown_complete = false;
+    let mut published_idle_candidate = None;
     loop {
         manager.begin_runtime_batch();
         if let Some(deadline) = manager.next_wasm_expiry_at
@@ -847,6 +848,8 @@ async fn run_worker_scheduler(
             Some(command) = receiver.recv() => manager.handle_command(command, &event_tx).await,
             _ = capacity_changed.changed() => { manager.process_scale_up_requests(&event_tx); true },
             _ = reclaim_idle.changed() => {
+                // Claiming can remove the published entry. Refresh after a reclaim pass.
+                published_idle_candidate = None;
                 let request = reclaim_idle.borrow_and_update().clone();
                 if let Some((worker, generation)) = request {
                     manager.retire_lru_idle_isolate_for_budget(&worker, generation);
@@ -878,9 +881,13 @@ async fn run_worker_scheduler(
             )
             .await;
         manager.finish_runtime_batch(&event_tx);
-        manager
-            .admission
-            .publish_idle_isolate(&worker_name, manager.oldest_idle_isolate());
+        let idle_candidate = manager.oldest_idle_isolate();
+        if published_idle_candidate.as_ref() != Some(&idle_candidate) {
+            manager
+                .admission
+                .publish_idle_isolate(&worker_name, idle_candidate.clone());
+            published_idle_candidate = Some(idle_candidate);
+        }
         if !keep_running {
             break;
         }

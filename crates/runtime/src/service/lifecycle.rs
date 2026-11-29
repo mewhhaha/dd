@@ -338,21 +338,13 @@ impl WorkerManager {
                         {
                             return None;
                         }
-                        Some((
-                            isolate.last_used_at,
-                            worker_name.clone(),
-                            *generation,
-                            isolate.id,
-                        ))
+                        Some((isolate.last_used_at, worker_name, *generation, isolate.id))
                     })
                 })
             })
-            .min_by(|left, right| {
-                left.0
-                    .cmp(&right.0)
-                    .then_with(|| left.1.cmp(&right.1))
-                    .then_with(|| left.2.cmp(&right.2))
-                    .then_with(|| left.3.cmp(&right.3))
+            .min()
+            .map(|(last_used, worker, generation, isolate)| {
+                (last_used, worker.clone(), generation, isolate)
             })
     }
 
