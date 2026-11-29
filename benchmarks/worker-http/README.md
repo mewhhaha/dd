@@ -11,7 +11,7 @@ taskset -c 4-7 python3 -B benchmarks/worker-http/run.py \
   --workerd workerd --celld celld --rounds 6 --requests 500 --output /tmp/worker-http.json
 ```
 
-The November 29, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `102af86` (Scriptw `a2d73da8`, wtime `0f53b2c`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
+The November 29, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `3941dc8` (Scriptw `a2d73da8`, wtime `0f53b2c`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
 
 Each round starts fresh processes and rotates runtime order. Each route gets 50 warmups followed by 500 sequential requests on one persistent HTTP/1.1 connection. Timing includes the client, loopback, routing and worker response. The chart reports the median across rounds for each percentile. The p95 is the time within which 95% of requests completed in that round. Celld runs through `celld dev --no-watch`; its deployed service can have different costs. Startup, saturation throughput and hibernation require separate measurements.
 
@@ -23,9 +23,18 @@ python3 -B benchmarks/worker-http/plot.py /tmp/worker-http.json /tmp/worker-http
 
 ### Where dd spends time
 
-On the public listener, dd's Rust-only `/healthz` returned in 41 µs at p50. The text worker took 336 µs. Its request also goes through hostname routing, isolate dispatch, JS request and response handling, and streamed HTTP delivery. The JSON worker took 380 µs. Invoking that same JSON worker directly through `RuntimeService::invoke` took 131 µs at p50 across six runs. The direct call uses buffered output and bypasses public HTTP. Measuring each stage's share would require timing it inside the server.
+The Rust health endpoint took 43 µs at p50, versus 321 µs for a worker returning text. In a separate instrumented run on the baseline build (`2402c8d`), median server-side intervals for the text route were 7 µs in the HTTP handler before dispatch, 8 µs to reach the scheduler, and 11 µs from the scheduler to the isolate. The isolate took 130 µs from entering request dispatch to calling the response-start op. The scheduler received that event 55 µs later. Once the scheduler received the response chunk, the isolate took another 25 µs to complete the request. These are medians of individual intervals.
 
-The old README reported 1.01 ms for dd's warm JSON request with a one-minute load average around 44 on 16 logical CPUs. The new run started at 12.4 and ended at 11.7. In a separate comparison under the lighter load, alternating the old and new dd release binaries for six rounds each gave JSON medians of 365 and 357 µs. Both builds ran much faster than the old published result under these conditions.
+dd now canonicalizes request URLs and normalizes headers before sending the request into JavaScript. Small static response bodies can share the response-start event when space is available in the shared byte budget. Other bodies use the streaming writer's existing backpressure.
+
+Alternating the old and new release binaries over eight rounds gave these results. Both builds used the same Scriptw and wtime revisions, CPU affinity, worker and request count.
+
+| Route | Previous p50 | Updated p50 | Previous p95 | Updated p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Text | 400 µs | 346 µs | 978 µs | 695 µs |
+| JSON | 442 µs | 383 µs | 1,120 µs | 747 µs |
+
+The three-runtime chart comes from a separate run. The host's one-minute load averages at its start and end were 10.5 and 11.6 on 16 logical CPUs.
 
 ## Comparing wtime revisions inside dd
 
