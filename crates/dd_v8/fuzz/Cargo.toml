@@ -22,10 +22,10 @@ serde_json = "1.0.151"
 members = ["."]
 
 [patch.crates-io]
-boa_ast = { git = "https://github.com/mewhhaha/scriptw.git", rev = "27acc31d9787dc9ebc71156a3e81a7d379336894" }
-boa_parser = { git = "https://github.com/mewhhaha/scriptw.git", rev = "27acc31d9787dc9ebc71156a3e81a7d379336894" }
-regress = { git = "https://github.com/mewhhaha/scriptw.git", rev = "27acc31d9787dc9ebc71156a3e81a7d379336894" }
-timezone_provider = { git = "https://github.com/mewhhaha/scriptw.git", rev = "27acc31d9787dc9ebc71156a3e81a7d379336894" }
+boa_ast = { git = "https://github.com/mewhhaha/scriptw.git", rev = "ce9c717ef7072c141780d62de97204e59216bf8d" }
+boa_parser = { git = "https://github.com/mewhhaha/scriptw.git", rev = "ce9c717ef7072c141780d62de97204e59216bf8d" }
+regress = { git = "https://github.com/mewhhaha/scriptw.git", rev = "ce9c717ef7072c141780d62de97204e59216bf8d" }
+timezone_provider = { git = "https://github.com/mewhhaha/scriptw.git", rev = "ce9c717ef7072c141780d62de97204e59216bf8d" }
 
 [profile.release]
 debug = 1
