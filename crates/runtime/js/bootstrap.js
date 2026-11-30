@@ -406,13 +406,21 @@ function ensureAsyncContextGlobal() {
   const asyncContext = {
     __proto__: null,
     getStore() {
-      return frameFor(getAsyncContext()).requestStore;
+      const current = getAsyncContext();
+      if (current == null) return null;
+      return current[asyncContextFrame] === true ? current.requestStore : current;
     },
     enterWith(store) {
       setAsyncContext(withRequestStore(getAsyncContext(), store));
       return store ?? null;
     },
-    enterRequest,
+    // Only the worker entry supplies its own private, null-prototype request
+    // record. A dispatch with no inherited frame has no async-local stores.
+    enterWorkerRequest(store) {
+      const previous = getAsyncContext() ?? null;
+      setAsyncContext(previous === null ? store : withRequestStore(previous, store));
+      return previous;
+    },
     restoreRequest: setAsyncContext,
     run(store, callback, ...args) {
       if (typeof callback !== "function") {
@@ -426,7 +434,10 @@ function ensureAsyncContextGlobal() {
       }
     },
     getAsyncLocalStore(storage) {
-      return frameFor(getAsyncContext()).asyncLocalStores.get(storage);
+      const current = getAsyncContext();
+      return current != null && current[asyncContextFrame] === true
+        ? current.asyncLocalStores.get(storage)
+        : undefined;
     },
     enterWithAsyncLocalStore(storage, store) {
       const frame = derivedFrame(getAsyncContext());

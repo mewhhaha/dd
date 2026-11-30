@@ -775,7 +775,7 @@ const executeWorker = (requestContext, url, headers, inputRequestId, body, memor
   if (worker === undefined) {
     throw new Error("Worker is not installed");
   }
-  const previous = asyncContext.enterRequest(requestContext);
+  const previous = asyncContext.enterWorkerRequest(requestContext);
   try {
     const env = workerEnv(worker, deployment);
     let outcome;
