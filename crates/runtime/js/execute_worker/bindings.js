@@ -603,6 +603,8 @@ const completeStreamOrAsyncResponse = async (
   }
 };
 
+const tryCompleteFlatText = op_try_response_complete_stream_inline.tryFlatText;
+
 // Completes a settled worker response, using the zero-stream inline path for
 // buffered static responses and falling back to the async reader otherwise.
 const completeSettledResponse = (requestContext, response) => {
@@ -634,10 +636,13 @@ const completeSettledResponse = (requestContext, response) => {
     if (requestContext.streamResponse && requestContext.requestBodyStreamHandle === 0
         && staticBody !== undefined) {
       const body = staticBody === null || requestContext.method === "HEAD" ? "" : staticBody;
-      const length = typeof body === "string" ? body.length : byteLength(body);
+      const text = typeof body === "string";
+      const length = text ? body.length : byteLength(body);
       if (length <= 64 * 1024 && (!length || !isRequestAborted(requestContext))) {
         const finish = requestContext.rootContext.waitUntilPromises === null;
-        const time = op_try_response_complete_stream_inline(
+        const complete = text && typeof headers === "string"
+          ? tryCompleteFlatText : op_try_response_complete_stream_inline;
+        const time = complete(
           requestContext.completionHandle,
           requestContext.requestContextHandle,
           requestContext.memoryRequestScopeHandle,

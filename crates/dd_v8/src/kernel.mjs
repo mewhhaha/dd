@@ -2540,6 +2540,22 @@ function _makeSyncOp(opId, name) {
       for (let i = 0; i < n; i++) args[i] = arguments[i];
       return _decodeSyncResult(call_sync(opId, _encodeWireArgs(args)));
     };
+    if (optional) {
+      // The private dispatcher has already classified the header and body
+      // inputs as flat strings. Keep the same size and numeric guards as the
+      // generic optional completion before entering the unchanged foreign op.
+      _ObjectDefineProperty(fn, "tryFlatText", {
+        __proto__: null,
+        value(comp, reqCtx, memScope, status, flat, body, finish) {
+          if (!_isI32(comp) || !_isI32(reqCtx) || !_isI32(memScope) || !_isI32(status)
+              || (flat.length + body.length) * 2 > _maxOpArgBytes) {
+            return null;
+          }
+          const result = call_sync_resp_inline(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0);
+          return result[0] >= 0 ? result : null;
+        },
+      });
+    }
   } else {
     let useBinary = false;
     fn = function () {
