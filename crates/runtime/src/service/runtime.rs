@@ -903,7 +903,9 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                                 if !gc_reclaimed_while_idle => IdleTurn::Collect,
                                         };
                                         let mut runtime = parked.unpark();
-                                        if let Some(local) = &local_isolate {
+                                        if let Some(local) = &local_isolate
+                                            && local.take_actor_turn()
+                                        {
                                             if let Some(error) = local.take_event_loop_error() {
                                                 let _ = event_tx.send(RuntimeEvent::IsolateFailed {
                                                     worker_name: worker_name.clone(),
@@ -915,6 +917,11 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             }
                                             if let Some(error) = local.take_launch_error() {
                                                 let _ = event_tx.send(error).await;
+                                            }
+                                            // Publish the previous command's buffered events before
+                                            // handling a later mailbox command, including an Abort.
+                                            if !flush_pending_isolate_events(&pending_isolate_events, &event_tx).await {
+                                                return;
                                             }
                                         }
                                         match turn {

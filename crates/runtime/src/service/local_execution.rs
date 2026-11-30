@@ -87,6 +87,10 @@ impl LocalIsolate {
             .is_none_or(|last| last.elapsed() >= IDLE_GC_DELAY)
     }
 
+    pub(super) fn take_actor_turn(&self) -> bool {
+        self.0.awaiting_actor.take()
+    }
+
     pub(super) fn take_launch_error(&self) -> Option<RuntimeEvent> {
         self.0.launch_error.take()
     }
