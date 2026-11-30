@@ -256,55 +256,6 @@ const toHandle = (value) => MathMax(0, MathTrunc(Number(value ?? 0) || 0));
 // RECORD in bootstrap.js), so that every request shares one constructor, and
 // so one shape, per kind of record.
 
-// What dd.executeWorkerHandle reads from a request's invocation tuple.
-const WorkerInvocation = record(function WorkerInvocation(d, body) {
-  this.request_id = d[0];
-  this.request_context_handle = d[1];
-  this.completion_handle = d[2];
-  this.memory_request_scope_handle = d[3];
-  this.memory_call = d[4];
-  this.request_body_stream_handle = d[5];
-  this.headers = d[7];
-  this.stream_response = d[8];
-  this.max_response_body_bytes = d[9];
-  this.max_request_body_bytes = d[10];
-  this.method = d[11];
-  this.url = d[12];
-  this.input_request_id = d[13];
-  this.body = body;
-  this.cache_bypass_stale = d[16];
-});
-// Direct zero-JSON invocation record matching WorkerInvocation's exact field order.
-const DirectWorkerInvocation = record(function DirectWorkerInvocation(
-  requestId,
-  requestContextHandle,
-  completionHandle,
-  memoryRequestScopeHandle,
-  requestBodyStreamHandle,
-  headers,
-  flags,
-  maxResponseBodyBytes,
-  maxRequestBodyBytes,
-  method,
-  url,
-  inputRequestId,
-) {
-  this.request_id = requestId;
-  this.request_context_handle = requestContextHandle;
-  this.completion_handle = completionHandle;
-  this.memory_request_scope_handle = memoryRequestScopeHandle;
-  this.memory_call = null;
-  this.request_body_stream_handle = requestBodyStreamHandle;
-  this.headers = headers;
-  this.stream_response = (flags & 1) !== 0;
-  this.max_response_body_bytes = maxResponseBodyBytes;
-  this.max_request_body_bytes = maxRequestBodyBytes;
-  this.method = method;
-  this.url = url;
-  this.input_request_id = inputRequestId;
-  this.body = null;
-  this.cache_bypass_stale = (flags & 2) !== 0;
-});
 // The store asyncContext carries for a request. memory.js runs each memory
 // call under a copy with its own memory scope. The request's handles here
 // are also what dd.abortWorkerRequestHandle releases.
@@ -317,13 +268,17 @@ const RequestContext = record(function RequestContext(
   requestBodyStreamHandle,
   maxRequestBodyBytes,
   cacheBypassStale,
+  method,
+  maxResponseBodyBytes,
+  streamResponse,
 ) {
   this.requestId = requestId;
   this.controller = controller;
   this.aborted = false;
   this.abortReason = undefined;
   this.rootContext = this;
-  this.waitUntilPromises = [];
+  this.waitUntilPromises = null;
+  this.inflight = false;
   this.requestContextHandle = requestContextHandle;
   this.completionHandle = completionHandle;
   this.memoryRequestScopeHandle = memoryRequestScopeHandle;
@@ -333,6 +288,9 @@ const RequestContext = record(function RequestContext(
   this.memoryTxnScope = null;
   this.socketRuntimeProvider = null;
   this.cacheBypassStale = cacheBypassStale;
+  this.method = method;
+  this.maxResponseBodyBytes = maxResponseBodyBytes;
+  this.streamResponse = streamResponse;
 });
 const requestController = (context) => {
   const root = context.rootContext;
@@ -366,7 +324,6 @@ const copyRequestContext = (context) => {
     context.cacheBypassStale,
   );
   copy.rootContext = context.rootContext;
-  copy.waitUntilPromises = context.waitUntilPromises;
   copy.memoryEntry = context.memoryEntry;
   copy.memoryTxnScope = context.memoryTxnScope;
   copy.socketRuntimeProvider = context.socketRuntimeProvider;

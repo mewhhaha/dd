@@ -359,7 +359,7 @@ const emitResponseChunk = async (requestContext, chunk) => {
 const waitForWaitUntils = async (requestContext) => {
   // The scheduler enforces the deadline from another thread, including while
   // JavaScript is stuck in a CPU loop. Include work registered by earlier work.
-  const promises = requestContext.waitUntilPromises;
+  const promises = requestContext.rootContext.waitUntilPromises;
   let completed = 0;
   while (completed < promises.length) {
     const batch = [];
@@ -391,7 +391,8 @@ const trackWaitUntil = (requestContext, promise) => {
     await syncFrozenTime();
     return { ok: true, value };
   })();
-  ArrayPrototypePush(requestContext.waitUntilPromises, tracked);
+  const root = requestContext.rootContext;
+  ArrayPrototypePush(root.waitUntilPromises ??= [], tracked);
   return tracked;
 };
 
@@ -408,7 +409,15 @@ let workerDeployment = null;
 // dd.abortWorkerRequestHandle.
 const inflightRequests = new SafeMap();
 
-const cleanupRequestResources = (requestContext, invocation) => {
+// Abort commands run on this isolate after the current guest call returns.
+const trackInflightRequest = (requestContext) => {
+  if (!requestContext.inflight && requestContext.requestContextHandle > 0) {
+    inflightRequests.set(requestContext.requestContextHandle, requestContext);
+    requestContext.inflight = true;
+  }
+};
+
+const cleanupRequestResources = (requestContext) => {
   if (requestContext.requestBodyStreamHandle > 0) {
     const streamHandle = requestContext.requestBodyStreamHandle;
     requestContext.requestBodyStreamHandle = 0;
@@ -417,13 +426,14 @@ const cleanupRequestResources = (requestContext, invocation) => {
     } catch {
     }
   }
-  if (invocation.request_context_handle > 0) {
-    inflightRequests.delete(invocation.request_context_handle);
+  if (requestContext.inflight) {
+    inflightRequests.delete(requestContext.requestContextHandle);
+    requestContext.inflight = false;
   }
 };
 
 const finishWaitUntilWork = (requestContext) => {
-  if (requestContext.waitUntilPromises.length === 0) {
+  if (requestContext.rootContext.waitUntilPromises === null) {
     emitWaitUntilDone(requestContext);
     return;
   }
@@ -432,8 +442,8 @@ const finishWaitUntilWork = (requestContext) => {
   });
 };
 
-const failRequestOutcome = (requestContext, invocation, error) => {
-  cleanupRequestResources(requestContext, invocation);
+const failRequestOutcome = (requestContext, error) => {
+  cleanupRequestResources(requestContext);
   op_response_fail(
     requestContext.completionHandle,
     errorText(error),
@@ -444,7 +454,6 @@ const failRequestOutcome = (requestContext, invocation, error) => {
 // Consumes a streamed or ReadableStream response body and completes the request.
 const completeStreamOrAsyncResponse = async (
   requestContext,
-  invocation,
   response,
   isWebSocketAcceptResponse,
   status,
@@ -452,12 +461,12 @@ const completeStreamOrAsyncResponse = async (
   staticBody,
 ) => {
   try {
-    const streamResponse = invocation.stream_response;
-    const maxResponseBodyBytes = invocation.max_response_body_bytes;
+    const streamResponse = requestContext.streamResponse;
+    const maxResponseBodyBytes = requestContext.maxResponseBodyBytes;
     const bodyChunks = streamResponse ? null : [];
     let bodyLength = 0;
     let forwarded;
-    const hasStaticBody = staticBody !== undefined && staticBody !== null && invocation.method !== "HEAD";
+    const hasStaticBody = staticBody !== undefined && staticBody !== null && requestContext.method !== "HEAD";
     const aborted = hasStaticBody && isRequestAborted(requestContext);
     const staticChunk = hasStaticBody && !aborted ? toBytes(staticBody) : null;
     // Keep larger bodies on the chunked path without sending them across the bridge twice.
@@ -486,7 +495,7 @@ const completeStreamOrAsyncResponse = async (
       }
     } else {
       const responseBody = isWebSocketAcceptResponse ? null : ResponsePrototypeGetBody(response);
-      const claim = responseBody !== null && invocation.method !== "HEAD"
+      const claim = responseBody !== null && requestContext.method !== "HEAD"
         ? claimNativeStream(
           responseBody,
           (source) =>
@@ -530,7 +539,7 @@ const completeStreamOrAsyncResponse = async (
           if (typeof source.finish === "function") source.finish();
         }
         claim.finish();
-      } else if (responseBody !== null && invocation.method === "HEAD") {
+      } else if (responseBody !== null && requestContext.method === "HEAD") {
         // A HEAD reply exposes the same headers but must not consume a producer.
         ignoreRejection(ReadableStreamPrototypeCancel(responseBody));
       } else if (responseBody !== null) {
@@ -591,7 +600,7 @@ const completeStreamOrAsyncResponse = async (
         concatByteChunks(bodyChunks, bodyLength),
       );
     }
-    cleanupRequestResources(requestContext, invocation);
+    cleanupRequestResources(requestContext);
     op_response_complete(
       requestContext.completionHandle,
       Number(result.status ?? 200),
@@ -600,13 +609,13 @@ const completeStreamOrAsyncResponse = async (
     );
     finishWaitUntilWork(requestContext);
   } catch (error) {
-    failRequestOutcome(requestContext, invocation, error);
+    failRequestOutcome(requestContext, error);
   }
 };
 
 // Completes a settled worker response, using the zero-stream inline path for
 // buffered static responses and falling back to the async reader otherwise.
-const completeSettledResponse = (requestContext, invocation, response) => {
+const completeSettledResponse = (requestContext, response) => {
   try {
     const isResponse = ObjectPrototypeIsPrototypeOf(ResponsePrototype, response);
     const isWebSocketAcceptResponse = !isResponse
@@ -619,7 +628,7 @@ const completeSettledResponse = (requestContext, invocation, response) => {
 
     let headers;
     if (!isWebSocketAcceptResponse) {
-      headers = getResponseHeaderPairs(response, invocation.stream_response);
+      headers = getResponseHeaderPairs(response, requestContext.streamResponse);
     } else if (ObjectPrototypeIsPrototypeOf(HeadersPrototype, response.headers)) {
       headers = headerPairs(response.headers);
     } else {
@@ -632,12 +641,12 @@ const completeSettledResponse = (requestContext, invocation, response) => {
       ? null
       : tryTakeStaticResponseBody(response);
 
-    if (invocation.stream_response && invocation.request_body_stream_handle === 0
+    if (requestContext.streamResponse && requestContext.requestBodyStreamHandle === 0
         && staticBody !== undefined) {
-      const body = staticBody === null || invocation.method === "HEAD" ? "" : staticBody;
+      const body = staticBody === null || requestContext.method === "HEAD" ? "" : staticBody;
       const length = typeof body === "string" ? body.length : byteLength(body);
       if (length <= 64 * 1024 && (!length || !isRequestAborted(requestContext))) {
-        const finish = requestContext.waitUntilPromises.length === 0;
+        const finish = requestContext.rootContext.waitUntilPromises === null;
         const time = op_try_response_complete_stream_inline(
           requestContext.completionHandle,
           requestContext.requestContextHandle,
@@ -648,7 +657,7 @@ const completeSettledResponse = (requestContext, invocation, response) => {
           finish,
         );
         if (time !== null) {
-          cleanupRequestResources(requestContext, invocation);
+          cleanupRequestResources(requestContext);
           setTime(time[0], time[1]);
           if (finish) {
             requestContext.memoryRequestScopeHandle = 0;
@@ -661,12 +670,12 @@ const completeSettledResponse = (requestContext, invocation, response) => {
       }
     }
 
-    if (!invocation.stream_response && staticBody !== undefined) {
-      const maxResponseBodyBytes = invocation.max_response_body_bytes;
-      const finishWaitUntil = requestContext.waitUntilPromises.length === 0;
+    if (!requestContext.streamResponse && staticBody !== undefined) {
+      const maxResponseBodyBytes = requestContext.maxResponseBodyBytes;
+      const finishWaitUntil = requestContext.rootContext.waitUntilPromises === null;
       let bodyStr = null;
       let bodyBytes = null;
-      if (staticBody === null || invocation.method === "HEAD") {
+      if (staticBody === null || requestContext.method === "HEAD") {
         bodyStr = "";
       } else {
         if (isRequestAborted(requestContext)) {
@@ -690,7 +699,7 @@ const completeSettledResponse = (requestContext, invocation, response) => {
         }
       }
 
-      cleanupRequestResources(requestContext, invocation);
+      cleanupRequestResources(requestContext);
       const time = bodyStr !== null
         ? op_response_complete_inline(
           requestContext.completionHandle,
@@ -721,10 +730,10 @@ const completeSettledResponse = (requestContext, invocation, response) => {
     }
 
     if (typeof headers === "string") headers = getResponseHeaderPairs(response);
-    if (!invocation.stream_response) syncFrozenTimeNow();
+    if (!requestContext.streamResponse) syncFrozenTimeNow();
+    trackInflightRequest(requestContext);
     completeStreamOrAsyncResponse(
       requestContext,
-      invocation,
       response,
       isWebSocketAcceptResponse,
       status,
@@ -732,7 +741,7 @@ const completeSettledResponse = (requestContext, invocation, response) => {
       staticBody,
     );
   } catch (error) {
-    failRequestOutcome(requestContext, invocation, error);
+    failRequestOutcome(requestContext, error);
   }
 };
 
@@ -757,7 +766,7 @@ ExecutionContextPrototype.sleep = sleep;
 
 // One request: its context, the worker run under it, and the report of how
 // it went.
-const executeWorker = (invocation) => {
+const executeWorker = (requestContext, url, headers, inputRequestId, body, memoryCall) => {
   const deployment = workerDeployment;
   if (deployment === null) {
     throw new Error("Worker deployment config is not installed");
@@ -766,39 +775,25 @@ const executeWorker = (invocation) => {
   if (worker === undefined) {
     throw new Error("Worker is not installed");
   }
-  const requestContext = new RequestContext(
-    invocation.request_id,
-    null,
-    invocation.request_context_handle,
-    invocation.completion_handle,
-    invocation.memory_request_scope_handle,
-    invocation.request_body_stream_handle,
-    invocation.max_request_body_bytes,
-    invocation.cache_bypass_stale,
-  );
-  if (invocation.request_context_handle > 0) {
-    inflightRequests.set(invocation.request_context_handle, requestContext);
-  }
   const previous = asyncContext.enterRequest(requestContext);
   try {
     const env = workerEnv(worker, deployment);
     let outcome;
-    if (invocation.memory_call) {
-      outcome = invokeMemoryCall(invocation.memory_call, env, worker);
+    if (memoryCall) {
+      outcome = invokeMemoryCall(memoryCall, env, worker);
     } else {
-      const streamHandle = invocation.request_body_stream_handle;
-      const body = invocation.body;
+      const streamHandle = requestContext.requestBodyStreamHandle;
       const requestBody = streamHandle > 0
         ? () => createRequestBodyStream(streamHandle)
         : body ? () => body : undefined;
       const request = fromHostRequest(
-        invocation.url,
-        invocation.method || "GET",
+        url,
+        requestContext.method || "GET",
         requestBody,
-        invocation.headers,
+        headers,
         () => requestSignalOf(requestContext),
       );
-      const ctx = new ExecutionContext(invocation.input_request_id, requestContext);
+      const ctx = new ExecutionContext(inputRequestId, requestContext);
       outcome = worker.fetch(request, env, ctx);
     }
     if (
@@ -806,17 +801,18 @@ const executeWorker = (invocation) => {
       && (typeof outcome === "object" || typeof outcome === "function")
       && typeof outcome.then === "function"
     ) {
+      trackInflightRequest(requestContext);
       const promise = core.isPromise(outcome) ? outcome : PromiseResolve(outcome);
       PromisePrototypeThen(
         promise,
-        (response) => completeSettledResponse(requestContext, invocation, response),
-        (error) => failRequestOutcome(requestContext, invocation, error),
+        (response) => completeSettledResponse(requestContext, response),
+        (error) => failRequestOutcome(requestContext, error),
       );
     } else {
-      completeSettledResponse(requestContext, invocation, outcome);
+      completeSettledResponse(requestContext, outcome);
     }
   } catch (error) {
-    failRequestOutcome(requestContext, invocation, error);
+    failRequestOutcome(requestContext, error);
   } finally {
     asyncContext.restoreRequest(previous);
   }
@@ -846,7 +842,11 @@ dd.executeWorkerHandle = (requestHandle) => {
   setTime(descriptor[14], descriptor[15]);
   const bodyHandle = descriptor[6];
   const body = bodyHandle > 0 ? fromBlobRef(op_blob_take_http_body(bodyHandle), "") : null;
-  executeWorker(new WorkerInvocation(descriptor, body));
+  executeWorker(new RequestContext(
+    descriptor[0], null, descriptor[1], descriptor[2], descriptor[3],
+    descriptor[5], descriptor[10], descriptor[16],
+    descriptor[11], descriptor[9], descriptor[8],
+  ), descriptor[12], descriptor[7], descriptor[13], body, descriptor[4]);
 };
 
 dd.executeWorkerDirect = (
@@ -867,20 +867,11 @@ dd.executeWorkerDirect = (
   headers,
 ) => {
   setTime(nowMs, perfMs);
-  executeWorker(new DirectWorkerInvocation(
-    requestId,
-    requestContextHandle,
-    completionHandle,
-    memoryRequestScopeHandle,
-    requestBodyStreamHandle,
-    headers ?? EMPTY_HEADERS,
-    flags,
-    maxResponseBodyBytes,
-    maxRequestBodyBytes,
-    method ?? DIRECT_METHODS[methodCode],
-    url,
-    inputRequestId ?? requestId,
-  ));
+  executeWorker(new RequestContext(
+    requestId, null, requestContextHandle, completionHandle, memoryRequestScopeHandle,
+    requestBodyStreamHandle, maxRequestBodyBytes, (flags & 2) !== 0,
+    method ?? DIRECT_METHODS[methodCode], maxResponseBodyBytes, (flags & 1) !== 0,
+  ), url, headers ?? EMPTY_HEADERS, inputRequestId ?? requestId, null, null);
 };
 
 const listOf = (input) => (ArrayIsArray(input) ? input : []);

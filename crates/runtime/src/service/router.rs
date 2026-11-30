@@ -538,9 +538,8 @@ impl RuntimeCommand {
             Self::InvokeInternal(invoke) => {
                 let _ = invoke.reply.send(Err(error));
             }
-            Self::InvokeStream { ready, reply, .. } => {
-                let _ = ready.send(Err(error.clone()));
-                let _ = reply.send(Err(error));
+            Self::InvokeStream { ready, .. } => {
+                let _ = ready.send(Err(error));
             }
             Self::OpenWebsocket { reply, .. } => {
                 let _ = reply.send(Err(error));

@@ -128,7 +128,7 @@ async fn public_host_invoke_serves_assets_for_public_workers() {
 
     let request = Request::builder()
         .method("HEAD")
-        .uri("/a.js")
+        .uri("/a.js?version=1")
         .header("host", "assets.example.com")
         .body(Empty::<Bytes>::new())
         .expect("request");

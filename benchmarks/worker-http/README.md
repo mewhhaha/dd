@@ -101,7 +101,19 @@ The binary response-clock experiment improved text on one comparison and left JS
 
 A separate nine-round comparison placed the JavaScript Store and its scheduler on the same Tokio local executor. Compared with this branch, server CPU fell from 152 to 132 µs for text and from 182 to 168 µs for JSON. Text p50 rose from 179 to 187 µs and JSON p50 rose from 212 to 217 µs. P95 also rose on both routes. This branch keeps the separate threads. The local executor probe also needs deadline enforcement outside the thread running the Store before it can serve general worker traffic.
 
-The next dd experiment is to time dispatch and completion handoffs separately. If completion is a large share, try giving an admitted request a single-use reply slot the isolate can complete directly, with timeout and cancellation sharing the same terminal state. Measure p50 and p99 under both sequential and multi-worker load. This changes fewer scheduling responsibilities than merging executors and targets the extra handoff. The CPU savings above set an experimental reference for the larger scheduler redesign.
+### Request bookkeeping after PR 64
+
+With the same Scriptw `876d8c5b` and wtime `576f13ad` pins as the merged baseline, dd uses one JavaScript request record and registers it for abort only when the handler or response needs an asynchronous continuation. Rust drops the unused reply channel for streamed invocations and reuses the validated public URL path for ordinary DNS hosts.
+
+Nine rotated rounds used the release command above with `55fe6f2` as `--baseline-dd`, workerd 2026-11-23, 350 warmups and 1,800 measured requests per route. Times are medians across rounds in µs per request.
+
+| Runtime | Text p50 / p95 | JSON p50 / p95 | Text server CPU | JSON server CPU |
+| --- | ---: | ---: | ---: | ---: |
+| dd `55fe6f2` | 141.1 / 175.4 | 164.9 / 195.2 | 124.1 | 143.2 |
+| dd with less request bookkeeping | 141.3 / 173.8 | 161.5 / 196.6 | 120.7 | 139.3 |
+| workerd | 89.8 / 101.4 | 99.8 / 118.2 | 38.6 | 49.9 |
+
+A separate pilot gave eligible synchronous inline responses a reply slot shared with the scheduler. Eight paired rounds on each of two CPU sets compared both modes of the same binary. With four simultaneous clients hitting four workers, median throughput went from 8.80 to 9.36k requests/sec on two physical cores and from 9.98 to 10.76k on four. The first CPU set also raised single-worker p95 from 183 to 197 µs for text and 203 to 239 µs for JSON. Single-worker results varied on the second CPU set. The pilot was dropped because the latency gain did not reproduce across both CPU sets.
 
 ### Scriptw and wtime handoff
 

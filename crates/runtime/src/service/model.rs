@@ -213,6 +213,7 @@ impl WebSocketOutboundQueue {
 }
 
 pub(super) enum InvocationReply {
+    Stream,
     Worker(oneshot::Sender<Result<WorkerOutput>>),
     WebSocket(oneshot::Sender<Result<WebSocketFrameOutput>>),
 }
@@ -232,6 +233,7 @@ impl From<oneshot::Sender<Result<WebSocketFrameOutput>>> for InvocationReply {
 impl InvocationReply {
     pub(super) fn send(self, result: Result<WorkerOutput>) -> std::result::Result<(), ()> {
         match self {
+            Self::Stream => Err(()),
             Self::Worker(reply) => reply.send(result).map_err(|_| ()),
             Self::WebSocket(reply) => reply
                 .send(result.map(WebSocketFrameOutput::from))
@@ -245,7 +247,9 @@ impl InvocationReply {
     ) -> std::result::Result<(), ()> {
         match self {
             Self::WebSocket(reply) => reply.send(result).map_err(|_| ()),
-            Self::Worker(_) => unreachable!("WebSocket frames require a frame reply channel"),
+            Self::Worker(_) | Self::Stream => {
+                unreachable!("WebSocket frames require a frame reply channel")
+            }
         }
     }
 }

@@ -105,7 +105,6 @@ impl WorkerManager {
                 request,
                 request_body,
                 ready,
-                reply,
             } => {
                 self.register_stream(worker_name.clone(), runtime_request_id.clone(), ready);
                 self.enqueue_invoke(
@@ -120,7 +119,7 @@ impl WorkerManager {
                         target_isolate_id: None,
                         target_generation: None,
                         internal_origin: false,
-                        reply: reply.into(),
+                        reply: InvocationReply::Stream,
                         reply_kind: PendingReplyKind::Stream,
                     },
                     event_tx,

@@ -1,5 +1,6 @@
 use super::*;
 use runtime::FrontCacheDeployment;
+use std::{borrow::Cow, ops::Range};
 pub(crate) async fn handle_dev_worker_request<B>(
     state: AppState,
     request: Request<B>,
@@ -66,7 +67,15 @@ where
             )
             .await;
         }
-        invoke_worker_with_target(state, parts, body, worker_name, url, false).await
+        invoke_worker_with_target(
+            state,
+            parts,
+            body,
+            worker_name,
+            WorkerRequestUrl::from(url),
+            false,
+        )
+        .await
     }
     .await;
     track_response(respond(response), active_request)
@@ -87,7 +96,15 @@ where
     let (parts, body) = request.into_parts();
     let (worker_name, url) =
         parse_invoke_request_uri(parts.uri.path(), parts.uri.path_and_query())?;
-    invoke_worker_with_target(state, parts, body, worker_name, url, false).await
+    invoke_worker_with_target(
+        state,
+        parts,
+        body,
+        worker_name,
+        WorkerRequestUrl::from(url),
+        false,
+    )
+    .await
 }
 
 pub async fn invoke_worker_public<B>(
@@ -105,7 +122,7 @@ where
         &parts.uri,
         &state.public_base_domain,
     )?;
-    let url = build_public_request_url(&parts.headers, &parts.uri)?;
+    let url = build_public_request_target(&parts.headers, &parts.uri)?;
     if ws_upgrade.is_some() {
         ensure_public_worker(&state, &worker_name)?;
         return invoke_worker_websocket_public(state, Request::from_parts(parts, body), ws_upgrade)
@@ -119,7 +136,7 @@ async fn invoke_worker_with_target<B>(
     parts: http::request::Parts,
     body: B,
     worker_name: String,
-    url: String,
+    url: WorkerRequestUrl,
     require_public_worker: bool,
 ) -> ApiResult<Response<ResponseBody>>
 where
@@ -156,7 +173,7 @@ async fn invoke_worker_from_body_stream(
     parts: http::request::Parts,
     request_body_stream: Option<runtime::InvokeRequestBodyReceiver>,
     worker_name: String,
-    url: String,
+    url: WorkerRequestUrl,
     require_public_worker: bool,
 ) -> ApiResult<Response<ResponseBody>> {
     let method = parts.method.as_str().to_string();
@@ -180,7 +197,7 @@ async fn invoke_worker_from_body_stream(
             &worker_name,
             &method,
             request_host_for_matching(&parts.headers, &parts.uri),
-            &worker_asset_path(&url)?,
+            &url.asset_path()?,
             &headers,
             require_public_worker,
         )?;
@@ -195,7 +212,7 @@ async fn invoke_worker_from_body_stream(
 
         let invocation = WorkerInvocation {
             method: method.clone(),
-            url,
+            url: url.value,
             headers,
             body: Vec::new(),
             request_id: request_id.clone(),
@@ -613,6 +630,13 @@ pub(crate) fn build_public_request_url(
     headers: &HeaderMap,
     uri: &http::Uri,
 ) -> Result<String, PlatformError> {
+    Ok(build_public_request_target(headers, uri)?.value)
+}
+
+fn build_public_request_target(
+    headers: &HeaderMap,
+    uri: &http::Uri,
+) -> Result<WorkerRequestUrl, PlatformError> {
     let normalized_path = if uri.path().is_empty() {
         "/"
     } else {
@@ -634,7 +658,19 @@ pub(crate) fn build_public_request_url(
         .scheme_str()
         .map(normalize_public_request_scheme)
         .unwrap_or("https");
-    Ok(format!("{scheme}://{host}{normalized_path}{query_suffix}"))
+    let value = format!("{scheme}://{host}{normalized_path}{query_suffix}");
+    // The incoming URI has already validated the path and query. For a plain
+    // DNS authority, they can be reused at their offsets in the generated URL.
+    let asset_path = (normalized_path.starts_with('/')
+        && value.len() < usize::from(u16::MAX)
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')))
+    .then(|| {
+        let start = scheme.len() + 3 + host.len();
+        start..start + normalized_path.len()
+    });
+    Ok(WorkerRequestUrl { value, asset_path })
 }
 
 fn normalize_public_request_scheme(value: &str) -> &'static str {
@@ -650,11 +686,30 @@ fn normalize_public_request_scheme(value: &str) -> &'static str {
     }
 }
 
-fn worker_asset_path(url: &str) -> Result<String, PlatformError> {
-    let uri: http::Uri = url
-        .parse()
-        .map_err(|error| PlatformError::internal(format!("invalid worker url {url:?}: {error}")))?;
-    Ok(uri.path().to_string())
+struct WorkerRequestUrl {
+    value: String,
+    asset_path: Option<Range<usize>>,
+}
+
+impl From<String> for WorkerRequestUrl {
+    fn from(value: String) -> Self {
+        Self {
+            value,
+            asset_path: None,
+        }
+    }
+}
+
+impl WorkerRequestUrl {
+    fn asset_path(&self) -> Result<Cow<'_, str>, PlatformError> {
+        if let Some(range) = &self.asset_path {
+            return Ok(Cow::Borrowed(&self.value[range.clone()]));
+        }
+        let uri: http::Uri = self.value.parse().map_err(|error| {
+            PlatformError::internal(format!("invalid worker url {:?}: {error}", self.value))
+        })?;
+        Ok(Cow::Owned(uri.path().to_owned()))
+    }
 }
 
 fn request_host_for_matching<'a>(headers: &'a HeaderMap, uri: &'a http::Uri) -> Option<&'a str> {

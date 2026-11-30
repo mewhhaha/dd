@@ -52,7 +52,6 @@ pub(crate) enum RuntimeCommand {
         request: WorkerInvocation,
         request_body: Option<InvokeRequestBodyReceiver>,
         ready: oneshot::Sender<Result<WorkerStreamOutput>>,
-        reply: oneshot::Sender<Result<WorkerOutput>>,
     },
     ServiceBindingFetchStart {
         owner_worker: String,

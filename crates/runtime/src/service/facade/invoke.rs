@@ -84,7 +84,6 @@ impl RuntimeService {
         };
         async move {
             let (ready_tx, ready_rx) = oneshot::channel();
-            let (reply_tx, _reply_rx) = oneshot::channel();
             self.sender
                 .send(RuntimeCommand::InvokeStream {
                     worker_name: worker_name.clone(),
@@ -92,7 +91,6 @@ impl RuntimeService {
                     request,
                     request_body,
                     ready: ready_tx,
-                    reply: reply_tx,
                 })
                 .await
                 .map_err(|_| PlatformError::internal("runtime thread is not available"))?;
