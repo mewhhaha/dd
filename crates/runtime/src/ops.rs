@@ -405,11 +405,7 @@ pub fn register_request_secret_context(
 ) -> u32 {
     state
         .borrow_mut::<RequestSecretContexts>()
-        .insert(RequestSecretContext {
-            execution,
-            canceled: Arc::new(AtomicBool::new(false)),
-            canceled_notify: Arc::new(Notify::new()),
-        })
+        .insert(RequestSecretContext::new(execution))
 }
 
 pub fn register_active_request_context(
@@ -470,13 +466,11 @@ pub fn clear_request_secret_context(state: &mut OpState, request_context_handle:
     state
         .borrow_mut::<ActiveRequestContextHandles>()
         .remove_handle(request_context_handle);
-    if let Some(context) = state
-        .borrow_mut::<RequestSecretContexts>()
-        .remove(request_context_handle)
-    {
-        context.canceled.store(true, Ordering::SeqCst);
-        context.canceled_notify.notify_waiters();
-    }
+    drop(
+        state
+            .borrow_mut::<RequestSecretContexts>()
+            .remove(request_context_handle),
+    );
 }
 
 pub fn cancel_request_secret_context(state: &mut OpState, request_context_handle: u32) {
@@ -484,8 +478,7 @@ pub fn cancel_request_secret_context(state: &mut OpState, request_context_handle
         .borrow::<RequestSecretContexts>()
         .get(request_context_handle)
     {
-        context.canceled.store(true, Ordering::SeqCst);
-        context.canceled_notify.notify_waiters();
+        context.cancel();
     }
 }
 

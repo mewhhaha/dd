@@ -495,11 +495,8 @@ fn http_fetch_context(
             .borrow::<RequestSecretContexts>()
             .get(request_context_handle)
             .map(|context| {
-                (
-                    context.execution.clone(),
-                    context.canceled.clone(),
-                    context.canceled_notify.clone(),
-                )
+                let (canceled, notify) = context.cancellation();
+                (context.execution.clone(), canceled, notify)
             })
     };
     context.ok_or_else(|| "host fetch context is unavailable (request likely canceled)".to_string())

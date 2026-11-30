@@ -1,4 +1,9 @@
 use super::*;
+use std::cell::{Cell, OnceCell};
+use std::sync::LazyLock;
+
+static REQUEST_CONTEXT_SLOT: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("DD_REQUEST_CONTEXT_SLOT").as_deref() == Ok("1"));
 
 pub type RequestBodyChunk = std::result::Result<Bytes, String>;
 pub type RequestBodyReceiver = mpsc::Receiver<RequestBodyChunk>;
@@ -201,12 +206,27 @@ pub(crate) struct MemoryRequestScope {
     pub(crate) owner_epoch: i64,
 }
 
-#[derive(Default)]
 pub struct ActiveRequestContextHandles {
+    use_slot: bool,
+    slot: Option<ActiveRequestContext>,
+    next_completion: u32,
     request_ids: HashMap<String, u32>,
     contexts: HashMap<u32, ActiveRequestContext>,
     /// The request context handle behind each completion handle.
-    completion_handles: HandleTable<u32>,
+    completion_handles: HashMap<u32, u32>,
+}
+
+impl Default for ActiveRequestContextHandles {
+    fn default() -> Self {
+        Self {
+            use_slot: *REQUEST_CONTEXT_SLOT,
+            slot: None,
+            next_completion: 0,
+            request_ids: HashMap::new(),
+            contexts: HashMap::new(),
+            completion_handles: HashMap::new(),
+        }
+    }
 }
 
 impl ActiveRequestContextHandles {
@@ -217,29 +237,53 @@ impl ActiveRequestContextHandles {
         {
             return 0;
         }
-        let completion_handle = self
-            .completion_handles
-            .insert(context.request_context_handle);
+        let completion_handle = loop {
+            self.next_completion = self.next_completion.wrapping_add(1);
+            if self.next_completion != 0
+                && self
+                    .slot
+                    .as_ref()
+                    .is_none_or(|slot| slot.completion_handle != self.next_completion)
+                && !self.completion_handles.contains_key(&self.next_completion)
+            {
+                break self.next_completion;
+            }
+        };
         context.completion_handle = completion_handle;
-        if let Some(previous) = self
-            .request_ids
-            .insert(context.request_id.clone(), context.request_context_handle)
-            && let Some(previous_context) = self.contexts.remove(&previous)
-        {
-            self.completion_handles
-                .remove(previous_context.completion_handle);
+        if self.use_slot && self.slot.is_none() && self.contexts.is_empty() {
+            self.slot = Some(context);
+            return completion_handle;
         }
-        if let Some(previous) = self
-            .contexts
-            .insert(context.request_context_handle, context.clone())
-        {
-            self.request_ids.remove(&previous.request_id);
-            self.completion_handles.remove(previous.completion_handle);
+        if let Some(first) = self.slot.take() {
+            self.insert_mapped(first);
         }
+        self.insert_mapped(context);
         completion_handle
     }
 
+    fn insert_mapped(&mut self, context: ActiveRequestContext) {
+        let request_handle = context.request_context_handle;
+        let completion_handle = context.completion_handle;
+        if let Some(previous) = self
+            .request_ids
+            .insert(context.request_id.clone(), request_handle)
+            && let Some(previous_context) = self.contexts.remove(&previous)
+        {
+            self.completion_handles
+                .remove(&previous_context.completion_handle);
+        }
+        if let Some(previous) = self.contexts.insert(request_handle, context) {
+            self.request_ids.remove(&previous.request_id);
+            self.completion_handles.remove(&previous.completion_handle);
+        }
+        self.completion_handles
+            .insert(completion_handle, request_handle);
+    }
+
     pub(crate) fn get_request(&self, request_id: &str) -> Option<u32> {
+        if let Some(slot) = &self.slot {
+            return (slot.request_id == request_id).then_some(slot.request_context_handle);
+        }
         self.request_ids
             .get(request_id)
             .copied()
@@ -247,13 +291,23 @@ impl ActiveRequestContextHandles {
     }
 
     pub(crate) fn get_completion(&self, completion_handle: u32) -> Option<&ActiveRequestContext> {
-        let request_context_handle = self.completion_handles.get(completion_handle)?;
+        if let Some(slot) = &self.slot {
+            return (slot.completion_handle == completion_handle).then_some(slot);
+        }
+        let request_context_handle = self.completion_handles.get(&completion_handle)?;
         self.contexts.get(request_context_handle)
     }
 
+    fn get_completion_mut(&mut self, completion_handle: u32) -> Option<&mut ActiveRequestContext> {
+        if let Some(slot) = &mut self.slot {
+            return (slot.completion_handle == completion_handle).then_some(slot);
+        }
+        let request_context_handle = self.completion_handles.get(&completion_handle)?;
+        self.contexts.get_mut(request_context_handle)
+    }
+
     pub(crate) fn increment_wait_until(&mut self, completion_handle: u32) -> Option<usize> {
-        let request_context_handle = self.completion_handles.get(completion_handle)?;
-        let context = self.contexts.get_mut(request_context_handle)?;
+        let context = self.get_completion_mut(completion_handle)?;
         context.wait_until_count = context.wait_until_count.saturating_add(1);
         Some(context.wait_until_count)
     }
@@ -262,8 +316,7 @@ impl ActiveRequestContextHandles {
         &mut self,
         completion_handle: u32,
     ) -> Option<ActiveRequestContext> {
-        let request_context_handle = self.completion_handles.get(completion_handle)?;
-        let context = self.contexts.get_mut(request_context_handle)?;
+        let context = self.get_completion_mut(completion_handle)?;
         if context.wait_until_done_sent {
             return None;
         }
@@ -275,6 +328,9 @@ impl ActiveRequestContextHandles {
         if request_context_handle == 0 {
             return None;
         }
+        if let Some(slot) = &self.slot {
+            return (slot.request_context_handle == request_context_handle).then_some(slot);
+        }
         self.contexts.get(&request_context_handle)
     }
 
@@ -282,9 +338,19 @@ impl ActiveRequestContextHandles {
         if handle == 0 {
             return None;
         }
+        if let Some(slot) = &self.slot {
+            return (slot.request_context_handle == handle)
+                .then(|| self.slot.take())
+                .flatten();
+        }
         let context = self.contexts.remove(&handle)?;
         self.request_ids.remove(&context.request_id);
-        self.completion_handles.remove(context.completion_handle);
+        self.completion_handles.remove(&context.completion_handle);
+        if self.use_slot && self.contexts.len() == 1 {
+            self.slot = self.contexts.drain().next().map(|(_, context)| context);
+            self.request_ids.clear();
+            self.completion_handles.clear();
+        }
         Some(context)
     }
 }
@@ -438,14 +504,56 @@ pub(crate) struct RequestExecutionContextInit {
 
 pub(crate) struct RequestSecretContext {
     pub(crate) execution: RequestExecutionContext,
-    pub(crate) canceled: Arc<AtomicBool>,
-    pub(crate) canceled_notify: Arc<Notify>,
+    canceled: Cell<bool>,
+    observers: OnceCell<(Arc<AtomicBool>, Arc<Notify>)>,
+}
+
+impl RequestSecretContext {
+    pub(crate) fn new(execution: RequestExecutionContext) -> Self {
+        let context = Self {
+            execution,
+            canceled: Cell::new(false),
+            observers: OnceCell::new(),
+        };
+        if !*REQUEST_CONTEXT_SLOT {
+            context.observers();
+        }
+        context
+    }
+
+    fn observers(&self) -> &(Arc<AtomicBool>, Arc<Notify>) {
+        self.observers.get_or_init(|| {
+            (
+                Arc::new(AtomicBool::new(self.canceled.get())),
+                Arc::new(Notify::new()),
+            )
+        })
+    }
+
+    pub(crate) fn cancellation(&self) -> (Arc<AtomicBool>, Arc<Notify>) {
+        self.observers().clone()
+    }
+
+    pub(crate) fn is_canceled(&self) -> bool {
+        self.canceled.get()
+            || self
+                .observers
+                .get()
+                .is_some_and(|(flag, _)| flag.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn cancel(&self) {
+        self.canceled.set(true);
+        if let Some((flag, notify)) = self.observers.get() {
+            flag.store(true, Ordering::SeqCst);
+            notify.notify_waiters();
+        }
+    }
 }
 
 impl Drop for RequestSecretContext {
     fn drop(&mut self) {
-        self.canceled.store(true, Ordering::Release);
-        self.canceled_notify.notify_waiters();
+        self.cancel();
     }
 }
 
@@ -557,6 +665,78 @@ mod tests {
         assert!(handles.get_handle(42).is_none());
         assert!(handles.get_completion(completion).is_none());
         assert!(handles.mark_wait_until_done(completion).is_none());
+    }
+
+    #[test]
+    fn active_request_slot_preserves_wait_until_and_handle_identity_on_promotion() {
+        let context = |handle, request: &str| ActiveRequestContext {
+            request_context_handle: handle,
+            completion_handle: 0,
+            request_id: request.to_string(),
+            completion_token: format!("token-{handle}"),
+            wait_until_count: 0,
+            wait_until_done_sent: false,
+        };
+        let mut handles = ActiveRequestContextHandles {
+            use_slot: true,
+            next_completion: u32::MAX - 1,
+            ..Default::default()
+        };
+        let first = handles.insert(context(20, "first"));
+        assert_eq!(first, u32::MAX);
+        assert_eq!(handles.increment_wait_until(first), Some(1));
+        let second = handles.insert(context(21, "second"));
+        assert_eq!(second, 1);
+        assert!(handles.slot.is_none());
+        assert_eq!(handles.get_request("first"), Some(20));
+        assert_eq!(handles.remove_handle(21).unwrap().request_id, "second");
+        assert!(handles.get_completion(second).is_none());
+        assert_eq!(handles.slot.as_ref().unwrap().completion_handle, first);
+        assert_eq!(
+            handles
+                .mark_wait_until_done(first)
+                .unwrap()
+                .wait_until_count,
+            1
+        );
+        assert!(handles.mark_wait_until_done(first).is_none());
+
+        let replacement = handles.insert(context(22, "first"));
+        assert_ne!(replacement, first);
+        assert!(handles.get_completion(first).is_none());
+        assert_eq!(handles.get_request("first"), Some(22));
+        assert_eq!(
+            handles
+                .get_completion(replacement)
+                .unwrap()
+                .request_context_handle,
+            22
+        );
+        assert!(handles.remove_handle(20).is_none());
+    }
+
+    #[test]
+    fn late_cancellation_observer_sees_prior_cancel_and_drop_notifies_live_observer() {
+        use futures_util::FutureExt;
+
+        let context = || RequestSecretContext {
+            execution: RequestExecutionContext::default(),
+            canceled: Cell::new(false),
+            observers: OnceCell::new(),
+        };
+        let unobserved = context();
+        unobserved.cancel();
+        assert!(unobserved.observers.get().is_none());
+        let (flag, _) = unobserved.cancellation();
+        assert!(flag.load(Ordering::SeqCst));
+
+        let observed = context();
+        let (flag, notifier) = observed.cancellation();
+        let mut notified = std::pin::pin!(notifier.notified());
+        notified.as_mut().enable();
+        drop(observed);
+        assert!(flag.load(Ordering::SeqCst));
+        assert!(notified.now_or_never().is_some());
     }
 }
 

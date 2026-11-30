@@ -104,11 +104,10 @@ pub(super) async fn op_service_binding_fetch(
         else {
             return Err(OpError::new("service binding request scope is unavailable"));
         };
-        if parent.canceled.load(Ordering::Acquire) {
+        if parent.is_canceled() {
             return Err(OpError::new("service binding request was aborted"));
         }
-        let parent_canceled = Arc::clone(&parent.canceled);
-        let parent_notify = Arc::clone(&parent.canceled_notify);
+        let (parent_canceled, parent_notify) = parent.cancellation();
         let subrequest_id = format!(
             "{}:service:{}",
             caller_request_id,

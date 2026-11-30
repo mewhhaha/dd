@@ -205,7 +205,7 @@ pub(in crate::ops) async fn op_memory_atomic_begin(
             key.len()
         ))));
     }
-    let (store, namespace, canceled, canceled_notify) = {
+    let (store, namespace, (canceled, canceled_notify)) = {
         let op_state = state.borrow();
         let request = op_state
             .borrow::<RequestSecretContexts>()
@@ -219,8 +219,7 @@ pub(in crate::ops) async fn op_memory_atomic_begin(
         (
             op_state.borrow::<MemoryStore>().clone(),
             crate::memory::worker_namespace(worker, &binding),
-            Arc::clone(&request.canceled),
-            Arc::clone(&request.canceled_notify),
+            request.cancellation(),
         )
     };
     let cancellation = canceled_notify.notified();
@@ -385,7 +384,7 @@ pub(in crate::ops) async fn op_memory_batch_begin(
         .borrow()
         .borrow::<RequestSecretContexts>()
         .get(request_context_handle)
-        .is_none_or(|request| request.canceled.load(Ordering::SeqCst))
+        .is_none_or(RequestSecretContext::is_canceled)
     {
         return Err(OpError::new("memory transaction request was canceled"));
     }

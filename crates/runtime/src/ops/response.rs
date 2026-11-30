@@ -369,12 +369,13 @@ impl ResponseSink {
             .borrow::<RequestSecretContexts>()
             .get(context.request_context_handle)
             .ok_or_else(missing)?;
+        let (canceled, notify) = request.cancellation();
         Ok(Self {
             context,
             limits: state.borrow::<RuntimeExecutionLimits>().clone(),
             sender: state.borrow::<IsolateEventSender>().0.clone(),
-            canceled: request.canceled.clone(),
-            notify: request.canceled_notify.clone(),
+            canceled,
+            notify,
         })
     }
 

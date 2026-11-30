@@ -30,7 +30,7 @@ pub(super) async fn op_memory_lease_acquire(
                 binding.len(), key.len()
             )));
         }
-        let (store, namespace, canceled, canceled_notify) = {
+        let (store, namespace, (canceled, canceled_notify)) = {
             let op_state = state.borrow();
             let request = op_state.borrow::<RequestSecretContexts>().get(request_context_handle)
                 .ok_or_else(|| PlatformError::runtime("memory lease request is unavailable"))?;
@@ -38,8 +38,7 @@ pub(super) async fn op_memory_lease_acquire(
             (
                 op_state.borrow::<MemoryStore>().clone(),
                 crate::memory::worker_namespace(worker, &binding),
-                Arc::clone(&request.canceled),
-                Arc::clone(&request.canceled_notify),
+                request.cancellation(),
             )
         };
         let cancellation = canceled_notify.notified();

@@ -16,7 +16,7 @@ pub(in crate::ops) async fn op_memory_read_begin(
                 "memory read requires binding and key within 1024 bytes",
             ));
         }
-        let (store, namespace, canceled, canceled_notify) = {
+        let (store, namespace, (canceled, canceled_notify)) = {
             let op_state = state.borrow();
             let request = op_state
                 .borrow::<RequestSecretContexts>()
@@ -26,8 +26,7 @@ pub(in crate::ops) async fn op_memory_read_begin(
             (
                 op_state.borrow::<MemoryStore>().clone(),
                 crate::memory::worker_namespace(worker, &binding),
-                Arc::clone(&request.canceled),
-                Arc::clone(&request.canceled_notify),
+                request.cancellation(),
             )
         };
         let cancellation = canceled_notify.notified();
@@ -54,7 +53,7 @@ pub(in crate::ops) async fn op_memory_read_begin(
         if op_state
             .borrow::<RequestSecretContexts>()
             .get(request_context_handle)
-            .is_none_or(|request| request.canceled.load(Ordering::SeqCst))
+            .is_none_or(RequestSecretContext::is_canceled)
         {
             return Err(PlatformError::runtime("memory read request was canceled"));
         }
