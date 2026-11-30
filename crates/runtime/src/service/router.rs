@@ -923,6 +923,7 @@ async fn run_worker_scheduler(
                 else=>Turn::Stop,
             }
         };
+        state.restore_direct_reply();
         let SchedulerState {
             manager,
             receiver,

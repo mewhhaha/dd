@@ -24,6 +24,36 @@ impl SchedulerState {
         }
     }
 
+    // The scheduler recovered its manager before any ordinary turn can
+    // observe, cancel or retire this invocation.
+    pub(super) fn restore_direct_reply(&mut self) {
+        let Some(ticket) = &mut self.ticket else {
+            return;
+        };
+        let Some(reply) = ticket.local_reply.take() else {
+            return;
+        };
+        let manager = &mut self.manager;
+        let pool = manager
+            .workers
+            .get_mut(reply.worker.as_ref())
+            .and_then(|worker| worker.pools.get_mut(&ticket.generation))
+            .expect("parked direct reply retains its originating pool");
+        let isolate = pool
+            .isolates
+            .iter_mut()
+            .find(|isolate| isolate.id == ticket.isolate)
+            .expect("parked direct reply retains its originating isolate");
+        reply.register(
+            &ticket.request,
+            &ticket.completion,
+            &mut isolate.pending_replies,
+            &mut manager.stream_registrations,
+            manager.config.max_response_body_bytes,
+        );
+        tracing::trace!(target: "dd_direct_admission", "gave direct reply back to worker scheduler");
+    }
+
     fn eligible(&self, target: &InvocationTarget) -> bool {
         if !self.receiver.is_empty()
             || !self.internal_receiver.is_empty()
@@ -64,6 +94,7 @@ impl SchedulerState {
         &mut self,
         worker: &str,
         invoke: AdmittedStream,
+        keep_local_reply: bool,
     ) -> std::result::Result<AdmittedTicket, AdmittedStream> {
         let manager = &mut self.manager;
         if worker.trim() != worker
@@ -119,41 +150,31 @@ impl SchedulerState {
         }
         isolate.served_requests += 1;
         isolate.inflight_count += 1;
-        isolate.pending_replies.insert(
-            runtime_request_id.clone(),
-            PendingReply {
-                wasm_cancel: None,
-                completion_token: completion_token.clone(),
-                canceled: false,
-                memory_key: None,
-                active_memory_lease: None,
-                memory_outbox_shard: None,
-                internal_origin: false,
-                reply: InvocationReply::Stream,
-                completion_meta,
-                kind: PendingReplyKind::Stream,
-                dispatched_at,
-            },
-        );
-        manager.stream_registrations.insert(
-            runtime_request_id.clone(),
-            StreamRegistration {
-                worker_name: worker.to_string(),
-                completion_token: Some(completion_token.clone()),
-                ready: Some(ready),
-                body_sender: None,
-                completion: None,
-                pending_send: None,
-                bytes_sent: 0,
-                max_bytes: manager.config.max_response_body_bytes,
-            },
-        );
+        let reply = DirectStreamReply {
+            worker: Arc::clone(&pool.request_context.worker_name),
+            dispatched_at,
+            completion_meta,
+            ready,
+        };
+        let local_reply = if keep_local_reply {
+            Some(reply)
+        } else {
+            reply.register(
+                &runtime_request_id,
+                &completion_token,
+                &mut isolate.pending_replies,
+                &mut manager.stream_registrations,
+                manager.config.max_response_body_bytes,
+            );
+            None
+        };
         let ticket = AdmittedTicket {
             generation,
             isolate: isolate.id,
             request: runtime_request_id,
             completion: completion_token,
             direct: true,
+            local_reply,
         };
         drop(admission);
         permit.send(command);
@@ -187,6 +208,69 @@ pub(super) struct AdmittedTicket {
     request: String,
     completion: String,
     direct: bool,
+    local_reply: Option<DirectStreamReply>,
+}
+
+/// The reply stays with the parked manager while only the direct dispatch and
+/// finish paths can observe it. Any scheduler turn restores normal registrations.
+struct DirectStreamReply {
+    worker: Arc<str>,
+    dispatched_at: Instant,
+    completion_meta: Option<PendingReplyMeta>,
+    ready: oneshot::Sender<Result<WorkerStreamOutput>>,
+}
+
+impl DirectStreamReply {
+    fn register(
+        self,
+        request_id: &str,
+        completion: &str,
+        pending_replies: &mut HashMap<String, PendingReply>,
+        streams: &mut HashMap<String, StreamRegistration>,
+        max_bytes: usize,
+    ) {
+        pending_replies.insert(
+            request_id.to_string(),
+            PendingReply {
+                wasm_cancel: None,
+                completion_token: completion.to_string(),
+                canceled: false,
+                memory_key: None,
+                active_memory_lease: None,
+                memory_outbox_shard: None,
+                internal_origin: false,
+                reply: InvocationReply::Stream,
+                completion_meta: self.completion_meta,
+                kind: PendingReplyKind::Stream,
+                dispatched_at: self.dispatched_at,
+            },
+        );
+        streams.insert(
+            request_id.to_string(),
+            StreamRegistration {
+                worker_name: self.worker.to_string(),
+                completion_token: Some(completion.to_string()),
+                ready: Some(self.ready),
+                body_sender: None,
+                completion: None,
+                pending_send: None,
+                bytes_sent: 0,
+                max_bytes,
+            },
+        );
+    }
+
+    fn complete(self, output: WorkerOutput, body: Bytes) -> CompletedStreamDelivery {
+        CompletedStreamDelivery {
+            unused_reply: None,
+            ready: self.ready,
+            output: WorkerStreamOutput {
+                status: output.status,
+                headers: output.headers,
+                body: WorkerStreamBody::completed(body),
+            },
+        }
+    }
 }
 
 struct AdmittedStream {
@@ -199,6 +283,7 @@ struct AdmittedStream {
 pub(in crate::service) struct IdleScheduler {
     pub(super) terminal: bool,
     direct: bool,
+    local_reply: bool,
     state: StdMutex<Option<Box<SchedulerState>>>,
 }
 
@@ -208,6 +293,7 @@ impl IdleScheduler {
             state: StdMutex::new(None),
             terminal: std::env::var("DD_IDLE_MANAGER_FINISH").as_deref() == Ok("1"),
             direct: std::env::var("DD_IDLE_MANAGER_DIRECT").as_deref() == Ok("1"),
+            local_reply: std::env::var("DD_IDLE_MANAGER_LOCAL_REPLY").as_deref() == Ok("1"),
         }
     }
 
@@ -272,7 +358,7 @@ impl IdleScheduler {
             ready,
         };
         let invoke = if self.direct {
-            match worker.try_start_direct(&worker_name, invoke) {
+            match worker.try_start_direct(&worker_name, invoke, self.terminal && self.local_reply) {
                 Ok(ticket) => {
                     if self.terminal {
                         worker.ticket = Some(ticket);
@@ -317,6 +403,7 @@ impl IdleScheduler {
                     request,
                     completion: pending.completion_token.clone(),
                     direct: false,
+                    local_reply: None,
                 })
             })();
         }
@@ -385,31 +472,42 @@ impl IdleScheduler {
             || isolate.id != *isolate_id
             || isolate.inflight_count != 1
             || !isolate.pending_wait_until.is_empty()
-            || isolate.pending_replies.len() != 1
+            || isolate.pending_replies.len() != usize::from(ticket.local_reply.is_none())
         {
             return Err(event);
         }
-        let Some(pending) = isolate.pending_replies.get(request_id) else {
-            return Err(event);
-        };
-        let Some(stream) = state.manager.stream_registrations.get(request_id) else {
-            return Err(event);
-        };
-        if pending.dispatched_at.elapsed() >= state.manager.config.request_wall_timeout
-            || pending.canceled
-            || pending.internal_origin
-            || !matches!(pending.kind, PendingReplyKind::Stream)
-            || &pending.completion_token != completion_token
-            || pending.active_memory_lease.is_some()
-            || pending.memory_outbox_shard.is_some()
-            || &stream.worker_name != worker_name
-            || stream.completion_token.as_ref() != Some(completion_token)
-            || stream.ready.is_none()
-            || stream.pending_send.is_some()
-            || stream.body_sender.is_some()
-            || stream.completion.is_some()
-        {
-            return Err(event);
+        let direct = ticket.direct
+            && !tracing::enabled!(target: "runtime::service::dispatch::completion", Level::DEBUG);
+        if let Some(reply) = &ticket.local_reply {
+            if !direct
+                || reply.dispatched_at.elapsed() >= state.manager.config.request_wall_timeout
+                || reply.worker.as_ref() != worker_name
+            {
+                return Err(event);
+            }
+        } else {
+            let Some(pending) = isolate.pending_replies.get(request_id) else {
+                return Err(event);
+            };
+            let Some(stream) = state.manager.stream_registrations.get(request_id) else {
+                return Err(event);
+            };
+            if pending.dispatched_at.elapsed() >= state.manager.config.request_wall_timeout
+                || pending.canceled
+                || pending.internal_origin
+                || !matches!(pending.kind, PendingReplyKind::Stream)
+                || &pending.completion_token != completion_token
+                || pending.active_memory_lease.is_some()
+                || pending.memory_outbox_shard.is_some()
+                || &stream.worker_name != worker_name
+                || stream.completion_token.as_ref() != Some(completion_token)
+                || stream.ready.is_none()
+                || stream.pending_send.is_some()
+                || stream.body_sender.is_some()
+                || stream.completion.is_some()
+            {
+                return Err(event);
+            }
         }
         let RuntimeEvent::RequestFinished {
             worker_name,
@@ -425,22 +523,29 @@ impl IdleScheduler {
         else {
             unreachable!()
         };
-        let direct = ticket.direct
-            && !tracing::enabled!(target: "runtime::service::dispatch::completion", Level::DEBUG);
-        state.ticket = None;
+        let ticket = state.ticket.take().expect("checked terminal ticket");
         if direct {
-            isolate.pending_replies.remove(&request_id);
             isolate.inflight_count -= 1;
             isolate.last_used_at = Instant::now();
+            if ticket.local_reply.is_none() {
+                isolate.pending_replies.remove(&request_id);
+            }
             pool.log_stats("complete");
+            let delivery = if let Some(reply) = ticket.local_reply {
+                Some(reply.complete(
+                    result.expect("checked successful direct reply"),
+                    completed_stream_body.expect("checked completed direct reply body"),
+                ))
+            } else {
+                state.manager.complete_stream_registration(
+                    &worker_name,
+                    &request_id,
+                    &completion_token,
+                    result,
+                    completed_stream_body,
+                )
+            };
             state.manager.clear_revalidation_for_request(&request_id);
-            let delivery = state.manager.complete_stream_registration(
-                &worker_name,
-                &request_id,
-                &completion_token,
-                result,
-                completed_stream_body,
-            );
             state.publish_idle(&worker_name);
             state.offered = true;
             drop(slot);
