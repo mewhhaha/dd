@@ -3140,7 +3140,7 @@ fn register_dd_foreigns(
     ] {
         embedded
             .register_foreign_borrowed(linker, "dd", name, move |caller, args| {
-                let fallback = || ForeignValue::StringUtf16(vec![u16::from(b'F')]);
+                let fallback = || ForeignValue::NumberPair([-1.0, 0.0]);
                 let state_ptr = caller
                     .data()
                     .user_data::<StatePtr>()
@@ -3231,11 +3231,12 @@ fn register_dd_foreigns(
                     body,
                     finish_wait_until: args.number(7)? != 0.0,
                 };
-                let encoded = match complete(&mut state.op_state.borrow_mut(), response) {
-                    Some((wall, monotonic)) => str_to_utf16(&format!("2{wall},{monotonic}")),
-                    None => vec![u16::from(b'n')],
+                // Negative wall-clock sentinels carry the two existing handoffs.
+                let clocks = match complete(&mut state.op_state.borrow_mut(), response) {
+                    Some((wall, monotonic)) => [wall as f64, monotonic],
+                    None => [-2.0, 0.0],
                 };
-                Ok(ForeignValue::StringUtf16(encoded))
+                Ok(ForeignValue::NumberPair(clocks))
             })
             .map_err(|error| Error::new(format!("register_foreign {name}: {error}")))?;
     }

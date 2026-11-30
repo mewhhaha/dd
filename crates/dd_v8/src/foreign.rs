@@ -75,7 +75,7 @@ pub(crate) fn registry() -> Result<ForeignModuleRegistry, ForeignDeclarationErro
                 StringUtf16,
                 Number,
             ],
-            ResultType::StringUtf16,
+            ResultType::NumberPair,
         ),
         (
             "call_sync_resp_inline_bytes",
@@ -89,7 +89,7 @@ pub(crate) fn registry() -> Result<ForeignModuleRegistry, ForeignDeclarationErro
                 Bytes,
                 Number,
             ],
-            ResultType::StringUtf16,
+            ResultType::NumberPair,
         ),
         ("utf8_encode", &[StringUtf16], ResultType::Bytes),
         (

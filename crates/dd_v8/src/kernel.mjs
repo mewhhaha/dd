@@ -2517,7 +2517,9 @@ function _makeSyncOp(opId, name) {
             const resp = text
               ? call_sync_resp_inline(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0)
               : call_sync_resp_inline_bytes(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0);
-            if (resp[0] !== "F") return _decodeStrValue(resp);
+            const wall = resp[0];
+            if (wall >= 0) return resp;
+            if (wall === -2) return null;
           }
         }
       }
