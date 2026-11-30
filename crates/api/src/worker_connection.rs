@@ -18,6 +18,9 @@ const OFFER: u8 = 1;
 const LOCAL: u8 = 2;
 const RECLAIMED: u8 = 3;
 
+const WORKER_PROBE_INTERVAL: Duration = Duration::from_millis(5);
+const WORKER_PROBE_TIMEOUT: Duration = Duration::from_millis(4);
+
 static LOCAL_REACTOR: LazyLock<bool> =
     LazyLock::new(|| std::env::var("DD_HTTP_LOCAL_REACTOR").as_deref() == Ok("1"));
 static SINGLE_REACTOR: LazyLock<bool> = LazyLock::new(|| {
@@ -277,6 +280,19 @@ impl Drop for StopLocal {
         self.0.abort();
     }
 }
+
+async fn worker_probe(handle: &Handle) -> bool {
+    tokio::time::sleep(WORKER_PROBE_INTERVAL).await;
+    let task = handle.spawn(async {});
+    let _stop = StopLocal(task.abort_handle());
+    // A short scheduling pause should not permanently move a healthy connection.
+    // A stalled worker still yields the socket to the independent executor.
+    matches!(
+        tokio::time::timeout(WORKER_PROBE_TIMEOUT, task).await,
+        Ok(Ok(()))
+    )
+}
+
 impl<F: Future<Output = ()>> Driver<F> {
     fn wait_for_retirement(&self, retirement: runtime::worker_http::WorkerRetirement) {
         self.state
@@ -376,10 +392,7 @@ pub(super) async fn serve<F: Future<Output = ()> + Send + 'static>(
                 _=&mut local=>break,
                 _=topology.changed()=>break,
                 ()=affinity.changed.notified()=>{if affinity.phase.load(Ordering::Acquire)!=LOCAL{break}},
-                ()=tokio::time::sleep(Duration::from_millis(5))=>{
-                    // A long-running guest must never pin the external I/O or cancellation.
-                    if !matches!(tokio::time::timeout(Duration::from_millis(1),handle.spawn(async{})).await,Ok(Ok(()))){break}
-                }
+                healthy = worker_probe(&handle) => { if !healthy { break } }
             }
         }
         affinity.reclaim();
