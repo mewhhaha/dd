@@ -73,27 +73,20 @@ return (() => {
     PATCH: "PATCH",
   };
   const methodOf = (m) => common[m] ?? core.ops.op_request_method(m);
-  function defaults(url, method, list = []) {
+  // The Fetch defaults live in the public getters. Only explicit overrides are
+  // stored in a request's private record and copied by new Request or clone.
+  function defaults(url, method, list = [], makeBody = null, makeSignal = null) {
     return {
       __proto__: null,
       url,
       method,
       blob: p.StringPrototypeStartsWith(url, "blob:") ? resolveObjectURL(url) : undefined,
-      redirect: "follow",
-      cache: "default",
-      mode: "cors",
-      credentials: "same-origin",
-      referrerPolicy: "",
-      referrer: "about:client",
-      integrity: "",
-      keepalive: false,
-      headers: null,
       list: typeof list === "string" ? null : list,
       encodedHeaders: typeof list === "string" ? list : null,
       body: null,
-      makeBody: null,
+      makeBody,
       signal: null,
-      makeSignal: null,
+      makeSignal,
     };
   }
   function copyState(old) {
@@ -212,28 +205,28 @@ return (() => {
       return (s.headers ??= H.headersFromHeaderList(headerList(s), "request"));
     }
     get redirect() {
-      return state(this).redirect;
+      return state(this).redirect ?? "follow";
     }
     get cache() {
-      return state(this).cache;
+      return state(this).cache ?? "default";
     }
     get credentials() {
-      return state(this).credentials;
+      return state(this).credentials ?? "same-origin";
     }
     get integrity() {
-      return state(this).integrity;
+      return state(this).integrity ?? "";
     }
     get keepalive() {
-      return state(this).keepalive;
+      return state(this).keepalive ?? false;
     }
     get mode() {
-      return state(this).mode;
+      return state(this).mode ?? "cors";
     }
     get referrer() {
-      return state(this).referrer;
+      return state(this).referrer ?? "about:client";
     }
     get referrerPolicy() {
-      return state(this).referrerPolicy;
+      return state(this).referrerPolicy ?? "";
     }
     get signal() {
       return signalOf(state(this));
@@ -262,12 +255,10 @@ return (() => {
   B.mixinBody(Request.prototype, body, mime);
   c.Request = idl.createInterfaceConverter("Request", Request.prototype);
   function fromHostRequest(url, method, makeBody, headers, makeSignal) {
-    const s = defaults(url, methodOf(method), headers?.length ? headers : undefined);
-    if ((s.method === "GET" || s.method === "HEAD") && makeBody != null)
+    const normalized = methodOf(method);
+    if ((normalized === "GET" || normalized === "HEAD") && makeBody != null)
       throw new p.TypeError("Request with GET/HEAD method cannot have body");
-    s.makeBody = makeBody ?? null;
-    s.makeSignal = makeSignal ?? null;
-    return wrap(s);
+    return wrap(defaults(url, normalized, headers?.length ? headers : undefined, makeBody, makeSignal));
   }
   function takeStaticRequest(request) {
     const inner = bodyOf(state(request));
