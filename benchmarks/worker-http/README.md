@@ -97,6 +97,12 @@ In dd experimental, the isolate accounts for 105.1 µs of text CPU time and 164.
 
 The binary response-clock experiment improved text on one comparison and left JSON p50 flat while increasing its p95. The branch keeps the existing clock format.
 
+### Scheduler experiment
+
+A separate nine-round comparison placed the JavaScript Store and its scheduler on the same Tokio local executor. Compared with this branch, server CPU fell from 152 to 132 µs for text and from 182 to 168 µs for JSON. Text p50 rose from 179 to 187 µs and JSON p50 rose from 212 to 217 µs. P95 also rose on both routes. This branch keeps the separate threads. The local executor probe also needs deadline enforcement outside the thread running the Store before it can serve general worker traffic.
+
+The next dd experiment is to time dispatch and completion handoffs separately. If completion is a large share, try giving an admitted request a single-use reply slot the isolate can complete directly, with timeout and cancellation sharing the same terminal state. Measure p50 and p99 under both sequential and multi-worker load. This changes fewer scheduling responsibilities than merging executors and targets the extra handoff. The CPU savings above set an experimental reference for the larger scheduler redesign.
+
 ### Scriptw and wtime handoff
 
 A guest-only benchmark repeated the same 128-row parse, sum and stringify kernel in one live process. Each sample ran 5,000 checked iterations and excluded process start, compilation, HTTP and Web API code. It compared dd’s dynamically compiled JavaScript with a directly compiled `NativeHost` module using the same Scriptw and wtime pins. Across two runs, median times ranged from 10.3–10.8 µs on Node 26.13.1 (V8 14.6), 18.7–23.7 µs through dd, and 19.6–20.3 µs in the directly compiled module. Parse alone took 10.0–10.1, 17.0–17.2 and 16.5–17.8 µs respectively. Compiling earlier can remove cold-path work. The direct module still shows a warm parser gap.
