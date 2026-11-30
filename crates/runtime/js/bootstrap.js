@@ -212,13 +212,14 @@ function ensureAbortGlobals() {
 function setFrozenTime(nowMs, perfMs) {
   // Both the host and the request bootstrap call this at every I/O boundary.
   if (perfMs === undefined) perfMs = nowMs;
-  const nextNowMs = Number(nowMs);
-  if (NumberIsFinite(nextNowMs)) {
+  const nextNowMs = typeof nowMs === "number" ? nowMs : Number(nowMs);
+  if (nextNowMs > -Infinity && nextNowMs < Infinity) {
     frozenNowMs = nextNowMs;
   }
-  const nextPerfMs = Number(perfMs);
-  if (NumberIsFinite(nextPerfMs)) {
-    frozenPerfMs = primordials.MathMax(frozenPerfMs, nextPerfMs);
+  const nextPerfMs = typeof perfMs === "number" ? perfMs : Number(perfMs);
+  // The monotonic clock starts at positive zero and only advances.
+  if (nextPerfMs > frozenPerfMs && nextPerfMs < Infinity) {
+    frozenPerfMs = nextPerfMs;
   }
 }
 
