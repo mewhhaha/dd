@@ -21,10 +21,10 @@ use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 #[cfg(feature = "otel")]
 use std::env;
 use std::net::SocketAddr;
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{EnvFilter, Layer};
 
 #[derive(Parser, Debug)]
 #[command(name = "dd_server")]
@@ -264,17 +264,25 @@ async fn main() -> Result<()> {
 }
 
 fn init_local_logging() {
-    let env_filter = EnvFilter::try_from_default_env();
-    let explicit_filter = env_filter.is_ok();
-    let formatter = tracing_subscriber::fmt::layer().with_filter(filter_fn(move |metadata| {
-        explicit_filter
-            || !metadata.is_span()
+    if let Ok(env_filter) = EnvFilter::try_from_default_env() {
+        tracing_subscriber::registry()
+            .with(env_filter)
+            .with(tracing_subscriber::fmt::layer())
+            .init();
+        return;
+    }
+
+    // The local formatter is the only consumer of spans in this mode.
+    // Apply this before the subscriber allocates an invocation span.
+    let default_filter = filter_fn(|metadata| {
+        !metadata.is_span()
             || metadata.name() != "http.invoke"
             || metadata.target() != "dd_server::handlers::invocation"
-    }));
+    });
     tracing_subscriber::registry()
-        .with(env_filter.unwrap_or_else(|_| "info".into()))
-        .with(formatter)
+        .with(EnvFilter::new("info"))
+        .with(default_filter)
+        .with(tracing_subscriber::fmt::layer())
         .init();
 }
 
