@@ -1,4 +1,6 @@
 use super::*;
+mod assist;
+use assist::{IdleScheduler, Mailbox, SchedulerState, Turn};
 
 #[derive(Clone, Default)]
 pub(super) struct WorkerRoutes {
@@ -7,6 +9,7 @@ pub(super) struct WorkerRoutes {
 
 #[derive(Clone)]
 pub(super) struct WorkerRoute {
+    assist: Option<Arc<IdleScheduler>>,
     pub(super) commands: mpsc::Sender<RuntimeCommand>,
     pub(super) internal: mpsc::Sender<RuntimeCommand>,
     pub(super) cancellation: mpsc::UnboundedSender<RuntimeCommand>,
@@ -164,6 +167,33 @@ impl RuntimeCommandSender {
                 command.reject(error);
                 return Ok(());
             }
+        };
+        let command = if !self.coordinator.is_closed() && matches!(self.lane, CommandLane::Request)
+        {
+            if let Some(route) = command.worker_name().and_then(|name| self.routes.get(name)) {
+                let command = if let Some(assist) = &route.assist {
+                    match assist.try_dispatch(command, &route.events) {
+                        Ok(()) => return Ok(()),
+                        Err(c) => c,
+                    }
+                } else {
+                    command
+                };
+                // Route deployment checks and preparation through the coordinator as usual.
+                if !matches!(
+                    command,
+                    RuntimeCommand::Deploy { .. }
+                        | RuntimeCommand::StageDeployment { .. }
+                        | RuntimeCommand::CheckDeployment { .. }
+                ) {
+                    return route.commands.send(command).await.map_err(Box::new);
+                }
+                command
+            } else {
+                command
+            }
+        } else {
+            command
         };
         self.destination(&command)
             .send(command)
@@ -640,7 +670,8 @@ pub(super) async fn run_runtime_coordinator(
                             let (internal, internal_rx) = mpsc::channel(super::facade::RUNTIME_FAST_COMMAND_CHANNEL_CAPACITY);
                             let (cancellation, cancellation_rx) = mpsc::unbounded_channel();
                             let (events, events_rx) = mpsc::channel(4096);
-                            let route = WorkerRoute { commands, internal, cancellation, events };
+                            let assist = (std::env::var("DD_IDLE_MANAGER_ASSIST").as_deref()==Ok("1")).then(|| Arc::new(IdleScheduler::default()));
+                            let route = WorkerRoute { commands, internal, cancellation, events, assist:assist.clone() };
                             routes.insert(worker.clone(), route.clone());
                             let scheduler_worker = worker.clone();
                             let scheduler_init = init.clone();
@@ -648,7 +679,7 @@ pub(super) async fn run_runtime_coordinator(
                             let scheduler_events = route.events.clone();
                             let task = async move {
                                 run_worker_scheduler(
-                                    scheduler_worker.clone(), scheduler_init, command_rx, internal_rx, cancellation_rx, events_rx, scheduler_events,
+                                    scheduler_worker.clone(), scheduler_init, command_rx, internal_rx, cancellation_rx, events_rx, scheduler_events, assist,
                                 ).await;
                                 (scheduler_worker, retired_commands)
                             };
@@ -824,11 +855,12 @@ pub(super) async fn run_runtime_coordinator(
 async fn run_worker_scheduler(
     worker_name: String,
     init: WorkerManagerInit,
-    mut receiver: mpsc::Receiver<RuntimeCommand>,
-    mut internal_receiver: mpsc::Receiver<RuntimeCommand>,
-    mut cancellation_receiver: mpsc::UnboundedReceiver<RuntimeCommand>,
-    mut event_rx: RuntimeEventReceiver,
+    receiver: mpsc::Receiver<RuntimeCommand>,
+    internal_receiver: mpsc::Receiver<RuntimeCommand>,
+    cancellation_receiver: mpsc::UnboundedReceiver<RuntimeCommand>,
+    event_rx: RuntimeEventReceiver,
     event_tx: RuntimeEventSender,
+    assist: Option<Arc<IdleScheduler>>,
 ) {
     let mut capacity_changed = init.admission.capacity_changed.subscribe();
     let mut reclaim_idle = init.admission.reclaim_idle.subscribe();
@@ -836,46 +868,100 @@ async fn run_worker_scheduler(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let deadline_timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(deadline_timer);
-    let mut manager = WorkerManager::new(init);
+    let mut state = Box::new(SchedulerState {
+        offered: false,
+        manager: WorkerManager::new(init),
+        receiver,
+        internal_receiver,
+        cancellation_receiver,
+        event_rx,
+        published_idle: None,
+    });
     let mut shutdown_complete = false;
-    let mut published_idle_candidate = None;
     loop {
-        manager.begin_runtime_batch();
-        if let Some(deadline) = manager.next_wasm_expiry_at
+        let wasm_deadline = state.manager.next_wasm_expiry_at;
+        if let Some(deadline) = wasm_deadline
             && deadline_timer.deadline() != deadline.into()
         {
             deadline_timer.as_mut().reset(deadline.into());
         }
-        let keep_running = tokio::select! {
-            _ = &mut deadline_timer, if manager.next_wasm_expiry_at.is_some() => {
-                manager.expire_inflight_requests(&event_tx, super::dispatch::RequestTimeoutScope::PureWasm);
+        let turn = if let Some(assist) = &assist {
+            let parked = assist.park(state);
+            let (turn, returned) = tokio::select! {
+                _=&mut deadline_timer, if wasm_deadline.is_some()=>(Turn::WasmDeadline,parked.take()),
+                Some(r)=parked.recv(Mailbox::Cancellation)=>r,
+                Some(r)=parked.recv(Mailbox::Internal)=>r,
+                Some(r)=parked.recv(Mailbox::Event)=>r,
+                Some(r)=parked.recv(Mailbox::Request)=>r,
+                _=capacity_changed.changed()=>(Turn::Capacity,parked.take()),
+                _=reclaim_idle.changed()=>(Turn::Reclaim,parked.take()),
+                _=ticker.tick()=>(Turn::Tick,parked.take()),
+                else=>(Turn::Stop,parked.take()),
+            };
+            state = returned;
+            turn
+        } else {
+            tokio::select! {
+                _=&mut deadline_timer, if wasm_deadline.is_some()=>Turn::WasmDeadline,
+                Some(c)=state.cancellation_receiver.recv()=>Turn::Command(c),
+                Some(c)=state.internal_receiver.recv()=>Turn::Command(c),
+                Some(e)=state.event_rx.recv()=>Turn::Event(e),
+                Some(c)=state.receiver.recv()=>Turn::Command(c),
+                _=capacity_changed.changed()=>Turn::Capacity,
+                _=reclaim_idle.changed()=>Turn::Reclaim,
+                _=ticker.tick()=>Turn::Tick,
+                else=>Turn::Stop,
+            }
+        };
+        let SchedulerState {
+            manager,
+            receiver,
+            internal_receiver,
+            cancellation_receiver,
+            event_rx,
+            published_idle,
+            ..
+        } = &mut *state;
+        manager.begin_runtime_batch();
+        let keep_running = match turn {
+            Turn::WasmDeadline => {
+                manager.expire_inflight_requests(
+                    &event_tx,
+                    super::dispatch::RequestTimeoutScope::PureWasm,
+                );
                 true
-            },
-            Some(command) = cancellation_receiver.recv() => {
+            }
+            Turn::Command(command) => {
                 if matches!(command, RuntimeCommand::Shutdown { .. }) {
                     event_rx.close();
                     shutdown_complete = true;
                 }
                 manager.handle_command(command, &event_tx).await
-            },
-            Some(command) = internal_receiver.recv() => manager.handle_command(command, &event_tx).await,
-            Some(event) = event_rx.recv() => { manager.handle_event(event, &event_tx).await; true },
-            Some(command) = receiver.recv() => manager.handle_command(command, &event_tx).await,
-            _ = capacity_changed.changed() => { manager.process_scale_up_requests(&event_tx); true },
-            _ = reclaim_idle.changed() => {
-                // Claiming can remove the published entry. Refresh after a reclaim pass.
-                published_idle_candidate = None;
+            }
+            Turn::Event(event) => {
+                manager.handle_event(event, &event_tx).await;
+                true
+            }
+            Turn::Capacity => {
+                manager.process_scale_up_requests(&event_tx);
+                true
+            }
+            Turn::Reclaim => {
+                *published_idle = None;
                 let request = reclaim_idle.borrow_and_update().clone();
                 if let Some((worker, generation)) = request {
                     manager.retire_lru_idle_isolate_for_budget(&worker, generation);
                 }
                 true
-            },
-            _ = ticker.tick() => {
+            }
+            Turn::Tick => {
                 manager.expire_temporary_workers();
                 manager.expire_queued_requests();
                 manager.expire_starting_isolates(&event_tx);
-                manager.expire_inflight_requests(&event_tx, super::dispatch::RequestTimeoutScope::AllWorkers);
+                manager.expire_inflight_requests(
+                    &event_tx,
+                    super::dispatch::RequestTimeoutScope::AllWorkers,
+                );
                 manager.retry_pending_memory_outbox_drains();
                 manager.scale_down_idle();
                 manager.process_scale_up_requests(&event_tx);
@@ -883,25 +969,19 @@ async fn run_worker_scheduler(
                     manager.cleanup_drained_generations_for(&worker);
                 }
                 true
-            },
-            else => false,
+            }
+            Turn::Stop => false,
         };
         let keep_running = keep_running
-            && drain_ready_runtime_work(
-                &mut manager,
-                &mut receiver,
-                &mut internal_receiver,
-                &mut event_rx,
-                &event_tx,
-            )
-            .await;
+            && drain_ready_runtime_work(manager, receiver, internal_receiver, event_rx, &event_tx)
+                .await;
         manager.finish_runtime_batch(&event_tx);
         let idle_candidate = manager.oldest_idle_isolate();
-        if published_idle_candidate.as_ref() != Some(&idle_candidate) {
+        if published_idle.as_ref() != Some(&idle_candidate) {
             manager
                 .admission
                 .publish_idle_isolate(&worker_name, idle_candidate.clone());
-            published_idle_candidate = Some(idle_candidate);
+            *published_idle = Some(idle_candidate);
         }
         if !keep_running {
             break;
@@ -913,7 +993,7 @@ async fn run_worker_scheduler(
             receiver.close();
             internal_receiver.close();
             cancellation_receiver.close();
-            for commands in [&mut receiver, &mut internal_receiver] {
+            for commands in [receiver, internal_receiver] {
                 while let Ok(command) = commands.try_recv() {
                     if let Err(error) = manager.runtime_fast_sender.coordinator.send(command).await
                     {
@@ -941,6 +1021,9 @@ async fn run_worker_scheduler(
         }
         tokio::task::yield_now().await;
     }
+    let SchedulerState {
+        manager, event_rx, ..
+    } = &mut *state;
     manager.admission.publish_idle_isolate(&worker_name, None);
     event_rx.close();
     if !shutdown_complete && let Err(error) = manager.shutdown_all().await {

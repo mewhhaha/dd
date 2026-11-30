@@ -3,6 +3,37 @@
 use super::*;
 
 impl WorkerManager {
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::service) fn enqueue_stream_request(
+        &mut self,
+        queue_admission: Option<QueueAdmission>,
+        worker_name: String,
+        runtime_request_id: String,
+        request: WorkerInvocation,
+        request_body: Option<InvokeRequestBodyReceiver>,
+        ready: oneshot::Sender<Result<WorkerStreamOutput>>,
+        event_tx: &RuntimeEventSender,
+    ) {
+        self.register_stream(worker_name.clone(), runtime_request_id.clone(), ready);
+        self.enqueue_invoke(
+            EnqueueInvokeRequest {
+                queue_admission,
+                worker_name,
+                runtime_request_id,
+                request,
+                request_body,
+                memory_route: None,
+                memory_call: None,
+                target_isolate_id: None,
+                target_generation: None,
+                internal_origin: false,
+                reply: InvocationReply::Stream,
+                reply_kind: PendingReplyKind::Stream,
+            },
+            event_tx,
+        );
+    }
+
     pub(in crate::service) async fn handle_command(
         &mut self,
         command: RuntimeCommand,
@@ -106,22 +137,13 @@ impl WorkerManager {
                 request_body,
                 ready,
             } => {
-                self.register_stream(worker_name.clone(), runtime_request_id.clone(), ready);
-                self.enqueue_invoke(
-                    EnqueueInvokeRequest {
-                        queue_admission,
-                        worker_name,
-                        runtime_request_id,
-                        request,
-                        request_body,
-                        memory_route: None,
-                        memory_call: None,
-                        target_isolate_id: None,
-                        target_generation: None,
-                        internal_origin: false,
-                        reply: InvocationReply::Stream,
-                        reply_kind: PendingReplyKind::Stream,
-                    },
+                self.enqueue_stream_request(
+                    queue_admission,
+                    worker_name,
+                    runtime_request_id,
+                    request,
+                    request_body,
+                    ready,
                     event_tx,
                 );
                 true
