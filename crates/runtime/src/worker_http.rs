@@ -1,4 +1,6 @@
 //! Optional HTTP/1 polling on one explicitly selected live worker's executor.
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -15,11 +17,26 @@ pub fn worker_name() -> Option<&'static str> {
     NAME.as_deref()
 }
 
+pub struct WorkerRetirement(Pin<Box<dyn Future<Output = ()> + Send>>);
+
+impl WorkerRetirement {
+    pub(crate) fn new(mut shutdown: watch::Receiver<()>) -> Self {
+        Self(Box::pin(async move {
+            let _ = shutdown.changed().await;
+        }))
+    }
+
+    pub fn poll(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        self.0.as_mut().poll(cx)
+    }
+}
+
 pub fn poll_connection(
     cx: &mut std::task::Context<'_>,
     poll: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<()>,
+    retire: impl FnOnce(WorkerRetirement),
 ) -> std::task::Poll<()> {
-    crate::service::local_execution::poll_connection(cx, poll)
+    crate::service::local_execution::poll_connection(cx, poll, retire)
 }
 
 pub(crate) struct WorkerLane {

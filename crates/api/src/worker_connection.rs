@@ -249,8 +249,13 @@ impl AsyncWrite for LaneTcpStream {
 }
 
 struct Driver<F> {
-    future: Mutex<Option<Pin<Box<F>>>>,
+    state: Mutex<ConnectionState<F>>,
     home: Handle,
+}
+
+struct ConnectionState<F> {
+    future: Option<Pin<Box<F>>>,
+    retirement: Option<runtime::worker_http::WorkerRetirement>,
 }
 
 // If the network supervisor is cancelled, it still drops its own TCP connection and
@@ -259,9 +264,10 @@ struct ConnectionOwner<F>(Arc<Driver<F>>);
 impl<F> Drop for ConnectionOwner<F> {
     fn drop(&mut self) {
         self.0
-            .future
+            .state
             .lock()
             .expect("connection mutex poisoned")
+            .future
             .take();
     }
 }
@@ -272,18 +278,31 @@ impl Drop for StopLocal {
     }
 }
 impl<F: Future<Output = ()>> Driver<F> {
+    fn wait_for_retirement(&self, retirement: runtime::worker_http::WorkerRetirement) {
+        self.state
+            .lock()
+            .expect("connection mutex poisoned")
+            .retirement = Some(retirement);
+    }
+
     fn poll(&self, cx: &mut Context<'_>, phase: &AtomicU8, local: bool) -> Poll<()> {
-        let mut slot = self.future.lock().expect("connection mutex poisoned");
+        let mut state = self.state.lock().expect("connection mutex poisoned");
         if local && phase.load(Ordering::Acquire) != LOCAL {
             return Poll::Ready(());
         }
-        let Some(future) = slot.as_mut() else {
+        if let Some(retirement) = &mut state.retirement {
+            if retirement.poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            state.retirement = None;
+        }
+        let Some(future) = state.future.as_mut() else {
             return Poll::Ready(());
         };
         // Preserve the executor used for nested requests, timers and upgrades.
         let _entered = self.home.enter();
         if future.as_mut().poll(cx).is_ready() {
-            slot.take();
+            state.future.take();
             Poll::Ready(())
         } else {
             Poll::Pending
@@ -296,7 +315,10 @@ pub(super) async fn serve<F: Future<Output = ()> + Send + 'static>(
 ) {
     let driver = Arc::new(Driver {
         home: Handle::current(),
-        future: Mutex::new(Some(Box::pin(future))),
+        state: Mutex::new(ConnectionState {
+            future: Some(Box::pin(future)),
+            retirement: None,
+        }),
     });
     let _owner = ConnectionOwner(driver.clone());
     let home = || poll_fn(|cx| driver.poll(cx, &affinity.phase, false));
@@ -341,7 +363,11 @@ pub(super) async fn serve<F: Future<Output = ()> + Send + 'static>(
         let a = affinity.clone();
         let mut local = handle.spawn(async move {
             tracing::debug!(target:"dd_connection_affinity",thread=?std::thread::current().name(),"polling HTTP on worker");
-            poll_fn(|cx| runtime::worker_http::poll_connection(cx, |cx| d.poll(cx, &a.phase, true))).await
+            poll_fn(|cx| runtime::worker_http::poll_connection(
+                cx,
+                |cx| d.poll(cx, &a.phase, true),
+                |retirement| d.wait_for_retirement(retirement),
+            )).await
         });
         let _stop = StopLocal(local.abort_handle());
         tracing::debug!(target:"dd_connection_affinity","connection acquired worker executor");

@@ -723,6 +723,8 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             pending_isolate_events.clone(),
                             event_loop_notify.clone(),
                             event_loop_waker.clone(),
+                            startup_shutdown,
+                            event_tx.clone(),
                         );
                         let mut vm_state = IsolateVmState::Awake {
                             runtime: Box::new(js_runtime),
@@ -906,13 +908,10 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                         if let Some(local) = &local_isolate
                                             && local.take_actor_turn()
                                         {
-                                            if let Some(error) = local.take_event_loop_error() {
-                                                let _ = event_tx.send(RuntimeEvent::IsolateFailed {
-                                                    worker_name: worker_name.clone(),
-                                                    generation,
-                                                    isolate_id,
-                                                    error,
-                                                }).await;
+                                            if let Some(failure) = local.take_failure() {
+                                                if let super::local_execution::LocalFailure::Deferred(event) = failure {
+                                                    let _ = event_tx.send(event).await;
+                                                }
                                                 break;
                                             }
                                             if let Some(error) = local.take_launch_error() {

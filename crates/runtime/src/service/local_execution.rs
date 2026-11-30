@@ -1,10 +1,12 @@
 //! An idle isolate can receive one invocation from its own HTTP executor.
 
 use super::*;
+use crate::worker_http::WorkerRetirement;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::LazyLock;
 use std::task::{Context, Poll, Waker};
+use tokio::sync::watch;
 
 static ENABLED: LazyLock<bool> =
     LazyLock::new(|| std::env::var("DD_HTTP_INLINE_DISPATCH").as_deref() == Ok("1"));
@@ -28,10 +30,12 @@ struct Isolate {
     pending_events: Rc<RefCell<VecDeque<RuntimeEvent>>>,
     notified: Arc<Notify>,
     waker: Waker,
-    runtime: Cell<Option<Box<dd_v8::JsRuntime>>>,
+    shutdown: watch::Receiver<()>,
+    event_tx: RuntimeEventSender,
+    runtime: RefCell<Option<Box<dd_v8::JsRuntime>>>,
     command: Cell<Option<IsolateCommand>>,
     launch_error: Cell<Option<RuntimeEvent>>,
-    event_loop_error: Cell<Option<PlatformError>>,
+    failure: Cell<Option<LocalFailure>>,
     last_activity: Cell<Option<Instant>>,
     gc_watch: Cell<bool>,
     awaiting_actor: Cell<bool>,
@@ -45,6 +49,8 @@ impl LocalIsolate {
         pending_events: Rc<RefCell<VecDeque<RuntimeEvent>>>,
         notified: Arc<Notify>,
         waker: Waker,
+        shutdown: watch::Receiver<()>,
+        event_tx: RuntimeEventSender,
     ) -> Option<Self> {
         (*ENABLED && crate::worker_http::worker_name() == Some(worker)).then(|| {
             Self(Rc::new(Isolate {
@@ -55,10 +61,12 @@ impl LocalIsolate {
                 pending_events,
                 notified,
                 waker,
-                runtime: Cell::new(None),
+                shutdown,
+                event_tx,
+                runtime: RefCell::new(None),
                 command: Cell::new(None),
                 launch_error: Cell::new(None),
-                event_loop_error: Cell::new(None),
+                failure: Cell::new(None),
                 last_activity: Cell::new(None),
                 gc_watch: Cell::new(false),
                 awaiting_actor: Cell::new(false),
@@ -95,8 +103,29 @@ impl LocalIsolate {
         self.0.launch_error.take()
     }
 
-    pub(super) fn take_event_loop_error(&self) -> Option<PlatformError> {
-        self.0.event_loop_error.take()
+    pub(super) fn take_failure(&self) -> Option<LocalFailure> {
+        self.0.failure.take()
+    }
+}
+
+pub(super) enum LocalFailure {
+    Reported,
+    Deferred(RuntimeEvent),
+}
+
+impl Isolate {
+    fn report_failure(&self, error: PlatformError) {
+        let event = RuntimeEvent::IsolateFailed {
+            worker_name: self.worker.clone(),
+            generation: self.generation,
+            isolate_id: self.id,
+            error,
+        };
+        let failure = match self.event_tx.try_send(event) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => LocalFailure::Reported,
+            Err(mpsc::error::TrySendError::Full(event)) => LocalFailure::Deferred(event),
+        };
+        self.failure.set(Some(failure));
     }
 }
 
@@ -159,6 +188,7 @@ pub(super) fn available(worker: &str, generation: u64, id: u64) -> Option<LocalI
                     && isolate.generation == generation
                     && isolate.id == id
                     && !isolate.awaiting_actor.get()
+                    && isolate.runtime.borrow().is_some()
                     && isolate.pending_events.borrow().is_empty()
             })
             .cloned()
@@ -173,14 +203,25 @@ pub(super) fn mark_delivered() {
     }
 }
 
-fn run_pending() -> bool {
+enum LocalTurn {
+    NoReply,
+    Complete,
+    Retiring(WorkerRetirement),
+}
+
+fn run_pending() -> LocalTurn {
     let Some(isolate) = IDLE.with_borrow(Option::clone) else {
-        return false;
+        return LocalTurn::NoReply;
     };
     let isolate = &isolate.0;
     let Some(command) = isolate.command.take() else {
-        return false;
+        return LocalTurn::NoReply;
     };
+    // The actor checks shutdown before receiving a command. An already stopped
+    // generation also must not start a command from this reserved front.
+    if isolate.shutdown.has_changed().unwrap_or(true) {
+        return LocalTurn::NoReply;
+    }
     let _enter = isolate.handle.enter();
     struct ReturnRuntime<'a> {
         isolate: &'a Isolate,
@@ -188,8 +229,15 @@ fn run_pending() -> bool {
     }
     impl Drop for ReturnRuntime<'_> {
         fn drop(&mut self) {
-            self.isolate.runtime.set(self.runtime.take());
+            assert!(self.isolate.runtime.replace(self.runtime.take()).is_none());
             DELIVERED.set(None);
+            if std::thread::panicking() {
+                self.isolate.awaiting_actor.set(true);
+                self.isolate.report_failure(PlatformError::internal(
+                    "isolate panicked while driving a local HTTP invocation",
+                ));
+                self.isolate.notified.notify_one();
+            }
         }
     }
     let mut lease = ReturnRuntime {
@@ -206,6 +254,11 @@ fn run_pending() -> bool {
         command,
     );
     let completed = DELIVERED.take() == Some(true);
+    let mut turn = if completed {
+        LocalTurn::Complete
+    } else {
+        LocalTurn::NoReply
+    };
 
     let must_notify = if let Some(error) = launch_error {
         isolate.launch_error.set(Some(error));
@@ -220,7 +273,11 @@ fn run_pending() -> bool {
                     || !isolate.pending_events.borrow().is_empty()
             }
             Err(error) => {
-                isolate.event_loop_error.set(Some(error));
+                // The ready reply already woke HTTP. Its next poll needs to
+                // see the scheduler retire the failed isolate, including after
+                // a return to the independent executor.
+                isolate.report_failure(error);
+                turn = LocalTurn::Retiring(WorkerRetirement::new(isolate.shutdown.clone()));
                 true
             }
         }
@@ -234,12 +291,13 @@ fn run_pending() -> bool {
         isolate.notified.notify_one();
     }
     tracing::trace!(target: "dd_direct_admission", completed, must_notify, "executed from the owning HTTP poll");
-    completed
+    turn
 }
 
 pub(crate) fn poll_connection(
     cx: &mut Context<'_>,
     mut poll: impl FnMut(&mut Context<'_>) -> Poll<()>,
+    retire: impl FnOnce(WorkerRetirement),
 ) -> Poll<()> {
     if !*ENABLED {
         return poll(cx);
@@ -254,10 +312,14 @@ pub(crate) fn poll_connection(
         let _scope = Reset(HTTP_POLL.replace(true));
         poll(cx)
     };
-    // Store entry occurs after the connection poll has released its driver lock.
-    if run_pending() && polled.is_pending() {
-        poll(cx)
-    } else {
-        polled
+    // Release the driver lock before Store entry. Admission already owns the
+    // mailbox front, even if the connection closed during this poll.
+    match run_pending() {
+        LocalTurn::Complete if polled.is_pending() => poll(cx),
+        LocalTurn::Retiring(retirement) if polled.is_pending() => {
+            retire(retirement);
+            poll(cx)
+        }
+        _ => polled,
     }
 }
