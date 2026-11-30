@@ -326,7 +326,7 @@ impl WorkerManager {
                 completed_stream_body,
                 result,
             } => {
-                self.finish_request(
+                let delivery = self.finish_request(
                     FinishRequest {
                         worker_name: worker_name.clone(),
                         generation,
@@ -339,8 +339,10 @@ impl WorkerManager {
                         result,
                     },
                     event_tx,
-                )
-                .await;
+                );
+                if let Some(delivery) = delivery {
+                    delivery.deliver();
+                }
                 self.dispatch_pool(&worker_name, generation, event_tx);
                 self.cleanup_drained_generations_for(&worker_name);
             }

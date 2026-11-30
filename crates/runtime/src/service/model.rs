@@ -582,6 +582,19 @@ pub(super) struct TraceResultMeta {
     pub(super) error: Option<String>,
 }
 
+pub(super) struct CompletedStreamDelivery {
+    pub(super) unused_reply: Option<InvocationReply>,
+    pub(super) ready: oneshot::Sender<Result<WorkerStreamOutput>>,
+    pub(super) output: WorkerStreamOutput,
+}
+
+impl CompletedStreamDelivery {
+    pub(super) fn deliver(self) {
+        drop(self.unused_reply);
+        let _ = self.ready.send(Ok(self.output));
+    }
+}
+
 pub(super) struct FinishRequest {
     pub(super) worker_name: String,
     pub(super) generation: u64,

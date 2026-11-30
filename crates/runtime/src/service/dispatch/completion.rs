@@ -24,11 +24,11 @@ impl WorkerManager {
         );
     }
 
-    pub(crate) async fn finish_request(
+    pub(crate) fn finish_request(
         &mut self,
         finish: FinishRequest,
         event_tx: &RuntimeEventSender,
-    ) {
+    ) -> Option<CompletedStreamDelivery> {
         let FinishRequest {
             worker_name,
             generation,
@@ -76,7 +76,7 @@ impl WorkerManager {
                         request_id,
                         "dropping completion for unknown request id"
                     );
-                    return;
+                    return None;
                 };
                 let token_mismatch = pending.completion_token != completion_token;
                 if token_mismatch {
@@ -184,112 +184,124 @@ impl WorkerManager {
         } else {
             None
         };
-        async move {
-            let stream_consumes_result =
-                stream_registered && matches!(&pending_kind, PendingReplyKind::Stream);
-            let mut stream_result = if stream_registered && !stream_consumes_result {
-                Some(result.clone())
-            } else {
-                None
-            };
-            let trace_result = if trace_destination.is_some() {
-                Some(match &result {
-                    Ok(output) => TraceResultMeta {
-                        status: Some(output.status),
-                        error: None,
-                    },
-                    Err(error) => TraceResultMeta {
-                        status: None,
-                        error: Some(error.to_string()),
-                    },
-                })
-            } else {
-                None
-            };
+        complete_span
+            .unwrap_or_else(tracing::Span::none)
+            .in_scope(move || {
+                let stream_consumes_result =
+                    stream_registered && matches!(&pending_kind, PendingReplyKind::Stream);
+                let unused_reply = if stream_consumes_result {
+                    reply.take()
+                } else {
+                    None
+                };
+                let mut stream_result = if stream_registered && !stream_consumes_result {
+                    Some(result.clone())
+                } else {
+                    None
+                };
+                let trace_result = if trace_destination.is_some() {
+                    Some(match &result {
+                        Ok(output) => TraceResultMeta {
+                            status: Some(output.status),
+                            error: None,
+                        },
+                        Err(error) => TraceResultMeta {
+                            status: None,
+                            error: Some(error.to_string()),
+                        },
+                    })
+                } else {
+                    None
+                };
 
-            if stream_consumes_result {
-                stream_result = Some(result);
-                if canceled {
-                    if debug_tracing_enabled {
-                        tracing::debug!(
-                            worker = %worker_name,
-                            generation,
-                            isolate_id,
-                            request_id,
-                            "dropped completion for canceled request"
-                        );
+                if stream_consumes_result {
+                    stream_result = Some(result);
+                    if canceled {
+                        if debug_tracing_enabled {
+                            tracing::debug!(
+                                worker = %worker_name,
+                                generation,
+                                isolate_id,
+                                request_id,
+                                "dropped completion for canceled request"
+                            );
+                        }
+                    } else if debug_tracing_enabled {
+                        tracing::debug!("request completion delivered");
                     }
-                } else if debug_tracing_enabled {
-                    tracing::debug!("request completion delivered");
-                }
-            } else if !canceled {
-                match pending_kind {
-                    PendingReplyKind::Normal | PendingReplyKind::Stream => {
-                        if let Some(reply) = reply {
-                            let _ = reply.send(result);
+                } else if !canceled {
+                    match pending_kind {
+                        PendingReplyKind::Normal | PendingReplyKind::Stream => {
+                            if let Some(reply) = reply {
+                                let _ = reply.send(result);
+                            }
+                        }
+                        PendingReplyKind::WebsocketOpen { session_id } => {
+                            self.complete_websocket_open(
+                                worker_name,
+                                generation,
+                                isolate_id,
+                                session_id,
+                                result,
+                            );
+                        }
+                        PendingReplyKind::WebsocketFrame { session_id } => {
+                            self.complete_websocket_frame(
+                                session_id,
+                                reply,
+                                result,
+                                memory_outbox_shard.is_some(),
+                            );
                         }
                     }
-                    PendingReplyKind::WebsocketOpen { session_id } => {
-                        self.complete_websocket_open(
+                    if debug_tracing_enabled {
+                        tracing::debug!("request completion delivered");
+                    }
+                } else if debug_tracing_enabled {
+                    tracing::debug!(
+                        worker = %worker_name,
+                        generation,
+                        isolate_id,
+                        request_id,
+                        "dropped completion for canceled request"
+                    );
+                }
+                if let Some(shard_index) = memory_outbox_shard {
+                    self.schedule_memory_outbox_drain_shard(shard_index, event_tx);
+                }
+                if let (Some(trace_destination), Some(trace_result)) =
+                    (trace_destination, trace_result)
+                {
+                    self.enqueue_trace_forward(TraceForwardRequest {
+                        worker_name: worker_name.to_string(),
+                        generation,
+                        request_method,
+                        request_url,
+                        runtime_request_id: request_id.to_string(),
+                        user_request_id,
+                        result: trace_result,
+                        execution_ms: execution_ms.unwrap_or_default(),
+                        wait_until_count,
+                        internal_origin,
+                        trace_destination: Some(trace_destination),
+                    });
+                }
+                if let Some(stream_result) = stream_result {
+                    return self
+                        .complete_stream_registration(
                             worker_name,
-                            generation,
-                            isolate_id,
-                            session_id,
-                            result,
-                        );
-                    }
-                    PendingReplyKind::WebsocketFrame { session_id } => {
-                        self.complete_websocket_frame(
-                            session_id,
-                            reply,
-                            result,
-                            memory_outbox_shard.is_some(),
-                        );
-                    }
+                            request_id,
+                            completion_token,
+                            stream_result,
+                            completed_stream_body,
+                        )
+                        .map(|mut delivery| {
+                            delivery.unused_reply = unused_reply;
+                            delivery
+                        });
                 }
-                if debug_tracing_enabled {
-                    tracing::debug!("request completion delivered");
-                }
-            } else if debug_tracing_enabled {
-                tracing::debug!(
-                    worker = %worker_name,
-                    generation,
-                    isolate_id,
-                    request_id,
-                    "dropped completion for canceled request"
-                );
-            }
-            if let Some(shard_index) = memory_outbox_shard {
-                self.schedule_memory_outbox_drain_shard(shard_index, event_tx);
-            }
-            if let (Some(trace_destination), Some(trace_result)) = (trace_destination, trace_result)
-            {
-                self.enqueue_trace_forward(TraceForwardRequest {
-                    worker_name: worker_name.to_string(),
-                    generation,
-                    request_method,
-                    request_url,
-                    runtime_request_id: request_id.to_string(),
-                    user_request_id,
-                    result: trace_result,
-                    execution_ms: execution_ms.unwrap_or_default(),
-                    wait_until_count,
-                    internal_origin,
-                    trace_destination: Some(trace_destination),
-                });
-            }
-            if let Some(stream_result) = stream_result {
-                self.complete_stream_registration(
-                    worker_name,
-                    request_id,
-                    completion_token,
-                    stream_result,
-                    completed_stream_body,
-                );
-            }
-        }
-        .instrument(complete_span.unwrap_or_else(tracing::Span::none))
-        .await;
+                None
+            })
     }
 
     fn enqueue_trace_forward(&mut self, forward: TraceForwardRequest) {

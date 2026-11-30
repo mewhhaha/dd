@@ -5,6 +5,7 @@ use std::task::Poll;
 pub(super) struct SchedulerState {
     pub(super) manager: WorkerManager,
     pub(super) offered: bool,
+    pub(super) ticket: Option<AdmittedTicket>,
     pub(super) receiver: mpsc::Receiver<RuntimeCommand>,
     pub(super) internal_receiver: mpsc::Receiver<RuntimeCommand>,
     pub(super) cancellation_receiver: mpsc::UnboundedReceiver<RuntimeCommand>,
@@ -76,12 +77,26 @@ pub(super) enum Mailbox {
 
 // A parked scheduler lends its *only* manager and mailboxes. No state about a
 // request, route generation or a completion ever has to be reconciled later.
-#[derive(Default)]
-pub(super) struct IdleScheduler {
+pub(super) struct AdmittedTicket {
+    generation: u64,
+    isolate: u64,
+    request: String,
+    completion: String,
+}
+
+pub(in crate::service) struct IdleScheduler {
+    pub(super) terminal: bool,
     state: StdMutex<Option<Box<SchedulerState>>>,
 }
 
 impl IdleScheduler {
+    pub(super) fn new() -> Self {
+        Self {
+            state: StdMutex::new(None),
+            terminal: std::env::var("DD_IDLE_MANAGER_FINISH").as_deref() == Ok("1"),
+        }
+    }
+
     pub(super) fn park(&self, mut state: Box<SchedulerState>) -> Parked<'_> {
         let mut slot = self.state.lock().expect("scheduler lock poisoned");
         state.offered = true;
@@ -136,6 +151,7 @@ impl IdleScheduler {
         else {
             unreachable!()
         };
+        let tag = self.terminal.then(|| runtime_request_id.clone());
         worker.manager.enqueue_stream_request(
             Some(admission),
             name,
@@ -145,9 +161,153 @@ impl IdleScheduler {
             ready,
             event_tx,
         );
+        if let Some(request) = tag {
+            worker.ticket = (|| {
+                let entry = worker.manager.workers.get(&worker_name)?;
+                let pool = entry.pools.get(&entry.current_generation)?;
+                let [isolate] = pool.isolates.as_slice() else {
+                    return None;
+                };
+                let pending = isolate.pending_replies.get(&request)?;
+                Some(AdmittedTicket {
+                    generation: entry.current_generation,
+                    isolate: isolate.id,
+                    request,
+                    completion: pending.completion_token.clone(),
+                })
+            })();
+        }
         worker.publish_idle(&worker_name);
         if tracing::enabled!(tracing::Level::TRACE) {
             tracing::trace!(target: "dd_scheduler_assist", worker_name, "caller dispatched admitted stream");
+        }
+        Ok(())
+    }
+    pub(in crate::service) fn try_finish(
+        &self,
+        event: RuntimeEvent,
+        event_tx: &RuntimeEventSender,
+    ) -> std::result::Result<(), RuntimeEvent> {
+        let RuntimeEvent::RequestFinished {
+            worker_name,
+            generation,
+            isolate_id,
+            request_id,
+            completion_token,
+            wait_until_count: 0,
+            completed_stream_body: Some(_),
+            result: Ok(_),
+            ..
+        } = &event
+        else {
+            return Err(event);
+        };
+        let Ok(mut slot) = self.state.try_lock() else {
+            return Err(event);
+        };
+        let Some(state) = slot.as_mut() else {
+            return Err(event);
+        };
+        let Some(ticket) = &state.ticket else {
+            return Err(event);
+        };
+        if ticket.generation != *generation
+            || ticket.isolate != *isolate_id
+            || &ticket.request != request_id
+            || &ticket.completion != completion_token
+            || !state.receiver.is_empty()
+            || !state.internal_receiver.is_empty()
+            || !state.cancellation_receiver.is_empty()
+            || !state.event_rx.is_empty()
+            || state.manager.staged_deployment.is_some()
+            || state.manager.runtime_batch_depth != 0
+        {
+            return Err(event);
+        }
+        let Some(entry) = state.manager.workers.get(worker_name) else {
+            return Err(event);
+        };
+        let Some(pool) = entry.pools.get(generation) else {
+            return Err(event);
+        };
+        let [isolate] = pool.isolates.as_slice() else {
+            return Err(event);
+        };
+        if entry.current_generation != *generation
+            || entry.pools.len() != 1
+            || pool.retired_at.is_some()
+            || !pool.queue.is_empty()
+            || pool.internal_trace.is_some()
+            || isolate.id != *isolate_id
+            || isolate.inflight_count != 1
+            || !isolate.pending_wait_until.is_empty()
+            || isolate.pending_replies.len() != 1
+        {
+            return Err(event);
+        }
+        let Some(pending) = isolate.pending_replies.get(request_id) else {
+            return Err(event);
+        };
+        let Some(stream) = state.manager.stream_registrations.get(request_id) else {
+            return Err(event);
+        };
+        if pending.dispatched_at.elapsed() >= state.manager.config.request_wall_timeout
+            || pending.canceled
+            || pending.internal_origin
+            || !matches!(pending.kind, PendingReplyKind::Stream)
+            || &pending.completion_token != completion_token
+            || pending.active_memory_lease.is_some()
+            || pending.memory_outbox_shard.is_some()
+            || &stream.worker_name != worker_name
+            || stream.completion_token.as_ref() != Some(completion_token)
+            || stream.ready.is_none()
+            || stream.pending_send.is_some()
+            || stream.body_sender.is_some()
+            || stream.completion.is_some()
+        {
+            return Err(event);
+        }
+        let RuntimeEvent::RequestFinished {
+            worker_name,
+            generation,
+            isolate_id,
+            request_id,
+            completion_token,
+            finished_at,
+            wait_until_count,
+            completed_stream_body,
+            result,
+        } = event
+        else {
+            unreachable!()
+        };
+        state.ticket = None;
+        let delivery = state.manager.finish_request(
+            FinishRequest {
+                worker_name: worker_name.clone(),
+                generation,
+                isolate_id,
+                request_id,
+                completion_token,
+                finished_at,
+                wait_until_count,
+                completed_stream_body,
+                result,
+            },
+            event_tx,
+        );
+        state
+            .manager
+            .dispatch_pool(&worker_name, generation, event_tx);
+        state.manager.cleanup_drained_generations_for(&worker_name);
+        state.publish_idle(&worker_name);
+        state.offered = true;
+        drop(slot);
+        if tracing::enabled!(tracing::Level::TRACE) {
+            tracing::trace!(target:"dd_scheduler_assist",worker_name,"isolate completed admitted stream");
+        }
+        if let Some(delivery) = delivery {
+            delivery.deliver();
         }
         Ok(())
     }

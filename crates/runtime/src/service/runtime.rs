@@ -618,6 +618,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                 let worker_name = worker_name.clone();
                                 let event_loop_notify = Arc::clone(&event_loop_notify);
                                 let event_tx = event_tx.clone();
+                                let terminal_assist = runtime_fast_sender.terminal_assist(&worker_name);
                                 IsolateEventSender(Rc::new(move |payload| {
                                     let mut event = runtime_event_from_isolate_payload(
                                         &worker_name,
@@ -630,6 +631,12 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                     if matches!(event, RuntimeEvent::RequestFinished { completed_stream_body: Some(_), .. })
                                         && pending_isolate_events.borrow().is_empty()
                                     {
+                                        if let Some(assist) = terminal_assist.as_ref().and_then(std::sync::Weak::upgrade) {
+                                            event = match assist.try_finish(event, &event_tx) {
+                                                Ok(()) => return true,
+                                                Err(untouched) => untouched,
+                                            };
+                                        }
                                         event = match event_tx.try_send(event) {
                                             Ok(()) => return true,
                                             Err(mpsc::error::TrySendError::Full(event)) => event,

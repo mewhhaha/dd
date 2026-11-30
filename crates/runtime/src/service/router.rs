@@ -135,6 +135,14 @@ impl RuntimeCommandSender {
         }
     }
 
+    pub(in crate::service) fn terminal_assist(
+        &self,
+        worker: &str,
+    ) -> Option<std::sync::Weak<IdleScheduler>> {
+        let assist = self.routes.get(worker)?.assist?;
+        assist.terminal.then(|| Arc::downgrade(&assist))
+    }
+
     fn destination(&self, command: &RuntimeCommand) -> mpsc::Sender<RuntimeCommand> {
         if self.coordinator.is_closed()
             || matches!(
@@ -670,7 +678,7 @@ pub(super) async fn run_runtime_coordinator(
                             let (internal, internal_rx) = mpsc::channel(super::facade::RUNTIME_FAST_COMMAND_CHANNEL_CAPACITY);
                             let (cancellation, cancellation_rx) = mpsc::unbounded_channel();
                             let (events, events_rx) = mpsc::channel(4096);
-                            let assist = (std::env::var("DD_IDLE_MANAGER_ASSIST").as_deref()==Ok("1")).then(|| Arc::new(IdleScheduler::default()));
+                            let assist = (std::env::var("DD_IDLE_MANAGER_ASSIST").as_deref()==Ok("1")).then(|| Arc::new(IdleScheduler::new()));
                             let route = WorkerRoute { commands, internal, cancellation, events, assist:assist.clone() };
                             routes.insert(worker.clone(), route.clone());
                             let scheduler_worker = worker.clone();
@@ -870,6 +878,7 @@ async fn run_worker_scheduler(
     tokio::pin!(deadline_timer);
     let mut state = Box::new(SchedulerState {
         offered: false,
+        ticket: None,
         manager: WorkerManager::new(init),
         receiver,
         internal_receiver,

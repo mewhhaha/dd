@@ -278,19 +278,19 @@ impl WorkerManager {
         completion_token: &str,
         result: Result<WorkerOutput>,
         completed_stream_body: Option<Bytes>,
-    ) {
+    ) -> Option<CompletedStreamDelivery> {
         let Some(mut registration) = self.stream_registrations.remove(request_id) else {
-            return;
+            return None;
         };
         if registration.worker_name != worker_name {
             self.stream_registrations
                 .insert(request_id.to_string(), registration);
-            return;
+            return None;
         }
         if registration.completion_token.as_deref() != Some(completion_token) {
             self.stream_registrations
                 .insert(request_id.to_string(), registration);
-            return;
+            return None;
         }
 
         let completion_result = match result {
@@ -298,13 +298,17 @@ impl WorkerManager {
                 if let (Some(body), Some(ready)) =
                     (completed_stream_body, registration.ready.take())
                 {
-                    let _ = ready.send(Ok(WorkerStreamOutput {
-                        status: output.status,
-                        headers: output.headers,
-                        body: WorkerStreamBody::completed(body),
-                    }));
+                    return Some(CompletedStreamDelivery {
+                        unused_reply: None,
+                        ready,
+                        output: WorkerStreamOutput {
+                            status: output.status,
+                            headers: output.headers,
+                            body: WorkerStreamBody::completed(body),
+                        },
+                    });
                 }
-                return;
+                return None;
             }
             Ok(_) if registration.body_sender.is_some() => Ok(()),
             Ok(_) => Err(PlatformError::internal(format!(
@@ -322,6 +326,7 @@ impl WorkerManager {
         if let Some(completion) = registration.completion.take() {
             let _ = completion.send(completion_result);
         }
+        None
     }
 
     pub(super) fn fail_all_streams_for_worker(&mut self, worker_name: &str, error: PlatformError) {
