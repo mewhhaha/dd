@@ -40,25 +40,31 @@ return (() => {
     idl.assertBranded(self, Response.prototype);
     return self[slot];
   }
-  function wrap(self, inner, guard) {
+  function wrap(self, inner, guard, text, contentType) {
     self[idl.brand] = idl.brand;
-    self[slot] = { __proto__: null, inner, guard, headers: null, text: null, contentType: null };
+    self[slot] = { __proto__: null, inner, guard, headers: null, text, contentType };
     return self;
   }
   function fromInnerResponse(inner, guard) {
-    return wrap(idl.createBranded(Response), inner, guard);
+    return wrap(idl.createBranded(Response), inner, guard, null, null);
+  }
+  // Buffered default text only needs its string and inferred content type
+  // until a caller asks for mutable headers or an actual body.
+  function materializeInner(s) {
+    return (s.inner ??= newInnerResponse());
   }
   function content(s) {
+    const inner = materializeInner(s);
     if (s.text !== null) {
-      s.inner.body = s.text === consumedText
+      inner.body = s.text === consumedText
         ? new B.InnerBody({ body: empty, consumed: true })
         : B.extractBody(s.text).body;
       s.text = null;
     }
-    return s.inner.body;
+    return inner.body;
   }
   function headerList(s) {
-    const list = s.inner.headerList;
+    const list = materializeInner(s).headerList;
     if (s.contentType !== null) {
       H.appendHeader(list, ["content-type", s.contentType]);
       s.contentType = null;
@@ -73,7 +79,7 @@ return (() => {
     if (options.statusText !== "" && p.RegExpPrototypeTest(/[^\t\x20-\x7e\x80-\xff]/, options.statusText))
       throw new p.TypeError("Invalid response status text");
     const inner = newInnerResponse(status, options.statusText);
-    wrap(self, inner, "response");
+    wrap(self, inner, "response", null, null);
     if (options.headers !== undefined) H.appendConvertedHeaders(inner.headerList, options.headers);
     if (value !== null) {
       if (nullBodyStatus(status))
@@ -98,7 +104,11 @@ return (() => {
   }
   class Response {
     constructor(value = null, init = undefined) {
-      initialize(this, c["BodyInit_DOMString?"](value), init, null);
+      if (typeof value === "string" && init == null) {
+        wrap(this, null, "response", value, textType);
+      } else {
+        initialize(this, c["BodyInit_DOMString?"](value), init, null);
+      }
     }
     static error() {
       const inner = newInnerResponse(0);
@@ -119,38 +129,40 @@ return (() => {
     static json(data, init = undefined) {
       const text = p.JSONStringify(data);
       if (text === undefined) throw new p.TypeError("Value is not JSON serializable");
-      return initialize(idl.createBranded(Response), text, init, jsonType);
+      const response = idl.createBranded(Response);
+      if (init == null) return wrap(response, null, "response", text, jsonType);
+      return initialize(response, text, init, jsonType);
     }
     get [mime]() {
       const s = this[slot];
-      const header = s.contentType ?? H.getHeader(s.inner.headerList, "content-type");
+      const header = s.contentType ?? H.getHeader(materializeInner(s).headerList, "content-type");
       return header === null ? null : core.ops.op_body_mime(header);
     }
     get [body]() {
       return content(this[slot]);
     }
     get type() {
-      return state(this).inner.type;
+      return state(this).inner?.type ?? "default";
     }
     get url() {
-      const urls = state(this).inner.urlList;
-      if (!urls.length) return "";
+      const urls = state(this).inner?.urlList;
+      if (!urls?.length) return "";
       const url = core.ops.op_request_url(urls[urls.length - 1]);
       const index = p.StringPrototypeIndexOf(url, "#");
       return index < 0 ? url : p.StringPrototypeSlice(url, 0, index);
     }
     get redirected() {
-      return state(this).inner.urlList.length > 1;
+      return (state(this).inner?.urlList.length ?? 0) > 1;
     }
     get status() {
-      return state(this).inner.status;
+      return state(this).inner?.status ?? 200;
     }
     get ok() {
-      const n = state(this).inner.status;
+      const n = state(this).inner?.status ?? 200;
       return n >= 200 && n < 300;
     }
     get statusText() {
-      return state(this).inner.statusMessage;
+      return state(this).inner?.statusMessage ?? "";
     }
     get headers() {
       const s = state(this);
@@ -159,7 +171,8 @@ return (() => {
     clone() {
       const s = state(this);
       const original = s.inner;
-      if (s.text === consumedText || original.body?.unusable()) throw new p.TypeError("Body is unusable");
+      if (s.text === consumedText || original?.body?.unusable()) throw new p.TypeError("Body is unusable");
+      if (original === null) return wrap(idl.createBranded(Response), null, s.guard, s.text, s.contentType);
       const inner = newInnerResponse(original.status, original.statusMessage);
       inner.type = original.type;
       inner.headerList = p.ArrayPrototypeMap(original.headerList, (pair) => [pair[0], pair[1]]);
