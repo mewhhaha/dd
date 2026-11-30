@@ -148,6 +148,8 @@ const core = {
   isSharedArrayBuffer: (value) => op_is_shared_array_buffer(value),
   isStringObject: (value) => op_is_string_object(value),
   isTypedArray: (value) => op_is_typed_array(value),
+  asyncContextAccessor: primordials.ObjectHasOwn(ops, "__asyncContextAccessor")
+    ? ops.__asyncContextAccessor : null,
   getAsyncContext: () => op_get_async_context(),
   setAsyncContext: (context) => op_set_async_context(context),
   createSystemTimer,

@@ -370,8 +370,9 @@ function ensureStructuredCloneGlobal() {
 // node:async_hooks shim builds on; the request half is the runtime's.
 function ensureAsyncContextGlobal() {
   const asyncContextFrame = Symbol("dd.asyncContextFrame");
-  const getAsyncContext = () => core.getAsyncContext();
-  const setAsyncContext = (value) => core.setAsyncContext(value ?? null);
+  const getAsyncContext = core.asyncContextAccessor ?? core.getAsyncContext;
+  const writeAsyncContext = core.asyncContextAccessor ?? core.setAsyncContext;
+  const setAsyncContext = (value) => writeAsyncContext(value ?? null);
   // A frame's map is never changed once the frame is current: each change
   // goes into a copy, in a new frame, so frames that only swap the request
   // store share their parent's map.
@@ -419,10 +420,11 @@ function ensureAsyncContextGlobal() {
     // record. A dispatch with no inherited frame has no async-local stores.
     enterWorkerRequest(store) {
       const previous = getAsyncContext() ?? null;
-      setAsyncContext(previous === null ? store : withRequestStore(previous, store));
+      writeAsyncContext(previous === null ? store : withRequestStore(previous, store));
       return previous;
     },
-    restoreRequest: setAsyncContext,
+    // enterWorkerRequest always supplies a non-nullish store or explicit null.
+    restoreRequest: writeAsyncContext,
     run(store, callback, ...args) {
       if (typeof callback !== "function") {
         throw new TypeError("asyncContext.run(store, callback) requires a function");

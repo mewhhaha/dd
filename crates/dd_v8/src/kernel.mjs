@@ -2761,6 +2761,14 @@ export function __dd_init_ops(opSpecsJson, maxArgBytes, asyncContextFn) {
       obj[name] = _makeSyncOp(i, name);
     }
   }
+  // Bootstrap can use the native continuation slot directly when both
+  // operations come from this kernel. Keep the ordinary ops for embedders.
+  if (_asyncContextFn && obj.op_get_async_context === _BUILTIN_OPS.op_get_async_context
+      && obj.op_set_async_context === _BUILTIN_OPS.op_set_async_context) {
+    _ObjectDefineProperty(obj, "__asyncContextAccessor", {
+      __proto__: null, value: _asyncContextFn,
+    });
+  }
   _opsObject = obj;
   return obj;
 }
