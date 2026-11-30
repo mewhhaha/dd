@@ -589,9 +589,9 @@ pub(super) struct CompletedStreamDelivery {
 }
 
 impl CompletedStreamDelivery {
-    pub(super) fn deliver(self) {
+    pub(super) fn deliver(self) -> bool {
         drop(self.unused_reply);
-        let _ = self.ready.send(Ok(self.output));
+        self.ready.send(Ok(self.output)).is_ok()
     }
 }
 

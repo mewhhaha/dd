@@ -716,6 +716,14 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                         }
 
                         let _worker_http_lane = crate::worker_http::ready(&worker_name);
+                        let local_isolate = super::local_execution::LocalIsolate::new(
+                            &worker_name,
+                            generation,
+                            isolate_id,
+                            pending_isolate_events.clone(),
+                            event_loop_notify.clone(),
+                            event_loop_waker.clone(),
+                        );
                         let mut vm_state = IsolateVmState::Awake {
                             runtime: Box::new(js_runtime),
                             gc_reclaimed_while_idle: false,
@@ -774,6 +782,9 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                     }
 
                                     if made_progress {
+                                        if let Some(local) = &local_isolate {
+                                            local.clear_activity();
+                                        }
                                         vm_state = IsolateVmState::Awake {
                                             runtime,
                                             gc_reclaimed_while_idle: false,
@@ -870,45 +881,48 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                                 });
                                             }
                                         }
-                                    } else if !gc_reclaimed_while_idle {
-                                        tokio::select! {
-                                            command = command_rx.recv() => {
-                                                gc_reclaimed_while_idle = false;
-                                                let Some(command) = command else {
-                                                    return;
-                                                };
-                                                if !handle_isolate_command_or_fail(
-                                                    &mut runtime,
-                                                    &event_tx,
-                                                    &worker_name,
+                                    } else {
+                                        enum IdleTurn {
+                                            Command(Option<IsolateCommand>),
+                                            Event,
+                                            Collect,
+                                        }
+                                        let wait = local_isolate
+                                            .as_ref()
+                                            .map_or(super::local_execution::IDLE_GC_DELAY,
+                                                super::local_execution::LocalIsolate::gc_wait);
+                                        let parked = super::local_execution::ParkedRuntime::new(
+                                            local_isolate.as_ref(),
+                                            runtime,
+                                            !gc_reclaimed_while_idle,
+                                        );
+                                        let turn = tokio::select! {
+                                            command = command_rx.recv() => IdleTurn::Command(command),
+                                            _ = event_loop_notify.notified() => IdleTurn::Event,
+                                            _ = async { tokio::time::sleep(wait).await },
+                                                if !gc_reclaimed_while_idle => IdleTurn::Collect,
+                                        };
+                                        let mut runtime = parked.unpark();
+                                        if let Some(local) = &local_isolate {
+                                            if let Some(error) = local.take_event_loop_error() {
+                                                let _ = event_tx.send(RuntimeEvent::IsolateFailed {
+                                                    worker_name: worker_name.clone(),
                                                     generation,
                                                     isolate_id,
-                                                    command,
-                                                )
-                                                .await
-                                                {
-                                                    return;
-                                                }
-                                                if !flush_pending_isolate_events(&pending_isolate_events, &event_tx).await {
-                                                    return;
-                                                }
+                                                    error,
+                                                }).await;
+                                                break;
                                             }
-                                            _ = event_loop_notify.notified() => {
-                                                gc_reclaimed_while_idle = false;
-                                            }
-                                            _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                                                runtime.reclaim_inactive_gc_space();
-                                                gc_reclaimed_while_idle = true;
+                                            if let Some(error) = local.take_launch_error() {
+                                                let _ = event_tx.send(error).await;
                                             }
                                         }
-                                        vm_state = IsolateVmState::Awake {
-                                            runtime,
-                                            gc_reclaimed_while_idle,
-                                        };
-                                    } else {
-                                        tokio::select! {
-                                            command = command_rx.recv() => {
+                                        match turn {
+                                            IdleTurn::Command(command) => {
                                                 gc_reclaimed_while_idle = false;
+                                                if let Some(local) = &local_isolate {
+                                                    local.clear_activity();
+                                                }
                                                 let Some(command) = command else {
                                                     return;
                                                 };
@@ -919,17 +933,24 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                                     generation,
                                                     isolate_id,
                                                     command,
-                                                )
-                                                .await
-                                                {
+                                                ).await {
                                                     return;
                                                 }
                                                 if !flush_pending_isolate_events(&pending_isolate_events, &event_tx).await {
                                                     return;
                                                 }
                                             }
-                                            _ = event_loop_notify.notified() => {
+                                            IdleTurn::Event => {
                                                 gc_reclaimed_while_idle = false;
+                                                if let Some(local) = &local_isolate {
+                                                    local.clear_activity();
+                                                }
+                                            }
+                                            IdleTurn::Collect => {
+                                                if local_isolate.as_ref().is_none_or(super::local_execution::LocalIsolate::can_collect) {
+                                                    runtime.reclaim_inactive_gc_space();
+                                                    gc_reclaimed_while_idle = true;
+                                                }
                                             }
                                         }
                                         vm_state = IsolateVmState::Awake {
@@ -1049,6 +1070,143 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
     })
 }
 
+pub(super) fn launch_isolate_execute(
+    js_runtime: &mut dd_v8::JsRuntime,
+    worker_name: &str,
+    generation: u64,
+    isolate_id: u64,
+    command: IsolateCommand,
+) -> Option<RuntimeEvent> {
+    let IsolateCommand::Execute {
+        wasm_cancel: _,
+        runtime_request_id,
+        completion_token,
+        request_context,
+        request,
+        request_body,
+        stream_response,
+        memory_call,
+        memory_route,
+        dispatched_at,
+        profile_memory_atomic,
+    } = command
+    else {
+        unreachable!("expected an isolate invocation")
+    };
+    if profile_memory_atomic {
+        let store = js_runtime
+            .op_state()
+            .borrow()
+            .borrow::<MemoryStore>()
+            .clone();
+        store.record_profile(
+            MemoryProfileMetricKind::RuntimeSocketDispatchWait,
+            duration_us(dispatched_at.elapsed()),
+            1,
+        );
+    }
+    let request_context = *request_context;
+    let request = *request;
+    let memory_call = *memory_call;
+    let memory_route = *memory_route;
+    let mut request_body_stream_handle = 0;
+    let request_context_handle;
+    let completion_handle;
+    let mut memory_request_scope_handle = 0;
+    {
+        let op_state = js_runtime.op_state();
+        let mut op_state = op_state.borrow_mut();
+        if let Some(request_body) = request_body {
+            let max_request_body_bytes = op_state
+                .borrow::<crate::ops::RuntimeExecutionLimits>()
+                .max_request_body_bytes;
+            request_body_stream_handle =
+                register_request_body_stream(&mut op_state, request_body, max_request_body_bytes);
+        }
+        if let Some(route) = memory_route {
+            memory_request_scope_handle = register_memory_request_scope(
+                &mut op_state,
+                route.binding,
+                route.key,
+                route.owner_epoch,
+            );
+        }
+        request_context_handle = register_request_secret_context(&mut op_state, request_context);
+        completion_handle = crate::ops::register_active_request_context(
+            &mut op_state,
+            runtime_request_id.clone(),
+            completion_token.clone(),
+            request_context_handle,
+        );
+    }
+    let execute_span = if tracing::enabled!(Level::DEBUG) {
+        let span = tracing::debug_span!(
+            "runtime.isolate.execute",
+            worker.name = %worker_name,
+            worker.generation = generation,
+            isolate.id = isolate_id,
+            runtime.request_id = %runtime_request_id,
+            request.id = %request.request_id
+        );
+        set_span_parent_from_traceparent(&span, traceparent_from_headers(&request.headers));
+        Some(span)
+    } else {
+        None
+    };
+    execute_span
+        .unwrap_or_else(tracing::Span::none)
+        .in_scope(|| {
+            let started_at = Instant::now();
+            if let Err(error) = dispatch_worker_request(
+                js_runtime,
+                WorkerDispatchRequest {
+                    request_id: &runtime_request_id,
+                    request_context_handle,
+                    completion_handle,
+                    memory_request_scope_handle,
+                    request_body_stream_handle,
+                    stream_response,
+                    memory_call: memory_call.as_ref(),
+                    request,
+                },
+            ) {
+                {
+                    let op_state = js_runtime.op_state();
+                    let mut op_state = op_state.borrow_mut();
+                    clear_request_body_stream(&mut op_state, request_body_stream_handle);
+                    crate::ops::clear_memory_request_scope(
+                        &mut op_state,
+                        memory_request_scope_handle,
+                    );
+                    crate::ops::clear_memory_handles(&mut op_state, request_context_handle);
+                    clear_request_secret_context(&mut op_state, request_context_handle);
+                }
+                tracing::warn!(
+                    dispatch_ms = started_at.elapsed().as_millis() as u64,
+                    error = %error,
+                    "failed to dispatch request into isolate"
+                );
+                Some(RuntimeEvent::RequestFinished {
+                    worker_name: worker_name.to_string(),
+                    generation,
+                    isolate_id,
+                    request_id: runtime_request_id,
+                    completion_token,
+                    finished_at: Instant::now(),
+                    wait_until_count: 0,
+                    completed_stream_body: None,
+                    result: Err(error),
+                })
+            } else {
+                tracing::debug!(
+                    dispatch_ms = started_at.elapsed().as_millis() as u64,
+                    "request dispatched into isolate event loop"
+                );
+                None
+            }
+        })
+}
+
 async fn handle_isolate_command(
     js_runtime: &mut dd_v8::JsRuntime,
     event_tx: &RuntimeEventSender,
@@ -1058,137 +1216,13 @@ async fn handle_isolate_command(
     command: IsolateCommand,
 ) -> Result<bool> {
     match command {
-        IsolateCommand::Execute {
-            wasm_cancel: _,
-            runtime_request_id,
-            completion_token,
-            request_context,
-            request,
-            request_body,
-            stream_response,
-            memory_call,
-            memory_route,
-            dispatched_at,
-            profile_memory_atomic,
-        } => {
-            if profile_memory_atomic {
-                let store = js_runtime
-                    .op_state()
-                    .borrow()
-                    .borrow::<MemoryStore>()
-                    .clone();
-                store.record_profile(
-                    MemoryProfileMetricKind::RuntimeSocketDispatchWait,
-                    duration_us(dispatched_at.elapsed()),
-                    1,
-                );
-            }
-            let request_context = *request_context;
-            let request = *request;
-            let memory_call = *memory_call;
-            let memory_route = *memory_route;
-            let mut request_body_stream_handle = 0;
-            let request_context_handle;
-            let completion_handle;
-            let mut memory_request_scope_handle = 0;
+        command @ IsolateCommand::Execute { .. } => {
+            if let Some(error) =
+                launch_isolate_execute(js_runtime, worker_name, generation, isolate_id, command)
             {
-                let op_state = js_runtime.op_state();
-                let mut op_state = op_state.borrow_mut();
-                if let Some(request_body) = request_body {
-                    let max_request_body_bytes = op_state
-                        .borrow::<crate::ops::RuntimeExecutionLimits>()
-                        .max_request_body_bytes;
-                    request_body_stream_handle = register_request_body_stream(
-                        &mut op_state,
-                        request_body,
-                        max_request_body_bytes,
-                    );
-                }
-                if let Some(route) = memory_route {
-                    memory_request_scope_handle = register_memory_request_scope(
-                        &mut op_state,
-                        route.binding,
-                        route.key,
-                        route.owner_epoch,
-                    );
-                }
-                request_context_handle =
-                    register_request_secret_context(&mut op_state, request_context);
-                completion_handle = crate::ops::register_active_request_context(
-                    &mut op_state,
-                    runtime_request_id.clone(),
-                    completion_token.clone(),
-                    request_context_handle,
-                );
+                let _ = event_tx.send(error).await;
             }
-            let execute_span = if tracing::enabled!(Level::DEBUG) {
-                let span = tracing::debug_span!(
-                    "runtime.isolate.execute",
-                    worker.name = %worker_name,
-                    worker.generation = generation,
-                    isolate.id = isolate_id,
-                    runtime.request_id = %runtime_request_id,
-                    request.id = %request.request_id
-                );
-                set_span_parent_from_traceparent(&span, traceparent_from_headers(&request.headers));
-                Some(span)
-            } else {
-                None
-            };
-            async move {
-                let started_at = Instant::now();
-                if let Err(error) = dispatch_worker_request(
-                    js_runtime,
-                    WorkerDispatchRequest {
-                        request_id: &runtime_request_id,
-                        request_context_handle,
-                        completion_handle,
-                        memory_request_scope_handle,
-                        request_body_stream_handle,
-                        stream_response,
-                        memory_call: memory_call.as_ref(),
-                        request,
-                    },
-                ) {
-                    {
-                        let op_state = js_runtime.op_state();
-                        let mut op_state = op_state.borrow_mut();
-                        clear_request_body_stream(&mut op_state, request_body_stream_handle);
-                        crate::ops::clear_memory_request_scope(
-                            &mut op_state,
-                            memory_request_scope_handle,
-                        );
-                        crate::ops::clear_memory_handles(&mut op_state, request_context_handle);
-                        clear_request_secret_context(&mut op_state, request_context_handle);
-                    }
-                    tracing::warn!(
-                        dispatch_ms = started_at.elapsed().as_millis() as u64,
-                        error = %error,
-                        "failed to dispatch request into isolate"
-                    );
-                    let _ = event_tx
-                        .send(RuntimeEvent::RequestFinished {
-                            worker_name: worker_name.to_string(),
-                            generation,
-                            isolate_id,
-                            request_id: runtime_request_id,
-                            completion_token,
-                            finished_at: Instant::now(),
-                            wait_until_count: 0,
-                            completed_stream_body: None,
-                            result: Err(error),
-                        })
-                        .await;
-                } else {
-                    tracing::debug!(
-                        dispatch_ms = started_at.elapsed().as_millis() as u64,
-                        "request dispatched into isolate event loop"
-                    );
-                }
-                Ok(true)
-            }
-            .instrument(execute_span.unwrap_or_else(tracing::Span::none))
-            .await
+            Ok(true)
         }
         IsolateCommand::Abort { runtime_request_id } => {
             let request_context_handle = {

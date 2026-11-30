@@ -339,7 +339,10 @@ pub(super) async fn serve<F: Future<Output = ()> + Send + 'static>(
         }
         let d = driver.clone();
         let a = affinity.clone();
-        let mut local = handle.spawn(async move {tracing::debug!(target:"dd_connection_affinity",thread=?std::thread::current().name(),"polling HTTP on worker"); poll_fn(|cx| d.poll(cx, &a.phase, true)).await });
+        let mut local = handle.spawn(async move {
+            tracing::debug!(target:"dd_connection_affinity",thread=?std::thread::current().name(),"polling HTTP on worker");
+            poll_fn(|cx| runtime::worker_http::poll_connection(cx, |cx| d.poll(cx, &a.phase, true))).await
+        });
         let _stop = StopLocal(local.abort_handle());
         tracing::debug!(target:"dd_connection_affinity","connection acquired worker executor");
         loop {

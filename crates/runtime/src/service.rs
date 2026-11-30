@@ -7,6 +7,7 @@ mod dispatch;
 mod facade;
 mod inspector;
 mod isolate;
+pub(crate) mod local_execution;
 mod lifecycle;
 mod model;
 mod protocol;

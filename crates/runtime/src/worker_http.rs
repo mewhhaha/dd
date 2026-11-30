@@ -15,6 +15,13 @@ pub fn worker_name() -> Option<&'static str> {
     NAME.as_deref()
 }
 
+pub fn poll_connection(
+    cx: &mut std::task::Context<'_>,
+    poll: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<()>,
+) -> std::task::Poll<()> {
+    crate::service::local_execution::poll_connection(cx, poll)
+}
+
 pub(crate) struct WorkerLane {
     handle: Handle,
     slot: Arc<Semaphore>,

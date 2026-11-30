@@ -118,6 +118,12 @@ impl SchedulerState {
         let Ok(permit) = isolate.sender.try_reserve() else {
             return Err(invoke);
         };
+        // The manager owns the isolate producers. This reservation owns the
+        // front of an otherwise empty mailbox for the matching local isolate.
+        let local = (keep_local_reply
+            && isolate.sender.capacity() + 1 == isolate.sender.max_capacity())
+        .then(|| super::super::local_execution::available(worker, generation, isolate.id))
+        .flatten();
         let AdmittedStream {
             admission,
             runtime_request_id,
@@ -177,7 +183,12 @@ impl SchedulerState {
             local_reply,
         };
         drop(admission);
-        permit.send(command);
+        if let Some(local) = local {
+            local.schedule(command);
+            drop(permit);
+        } else {
+            permit.send(command);
+        }
         pool.log_stats("dispatch");
         Ok(ticket)
     }
@@ -551,7 +562,9 @@ impl IdleScheduler {
             drop(slot);
             tracing::trace!(target: "dd_direct_admission", worker_name, "completed without dispatching a pool");
             if let Some(delivery) = delivery {
-                delivery.deliver();
+                if delivery.deliver() {
+                    super::super::local_execution::mark_delivered();
+                }
             }
             return Ok(());
         }
