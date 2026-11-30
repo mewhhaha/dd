@@ -21,9 +21,10 @@ use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 #[cfg(feature = "otel")]
 use std::env;
 use std::net::SocketAddr;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer};
 
 #[derive(Parser, Debug)]
 #[command(name = "dd_server")]
@@ -262,10 +263,23 @@ async fn main() -> Result<()> {
     result
 }
 
+fn init_local_logging() {
+    let env_filter = EnvFilter::try_from_default_env();
+    let explicit_filter = env_filter.is_ok();
+    let formatter = tracing_subscriber::fmt::layer().with_filter(filter_fn(move |metadata| {
+        explicit_filter
+            || !metadata.is_span()
+            || metadata.name() != "http.invoke"
+            || metadata.target() != "dd_server::handlers::invocation"
+    }));
+    tracing_subscriber::registry()
+        .with(env_filter.unwrap_or_else(|_| "info".into()))
+        .with(formatter)
+        .init();
+}
+
 #[cfg(feature = "otel")]
 fn init_tracing() -> Result<Option<OTelTracerProvider>> {
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    let fmt_layer = tracing_subscriber::fmt::layer();
     let endpoint = configured_otlp_http_traces_endpoint();
     let endpoint_configured = endpoint.is_some();
     let exporter_enabled = endpoint_configured && otlp_collector_is_operator_verified();
@@ -276,10 +290,7 @@ fn init_tracing() -> Result<Option<OTelTracerProvider>> {
         );
     }
     if !exporter_enabled {
-        tracing_subscriber::registry()
-            .with(env_filter)
-            .with(fmt_layer)
-            .init();
+        init_local_logging();
         return Ok(None);
     }
 
@@ -303,8 +314,8 @@ fn init_tracing() -> Result<Option<OTelTracerProvider>> {
     let tracer = provider.tracer("dd");
     global::set_text_map_propagator(TraceContextPropagator::new());
     tracing_subscriber::registry()
-        .with(env_filter)
-        .with(fmt_layer)
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with(tracing_subscriber::fmt::layer())
         .with(tracing_opentelemetry::layer().with_tracer(tracer))
         .init();
     global::set_tracer_provider(provider.clone());
@@ -313,12 +324,7 @@ fn init_tracing() -> Result<Option<OTelTracerProvider>> {
 
 #[cfg(not(feature = "otel"))]
 fn init_tracing() -> Result<Option<()>> {
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    let fmt_layer = tracing_subscriber::fmt::layer();
-    tracing_subscriber::registry()
-        .with(env_filter)
-        .with(fmt_layer)
-        .init();
+    init_local_logging();
     Ok(None)
 }
 

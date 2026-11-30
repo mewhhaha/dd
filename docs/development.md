@@ -83,6 +83,10 @@ export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 export DD_OTEL_COLLECTOR_VERIFIED=true
 ```
 
+Set `RUST_LOG=info` to include `http.invoke` span context in local logs.
+Default local logging emits the request events without that context. A
+verified exporter receives invocation spans when the log filter enables them.
+
 ## Distribution Builds
 
 Shipped server artifacts use the `dist` Cargo profile rather than the ordinary
