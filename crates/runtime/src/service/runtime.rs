@@ -715,6 +715,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             return;
                         }
 
+                        let _worker_http_lane = crate::worker_http::ready(&worker_name);
                         let mut vm_state = IsolateVmState::Awake {
                             runtime: Box::new(js_runtime),
                             gc_reclaimed_while_idle: false,

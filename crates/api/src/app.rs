@@ -1,3 +1,5 @@
+#[path = "worker_connection.rs"]
+mod worker_connection;
 use crate::handlers::invocation::handle_dev_worker_request;
 use crate::handlers::{handle_private_request, handle_public_request};
 use crate::state::AppState;
@@ -180,11 +182,21 @@ async fn serve_listener(
         let state = state.clone();
         let kind = kind.clone();
         let limits = limits.clone();
-        tokio::spawn(async move {
+        let affinity = if matches!(kind, ListenerKind::Public) {
+            worker_connection::Affinity::configure(&state.public_base_domain)
+        } else {
+            None
+        };
+        let observation = affinity.clone();
+        let connection = async move {
             let _permit = permit;
             let service = service_fn(move |request: Request<Incoming>| {
                 let state = state.clone();
                 let kind = kind.clone();
+                let observation = observation.clone();
+                if let Some(obs) = &observation {
+                    obs.observe(&request);
+                }
                 async move {
                     let response = match &kind {
                         ListenerKind::Public => handle_public_request(state, request).await,
@@ -193,6 +205,11 @@ async fn serve_listener(
                             handle_dev_worker_request(state, request, name.clone()).await
                         }
                     };
+                    if let Some(obs) = observation
+                        && response.status().is_success()
+                    {
+                        obs.responded();
+                    }
                     Ok::<_, Infallible>(response)
                 }
             });
@@ -211,6 +228,11 @@ async fn serve_listener(
             if let Err(error) = builder.serve_connection_with_upgrades(io, service).await {
                 error!(%remote_addr, error = %error, "http connection failed");
             }
-        });
+        };
+        if let Some(affinity) = affinity {
+            tokio::spawn(worker_connection::serve(affinity, connection));
+        } else {
+            tokio::spawn(connection);
+        }
     }
 }

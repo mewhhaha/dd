@@ -9,6 +9,7 @@ mod ops;
 mod service;
 mod static_assets;
 mod web;
+pub mod worker_http;
 
 pub use cache::{CacheLookup, CacheRequest, CacheResponse};
 pub use kv::KvStore;

@@ -1,0 +1,55 @@
+//! Optional HTTP/1 polling on one explicitly selected live worker's executor.
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use tokio::runtime::Handle;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+static NAME: LazyLock<Option<String>> = LazyLock::new(|| {
+    std::env::var("DD_HTTP_PIN_WORKER")
+        .ok()
+        .filter(|s| !s.is_empty())
+});
+static LIVE: Mutex<Vec<Weak<WorkerLane>>> = Mutex::new(Vec::new());
+static CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
+
+pub fn worker_name() -> Option<&'static str> {
+    NAME.as_deref()
+}
+
+pub(crate) struct WorkerLane {
+    handle: Handle,
+    slot: Arc<Semaphore>,
+}
+impl Drop for WorkerLane {
+    fn drop(&mut self) {
+        CHANGES.send_replace(());
+    }
+}
+pub(crate) fn ready(worker: &str) -> Option<Arc<WorkerLane>> {
+    if Some(worker) != worker_name() {
+        return None;
+    }
+    let lane = Arc::new(WorkerLane {
+        handle: Handle::current(),
+        slot: Arc::new(Semaphore::new(1)),
+    });
+    let mut live = LIVE.lock().expect("HTTP lane mutex poisoned");
+    live.retain(|entry| entry.strong_count() > 0);
+    live.push(Arc::downgrade(&lane));
+    CHANGES.send_replace(());
+    Some(lane)
+}
+
+pub fn lease() -> Option<(Handle, OwnedSemaphorePermit, watch::Receiver<()>)> {
+    let changes = CHANGES.subscribe();
+    let mut live = LIVE.lock().ok()?;
+    live.retain(|entry| entry.strong_count() > 0);
+    let [single] = live.as_slice() else {
+        return None;
+    };
+    let lane = single.upgrade()?;
+    Some((
+        lane.handle.clone(),
+        lane.slot.clone().try_acquire_owned().ok()?,
+        changes,
+    ))
+}
