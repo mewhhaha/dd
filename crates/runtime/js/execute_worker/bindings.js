@@ -619,7 +619,7 @@ const completeSettledResponse = (requestContext, invocation, response) => {
 
     let headers;
     if (!isWebSocketAcceptResponse) {
-      headers = getResponseHeaderPairs(response);
+      headers = getResponseHeaderPairs(response, invocation.stream_response);
     } else if (ObjectPrototypeIsPrototypeOf(HeadersPrototype, response.headers)) {
       headers = headerPairs(response.headers);
     } else {
@@ -720,6 +720,7 @@ const completeSettledResponse = (requestContext, invocation, response) => {
       return;
     }
 
+    if (typeof headers === "string") headers = getResponseHeaderPairs(response);
     if (!invocation.stream_response) syncFrozenTimeNow();
     completeStreamOrAsyncResponse(
       requestContext,
@@ -848,22 +849,35 @@ dd.executeWorkerHandle = (requestHandle) => {
   executeWorker(new WorkerInvocation(descriptor, body));
 };
 
-dd.executeWorkerDirect = (fields, requestId, url, inputRequestId, method, headers) => {
-  const view = new DataView(TypedArrayPrototypeGetBuffer(fields));
-  const nowMs = DataViewPrototypeGetFloat64(view, 40, true);
-  const perfMs = DataViewPrototypeGetFloat64(view, 48, true);
+dd.executeWorkerDirect = (
+  requestId,
+  requestContextHandle,
+  completionHandle,
+  memoryRequestScopeHandle,
+  requestBodyStreamHandle,
+  flags,
+  maxResponseBodyBytes,
+  maxRequestBodyBytes,
+  nowMs,
+  perfMs,
+  methodCode,
+  url,
+  inputRequestId,
+  method,
+  headers,
+) => {
   setTime(nowMs, perfMs);
   executeWorker(new DirectWorkerInvocation(
     requestId,
-    DataViewPrototypeGetUint32(view, 0, true),
-    DataViewPrototypeGetUint32(view, 4, true),
-    DataViewPrototypeGetUint32(view, 8, true),
-    DataViewPrototypeGetUint32(view, 12, true),
+    requestContextHandle,
+    completionHandle,
+    memoryRequestScopeHandle,
+    requestBodyStreamHandle,
     headers ?? EMPTY_HEADERS,
-    DataViewPrototypeGetUint32(view, 16, true),
-    DataViewPrototypeGetFloat64(view, 24, true),
-    DataViewPrototypeGetFloat64(view, 32, true),
-    method ?? DIRECT_METHODS[DataViewPrototypeGetUint32(view, 20, true)],
+    flags,
+    maxResponseBodyBytes,
+    maxRequestBodyBytes,
+    method ?? DIRECT_METHODS[methodCode],
     url,
     inputRequestId ?? requestId,
   ));

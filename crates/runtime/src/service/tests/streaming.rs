@@ -73,6 +73,72 @@ async fn response_paths_preserve_canonical_urls_and_repeated_headers() {
 
 #[tokio::test]
 #[serial]
+async fn default_response_headers_survive_cloning_and_stream_fallback() {
+    let service = test_service(test_pool_config(0, 1, 1)).await;
+    let worker = "response-default-headers";
+    service
+        .deploy(
+            worker.into(),
+            r#"
+export default {
+  fetch(request) {
+    if (request.url.endsWith("/large")) return new Response("a".repeat(65537));
+    const response = Response.json({ ok: true });
+    if (request.url.endsWith("/mutated")) {
+      const copy = response.clone();
+      copy.headers.set("content-type", "application/custom");
+      copy.headers.set("x-original-type", response.headers.get("content-type"));
+      return copy;
+    }
+    return response.clone();
+  }
+};
+"#
+            .into(),
+        )
+        .await
+        .expect("deploy");
+
+    for (path, content_type, original_type, expected_body) in [
+        (
+            "/large",
+            "text/plain;charset=UTF-8",
+            None,
+            vec![b'a'; 65537],
+        ),
+        (
+            "/json",
+            "application/json",
+            None,
+            br#"{"ok":true}"#.to_vec(),
+        ),
+        (
+            "/mutated",
+            "application/custom",
+            Some("application/json"),
+            br#"{"ok":true}"#.to_vec(),
+        ),
+    ] {
+        let mut result = service
+            .invoke_stream(worker.into(), test_invocation_with_path(path, path))
+            .await
+            .expect("stream response");
+        assert_eq!(result.status, 200);
+        let mut headers = vec![("content-type".into(), content_type.into())];
+        if let Some(original) = original_type {
+            headers.push(("x-original-type".into(), original.into()));
+        }
+        assert_eq!(result.headers, headers);
+        let mut body = Vec::new();
+        while let Some(chunk) = result.body.recv().await {
+            body.extend_from_slice(&chunk.expect("response chunk"));
+        }
+        assert_eq!(body, expected_body);
+    }
+}
+
+#[tokio::test]
+#[serial]
 async fn inline_stream_finishes_before_pending_wait_until_work() {
     let service = test_service(test_pool_config(1, 1, 8)).await;
     let worker = "inline-stream-wait-until";

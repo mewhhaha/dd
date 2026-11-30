@@ -2511,7 +2511,7 @@ function _makeSyncOp(opId, name) {
         const text = !binaryOnly && typeof body === "string";
         if (text || ((binaryOnly || optional) && !_isProxy(body) && _isTypedArray(body)
             && _call(_TAGetToStringTag, body) === "Uint8Array")) {
-          const flat = _flattenHeaderPairs(headers);
+          const flat = optional && typeof headers === "string" ? headers : _flattenHeaderPairs(headers);
           const bodySize = text ? body.length * 2 : _call(_TAGetByteLength, body);
           if (flat !== null && flat.length * 2 + bodySize <= _maxOpArgBytes) {
             const resp = text

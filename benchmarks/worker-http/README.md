@@ -74,6 +74,37 @@ In a separate startup experiment, the same `bd0c89c` binary with `DD_RUNTIME_PRE
 
 A repeated Rust module-loader fixture measured 53.3 to 0.22 µs for the 410-byte benchmark worker and 5.00 ms to 8.58 µs for a generated 47,390-byte module once the immutable transform was cached. This measures the loader and source transform. Each isolate still resolves and evaluates its modules in its own Store.
 
+## Matched V8 experiment
+
+The experimental branch passes request metadata as scalar arguments and keeps the default text or JSON content type lazy until JavaScript asks for the headers. The native inline response path receives those standard headers directly. Custom headers, body limits and streamed-response fallback use the ordinary paths.
+
+Nine rotated rounds on Linux x86-64 with a Ryzen 7 7800X3D compared the release builds against workerd 2026-11-23. Both dd builds use Scriptw `44972966` and wtime `fbf56fc7`. Each route had 350 warmups and 1,800 measured requests per round. The host was busy, with a one-minute load average of 13.05 at the start. Values are medians across rounds in µs per request.
+
+| Runtime | Text p50 / p95 | JSON p50 / p95 | Text server CPU | JSON server CPU |
+| --- | ---: | ---: | ---: | ---: |
+| dd main (`37c6031`) | 244.7 / 275.6 | 306.4 / 351.6 | 193.4 | 258.8 |
+| dd experimental | 230.1 / 262.7 | 290.5 / 337.9 | 178.7 | 244.0 |
+| workerd (V8) | 91.4 / 144.7 | 110.5 / 152.3 | 48.3 | 68.0 |
+
+```sh
+taskset -c 0,7,8,15 python3 -B benchmarks/worker-http/run.py \
+  --dd target/release/dd_server --baseline-dd /path/to/main/dd_server \
+  --cli target/release/cli --workerd workerd \
+  --rounds 9 --warmup 350 --requests 1800 --thread-cpu --output /tmp/dd-v8.json
+```
+
+In dd experimental, the isolate accounts for 105.1 µs of text CPU time and 164.7 µs of JSON CPU time. The HTTP executor accounts for 47.0 and 47.2 µs. The scheduler accounts for 26.5 and 32.1 µs. These are separate medians from Linux thread CPU counters. They omit client and off-CPU time. In an earlier five-round baseline, dd's isolate took 80 µs for text and 110 µs for JSON. The JSON diagnostic routes used 109 µs for parse with a text response, 87 µs for traversal of prebuilt rows with a JSON response, and 83 µs for stringify of the two-field result.
+
+The binary response-clock experiment improved text on one comparison and left JSON p50 flat while increasing its p95. The branch keeps the existing clock format.
+
+### Scriptw and wtime handoff
+
+A guest-only benchmark repeated the same 128-row parse, sum and stringify kernel in one live process. Each sample ran 5,000 checked iterations and excluded process start, compilation, HTTP and Web API code. It compared dd’s dynamically compiled JavaScript with a directly compiled `NativeHost` module using the same Scriptw and wtime pins. Across two runs, median times ranged from 10.3–10.8 µs on Node 26.13.1 (V8 14.6), 18.7–23.7 µs through dd, and 19.6–20.3 µs in the directly compiled module. Parse alone took 10.0–10.1, 17.0–17.2 and 16.5–17.8 µs respectively. Compiling earlier can remove cold-path work. The direct module still shows a warm parser gap.
+
+- **Scriptw parser.** The current private object builder follows canonical shape transitions, but hashes buffered keys after parsing them. Try matching an expected sequence of plain keys against source code units before materializing strings. Publish values directly into the existing shape on a match. Measure repeated-shape, unique-key, escaped-key and small-object inputs with the same emitted Wasm and pinned backend. Keep the normal parser for mismatch, escaped keys, duplicates, revivers and numeric property ordering. The V8 comparison suggests roughly 7 µs per request of parse headroom on this fixture. [Scriptw parser](https://github.com/mewhhaha/scriptw/blob/44972966edbe12c7fe4c32b9719ee40405c520ba/crates/scriptw-aot-wasm/src/builtins/json/parse_object.rs) · [V8's repeated-shape fast path](https://v8.dev/blog/json-stringify#the-express-lane-on-the-fast-path)
+- **Scriptw embedding.** Each host call constructs a guest argument array with boxed entries. In a separate bridge-only check, replacing the 56-byte packet and its ten DataView reads with scalars cut the call from 3.18 to 1.16 µs. A typed entrypoint could skip this boxing across request entry and other frequent host calls. The measured bare-call gain sets the scale. Profile request construction and post-fetch completion separately before changing the public embedding ABI. [Scriptw host call](https://github.com/mewhhaha/scriptw/blob/44972966edbe12c7fe4c32b9719ee40405c520ba/crates/scriptw-engine/src/embedding/operations.rs#L710)
+- **wtime backend.** Retest the same emitted Wasm when the parser register-allocation changes from local wtime commit `52f073e` land on dd's integration branch. This run holds wtime fixed and cannot assign the guest-only gap to Scriptw or wtime individually.
+
 ## Comparing wtime revisions inside dd
 
 Use the [Rust example](../../crates/runtime/examples/bench_engine_revision.rs) to measure the worker service directly. For this comparison dd was `358beaa` and Scriptw was `d8083e4c`. Each build used the same benchmark source, Rust 1.99.0, release flags and CPU set. Six runs per revision, with order rotated, gave these medians.
