@@ -103,7 +103,13 @@ pub async fn run(config: ServerConfig) -> Result<()> {
         limits.max_buffered_control_body_bytes,
         limits.control_body_timeout,
     )?;
-    let runtime = RuntimeService::start(runtime).await?;
+    let runtime = if std::env::var_os("DD_EXPERIMENT_SHARED_SCHEDULER").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+    {
+        RuntimeService::start_with_shared_worker_scheduler(runtime).await?
+    } else {
+        RuntimeService::start(runtime).await?
+    };
     let deploy_tokens = DeployTokenStore::from_control_store(runtime.control_store());
     let mut state = AppState::new(
         runtime,

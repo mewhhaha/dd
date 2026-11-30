@@ -180,11 +180,17 @@ impl RuntimeShutdownState {
 pub(super) struct RuntimeServiceLifetime {
     cancel_sender: RuntimeCommandSender,
     shutdown: Arc<RuntimeShutdownState>,
+    shared_worker_scheduler: bool,
 }
 
 impl Drop for RuntimeServiceLifetime {
     fn drop(&mut self) {
         self.shutdown.start(self.cancel_sender.clone());
+        if self.shared_worker_scheduler && tokio::runtime::Handle::try_current().is_ok() {
+            // A worker scheduler may need this executor to finish shutdown.
+            // Callers that need to await completion use RuntimeService::shutdown.
+            return;
+        }
         if let Err(error) = self.shutdown.wait_blocking() {
             tracing::warn!(error = %error, "runtime service automatic shutdown failed");
         }
@@ -193,6 +199,23 @@ impl Drop for RuntimeServiceLifetime {
 
 impl RuntimeService {
     pub async fn start(config: RuntimeServiceConfig) -> Result<Self> {
+        Self::start_with_worker_executor(config, None).await
+    }
+
+    /// Run per-worker scheduler tasks on the calling multithreaded executor.
+    /// The coordinator and guest Store threads retain independent lifetimes.
+    /// Await `shutdown()` before stopping the executor.
+    pub async fn start_with_shared_worker_scheduler(config: RuntimeServiceConfig) -> Result<Self> {
+        let executor = tokio::runtime::Handle::try_current()
+            .ok()
+            .filter(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+        Self::start_with_worker_executor(config, executor).await
+    }
+
+    async fn start_with_worker_executor(
+        config: RuntimeServiceConfig,
+        worker_scheduler: Option<tokio::runtime::Handle>,
+    ) -> Result<Self> {
         ensure_rustls_crypto_provider();
         let RuntimeServiceConfig {
             mut runtime,
@@ -293,29 +316,34 @@ impl RuntimeService {
         let request_body_chunk_bytes = runtime.max_buffered_request_bytes.min(64 * 1024);
         let console = crate::ops::WorkerConsoleSink::new();
         let inspector = InspectorRegistry::new(runtime.inspector);
-        let runtime_thread = spawn_runtime_thread(RuntimeThreadStart {
-            admission,
-            routes,
-            receiver,
-            cancel_receiver,
-            cancellation_receiver,
-            runtime_fast_sender: fast_sender.clone(),
-            asset_catalog: asset_catalog.clone(),
-            bootstrap_snapshot,
-            console: console.clone(),
-            inspector: inspector.clone(),
-            kv_store: kv_store.clone(),
-            memory_store: memory_store.clone(),
-            cache_store: cache_store.clone(),
-            config: runtime,
-            storage: storage.clone(),
-            control_store: control_store.clone(),
-            module_registry: module_registry.clone(),
-        })?;
+        let shared_worker_scheduler = worker_scheduler.is_some();
+        let runtime_thread = spawn_runtime_thread(
+            RuntimeThreadStart {
+                admission,
+                routes,
+                receiver,
+                cancel_receiver,
+                cancellation_receiver,
+                runtime_fast_sender: fast_sender.clone(),
+                asset_catalog: asset_catalog.clone(),
+                bootstrap_snapshot,
+                console: console.clone(),
+                inspector: inspector.clone(),
+                kv_store: kv_store.clone(),
+                memory_store: memory_store.clone(),
+                cache_store: cache_store.clone(),
+                config: runtime,
+                storage: storage.clone(),
+                control_store: control_store.clone(),
+                module_registry: module_registry.clone(),
+            },
+            worker_scheduler,
+        )?;
         let shutdown = Arc::new(RuntimeShutdownState::new(runtime_thread));
         let lifetime = Arc::new(RuntimeServiceLifetime {
             cancel_sender: fast_sender.clone(),
             shutdown: Arc::clone(&shutdown),
+            shared_worker_scheduler,
         });
         let service = Self {
             sender,

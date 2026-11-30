@@ -209,7 +209,9 @@ function ensureAbortGlobals() {
   define("AbortController", AbortController);
 }
 
-function setFrozenTime(nowMs, perfMs = nowMs) {
+function setFrozenTime(nowMs, perfMs) {
+  // Both the host and the request bootstrap call this at every I/O boundary.
+  if (perfMs === undefined) perfMs = nowMs;
   const nextNowMs = Number(nowMs);
   if (NumberIsFinite(nextNowMs)) {
     frozenNowMs = nextNowMs;
@@ -219,6 +221,8 @@ function setFrozenTime(nowMs, perfMs = nowMs) {
     frozenPerfMs = primordials.MathMax(frozenPerfMs, nextPerfMs);
   }
 }
+
+ObjectDefineProperty(setFrozenTime, "length", { __proto__: null, value: 1 });
 
 // Workers see the clock frozen between I/O boundaries through Date.now and
 // performance.now. The runtime reads the same clock through dd.frozenPerfNow,

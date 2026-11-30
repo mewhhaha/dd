@@ -565,7 +565,10 @@ impl RuntimeCommand {
     }
 }
 
-pub(super) async fn run_runtime_coordinator(start: RuntimeThreadStart) {
+pub(super) async fn run_runtime_coordinator(
+    start: RuntimeThreadStart,
+    worker_scheduler: Option<tokio::runtime::Handle>,
+) {
     let RuntimeThreadStart {
         mut receiver,
         mut cancel_receiver,
@@ -643,12 +646,17 @@ pub(super) async fn run_runtime_coordinator(start: RuntimeThreadStart) {
                             let scheduler_init = init.clone();
                             let retired_commands = route.commands.clone();
                             let scheduler_events = route.events.clone();
-                            workers.spawn(async move {
+                            let task = async move {
                                 run_worker_scheduler(
                                     scheduler_worker.clone(), scheduler_init, command_rx, internal_rx, cancellation_rx, events_rx, scheduler_events,
                                 ).await;
                                 (scheduler_worker, retired_commands)
-                            });
+                            };
+                            if let Some(executor) = &worker_scheduler {
+                                workers.spawn_on(task, executor);
+                            } else {
+                                workers.spawn(task);
+                            }
                             route
                         }
                         _ => {

@@ -148,7 +148,10 @@ impl PoolActivity {
     }
 }
 
-pub(super) fn spawn_runtime_thread(start: RuntimeThreadStart) -> Result<thread::JoinHandle<()>> {
+pub(super) fn spawn_runtime_thread(
+    start: RuntimeThreadStart,
+    worker_scheduler: Option<tokio::runtime::Handle>,
+) -> Result<thread::JoinHandle<()>> {
     thread::Builder::new()
         .name("dd-runtime".to_string())
         .spawn(move || {
@@ -156,7 +159,7 @@ pub(super) fn spawn_runtime_thread(start: RuntimeThreadStart) -> Result<thread::
                 .enable_all()
                 .build()
                 .expect("runtime thread should build");
-            runtime.block_on(run_runtime_coordinator(start));
+            runtime.block_on(run_runtime_coordinator(start, worker_scheduler));
         })
         .map_err(|error| PlatformError::internal(error.to_string()))
 }
