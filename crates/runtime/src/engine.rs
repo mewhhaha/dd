@@ -331,8 +331,36 @@ struct RuntimeEntrypoints {
     install_worker_deployment_handle: JsValue,
     execute_worker_handle: JsValue,
     execute_worker_direct: JsValue,
+    request_metadata: Option<RequestMetadata>,
     abort_worker_request_handle: JsValue,
     set_time: JsValue,
+}
+
+/// Only immutable string values are shared. Every dispatch constructs its own
+/// branded Request and mutable Headers. Both roots belong to these entrypoints
+/// and are dropped before the Store can hibernate.
+#[derive(Default)]
+struct RequestMetadata {
+    url: Option<(String, Option<JsValue>)>,
+    headers: Option<(Vec<(String, String)>, Option<JsValue>)>,
+}
+
+fn reusable_headers(headers: &Vec<(String, String)>) -> bool {
+    !headers.is_empty()
+        && headers.capacity() <= 8
+        && headers.iter().all(|(name, value)| {
+            value.capacity() <= 256
+                && name.capacity() <= 32
+                && matches!(
+                    name.as_str(),
+                    "host"
+                        | "accept"
+                        | "accept-encoding"
+                        | "accept-language"
+                        | "content-type"
+                        | "user-agent"
+                )
+        })
 }
 
 pub fn install_worker_deployment_config(
@@ -382,6 +410,8 @@ fn cache_runtime_entrypoints(runtime: &mut JsRuntime) -> Result<()> {
         )?,
         execute_worker_handle: internal_function(runtime, &dd, "executeWorkerHandle")?,
         execute_worker_direct: internal_function(runtime, &dd, "executeWorkerDirect")?,
+        request_metadata: (std::env::var("DD_REQUEST_METADATA_SLOT").as_deref() == Ok("1"))
+            .then(RequestMetadata::default),
         abort_worker_request_handle: internal_function(runtime, &dd, "abortWorkerRequestHandle")?,
         set_time: internal_function(runtime, &dd, "setTime")?,
     };
@@ -435,14 +465,49 @@ pub fn dispatch_worker_request(
                 || value.eq_ignore_ascii_case("true")
                 || value.eq_ignore_ascii_case("yes"))
     });
+    let mut guest_url = None;
+    let mut guest_headers = None;
+    let mut seen_url = false;
+    let mut seen_headers = false;
+    let mut remember_url = false;
+    let op_state = runtime.op_state();
+    let cache_enabled = memory_call.is_none() && request.body.is_empty() && {
+        let state = op_state.borrow();
+        let cache = &state.borrow::<RuntimeEntrypoints>().request_metadata;
+        if let Some(cache) = cache {
+            if let Some((_, value)) = cache.url.as_ref().filter(|(key, _)| key == &request.url) {
+                seen_url = true;
+                guest_url = value.clone();
+            }
+            if let Some((_, value)) = cache
+                .headers
+                .as_ref()
+                .filter(|(key, _)| key == &request.headers)
+            {
+                seen_headers = true;
+                guest_headers = value.clone();
+            }
+        }
+        cache.is_some()
+    };
     if memory_call.is_none() {
-        // The host already owns this metadata. Validate it before marshaling
-        // the request so the guest can use it without another host call.
-        request.url = Url::parse(&request.url)
-            .map_err(|_| PlatformError::runtime(format!("Invalid URL: '{}'", request.url)))?
-            .into();
-        crate::web::normalize_headers(&mut request.headers)
-            .map_err(|error| PlatformError::runtime(error.to_string()))?;
+        if !seen_url {
+            let url = Url::parse(&request.url)
+                .map_err(|_| PlatformError::runtime(format!("Invalid URL: '{}'", request.url)))?;
+            remember_url = cache_enabled
+                && url.as_str().len() <= 512
+                && matches!(url.scheme(), "http" | "https")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none();
+            request.url = url.into();
+            remember_url &= request.url.capacity() <= 1024;
+        }
+        if !seen_headers {
+            crate::web::normalize_headers(&mut request.headers)
+                .map_err(|error| PlatformError::runtime(error.to_string()))?;
+        }
     }
 
     if memory_call.is_none() && request.body.is_empty() {
@@ -464,10 +529,31 @@ pub fn dispatch_worker_request(
         let time = crate::ops::current_time_boundary();
         let method_code = direct_method_code(&request.method);
         let flags = u32::from(stream_response) | (u32::from(cache_bypass_stale) << 1);
-        let headers = (!request.headers.is_empty())
+        let headers = (guest_headers.is_none() && !request.headers.is_empty())
             .then(|| serde_json::to_string(&request.headers))
             .transpose()
             .map_err(runtime_error)?;
+        let promote_url = seen_url && guest_url.is_none();
+        let promote_headers = seen_headers && guest_headers.is_none();
+        let remember_headers = !seen_headers && cache_enabled && reusable_headers(&request.headers);
+        if promote_url {
+            guest_url = Some(runtime.string_value(&request.url).map_err(runtime_error)?);
+        }
+        if promote_headers {
+            guest_headers = Some(
+                runtime
+                    .string_value(headers.as_deref().expect("nonempty encoded headers"))
+                    .map_err(runtime_error)?,
+            );
+        }
+        let url_argument = match &guest_url {
+            Some(value) => value.as_host_argument().map_err(runtime_error)?,
+            None => Text(request.url.as_str()),
+        };
+        let headers_argument = match &guest_headers {
+            Some(value) => value.as_host_argument().map_err(runtime_error)?,
+            None => headers.as_deref().map_or(Null, Text),
+        };
         let input_request_id = if request.request_id == request_id {
             Null
         } else {
@@ -488,17 +574,33 @@ pub fn dispatch_worker_request(
                     Number(time.now_ms as f64),
                     Number(time.perf_ms),
                     Number(f64::from(method_code.unwrap_or(u32::MAX))),
-                    Text(request.url.as_str()),
+                    url_argument,
                     input_request_id,
                     if method_code.is_some() {
                         Null
                     } else {
                         Text(request.method.as_str())
                     },
-                    headers.as_deref().map_or(Null, Text),
+                    headers_argument,
                 ],
             )
             .map_err(runtime_error)?;
+        // A first observation retains only the already-validated host data. A
+        // repeated value earns a guest root; unique inputs use ordinary copying.
+        if remember_url || remember_headers || promote_url || promote_headers {
+            let mut state = op_state.borrow_mut();
+            let cache = state
+                .borrow_mut::<RuntimeEntrypoints>()
+                .request_metadata
+                .as_mut()
+                .expect("enabled");
+            if promote_url || remember_url {
+                cache.url = Some((request.url, guest_url));
+            }
+            if promote_headers || remember_headers {
+                cache.headers = Some((request.headers, guest_headers));
+            }
+        }
         return Ok(());
     }
 

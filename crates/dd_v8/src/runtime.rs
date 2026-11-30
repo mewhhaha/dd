@@ -112,6 +112,11 @@ impl JsValue {
         self.live.as_ref().and_then(ScriptwJsValue::as_boolean)
     }
 
+    /// Pass a previously materialized value as an argument in its owning Store.
+    pub fn as_host_argument(&self) -> Result<HostArgument<'_>, Error> {
+        self.as_live().map(HostArgument::Value)
+    }
+
     fn as_live(&self) -> Result<&ScriptwJsValue, Error> {
         self.live
             .as_ref()
@@ -1318,6 +1323,12 @@ impl JsRuntime {
         let vm = self.vm.as_mut().expect("live vm");
         let result = call_js_with_host_arguments(vm, &self.terminated, function.as_live()?, args)?;
         Ok(JsValue::live(result))
+    }
+
+    /// Materialize an immutable string in this runtime and retain its GC root.
+    pub fn string_value(&mut self, text: &str) -> Result<JsValue, Error> {
+        self.check_terminated()?;
+        str_val(self.vm.as_mut().expect("live vm"), text).map(JsValue::live)
     }
 
     /// Reads property `key` from `object`.
