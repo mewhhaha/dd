@@ -609,7 +609,10 @@ const tryCompleteFlatText = op_try_response_complete_stream_inline.tryFlatText;
 // buffered static responses and falling back to the async reader otherwise.
 const completeSettledResponse = (requestContext, response) => {
   try {
-    const isResponse = ObjectPrototypeIsPrototypeOf(ResponsePrototype, response);
+    const parent = response !== null && (typeof response === "object" || typeof response === "function")
+      ? ObjectGetPrototypeOf(response) : null;
+    const isResponse = parent === ResponsePrototype
+      || (parent !== null && ObjectPrototypeIsPrototypeOf(ResponsePrototype, parent));
     const isWebSocketAcceptResponse = !isResponse
       && response !== null
       && typeof response === "object"

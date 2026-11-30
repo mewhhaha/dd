@@ -50,7 +50,12 @@ return (() => {
     throw err;
   }
   function branded(value, proto) {
-    return p.ObjectPrototypeIsPrototypeOf(proto, value) && value[brand] === brand;
+    if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
+    // Continue the same prototype walk from the first observed parent, so a
+    // Proxy's getPrototypeOf hook still runs once per link.
+    const parent = p.ObjectGetPrototypeOf(value);
+    return (parent === proto || (parent !== null && p.ObjectPrototypeIsPrototypeOf(proto, parent)))
+      && value[brand] === brand;
   }
   function assertBranded(self, proto, name) {
     if (!branded(self, proto)) {

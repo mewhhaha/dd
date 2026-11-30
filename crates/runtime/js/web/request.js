@@ -9,6 +9,7 @@ return (() => {
   const A = core.loadExtScript("ext:web/abort.js");
   const { privateCustomInspect, inspectFields } = core.loadExtScript("ext:web/console.js");
   const c = idl.converters;
+  const brand = idl.brand;
   const slot = p.Symbol("request state");
   const body = p.Symbol("request body");
   const mime = p.Symbol("request MIME");
@@ -128,7 +129,8 @@ return (() => {
     return self[slot];
   }
   function wrap(s) {
-    const request = idl.createBranded(Request);
+    const request = p.ObjectCreate(Request.prototype);
+    request[brand] = brand;
     request[slot] = s;
     return request;
   }
@@ -185,7 +187,7 @@ return (() => {
         s.body = inherited.createProxy();
       }
       this[slot] = s;
-      this[idl.brand] = idl.brand;
+      this[brand] = brand;
     }
     get [body]() {
       return bodyOf(this[slot]);

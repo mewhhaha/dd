@@ -7,6 +7,7 @@ return (() => {
   const B = core.loadExtScript("ext:web/body.js");
   const { privateCustomInspect, inspectFields } = core.loadExtScript("ext:web/console.js");
   const c = idl.converters;
+  const brand = idl.brand;
   const body = p.Symbol("response body");
   const mime = p.Symbol("response MIME");
   const slot = p.Symbol("response state");
@@ -41,7 +42,7 @@ return (() => {
     return self[slot];
   }
   function wrap(self, inner, guard, text, contentType) {
-    self[idl.brand] = idl.brand;
+    self[brand] = brand;
     self[slot] = { __proto__: null, inner, guard, headers: null, text, contentType };
     return self;
   }
@@ -105,7 +106,10 @@ return (() => {
   class Response {
     constructor(value = null, init = undefined) {
       if (typeof value === "string" && init == null) {
-        wrap(this, null, "response", value, textType);
+        this[brand] = brand;
+        this[slot] = {
+          __proto__: null, inner: null, guard: "response", headers: null, text: value, contentType: textType,
+        };
       } else {
         initialize(this, c["BodyInit_DOMString?"](value), init, null);
       }
