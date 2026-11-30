@@ -56,6 +56,109 @@ impl SchedulerState {
             && isolate.pending_replies.is_empty()
             && isolate.pending_wait_until.is_empty()
     }
+
+    // Called with this manager parked and the unique live isolate validated.
+    // A mailbox reservation can fail before any dispatch state is installed.
+    fn try_start_direct(
+        &mut self,
+        worker: &str,
+        invoke: AdmittedStream,
+    ) -> std::result::Result<AdmittedTicket, AdmittedStream> {
+        let manager = &mut self.manager;
+        if worker.trim() != worker
+            || manager.pre_canceled.contains_key(worker)
+            || manager
+                .config
+                .queue_warn_thresholds
+                .first()
+                .is_some_and(|&n| n <= 1)
+            || tracing::enabled!(target: "runtime::service::dispatch::pool", Level::DEBUG)
+        {
+            return Err(invoke);
+        }
+        let entry = manager.workers.get_mut(worker).expect("validated worker");
+        let generation = entry.current_generation;
+        let pool = entry.pools.get_mut(&generation).expect("validated pool");
+        if pool.internal_trace.is_some() {
+            return Err(invoke);
+        }
+        let isolate = &mut pool.isolates[0];
+        let Ok(permit) = isolate.sender.try_reserve() else {
+            return Err(invoke);
+        };
+        let AdmittedStream {
+            admission,
+            runtime_request_id,
+            request,
+            ready,
+        } = invoke;
+        let dispatched_at = Instant::now();
+        let completion_token = next_runtime_token("done");
+        let completion_meta = Some(PendingReplyMeta {
+            method: request.method.clone(),
+            url: request.url.clone(),
+            traceparent: None,
+            user_request_id: request.request_id.clone(),
+        });
+        let command = BuildExecuteCommand {
+            wasm_cancel: None,
+            runtime_request_id: runtime_request_id.clone(),
+            completion_token: completion_token.clone(),
+            request,
+            request_body: None,
+            stream_response: true,
+            memory_call: None,
+            memory_route: None,
+            dispatched_at,
+            profile_memory_atomic: false,
+        }
+        .into_command(pool.request_context.clone());
+        if isolate.served_requests > 0 {
+            pool.stats.reuse_count += 1;
+        }
+        isolate.served_requests += 1;
+        isolate.inflight_count += 1;
+        isolate.pending_replies.insert(
+            runtime_request_id.clone(),
+            PendingReply {
+                wasm_cancel: None,
+                completion_token: completion_token.clone(),
+                canceled: false,
+                memory_key: None,
+                active_memory_lease: None,
+                memory_outbox_shard: None,
+                internal_origin: false,
+                reply: InvocationReply::Stream,
+                completion_meta,
+                kind: PendingReplyKind::Stream,
+                dispatched_at,
+            },
+        );
+        manager.stream_registrations.insert(
+            runtime_request_id.clone(),
+            StreamRegistration {
+                worker_name: worker.to_string(),
+                completion_token: Some(completion_token.clone()),
+                ready: Some(ready),
+                body_sender: None,
+                completion: None,
+                pending_send: None,
+                bytes_sent: 0,
+                max_bytes: manager.config.max_response_body_bytes,
+            },
+        );
+        let ticket = AdmittedTicket {
+            generation,
+            isolate: isolate.id,
+            request: runtime_request_id,
+            completion: completion_token,
+            direct: true,
+        };
+        drop(admission);
+        permit.send(command);
+        pool.log_stats("dispatch");
+        Ok(ticket)
+    }
 }
 
 pub(super) enum Turn {
@@ -82,10 +185,19 @@ pub(super) struct AdmittedTicket {
     isolate: u64,
     request: String,
     completion: String,
+    direct: bool,
+}
+
+struct AdmittedStream {
+    admission: QueueAdmission,
+    runtime_request_id: String,
+    request: WorkerInvocation,
+    ready: oneshot::Sender<Result<WorkerStreamOutput>>,
 }
 
 pub(in crate::service) struct IdleScheduler {
     pub(super) terminal: bool,
+    direct: bool,
     state: StdMutex<Option<Box<SchedulerState>>>,
 }
 
@@ -94,6 +206,7 @@ impl IdleScheduler {
         Self {
             state: StdMutex::new(None),
             terminal: std::env::var("DD_IDLE_MANAGER_FINISH").as_deref() == Ok("1"),
+            direct: std::env::var("DD_IDLE_MANAGER_DIRECT").as_deref() == Ok("1"),
         }
     }
 
@@ -145,19 +258,46 @@ impl IdleScheduler {
             worker_name: name,
             runtime_request_id,
             request,
-            request_body,
+            request_body: None,
             ready,
         } = *command
         else {
             unreachable!()
         };
+        let invoke = AdmittedStream {
+            admission,
+            runtime_request_id,
+            request,
+            ready,
+        };
+        let invoke = if self.direct {
+            match worker.try_start_direct(&worker_name, invoke) {
+                Ok(ticket) => {
+                    if self.terminal {
+                        worker.ticket = Some(ticket);
+                    }
+                    worker.publish_idle(&worker_name);
+                    tracing::trace!(target: "dd_direct_admission", worker_name, "dispatched without a queue");
+                    return Ok(());
+                }
+                Err(unsent) => unsent,
+            }
+        } else {
+            invoke
+        };
+        let AdmittedStream {
+            admission,
+            runtime_request_id,
+            request,
+            ready,
+        } = invoke;
         let tag = self.terminal.then(|| runtime_request_id.clone());
         worker.manager.enqueue_stream_request(
             Some(admission),
             name,
             runtime_request_id,
             request,
-            request_body,
+            None,
             ready,
             event_tx,
         );
@@ -174,6 +314,7 @@ impl IdleScheduler {
                     isolate: isolate.id,
                     request,
                     completion: pending.completion_token.clone(),
+                    direct: false,
                 })
             })();
         }
@@ -224,18 +365,19 @@ impl IdleScheduler {
         {
             return Err(event);
         }
-        let Some(entry) = state.manager.workers.get(worker_name) else {
+        let Some(entry) = state.manager.workers.get_mut(worker_name) else {
             return Err(event);
         };
-        let Some(pool) = entry.pools.get(generation) else {
+        if entry.current_generation != *generation || entry.pools.len() != 1 {
+            return Err(event);
+        }
+        let Some(pool) = entry.pools.get_mut(generation) else {
             return Err(event);
         };
-        let [isolate] = pool.isolates.as_slice() else {
+        let [isolate] = pool.isolates.as_mut_slice() else {
             return Err(event);
         };
-        if entry.current_generation != *generation
-            || entry.pools.len() != 1
-            || pool.retired_at.is_some()
+        if pool.retired_at.is_some()
             || !pool.queue.is_empty()
             || pool.internal_trace.is_some()
             || isolate.id != *isolate_id
@@ -281,7 +423,31 @@ impl IdleScheduler {
         else {
             unreachable!()
         };
+        let direct = ticket.direct
+            && !tracing::enabled!(target: "runtime::service::dispatch::completion", Level::DEBUG);
         state.ticket = None;
+        if direct {
+            isolate.pending_replies.remove(&request_id);
+            isolate.inflight_count -= 1;
+            isolate.last_used_at = Instant::now();
+            pool.log_stats("complete");
+            state.manager.clear_revalidation_for_request(&request_id);
+            let delivery = state.manager.complete_stream_registration(
+                &worker_name,
+                &request_id,
+                &completion_token,
+                result,
+                completed_stream_body,
+            );
+            state.publish_idle(&worker_name);
+            state.offered = true;
+            drop(slot);
+            tracing::trace!(target: "dd_direct_admission", worker_name, "completed without dispatching a pool");
+            if let Some(delivery) = delivery {
+                delivery.deliver();
+            }
+            return Ok(());
+        }
         let delivery = state.manager.finish_request(
             FinishRequest {
                 worker_name: worker_name.clone(),

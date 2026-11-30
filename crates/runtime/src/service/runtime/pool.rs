@@ -7,6 +7,15 @@ impl WorkerPool {
         &self,
         command: BuildExecuteCommand,
     ) -> IsolateCommand {
+        command.into_command(self.request_context.clone())
+    }
+}
+
+impl BuildExecuteCommand {
+    pub(in crate::service) fn into_command(
+        self,
+        request_context: RequestExecutionContext,
+    ) -> IsolateCommand {
         let BuildExecuteCommand {
             runtime_request_id,
             completion_token,
@@ -18,11 +27,11 @@ impl WorkerPool {
             dispatched_at,
             wasm_cancel,
             profile_memory_atomic,
-        } = command;
+        } = self;
         IsolateCommand::Execute {
             runtime_request_id,
             completion_token,
-            request_context: Box::new(self.request_context.clone()),
+            request_context: Box::new(request_context),
             request: Box::new(request),
             request_body,
             stream_response,
@@ -33,7 +42,9 @@ impl WorkerPool {
             profile_memory_atomic,
         }
     }
+}
 
+impl WorkerPool {
     pub(in crate::service) fn has_dispatch_capacity(&self, max_inflight: usize) -> bool {
         self.isolates.iter().any(|isolate| {
             isolate.startup.is_ready()
