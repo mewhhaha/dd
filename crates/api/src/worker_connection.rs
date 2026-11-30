@@ -20,6 +20,9 @@ const RECLAIMED: u8 = 3;
 
 static LOCAL_REACTOR: LazyLock<bool> =
     LazyLock::new(|| std::env::var("DD_HTTP_LOCAL_REACTOR").as_deref() == Ok("1"));
+static SINGLE_REACTOR: LazyLock<bool> = LazyLock::new(|| {
+    cfg!(target_os = "linux") && std::env::var("DD_HTTP_SINGLE_REACTOR").as_deref() == Ok("1")
+});
 
 pub(super) struct Affinity {
     host: String,
@@ -85,12 +88,39 @@ impl Affinity {
     }
 }
 
-// Keep the original socket registration for immediate supervisor fallback.
-// The connection driver serializes polls, including reads and writes through
-// the duplicate descriptor while the owning Store has the lease.
+// The connection driver serializes polls during reactor handoff. A parked
+// home socket keeps its descriptor available for independent reclaim.
 pub(super) struct LaneTcpStream {
-    home: TcpStream,
+    home: HomeSocket,
     local: Option<LocalSocket>,
+}
+
+enum HomeSocket {
+    Registered(TcpStream),
+    Parked(Option<std::net::TcpStream>),
+}
+
+impl HomeSocket {
+    fn park(&mut self) {
+        let Self::Registered(stream) = std::mem::replace(self, Self::Parked(None)) else {
+            unreachable!("only a registered home socket can be parked")
+        };
+        *self = Self::Parked(stream.into_std().ok());
+    }
+
+    fn resume(&mut self, local: &TcpStream) -> io::Result<()> {
+        let Self::Parked(stream) = self else {
+            return Ok(());
+        };
+        // Driver::poll enters the independent network executor before polling
+        // the connection, even during a final poll on the Store thread.
+        let socket = match stream.take().map(TcpStream::from_std) {
+            Some(Ok(socket)) => socket,
+            _ => clone_into(local, &Handle::current())?,
+        };
+        *self = Self::Registered(socket);
+        Ok(())
+    }
 }
 
 struct LocalSocket {
@@ -108,43 +138,57 @@ impl LaneTcpStream {
                 stream: None,
                 attempted: false,
             });
-        Self { home, local }
+        Self {
+            home: HomeSocket::Registered(home),
+            local,
+        }
     }
 
-    fn active(&mut self) -> &mut TcpStream {
-        let Some(local) = self.local.as_mut() else {
-            return &mut self.home;
-        };
-        match local.affinity.phase.load(Ordering::Acquire) {
-            LOCAL => {
-                if !local.attempted {
-                    local.attempted = true;
-                    let reactor = local
-                        .affinity
-                        .worker_reactor
-                        .lock()
-                        .expect("worker reactor mutex poisoned")
-                        .clone();
-                    if let Some(reactor) = reactor {
-                        match clone_into(&self.home, &reactor) {
-                            Ok(socket) => {
-                                tracing::debug!(target:"dd_connection_affinity", "registered socket on worker reactor");
-                                local.stream = Some(socket);
-                            }
-                            Err(error) => {
-                                tracing::debug!(target:"dd_connection_affinity", %error, "using original socket registration");
+    fn active(&mut self) -> io::Result<&mut TcpStream> {
+        if let Some(local) = self.local.as_mut() {
+            match local.affinity.phase.load(Ordering::Acquire) {
+                LOCAL => {
+                    if !local.attempted {
+                        local.attempted = true;
+                        let reactor = local
+                            .affinity
+                            .worker_reactor
+                            .lock()
+                            .expect("worker reactor mutex poisoned")
+                            .clone();
+                        if let (Some(reactor), HomeSocket::Registered(home)) = (reactor, &self.home)
+                        {
+                            match clone_into(home, &reactor) {
+                                Ok(socket) => {
+                                    if *SINGLE_REACTOR {
+                                        self.home.park();
+                                    }
+                                    tracing::debug!(target:"dd_connection_affinity", "registered socket on worker reactor");
+                                    local.stream = Some(socket);
+                                }
+                                Err(error) => {
+                                    tracing::debug!(target:"dd_connection_affinity", %error, "using original socket registration");
+                                }
                             }
                         }
                     }
+                    if let Some(socket) = local.stream.as_mut() {
+                        return Ok(socket);
+                    }
                 }
-                local.stream.as_mut().unwrap_or(&mut self.home)
+                RECLAIMED => {
+                    if let Some(socket) = local.stream.as_ref() {
+                        self.home.resume(socket)?;
+                        local.stream.take();
+                    }
+                }
+                _ => {}
             }
-            RECLAIMED => {
-                local.stream.take();
-                &mut self.home
-            }
-            _ => &mut self.home,
         }
+        let HomeSocket::Registered(home) = &mut self.home else {
+            unreachable!("parked home socket requires an active local socket")
+        };
+        Ok(home)
     }
 }
 
@@ -169,7 +213,7 @@ impl AsyncRead for LaneTcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(self.active()).poll_read(cx, buf)
+        Pin::new(self.active()?).poll_read(cx, buf)
     }
 }
 
@@ -179,7 +223,7 @@ impl AsyncWrite for LaneTcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(self.active()).poll_write(cx, buf)
+        Pin::new(self.active()?).poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -187,19 +231,20 @@ impl AsyncWrite for LaneTcpStream {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(self.active()).poll_write_vectored(cx, bufs)
+        Pin::new(self.active()?).poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.home.is_write_vectored()
+        true
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.home).poll_flush(cx)
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // TCP writes go straight to the kernel.
+        Poll::Ready(Ok(()))
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.home).poll_shutdown(cx)
+        Pin::new(self.active()?).poll_shutdown(cx)
     }
 }
 
