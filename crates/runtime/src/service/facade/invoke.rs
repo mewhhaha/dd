@@ -18,6 +18,17 @@ impl RuntimeService {
         request: WorkerInvocation,
         request_body: Option<InvokeRequestBodyReceiver>,
     ) -> Result<WorkerOutput> {
+        self.invoke_target(InvocationTarget::Worker(worker_name), request, request_body)
+            .await
+    }
+
+    pub async fn invoke_target(
+        &self,
+        target: InvocationTarget,
+        request: WorkerInvocation,
+        request_body: Option<InvokeRequestBodyReceiver>,
+    ) -> Result<WorkerOutput> {
+        let worker_name = target.worker_name().to_string();
         let runtime_request_id = next_runtime_token("req");
         let invoke_span = if tracing::enabled!(Level::DEBUG) {
             let span = tracing::debug_span!(
@@ -35,7 +46,7 @@ impl RuntimeService {
             let (reply_tx, reply_rx) = oneshot::channel();
             self.sender
                 .send(RuntimeCommand::Invoke {
-                    worker_name: worker_name.clone(),
+                    target,
                     runtime_request_id: runtime_request_id.clone(),
                     request,
                     request_body,
@@ -69,6 +80,17 @@ impl RuntimeService {
         request: WorkerInvocation,
         request_body: Option<InvokeRequestBodyReceiver>,
     ) -> Result<WorkerStreamOutput> {
+        self.invoke_stream_target(InvocationTarget::Worker(worker_name), request, request_body)
+            .await
+    }
+
+    pub async fn invoke_stream_target(
+        &self,
+        target: InvocationTarget,
+        request: WorkerInvocation,
+        request_body: Option<InvokeRequestBodyReceiver>,
+    ) -> Result<WorkerStreamOutput> {
+        let worker_name = target.worker_name().to_string();
         let runtime_request_id = next_runtime_token("req");
         let stream_span = if tracing::enabled!(Level::DEBUG) {
             let span = tracing::debug_span!(
@@ -86,7 +108,7 @@ impl RuntimeService {
             let (ready_tx, ready_rx) = oneshot::channel();
             self.sender
                 .send(RuntimeCommand::InvokeStream {
-                    worker_name: worker_name.clone(),
+                    target,
                     runtime_request_id: runtime_request_id.clone(),
                     request,
                     request_body,

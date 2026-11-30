@@ -40,14 +40,14 @@ pub(crate) enum RuntimeCommand {
         reply: oneshot::Sender<Result<()>>,
     },
     Invoke {
-        worker_name: String,
+        target: InvocationTarget,
         runtime_request_id: String,
         request: WorkerInvocation,
         request_body: Option<InvokeRequestBodyReceiver>,
         reply: oneshot::Sender<Result<WorkerOutput>>,
     },
     InvokeStream {
-        worker_name: String,
+        target: InvocationTarget,
         runtime_request_id: String,
         request: WorkerInvocation,
         request_body: Option<InvokeRequestBodyReceiver>,

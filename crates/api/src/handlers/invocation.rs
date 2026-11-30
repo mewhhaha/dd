@@ -1,5 +1,5 @@
 use super::*;
-use runtime::FrontCacheDeployment;
+use runtime::{FrontCacheDeployment, InvocationTarget};
 use std::{borrow::Cow, ops::Range};
 pub(crate) async fn handle_dev_worker_request<B>(
     state: AppState,
@@ -117,12 +117,10 @@ where
     B::Error: std::fmt::Display + Send + Sync + 'static,
 {
     let (parts, body) = request.into_parts();
-    let worker_name = parse_public_worker_name_from_request(
-        &parts.headers,
-        &parts.uri,
-        &state.public_base_domain,
-    )?;
-    let url = build_public_request_target(&parts.headers, &parts.uri)?;
+    let host = request_host_for_matching(&parts.headers, &parts.uri)
+        .ok_or_else(|| PlatformError::not_found("not found"))?;
+    let worker_name = parse_worker_from_host(host, &state.public_base_domain)?;
+    let url = public_request_target_for_host(host.trim(), &parts.uri);
     if ws_upgrade.is_some() {
         ensure_public_worker(&state, &worker_name)?;
         return invoke_worker_websocket_public(state, Request::from_parts(parts, body), ws_upgrade)
@@ -146,7 +144,9 @@ where
     let max_body_bytes = state.invoke_max_body_bytes;
     validate_request_body_headers(&parts.method, &parts.headers, max_body_bytes)?;
     let request_body_stream = if request_method_forbids_body(&parts.method) {
-        drain_forbidden_request_body(&parts.method, body, max_body_bytes).await?;
+        if !body.is_end_stream() {
+            drain_forbidden_request_body(&parts.method, body, max_body_bytes).await?;
+        }
         None
     } else {
         let (budget, chunk_bytes) = state.runtime.request_body_budget();
@@ -176,7 +176,7 @@ async fn invoke_worker_from_body_stream(
     url: WorkerRequestUrl,
     require_public_worker: bool,
 ) -> ApiResult<Response<ResponseBody>> {
-    let method = parts.method.as_str().to_string();
+    let method = parts.method.as_str();
     let invoke_span = tracing::info_span!(
         "http.invoke",
         worker.name = %worker_name,
@@ -192,56 +192,70 @@ async fn invoke_worker_from_body_stream(
             })?;
             headers.push((name.as_str().to_string(), value.to_string()));
         }
-        let static_asset = try_serve_static_asset(
-            &state,
-            &worker_name,
-            &method,
-            request_host_for_matching(&parts.headers, &parts.uri),
-            &url.asset_path()?,
-            &headers,
-            require_public_worker,
-        )?;
-        if let Some(asset_response) = static_asset.response {
-            return Ok(asset_response);
-        }
-        if require_public_worker && !static_asset.public_worker {
-            return Err(PlatformError::not_found("not found").into());
+        let path = url.asset_path()?;
+        let host = url
+            .public_authority()
+            .or_else(|| request_host_for_matching(&parts.headers, &parts.uri));
+        let target = if require_public_worker {
+            let route = state
+                .runtime
+                .public_worker_route(&worker_name)
+                .ok_or_else(|| PlatformError::not_found("not found"))?;
+            InvocationTarget::Public(route)
+        } else {
+            InvocationTarget::Worker(worker_name)
+        };
+        let asset = match &target {
+            InvocationTarget::Public(route) => route.resolve_asset(method, host, &path, &headers),
+            InvocationTarget::Worker(worker) => state
+                .runtime
+                .resolve_asset(worker, method, host, &path, &headers)?,
+        };
+        if let Some(asset) = asset {
+            return build_direct_buffered_response(asset.status, asset.headers, asset.body);
         }
         inject_current_trace_context(&mut headers);
         let request_id = Uuid::new_v4().to_string();
 
         let invocation = WorkerInvocation {
-            method: method.clone(),
+            method: method.to_string(),
             url: url.value,
             headers,
             body: Vec::new(),
-            request_id: request_id.clone(),
+            request_id,
         };
-        tracing::debug!(request_id = %request_id, "invoke request accepted");
+        tracing::debug!(request_id = %invocation.request_id, "invoke request accepted");
 
-        if is_front_cacheable_request(&invocation, request_body_stream.is_some())
-            && let Some(cache_deployment) = state.runtime.front_cache_deployment(&worker_name)
-        {
+        let cache_deployment =
+            is_front_cacheable_request(&invocation, request_body_stream.is_some())
+                .then(|| match &target {
+                    InvocationTarget::Public(route) => route.front_cache_deployment(),
+                    InvocationTarget::Worker(worker) => {
+                        state.runtime.front_cache_deployment(worker)
+                    }
+                })
+                .flatten();
+        if let Some(cache_deployment) = cache_deployment {
             let cache_request = front_cache_request(cache_deployment.namespace(), &invocation);
             match state.runtime.cache_match(cache_request.clone()).await? {
                 CacheLookup::Fresh(response) => {
-                    return build_front_cached_response(response, &method, "HIT");
+                    return build_front_cached_response(response, method, "HIT");
                 }
                 CacheLookup::StaleWhileRevalidate(response) => {
                     spawn_front_cache_revalidation(
                         state.clone(),
-                        worker_name.clone(),
-                        invocation.clone(),
+                        target,
+                        invocation,
                         cache_request,
                         cache_deployment,
                     )
                     .await;
-                    return build_front_cached_response(response, &method, "STALE");
+                    return build_front_cached_response(response, method, "STALE");
                 }
                 CacheLookup::StaleIfError(stale) => {
                     return match state
                         .runtime
-                        .invoke_with_request_body(worker_name, invocation, request_body_stream)
+                        .invoke_target(target, invocation, request_body_stream)
                         .await
                     {
                         Ok(output) if output.status < 500 => {
@@ -252,26 +266,26 @@ async fn invoke_worker_from_body_stream(
                                 &output,
                             )
                             .await;
-                            build_front_origin_response(output, &method, "MISS")
+                            build_front_origin_response(output, method, "MISS")
                         }
-                        Ok(_) | Err(_) => build_front_cached_response(stale, &method, "STALE"),
+                        Ok(_) | Err(_) => build_front_cached_response(stale, method, "STALE"),
                     };
                 }
                 CacheLookup::Miss => {
                     let output = state
                         .runtime
-                        .invoke_with_request_body(worker_name, invocation, request_body_stream)
+                        .invoke_target(target, invocation, request_body_stream)
                         .await?;
                     maybe_store_front_cache(&state, &cache_request, &cache_deployment, &output)
                         .await;
-                    return build_front_origin_response(output, &method, "MISS");
+                    return build_front_origin_response(output, method, "MISS");
                 }
             }
         }
 
         let output = state
             .runtime
-            .invoke_stream_with_request_body(worker_name, invocation, request_body_stream)
+            .invoke_stream_target(target, invocation, request_body_stream)
             .await?;
         build_worker_stream_response(output)
     }
@@ -445,9 +459,8 @@ async fn maybe_store_front_cache(
     deployment: &FrontCacheDeployment,
     output: &WorkerOutput,
 ) {
-    // Origin dispatch follows worker name after an awaited lookup. Retain the
-    // exact catalog entry so a redeploy/rollback cannot fill the earlier cache
-    // with a response from another activation, even if its numeric generation repeats.
+    // Retain the exact catalog entry across the awaited origin lookup. A
+    // redeploy or rollback can reuse a numeric generation.
     if request.method != "GET"
         || !front_response_is_cacheable(output)
         || !state.runtime.front_cache_deployment_is_current(deployment)
@@ -469,7 +482,7 @@ async fn maybe_store_front_cache(
 
 async fn spawn_front_cache_revalidation(
     state: AppState,
-    worker_name: String,
+    target: InvocationTarget,
     mut invocation: WorkerInvocation,
     mut cache_request: CacheRequest,
     cache_deployment: FrontCacheDeployment,
@@ -491,7 +504,7 @@ async fn spawn_front_cache_revalidation(
         cache_request.method = "GET".into();
     }
     tokio::spawn(async move {
-        if let Ok(output) = state.runtime.invoke(worker_name, invocation).await {
+        if let Ok(output) = state.runtime.invoke_target(target, invocation, None).await {
             maybe_store_front_cache(&state, &cache_request, &cache_deployment, &output).await;
         }
         state.front_cache_revalidations.lock().await.remove(&key);
@@ -637,16 +650,6 @@ fn build_public_request_target(
     headers: &HeaderMap,
     uri: &http::Uri,
 ) -> Result<WorkerRequestUrl, PlatformError> {
-    let normalized_path = if uri.path().is_empty() {
-        "/"
-    } else {
-        uri.path()
-    };
-    let query_suffix = uri
-        .path_and_query()
-        .and_then(|path_and_query| path_and_query.as_str().split_once('?'))
-        .map(|(_, query)| format!("?{query}"))
-        .unwrap_or_default();
     let host = headers
         .get(HOST)
         .and_then(|value| value.to_str().ok())
@@ -654,11 +657,25 @@ fn build_public_request_target(
         .filter(|value| !value.is_empty())
         .or_else(|| uri.authority().map(|authority| authority.as_str()))
         .ok_or_else(|| PlatformError::bad_request("public request is missing a host"))?;
+    Ok(public_request_target_for_host(host, uri))
+}
+
+fn public_request_target_for_host(host: &str, uri: &http::Uri) -> WorkerRequestUrl {
+    let normalized_path = if uri.path().is_empty() {
+        "/"
+    } else {
+        uri.path()
+    };
+    let query_suffix = uri.path_and_query().map_or("", |path_and_query| {
+        let value = path_and_query.as_str();
+        value.find('?').map_or("", |start| &value[start..])
+    });
     let scheme = uri
         .scheme_str()
         .map(normalize_public_request_scheme)
         .unwrap_or("https");
     let value = format!("{scheme}://{host}{normalized_path}{query_suffix}");
+    let authority = scheme.len() + 3..scheme.len() + 3 + host.len();
     // The incoming URI has already validated the path and query. For a plain
     // DNS authority, they can be reused at their offsets in the generated URL.
     let asset_path = (normalized_path.starts_with('/')
@@ -667,28 +684,29 @@ fn build_public_request_target(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-')))
     .then(|| {
-        let start = scheme.len() + 3 + host.len();
+        let start = authority.end;
         start..start + normalized_path.len()
     });
-    Ok(WorkerRequestUrl { value, asset_path })
+    WorkerRequestUrl {
+        value,
+        asset_path,
+        authority: Some(authority),
+    }
 }
 
 fn normalize_public_request_scheme(value: &str) -> &'static str {
-    match value
-        .trim()
-        .trim_end_matches(':')
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "http" | "ws" => "http",
-        "https" | "wss" => "https",
-        _ => "https",
+    let value = value.trim().trim_end_matches(':');
+    if value.eq_ignore_ascii_case("http") || value.eq_ignore_ascii_case("ws") {
+        "http"
+    } else {
+        "https"
     }
 }
 
 struct WorkerRequestUrl {
     value: String,
     asset_path: Option<Range<usize>>,
+    authority: Option<Range<usize>>,
 }
 
 impl From<String> for WorkerRequestUrl {
@@ -696,11 +714,18 @@ impl From<String> for WorkerRequestUrl {
         Self {
             value,
             asset_path: None,
+            authority: None,
         }
     }
 }
 
 impl WorkerRequestUrl {
+    fn public_authority(&self) -> Option<&str> {
+        self.authority
+            .as_ref()
+            .map(|span| &self.value[span.clone()])
+    }
+
     fn asset_path(&self) -> Result<Cow<'_, str>, PlatformError> {
         if let Some(range) = &self.asset_path {
             return Ok(Cow::Borrowed(&self.value[range.clone()]));
@@ -719,50 +744,6 @@ fn request_host_for_matching<'a>(headers: &'a HeaderMap, uri: &'a http::Uri) -> 
         .or_else(|| uri.authority().map(http::uri::Authority::as_str))
 }
 
-struct StaticAssetLookup {
-    response: Option<Response<ResponseBody>>,
-    public_worker: bool,
-}
-
-fn try_serve_static_asset(
-    state: &AppState,
-    worker_name: &str,
-    method: &str,
-    host: Option<&str>,
-    path: &str,
-    headers: &[(String, String)],
-    public_only: bool,
-) -> Result<StaticAssetLookup, PlatformError> {
-    let (asset, public_worker) = if public_only {
-        let resolution =
-            state
-                .runtime
-                .resolve_public_route_asset(worker_name, method, host, path, headers)?;
-        (resolution.asset, resolution.public_worker)
-    } else {
-        (
-            state
-                .runtime
-                .resolve_asset(worker_name, method, host, path, headers)?,
-            false,
-        )
-    };
-    let Some(asset) = asset else {
-        return Ok(StaticAssetLookup {
-            response: None,
-            public_worker,
-        });
-    };
-
-    Ok(StaticAssetLookup {
-        response: Some(
-            build_direct_buffered_response(asset.status, asset.headers, asset.body)
-                .map_err(|error| error.0)?,
-        ),
-        public_worker,
-    })
-}
-
 pub(super) fn parse_worker_from_host(
     host: impl AsRef<str>,
     public_base_domain: &str,
@@ -773,16 +754,12 @@ pub(super) fn parse_worker_from_host(
     let Some(base_domain) = normalize_host(public_base_domain) else {
         return Err(PlatformError::internal("invalid PUBLIC_BASE_DOMAIN"));
     };
-    if host == base_domain {
+    let Some(prefix) = host
+        .strip_suffix(base_domain.as_ref())
+        .and_then(|prefix| prefix.strip_suffix('.'))
+    else {
         return Err(PlatformError::not_found("not found"));
-    }
-
-    let suffix = format!(".{base_domain}");
-    if !host.ends_with(&suffix) {
-        return Err(PlatformError::not_found("not found"));
-    }
-
-    let prefix = &host[..host.len() - suffix.len()];
+    };
     if prefix.contains('.') {
         return Err(PlatformError::not_found("not found"));
     }
@@ -794,27 +771,28 @@ pub(super) fn parse_worker_from_host(
     Ok(worker_name.to_string())
 }
 
-fn normalize_host(host: &str) -> Option<String> {
+fn normalize_host(host: &str) -> Option<Cow<'_, str>> {
     let trimmed = host.trim().trim_end_matches('.');
     if trimmed.is_empty() {
         return None;
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with('[') {
-        return Some(lower);
-    }
-
-    if let Some((name, port)) = lower.rsplit_once(':')
+    let name = if !trimmed.starts_with('[')
+        && let Some((name, port)) = trimmed.rsplit_once(':')
         && port.chars().all(|value| value.is_ascii_digit())
     {
         if name.is_empty() {
             return None;
         }
-        return Some(name.to_string());
-    }
-
-    Some(lower)
+        name
+    } else {
+        trimmed
+    };
+    Some(if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    })
 }
 
 struct AdmittedRequestChunk {

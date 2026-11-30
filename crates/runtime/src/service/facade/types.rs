@@ -12,6 +12,83 @@ impl FrontCacheDeployment {
     }
 }
 
+/// One published public deployment and its asset and cache policy.
+#[derive(Clone)]
+pub struct PublicWorkerRoute(pub(super) Arc<AssetCatalogEntry>);
+
+impl PublicWorkerRoute {
+    pub fn worker_name(&self) -> &str {
+        &self.0.worker_name
+    }
+
+    pub fn resolve_asset(
+        &self,
+        method: &str,
+        host: Option<&str>,
+        path: &str,
+        headers: &[(String, String)],
+    ) -> Option<AssetResponse> {
+        resolve_asset(
+            &self.0.assets,
+            AssetRequest {
+                method,
+                host,
+                path,
+                headers,
+            },
+        )
+    }
+
+    pub fn front_cache_deployment(&self) -> Option<FrontCacheDeployment> {
+        self.0
+            .cache_enabled
+            .then(|| FrontCacheDeployment(self.0.clone()))
+    }
+
+    pub(in crate::service) fn generation(&self) -> u64 {
+        self.0.generation
+    }
+
+    pub(in crate::service) fn permits(&self, pool: &WorkerPool) -> bool {
+        Arc::ptr_eq(&self.0, &pool.catalog_entry)
+    }
+}
+
+pub enum InvocationTarget {
+    Worker(String),
+    Public(PublicWorkerRoute),
+}
+
+impl InvocationTarget {
+    pub(in crate::service) fn worker_name(&self) -> &str {
+        match self {
+            Self::Worker(worker) => worker,
+            Self::Public(route) => route.worker_name(),
+        }
+    }
+
+    pub(in crate::service) fn permits(&self, pool: &WorkerPool) -> bool {
+        match self {
+            Self::Worker(_) => true,
+            Self::Public(route) => route.permits(pool),
+        }
+    }
+
+    pub(in crate::service) fn generation(&self) -> Option<u64> {
+        match self {
+            Self::Worker(_) => None,
+            Self::Public(route) => Some(route.generation()),
+        }
+    }
+
+    pub(in crate::service) fn into_worker_name(self) -> String {
+        match self {
+            Self::Worker(worker) => worker,
+            Self::Public(route) => route.worker_name().to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct WorkerStats {
     pub generation: u64,

@@ -302,8 +302,6 @@ impl RuntimeCommand {
             Self::CheckDeployment { worker_name, .. }
             | Self::DiscardStagedDeployment { worker_name, .. }
             | Self::Undeploy { worker_name, .. }
-            | Self::Invoke { worker_name, .. }
-            | Self::InvokeStream { worker_name, .. }
             | Self::Cancel { worker_name, .. }
             | Self::Stats { worker_name, .. }
             | Self::DebugDump { worker_name, .. }
@@ -312,6 +310,9 @@ impl RuntimeCommand {
             | Self::WaitWebsocketFrame { worker_name, .. }
             | Self::DrainWebsocketFrame { worker_name, .. }
             | Self::CloseWebsocket { worker_name, .. } => Some(worker_name),
+            Self::Invoke { target, .. } | Self::InvokeStream { target, .. } => {
+                Some(target.worker_name())
+            }
             Self::Deploy { prepared, .. } | Self::StageDeployment { prepared, .. } => {
                 Some(&prepared.worker_name)
             }

@@ -8,6 +8,7 @@ impl WorkerManager {
         &mut self,
         queue_admission: Option<QueueAdmission>,
         worker_name: String,
+        target_generation: Option<u64>,
         runtime_request_id: String,
         request: WorkerInvocation,
         request_body: Option<InvokeRequestBodyReceiver>,
@@ -25,13 +26,26 @@ impl WorkerManager {
                 memory_route: None,
                 memory_call: None,
                 target_isolate_id: None,
-                target_generation: None,
+                target_generation,
                 internal_origin: false,
                 reply: InvocationReply::Stream,
                 reply_kind: PendingReplyKind::Stream,
             },
             event_tx,
         );
+    }
+
+    fn admit_invocation_target(&self, target: &InvocationTarget) -> Result<Option<u64>> {
+        let Some(generation) = target.generation() else {
+            return Ok(None);
+        };
+        let pool = self
+            .workers
+            .get(target.worker_name())
+            .and_then(|entry| entry.pools.get(&generation))
+            .filter(|pool| target.permits(pool))
+            .ok_or_else(|| PlatformError::not_found("not found"))?;
+        Ok(Some(pool.generation))
     }
 
     pub(in crate::service) async fn handle_command(
@@ -105,23 +119,30 @@ impl WorkerManager {
                 true
             }
             RuntimeCommand::Invoke {
-                worker_name,
+                target,
                 runtime_request_id,
                 request,
                 request_body,
                 reply,
             } => {
+                let target_generation = match self.admit_invocation_target(&target) {
+                    Ok(generation) => generation,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        return true;
+                    }
+                };
                 self.enqueue_invoke(
                     EnqueueInvokeRequest {
                         queue_admission,
-                        worker_name,
+                        worker_name: target.into_worker_name(),
                         runtime_request_id,
                         request,
                         request_body,
                         memory_route: None,
                         memory_call: None,
                         target_isolate_id: None,
-                        target_generation: None,
+                        target_generation,
                         internal_origin: false,
                         reply: reply.into(),
                         reply_kind: PendingReplyKind::Normal,
@@ -131,15 +152,23 @@ impl WorkerManager {
                 true
             }
             RuntimeCommand::InvokeStream {
-                worker_name,
+                target,
                 runtime_request_id,
                 request,
                 request_body,
                 ready,
             } => {
+                let target_generation = match self.admit_invocation_target(&target) {
+                    Ok(generation) => generation,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return true;
+                    }
+                };
                 self.enqueue_stream_request(
                     queue_admission,
-                    worker_name,
+                    target.into_worker_name(),
+                    target_generation,
                     runtime_request_id,
                     request,
                     request_body,

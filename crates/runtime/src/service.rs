@@ -81,12 +81,13 @@ type RuntimeEventSender = mpsc::Sender<RuntimeEvent>;
 type AssetCatalogSnapshot = Arc<ArcSwap<HashMap<String, Arc<AssetCatalogEntry>>>>;
 pub(crate) use self::control::{RuntimeCommand, RuntimeFastCommandSender};
 pub use self::facade::{
-    FrontCacheDeployment, InvokeRequestBodyReceiver, IoHibernationStorage, MemoryOutboxDebug,
-    MemorySchedulerDebug, MemoryShardDebug, PublicRouteAssetResolution, RuntimeAdminSnapshot,
-    RuntimeCheckpointResult, RuntimeConfig, RuntimeReadiness, RuntimeRestoreFailure,
-    RuntimeService, RuntimeServiceConfig, RuntimeStorageConfig, RuntimeWorkerStatus,
-    WebSocketFrameLease, WebSocketFrameOutput, WebSocketOpen, WorkerDebugDump, WorkerDebugIsolate,
-    WorkerDebugRequest, WorkerStats, WorkerStreamBody, WorkerStreamOutput,
+    FrontCacheDeployment, InvocationTarget, InvokeRequestBodyReceiver, IoHibernationStorage,
+    MemoryOutboxDebug, MemorySchedulerDebug, MemoryShardDebug, PublicRouteAssetResolution,
+    PublicWorkerRoute, RuntimeAdminSnapshot, RuntimeCheckpointResult, RuntimeConfig,
+    RuntimeReadiness, RuntimeRestoreFailure, RuntimeService, RuntimeServiceConfig,
+    RuntimeStorageConfig, RuntimeWorkerStatus, WebSocketFrameLease, WebSocketFrameOutput,
+    WebSocketOpen, WorkerDebugDump, WorkerDebugIsolate, WorkerDebugRequest, WorkerStats,
+    WorkerStreamBody, WorkerStreamOutput,
 };
 use self::inspector::InspectorRegistry;
 pub use self::inspector::{InspectorMode, InspectorSession, InspectorTarget};
@@ -109,8 +110,7 @@ impl AssetCatalog {
         self.snapshot.load().get(worker_name).cloned()
     }
 
-    fn insert(&self, worker_name: String, entry: AssetCatalogEntry) {
-        let entry = Arc::new(entry);
+    fn insert(&self, worker_name: String, entry: Arc<AssetCatalogEntry>) {
         self.snapshot.rcu(|snapshot| {
             let mut next = (**snapshot).clone();
             next.insert(worker_name.clone(), Arc::clone(&entry));

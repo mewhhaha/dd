@@ -198,7 +198,7 @@ where
     B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
     B::Error: std::fmt::Display + Send + Sync + 'static,
 {
-    let path = request.uri().path().to_string();
+    let path = request.uri().path();
     if request.method() == Method::GET && path == "/healthz" {
         return Ok(json_response(
             StatusCode::OK,
@@ -223,7 +223,7 @@ where
         let response = deploy_admitted_worker(state, payload, upload_permit).await?;
         return Ok(json_response(StatusCode::OK, &response)?);
     }
-    if public_route_is_reserved(&path) {
+    if public_route_is_reserved(path) {
         return Err(PlatformError::not_found("not found").into());
     }
     let ws_upgrade = if is_websocket_upgrade(request.headers()) {

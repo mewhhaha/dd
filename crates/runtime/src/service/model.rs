@@ -126,7 +126,6 @@ pub(crate) struct PreparedWorkerDeployment {
 pub(super) struct StagedDeployment {
     pub(super) attempt: Uuid,
     pub(super) pool: WorkerPool,
-    pub(super) asset_catalog_entry: AssetCatalogEntry,
     pub(super) activate: oneshot::Sender<()>,
     pub(super) ready: Option<oneshot::Sender<Result<bool>>>,
 }
@@ -299,6 +298,7 @@ pub(super) struct InternalTraceDestination {
 }
 
 pub(super) struct WorkerPool {
+    pub(super) catalog_entry: Arc<AssetCatalogEntry>,
     pub(super) worker_name: String,
     pub(super) generation: u64,
     pub(super) deployment_id: String,

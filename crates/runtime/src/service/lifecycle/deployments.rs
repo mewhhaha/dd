@@ -25,22 +25,19 @@ impl WorkerManager {
                 })?;
             debug_assert!(candidate.pool.isolates[0].startup.is_ready());
             let StagedDeployment {
-                mut pool,
-                asset_catalog_entry,
-                activate,
-                ..
+                mut pool, activate, ..
             } = self
                 .staged_deployment
                 .take()
                 .expect("checked staged deployment");
             pool.expires_at_ms = expires_at_ms;
             pool.isolates[0].last_used_at = Instant::now();
-            let id = self.publish_deployment(pool, asset_catalog_entry);
+            let id = self.publish_deployment(pool);
             let _ = activate.send(());
             return Ok(id);
         }
-        let (pool, assets) = self.build_deployment(prepared, deployment_id, expires_at_ms)?;
-        Ok(self.publish_deployment(pool, assets))
+        let pool = self.build_deployment(prepared, deployment_id, expires_at_ms)?;
+        Ok(self.publish_deployment(pool))
     }
 
     pub(crate) fn stage_deployment(
@@ -76,14 +73,13 @@ impl WorkerManager {
             let _ = reply.send(Ok(false));
             return;
         };
-        let (mut pool, asset_catalog_entry) =
-            match self.build_deployment(prepared, deployment_id, None) {
-                Ok(staged) => staged,
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                    return;
-                }
-            };
+        let mut pool = match self.build_deployment(prepared, deployment_id, None) {
+            Ok(staged) => staged,
+            Err(error) => {
+                let _ = reply.send(Err(error));
+                return;
+            }
+        };
         let (activate, activated) = oneshot::channel();
         let isolate_id = self.next_isolate_id;
         self.next_isolate_id += 1;
@@ -106,7 +102,6 @@ impl WorkerManager {
         self.staged_deployment = Some(StagedDeployment {
             attempt,
             pool,
-            asset_catalog_entry,
             activate,
             ready: Some(reply),
         });
@@ -145,7 +140,7 @@ impl WorkerManager {
         prepared: &PreparedWorkerDeployment,
         deployment_id: String,
         expires_at_ms: Option<i64>,
-    ) -> Result<(WorkerPool, AssetCatalogEntry)> {
+    ) -> Result<WorkerPool> {
         let PreparedWorkerDeployment {
             worker_name,
             source,
@@ -178,16 +173,17 @@ impl WorkerManager {
             service_bindings,
             egress_allow_hosts: config.egress_allow_hosts.clone(),
         });
-        let asset_catalog_entry = AssetCatalogEntry {
+        let catalog_entry = Arc::new(AssetCatalogEntry {
             worker_name: worker_name.clone(),
             deployment_id: deployment_id.clone(),
             generation,
             assets: compiled_assets.clone(),
             public: config.public,
             cache_enabled: config.cache.enabled,
-        };
+        });
         let pool =
             WorkerPool {
+                catalog_entry,
                 worker_name: worker_name.clone(),
                 generation,
                 deployment_id: deployment_id.clone(),
@@ -216,18 +212,15 @@ impl WorkerManager {
                 queue_warn_level: 0,
             };
 
-        Ok((pool, asset_catalog_entry))
+        Ok(pool)
     }
 
-    fn publish_deployment(
-        &mut self,
-        pool: WorkerPool,
-        asset_catalog_entry: AssetCatalogEntry,
-    ) -> String {
+    fn publish_deployment(&mut self, pool: WorkerPool) -> String {
         let worker_name = pool.worker_name.clone();
         let generation = pool.generation;
         let deployment_id = pool.deployment_id.clone();
         let expires_at_ms = pool.expires_at_ms;
+        let catalog_entry = pool.catalog_entry.clone();
         let entry = self
             .workers
             .entry(worker_name.clone())
@@ -241,7 +234,7 @@ impl WorkerManager {
         entry.current_generation = generation;
         entry.pools.insert(generation, pool);
         self.asset_catalog
-            .insert(worker_name.clone(), asset_catalog_entry);
+            .insert(worker_name.clone(), catalog_entry);
         let retiring_sessions = self
             .websocket_sessions
             .iter()

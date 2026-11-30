@@ -197,7 +197,11 @@ impl Default for ControlBodyAdmission {
 }
 
 #[derive(Clone)]
-pub struct AppState {
+pub struct AppState(Arc<AppStateInner>);
+
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct AppStateInner {
     pub runtime: RuntimeService,
     pub deploy_tokens: DeployTokenStore,
     pub front_cache_revalidations: Arc<Mutex<HashSet<String>>>,
@@ -217,7 +221,7 @@ impl AppState {
         public_base_domain: String,
         private_bearer_token: Option<String>,
     ) -> Self {
-        Self {
+        Self(Arc::new(AppStateInner {
             runtime,
             deploy_tokens,
             front_cache_revalidations: Arc::new(Mutex::new(HashSet::new())),
@@ -227,7 +231,21 @@ impl AppState {
             private_bearer_token,
             websocket_sessions: Arc::new(Mutex::new(HashMap::new())),
             operations: OperationalState::default(),
-        }
+        }))
+    }
+}
+
+impl std::ops::Deref for AppState {
+    type Target = AppStateInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for AppState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
     }
 }
 

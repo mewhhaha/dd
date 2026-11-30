@@ -138,14 +138,14 @@ fn asset_catalog_copy_on_write_preserves_concurrent_updates_and_redeploy_snapsho
                 let worker_name = format!("worker-{generation}");
                 catalog.insert(
                     worker_name.clone(),
-                    crate::service::AssetCatalogEntry {
+                    Arc::new(crate::service::AssetCatalogEntry {
                         deployment_id: format!("deployment-{generation}"),
                         worker_name,
                         generation,
                         assets,
                         public: true,
                         cache_enabled: false,
-                    },
+                    }),
                 );
             });
         }
@@ -163,18 +163,95 @@ fn asset_catalog_copy_on_write_preserves_concurrent_updates_and_redeploy_snapsho
     let original = catalog.get("worker-1").expect("original snapshot");
     catalog.insert(
         "worker-1".to_string(),
-        crate::service::AssetCatalogEntry {
+        Arc::new(crate::service::AssetCatalogEntry {
             worker_name: "worker-1".to_string(),
             deployment_id: "redeployed".to_string(),
             generation: 100,
             assets,
             public: false,
             cache_enabled: true,
-        },
+        }),
     );
     let redeployed = catalog.get("worker-1").expect("redeployed snapshot");
     assert_eq!(original.generation, 1);
     assert_eq!(redeployed.generation, 100);
     assert!(original.public);
     assert!(!redeployed.public);
+}
+
+#[tokio::test]
+#[serial]
+async fn public_route_only_dispatches_its_original_activation() {
+    use crate::InvocationTarget;
+
+    let service = test_service(RuntimeConfig::default()).await;
+    let name = "route-proof";
+    let public_id = service
+        .deploy_with_bundle_config(
+            name.into(),
+            "export default { fetch() { return new Response('public'); } };".into(),
+            DeployConfig {
+                public: true,
+                ..DeployConfig::default()
+            },
+            test_assets(),
+            None,
+        )
+        .await
+        .unwrap();
+    let route = service
+        .public_worker_route(name)
+        .expect("published public route");
+    let response = service
+        .invoke_target(
+            InvocationTarget::Public(route.clone()),
+            test_invocation(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.body, b"public");
+    assert_eq!(
+        route
+            .resolve_asset("GET", None, "/a.js", &[])
+            .unwrap()
+            .body
+            .as_ref(),
+        b"asset-body"
+    );
+
+    service
+        .deploy(
+            name.into(),
+            "export default { fetch() { return new Response('private'); } };".into(),
+        )
+        .await
+        .unwrap();
+    assert!(service.public_worker_route(name).is_none());
+    match service
+        .invoke_target(
+            InvocationTarget::Public(route.clone()),
+            test_invocation(),
+            None,
+        )
+        .await
+    {
+        Ok(response) => assert_eq!(response.body, b"public"),
+        Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),
+    }
+    let response = service
+        .invoke(name.into(), test_invocation())
+        .await
+        .unwrap();
+    assert_eq!(response.body, b"private");
+
+    service.undeploy(name.into()).await.unwrap();
+    service.rollback(name.into(), public_id).await.unwrap();
+    assert!(service.public_worker_route(name).is_some());
+    let error = service
+        .invoke_target(InvocationTarget::Public(route), test_invocation(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::NotFound);
+    service.shutdown().await.unwrap();
 }

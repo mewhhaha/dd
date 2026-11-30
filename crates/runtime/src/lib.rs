@@ -16,8 +16,8 @@ pub use kv::KvStore;
 pub use memory::{MemoryBatchMutation, MemoryStore};
 pub use ops::{WorkerConsoleLevel, WorkerConsoleLine};
 pub use service::{
-    FrontCacheDeployment, InspectorMode, InspectorSession, InspectorTarget,
-    InvokeRequestBodyReceiver, IoHibernationStorage, PublicRouteAssetResolution,
+    FrontCacheDeployment, InspectorMode, InspectorSession, InspectorTarget, InvocationTarget,
+    InvokeRequestBodyReceiver, IoHibernationStorage, PublicRouteAssetResolution, PublicWorkerRoute,
     RuntimeAdminSnapshot, RuntimeCheckpointResult, RuntimeConfig, RuntimeReadiness,
     RuntimeRestoreFailure, RuntimeService, RuntimeServiceConfig, RuntimeStorageConfig,
     RuntimeWorkerStatus, WebSocketFrameLease, WebSocketFrameOutput, WebSocketOpen, WorkerDebugDump,
