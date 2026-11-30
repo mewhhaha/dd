@@ -178,7 +178,6 @@ async fn serve_listener(
                 "failed to enable TCP_NODELAY on accepted connection"
             );
         }
-        let io = TokioIo::new(stream);
         let state = state.clone();
         let kind = kind.clone();
         let limits = limits.clone();
@@ -187,6 +186,10 @@ async fn serve_listener(
         } else {
             None
         };
+        let io = TokioIo::new(worker_connection::LaneTcpStream::new(
+            stream,
+            affinity.as_ref(),
+        ));
         let observation = affinity.clone();
         let connection = async move {
             let _permit = permit;

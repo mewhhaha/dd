@@ -3,11 +3,14 @@
 //! The pinned connection future stays owned by the independent task, including
 //! when the worker spins, retires, or its entire Tokio executor shuts down.
 use std::future::{Future, poll_fn};
+use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpStream;
 use tokio::runtime::Handle;
 
 const HOME: u8 = 0;
@@ -15,10 +18,14 @@ const OFFER: u8 = 1;
 const LOCAL: u8 = 2;
 const RECLAIMED: u8 = 3;
 
+static LOCAL_REACTOR: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("DD_HTTP_LOCAL_REACTOR").as_deref() == Ok("1"));
+
 pub(super) struct Affinity {
     host: String,
     phase: AtomicU8,
     changed: tokio::sync::Notify,
+    worker_reactor: Mutex<Option<Handle>>,
 }
 impl Affinity {
     pub(super) fn configure(domain: &str) -> Option<Arc<Self>> {
@@ -27,6 +34,7 @@ impl Affinity {
             host: format!("{name}.{domain}"),
             phase: AtomicU8::new(HOME),
             changed: Default::default(),
+            worker_reactor: Mutex::new(None),
         }))
     }
 
@@ -66,8 +74,132 @@ impl Affinity {
     }
     fn reclaim(&self) {
         if self.phase.swap(RECLAIMED, Ordering::AcqRel) != RECLAIMED {
+            if *LOCAL_REACTOR {
+                self.worker_reactor
+                    .lock()
+                    .expect("worker reactor mutex poisoned")
+                    .take();
+            }
             self.changed.notify_one();
         }
+    }
+}
+
+// Keep the original socket registration for immediate supervisor fallback.
+// The connection driver serializes polls, including reads and writes through
+// the duplicate descriptor while the owning Store has the lease.
+pub(super) struct LaneTcpStream {
+    home: TcpStream,
+    local: Option<LocalSocket>,
+}
+
+struct LocalSocket {
+    affinity: Arc<Affinity>,
+    stream: Option<TcpStream>,
+    attempted: bool,
+}
+
+impl LaneTcpStream {
+    pub(super) fn new(home: TcpStream, affinity: Option<&Arc<Affinity>>) -> Self {
+        let local = affinity
+            .filter(|_| *LOCAL_REACTOR)
+            .map(|affinity| LocalSocket {
+                affinity: affinity.clone(),
+                stream: None,
+                attempted: false,
+            });
+        Self { home, local }
+    }
+
+    fn active(&mut self) -> &mut TcpStream {
+        let Some(local) = self.local.as_mut() else {
+            return &mut self.home;
+        };
+        match local.affinity.phase.load(Ordering::Acquire) {
+            LOCAL => {
+                if !local.attempted {
+                    local.attempted = true;
+                    let reactor = local
+                        .affinity
+                        .worker_reactor
+                        .lock()
+                        .expect("worker reactor mutex poisoned")
+                        .clone();
+                    if let Some(reactor) = reactor {
+                        match clone_into(&self.home, &reactor) {
+                            Ok(socket) => {
+                                tracing::debug!(target:"dd_connection_affinity", "registered socket on worker reactor");
+                                local.stream = Some(socket);
+                            }
+                            Err(error) => {
+                                tracing::debug!(target:"dd_connection_affinity", %error, "using original socket registration");
+                            }
+                        }
+                    }
+                }
+                local.stream.as_mut().unwrap_or(&mut self.home)
+            }
+            RECLAIMED => {
+                local.stream.take();
+                &mut self.home
+            }
+            _ => &mut self.home,
+        }
+    }
+}
+
+fn clone_into(stream: &TcpStream, reactor: &Handle) -> io::Result<TcpStream> {
+    #[cfg(unix)]
+    let duplicate = {
+        use std::os::fd::AsFd;
+        stream.as_fd().try_clone_to_owned()?
+    };
+    #[cfg(windows)]
+    let duplicate = {
+        use std::os::windows::io::AsSocket;
+        stream.as_socket().try_clone_to_owned()?
+    };
+    let _entered = reactor.enter();
+    TcpStream::from_std(duplicate.into())
+}
+
+impl AsyncRead for LaneTcpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(self.active()).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for LaneTcpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(self.active()).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(self.active()).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.home.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.home).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.home).poll_shutdown(cx)
     }
 }
 
@@ -139,11 +271,24 @@ pub(super) async fn serve<F: Future<Output = ()> + Send + 'static>(
                     .compare_exchange(OFFER, HOME, Ordering::AcqRel, Ordering::Acquire);
             continue;
         };
+        if *LOCAL_REACTOR {
+            *affinity
+                .worker_reactor
+                .lock()
+                .expect("worker reactor mutex poisoned") = Some(handle.clone());
+        }
         if affinity
             .phase
             .compare_exchange(OFFER, LOCAL, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
+            if *LOCAL_REACTOR {
+                affinity
+                    .worker_reactor
+                    .lock()
+                    .expect("worker reactor mutex poisoned")
+                    .take();
+            }
             home().await;
             return;
         }
