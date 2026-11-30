@@ -3145,9 +3145,20 @@ fn register_dd_foreigns(
             .map_err(|error| Error::new(format!("register_foreign {name}: {error}")))?;
     }
 
-    for (name, binary) in [
-        ("call_sync_resp_inline", false),
-        ("call_sync_resp_inline_bytes", true),
+    #[derive(Clone, Copy)]
+    enum InlineResponseMode {
+        Text,
+        Bytes,
+        KnownText,
+    }
+
+    for (name, mode) in [
+        ("call_sync_resp_inline", InlineResponseMode::Text),
+        ("call_sync_resp_inline_bytes", InlineResponseMode::Bytes),
+        (
+            "call_sync_resp_inline_known_text",
+            InlineResponseMode::KnownText,
+        ),
     ] {
         embedded
             .register_foreign_borrowed(linker, "dd", name, move |caller, args| {
@@ -3183,8 +3194,27 @@ fn register_dd_foreigns(
                     return Ok(fallback());
                 };
 
-                // Reject a too-large transfer before allocating host buffers.
-                let header_size = args.utf16_len(&*caller, 5)?.saturating_mul(2);
+                let binary = matches!(mode, InlineResponseMode::Bytes);
+                const CONTENT_TYPE: &str = "content-type";
+                let known_header = if matches!(mode, InlineResponseMode::KnownText) {
+                    let code = args.number(5)?;
+                    if code == 0.0 {
+                        Some("text/plain;charset=UTF-8")
+                    } else if code == 1.0 {
+                        Some("application/json")
+                    } else {
+                        return Ok(fallback());
+                    }
+                } else {
+                    None
+                };
+                // Charge the same UTF-16 transfer size including the
+                // separator, before allocating host buffers.
+                let header_size = if let Some(value) = known_header {
+                    (CONTENT_TYPE.len() + 1 + value.len()) * 2
+                } else {
+                    args.utf16_len(&*caller, 5)?.saturating_mul(2)
+                };
                 let body_size = if binary {
                     args.bytes_len(&*caller, 6)?
                 } else {
@@ -3194,28 +3224,36 @@ fn register_dd_foreigns(
                     return Ok(fallback());
                 }
 
-                let headers = args.with_utf16(caller, 5, |flat| {
-                    let mut headers = Vec::new();
-                    let mut budget = 7 * serde_v8::VALUE_COST;
-                    if flat.is_empty() {
-                        return Some((headers, budget));
+                let headers = if let Some(value) = known_header {
+                    let budget = 10 * serde_v8::VALUE_COST + CONTENT_TYPE.len() + value.len();
+                    if budget > state.max_op_argument_bytes {
+                        return Ok(fallback());
                     }
-                    let mut fields = flat.split(|&unit| unit == 0);
-                    while let Some(name) = fields.next() {
-                        let value = fields.next()?;
-                        let name = utf16_to_string_strict(name)?;
-                        let value = utf16_to_string_strict(value)?;
-                        budget = budget
-                            .saturating_add(3 * serde_v8::VALUE_COST)
-                            .saturating_add(name.len())
-                            .saturating_add(value.len());
-                        if budget > state.max_op_argument_bytes {
-                            return None;
+                    Some((vec![(CONTENT_TYPE.to_owned(), value.to_owned())], budget))
+                } else {
+                    args.with_utf16(caller, 5, |flat| {
+                        let mut headers = Vec::new();
+                        let mut budget = 7 * serde_v8::VALUE_COST;
+                        if flat.is_empty() {
+                            return Some((headers, budget));
                         }
-                        headers.push((name, value));
-                    }
-                    Some((headers, budget))
-                })?;
+                        let mut fields = flat.split(|&unit| unit == 0);
+                        while let Some(name) = fields.next() {
+                            let value = fields.next()?;
+                            let name = utf16_to_string_strict(name)?;
+                            let value = utf16_to_string_strict(value)?;
+                            budget = budget
+                                .saturating_add(3 * serde_v8::VALUE_COST)
+                                .saturating_add(name.len())
+                                .saturating_add(value.len());
+                            if budget > state.max_op_argument_bytes {
+                                return None;
+                            }
+                            headers.push((name, value));
+                        }
+                        Some((headers, budget))
+                    })?
+                };
                 let Some((headers, budget)) = headers else {
                     return Ok(fallback());
                 };

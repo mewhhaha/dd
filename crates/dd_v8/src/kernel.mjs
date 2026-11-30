@@ -8,6 +8,7 @@ import {
   /* direct op imports */
   call_sync_resp_inline,
   call_sync_resp_inline_bytes,
+  call_sync_resp_inline_known_text,
   utf8_encode,
   utf8_encode_into,
   utf8_decode,
@@ -2551,7 +2552,11 @@ function _makeSyncOp(opId, name) {
               || (flat.length + body.length) * 2 > _maxOpArgBytes) {
             return null;
           }
-          const result = call_sync_resp_inline(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0);
+          const known = flat === "content-type\0text/plain;charset=UTF-8" ? 0
+            : flat === "content-type\0application/json" ? 1 : -1;
+          const result = known < 0
+            ? call_sync_resp_inline(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0)
+            : call_sync_resp_inline_known_text(opId, comp, reqCtx, memScope, status, known, body, finish ? 1 : 0);
           return result[0] >= 0 ? result : null;
         },
       });

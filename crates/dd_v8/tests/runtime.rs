@@ -2,8 +2,8 @@ mod common;
 
 use common::{eval, eval_async, string};
 use dd_v8::{
-    JsBuffer, JsRuntime, ModuleCode, ModuleLoader, ModuleSource, ModuleType, OpDecl, OpError,
-    OpState, RuntimeOptions, ToJsBuffer, op_async, op_sync,
+    InlineResponse, JsBuffer, JsRuntime, ModuleCode, ModuleLoader, ModuleSource, ModuleType,
+    OpDecl, OpError, OpState, RuntimeOptions, ToJsBuffer, op_async, op_sync,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -763,4 +763,82 @@ fn op_bridge_charges_each_argument_once_before_dispatch() {
         .execute_with_ops("<ops>", "globalThis.ops = ops;")
         .unwrap();
     assert_eq!(eval(&mut retry, r"String(ops.op_once('\uD800'))"), "1,3");
+}
+
+#[test]
+fn coded_inline_response_preserves_header_and_fallback_behavior() {
+    fn receive(state: &mut OpState, response: InlineResponse) -> Option<(u64, f64)> {
+        let accepted = response.body != b"decline";
+        state.borrow_mut::<Vec<InlineResponse>>().push(response);
+        accepted.then_some((123, 8.5))
+    }
+
+    let mut runtime = JsRuntime::new(RuntimeOptions {
+        ops: vec![
+            OpDecl::sync("op_try_response_complete_stream_inline", op_nothing)
+                .with_inline_response(receive),
+        ],
+        max_op_argument_bytes: 240,
+        ..Default::default()
+    })
+    .unwrap();
+    runtime
+        .op_state()
+        .borrow_mut()
+        .put(Vec::<InlineResponse>::new());
+    runtime
+        .execute_with_ops("<ops>", "globalThis.ops = ops;")
+        .unwrap();
+
+    // Both paths must agree at the budget boundary, on a malformed JS
+    // string, when the handler asks to retry, and on an uncoded header.
+    let results = eval(
+        &mut runtime,
+        r#"
+        (() => {
+          const regular = ops.op_try_response_complete_stream_inline;
+          const compact = regular.tryFlatText;
+          const text = "content-type\0text/plain;charset=UTF-8";
+          const json = "content-type\0application/json";
+          const other = "x-custom\0unicode-å";
+          const tests = [
+            [text, "x".repeat(44)],
+            [text, "x".repeat(45)],
+            [text, "\uD800"],
+            [text, "decline"],
+            [json, "data"],
+            [other, "normal"],
+          ];
+          return JSON.stringify(tests.map(([headers, body]) => [
+            regular(1, 2, 3, 201, headers, body, true),
+            compact(1, 2, 3, 201, headers, body, true),
+          ]));
+        })()
+        "#,
+    );
+    assert_eq!(
+        results,
+        "[[[123,8.5],[123,8.5]],[null,null],[null,null],[null,null],[[123,8.5],[123,8.5]],[[123,8.5],[123,8.5]]]"
+    );
+    let state = runtime.op_state();
+    let state = state.borrow();
+    let responses = state.borrow::<Vec<InlineResponse>>();
+    assert_eq!(responses.len(), 8);
+    for pair in responses.chunks_exact(2) {
+        let [regular, coded] = pair else {
+            unreachable!();
+        };
+        assert_eq!(regular.headers, coded.headers);
+        assert_eq!(regular.body, coded.body);
+        assert_eq!(coded.status, 201);
+        assert_eq!(
+            (
+                coded.completion_handle,
+                coded.request_context_handle,
+                coded.memory_scope_handle
+            ),
+            (1, 2, 3)
+        );
+        assert!(coded.finish_wait_until);
+    }
 }

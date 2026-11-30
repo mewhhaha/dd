@@ -91,6 +91,20 @@ pub(crate) fn registry() -> Result<ForeignModuleRegistry, ForeignDeclarationErro
             ],
             ResultType::NumberPair,
         ),
+        (
+            "call_sync_resp_inline_known_text",
+            &[
+                Number,
+                Number,
+                Number,
+                Number,
+                Number,
+                Number,
+                StringUtf16,
+                Number,
+            ],
+            ResultType::NumberPair,
+        ),
         ("utf8_encode", &[StringUtf16], ResultType::Bytes),
         (
             "utf8_encode_into",
