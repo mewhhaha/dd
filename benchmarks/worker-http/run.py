@@ -1,4 +1,4 @@
-"""Measure warm, sequential HTTP/1.1 requests to three local worker runtimes."""
+"""Measure warm, sequential HTTP/1.1 requests to local worker runtimes."""
 import argparse
 from contextlib import contextmanager
 import http.client
@@ -55,6 +55,17 @@ def process_tree_pss_kib(pid):
     return total
 
 
+def thread_runtime_ns(pid):
+    times = {}
+    for task in (Path("/proc") / str(pid) / "task").iterdir():
+        try:
+            key = (task.name, (task / "comm").read_text().strip())
+            times[key] = int((task / "schedstat").read_text().split()[0])
+        except (FileNotFoundError, ProcessLookupError):
+            pass  # The thread exited while sampling.
+    return times
+
+
 def request(conn, path, expected):
     conn.request("GET", path, headers={"Host": HOST})
     response = conn.getresponse()
@@ -72,7 +83,8 @@ def serve(name, bins, work):
     private = f"127.0.0.1:{admin}"
     env = {**os.environ, "DD_PRIVATE_TOKEN": secrets.token_hex(24), "PUBLIC_BASE_DOMAIN": "example.com"}
     shutil.copy(WORKER, work / "worker.js")
-    if name == "dd":
+    is_dd = name in ("dd", "baseline-dd")
+    if is_dd:
         argv = [bins[name], "--bind-public-addr", addr, "--bind-private-addr", private]
     elif name == "workerd":
         (work / "config.capnp").write_text('using W = import "/workerd/workerd.capnp";\n'
@@ -92,13 +104,13 @@ def serve(name, bins, work):
                 if proc.poll() is not None:
                     raise RuntimeError(f"{name} exited with {proc.returncode}")
                 try:
-                    with socket.create_connection(("127.0.0.1", admin if name == "dd" else public), timeout=1):
+                    with socket.create_connection(("127.0.0.1", admin if is_dd else public), timeout=1):
                         break
                 except OSError:
                     if time.monotonic() > deadline:
                         raise
                     time.sleep(0.1)
-            if name == "dd":
+            if is_dd:
                 subprocess.run([bins["cli"], "--server", "http://" + private, "deploy", "hello",
                                 "worker.js", "--public"], cwd=work, env=env, check=True,
                                stdout=log, stderr=log, timeout=60)
@@ -124,9 +136,10 @@ def serve(name, bins, work):
                 proc.wait()
 
 
-def measure(conn, path, expected, count):
-    for _ in range(50):
+def measure(conn, path, expected, count, *, warmup=50, cpu_pid=None):
+    for _ in range(warmup):
         request(conn, path, expected)
+    before = thread_runtime_ns(cpu_pid) if cpu_pid is not None else None
     samples = []
     batch_start = time.perf_counter_ns()
     for _ in range(count):
@@ -135,42 +148,63 @@ def measure(conn, path, expected, count):
         samples.append((time.perf_counter_ns() - start) / 1000)
     elapsed = time.perf_counter_ns() - batch_start
     samples.sort()
-    return [statistics.median(samples), samples[math.ceil(0.95 * count) - 1], count * 1e9 / elapsed]
+    result = {
+        "p50_us": statistics.median(samples),
+        "p95_us": samples[math.ceil(0.95 * count) - 1],
+        "rps": count * 1e9 / elapsed,
+    }
+    if before is not None:
+        by_thread = {}
+        for key, end_ns in thread_runtime_ns(cpu_pid).items():
+            comm = key[1]
+            by_thread[comm] = by_thread.get(comm, 0) + (end_ns - before.get(key, 0)) / (count * 1000)
+        result["cpu_us_per_request_by_thread"] = by_thread
+    return result
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for tool in ["dd", "cli", "workerd", "celld"]:
+    for tool in ["dd", "cli", "workerd"]:
         parser.add_argument("--" + tool, required=True)
+    parser.add_argument("--celld")
+    parser.add_argument("--baseline-dd", help="optional second dd server using the same deploy CLI")
+    parser.add_argument("--thread-cpu", action="store_true", help="sample Linux server thread CPU time")
+    parser.add_argument("--warmup", type=int, default=50, help="warmup requests per route")
     parser.add_argument("--requests", type=int, default=300)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--output", type=Path, help="write per-round measurements as JSON")
     args = parser.parse_args()
-    if min(args.requests, args.rounds) < 1:
-        parser.error("requests and rounds must be positive")
+    if min(args.requests, args.rounds) < 1 or args.warmup < 0:
+        parser.error("requests and rounds must be positive, and warmup must be nonnegative")
     bins = {}
-    for tool in ["dd", "cli", "workerd", "celld"]:
-        exe = shutil.which(getattr(args, tool))
+    for tool in ["dd", "cli", "workerd", "celld", "baseline-dd"]:
+        value = getattr(args, tool.replace("-", "_"))
+        if value is None:
+            continue
+        exe = shutil.which(value)
         if not exe:
             parser.error(f"{tool} binary not found")
         bins[tool] = str(Path(exe).resolve())
-    results = {name: [] for name in ("dd", "workerd", "celld")}
+    results = {name: [] for name in ("dd", "workerd", "celld", "baseline-dd") if name in bins}
     for i in range(args.rounds):
         order = list(results)
-        for name in order[i % 3:] + order[:i % 3]:
+        start = i % len(order)
+        for name in order[start:] + order[:start]:
             with tempfile.TemporaryDirectory() as tmp, serve(name, bins, Path(tmp)) as server:
                 conn, first_us, pid = server
                 sample = {"first_us": first_us, "routes": {}}
                 for path, expected in EXPECTED.items():
-                    p50, p95, rps = measure(conn, path, expected, args.requests)
-                    sample["routes"][path] = {"p50_us": p50, "p95_us": p95, "rps": rps}
-                    print(f"round {i+1} {name} {path}: {p50:.1f} / {p95:.1f} µs", flush=True)
+                    route = measure(conn, path, expected, args.requests, warmup=args.warmup,
+                                    cpu_pid=pid if args.thread_cpu else None)
+                    sample["routes"][path] = route
+                    print(f"round {i+1} {name} {path}: {route['p50_us']:.1f} / {route['p95_us']:.1f} µs", flush=True)
                 conn.close()
                 time.sleep(0.25)
                 sample["idle_pss_kib"] = process_tree_pss_kib(pid)
-                if name == "dd":
+                if name in ("dd", "baseline-dd"):
                     # Sample the Rust-only handler after the comparable worker and memory measurements.
-                    sample["health_p50_us"], _, _ = measure(conn, "/healthz", b'{"ok":true}', args.requests)
+                    health = measure(conn, "/healthz", b'{"ok":true}', args.requests, warmup=args.warmup)
+                    sample["health_p50_us"] = health["p50_us"]
                 results[name].append(sample)
     for name, rounds in results.items():
         first = statistics.median(r["first_us"] for r in rounds)
@@ -181,7 +215,8 @@ def main():
                              for k in ("p50_us", "p95_us", "rps"))
             print(f"{name} {path}: p50 {p50:.1f} µs, p95 {p95:.1f} µs, {rps:.0f} req/s")
     if args.output:
-        payload = {"requests_per_route_per_round": args.requests, "rounds_by_runtime": results}
+        payload = {"requests_per_route_per_round": args.requests,
+                   "warmup_requests_per_route": args.warmup, "rounds_by_runtime": results}
         args.output.write_text(json.dumps(payload, indent=2) + "\n")
 
 

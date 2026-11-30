@@ -13,6 +13,10 @@ return (() => {
   const consumedText = p.Symbol("consumed response text");
   const empty = new p.Uint8Array();
   const defaults = { __proto__: null, status: 200, statusText: "" };
+  const textType = "text/plain;charset=UTF-8";
+  const jsonType = "application/json";
+  const textHeader = "content-type\0text/plain;charset=UTF-8";
+  const jsonHeader = "content-type\0application/json";
   const initOf = idl.createDictionaryConverter("ResponseInit", [
     { key: "headers", converter: c.HeadersInit },
     { key: "status", converter: c["unsigned short"], defaultValue: 200 },
@@ -38,7 +42,7 @@ return (() => {
   }
   function wrap(self, inner, guard) {
     self[idl.brand] = idl.brand;
-    self[slot] = { __proto__: null, inner, guard, headers: null, text: null };
+    self[slot] = { __proto__: null, inner, guard, headers: null, text: null, contentType: null };
     return self;
   }
   function fromInnerResponse(inner, guard) {
@@ -52,6 +56,14 @@ return (() => {
       s.text = null;
     }
     return s.inner.body;
+  }
+  function headerList(s) {
+    const list = s.inner.headerList;
+    if (s.contentType !== null) {
+      H.appendHeader(list, ["content-type", s.contentType]);
+      s.contentType = null;
+    }
+    return list;
   }
   function initialize(self, value, init, type) {
     const options = init == null ? defaults : initOf(init);
@@ -68,13 +80,15 @@ return (() => {
         throw new p.TypeError("Response with null body status cannot have body");
       if (typeof value === "string") {
         self[slot].text = value;
-        type ??= "text/plain;charset=UTF-8";
+        type ??= textType;
       } else {
         const result = B.extractBody(value);
         inner.body = result.body;
         type ??= result.contentType;
       }
-      if (
+      if (options.headers === undefined && (type === textType || type === jsonType)) {
+        self[slot].contentType = type;
+      } else if (
         type !== null &&
         (!inner.headerList.length || H.getHeader(inner.headerList, "content-type") === null)
       )
@@ -105,10 +119,11 @@ return (() => {
     static json(data, init = undefined) {
       const text = p.JSONStringify(data);
       if (text === undefined) throw new p.TypeError("Value is not JSON serializable");
-      return initialize(idl.createBranded(Response), text, init, "application/json");
+      return initialize(idl.createBranded(Response), text, init, jsonType);
     }
     get [mime]() {
-      const header = H.getHeader(this[slot].inner.headerList, "content-type");
+      const s = this[slot];
+      const header = s.contentType ?? H.getHeader(s.inner.headerList, "content-type");
       return header === null ? null : core.ops.op_body_mime(header);
     }
     get [body]() {
@@ -139,7 +154,7 @@ return (() => {
     }
     get headers() {
       const s = state(this);
-      return (s.headers ??= H.headersFromHeaderList(s.inner.headerList, s.guard));
+      return (s.headers ??= H.headersFromHeaderList(headerList(s), s.guard));
     }
     clone() {
       const s = state(this);
@@ -152,6 +167,7 @@ return (() => {
       inner.body = original.body?.clone() ?? null;
       const result = fromInnerResponse(inner, s.guard);
       result[slot].text = s.text;
+      result[slot].contentType = s.contentType;
       return result;
     }
     [privateCustomInspect](inspect, options) {
@@ -178,10 +194,15 @@ return (() => {
   idl.configureInterface(Response);
   B.mixinBody(Response.prototype, body, mime);
   c.Response = idl.createInterfaceConverter("Response", Response.prototype);
-  function getResponseHeaderPairs(response) {
+  function getResponseHeaderPairs(response, inline = false) {
+    const s = response[slot];
+    if (inline) {
+      if (s.contentType === textType) return textHeader;
+      if (s.contentType === jsonType) return jsonHeader;
+    }
     // Capture the list at response settlement. The native HTTP sink sorts and
     // combines it as part of the existing response call.
-    return p.ArrayPrototypeSlice(response[slot].inner.headerList);
+    return p.ArrayPrototypeSlice(headerList(s));
   }
   function tryTakeStaticResponseBody(response) {
     const s = response[slot];

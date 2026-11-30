@@ -446,7 +446,7 @@ pub fn dispatch_worker_request(
     }
 
     if memory_call.is_none() && request.body.is_empty() {
-        use dd_v8::HostArgument::{Bytes, Null, String as Text};
+        use dd_v8::HostArgument::{Null, Number, String as Text};
 
         let (response_limit, request_limit, direct) = {
             let op_state = runtime.op_state();
@@ -464,27 +464,6 @@ pub fn dispatch_worker_request(
         let time = crate::ops::current_time_boundary();
         let method_code = direct_method_code(&request.method);
         let flags = u32::from(stream_response) | (u32::from(cache_bypass_stale) << 1);
-        // Fixed-layout scalar fields; the JS entry reads these offsets little-endian.
-        let mut fields = [0; 56];
-        let (integer_fields, float_fields) = fields.split_at_mut(24);
-        for (dst, value) in integer_fields.as_chunks_mut::<4>().0.iter_mut().zip([
-            request_context_handle,
-            completion_handle,
-            memory_request_scope_handle,
-            request_body_stream_handle,
-            flags,
-            method_code.unwrap_or(u32::MAX),
-        ]) {
-            *dst = value.to_le_bytes();
-        }
-        for (dst, value) in float_fields.as_chunks_mut::<8>().0.iter_mut().zip([
-            response_limit as f64,
-            request_limit as f64,
-            time.now_ms as f64,
-            time.perf_ms,
-        ]) {
-            *dst = value.to_le_bytes();
-        }
         let headers = (!request.headers.is_empty())
             .then(|| serde_json::to_string(&request.headers))
             .transpose()
@@ -498,8 +477,17 @@ pub fn dispatch_worker_request(
             .call_function_with_host_arguments(
                 &direct,
                 &[
-                    Bytes(&fields),
                     Text(request_id),
+                    Number(f64::from(request_context_handle)),
+                    Number(f64::from(completion_handle)),
+                    Number(f64::from(memory_request_scope_handle)),
+                    Number(f64::from(request_body_stream_handle)),
+                    Number(f64::from(flags)),
+                    Number(response_limit as f64),
+                    Number(request_limit as f64),
+                    Number(time.now_ms as f64),
+                    Number(time.perf_ms),
+                    Number(f64::from(method_code.unwrap_or(u32::MAX))),
                     Text(request.url.as_str()),
                     input_request_id,
                     if method_code.is_some() {
