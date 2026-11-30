@@ -254,10 +254,27 @@ return (() => {
   idl.configureInterface(Request);
   B.mixinBody(Request.prototype, body, mime);
   c.Request = idl.createInterfaceConverter("Request", Request.prototype);
-  function fromHostRequest(url, method, makeBody, headers, makeSignal) {
-    const normalized = methodOf(method);
-    if ((normalized === "GET" || normalized === "HEAD") && makeBody != null)
+  function fromHostRequest(url, method, makeBody, headers, makeSignal, knownMethod) {
+    const normalized = knownMethod ? method : methodOf(method);
+    if (makeBody != null && (normalized === "GET" || normalized === "HEAD"))
       throw new p.TypeError("Request with GET/HEAD method cannot have body");
+    // The host gives the bodyless HTTP route a serialized header list. Keep
+    // the same exposed record and property order as defaults().
+    if (makeBody == null && typeof headers === "string" && headers.length !== 0
+        && typeof url === "string" && url.length !== 0 && url[0] === "h") {
+      return wrap({
+        __proto__: null,
+        url,
+        method: normalized,
+        blob: undefined,
+        list: null,
+        encodedHeaders: headers,
+        body: null,
+        makeBody: null,
+        signal: null,
+        makeSignal,
+      });
+    }
     return wrap(defaults(url, normalized, headers?.length ? headers : undefined, makeBody, makeSignal));
   }
   function takeStaticRequest(request) {

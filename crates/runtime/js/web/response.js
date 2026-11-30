@@ -217,6 +217,10 @@ return (() => {
     // combines it as part of the existing response call.
     return p.ArrayPrototypeSlice(headerList(s));
   }
+  // Dispatch uses the same brand check as the captured public getter.
+  function getResponseStatus(response) {
+    return state(response).inner?.status ?? 200;
+  }
   function tryTakeStaticResponseBody(response) {
     const s = response[slot];
     if (s.text === consumedText) return undefined;
@@ -234,6 +238,7 @@ return (() => {
     newInnerResponse,
     fromInnerResponse,
     getResponseHeaderPairs,
+    getResponseStatus,
     tryTakeStaticResponseBody,
     nullBodyStatus,
   };

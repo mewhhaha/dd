@@ -159,6 +159,7 @@ const {
   fromBlobRef,
   takeStaticRequest,
   getResponseHeaderPairs,
+  getResponseStatus,
   headerPairs,
   hostFetchResponse,
   preparedBodyResponse,

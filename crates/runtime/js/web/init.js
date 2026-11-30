@@ -92,6 +92,7 @@ const { fromHostRequest, requestBlob, Request, takeStaticRequest } = core.loadEx
 const {
   fromInnerResponse,
   getResponseHeaderPairs,
+  getResponseStatus,
   newInnerResponse,
   nullBodyStatus,
   Response,
@@ -510,6 +511,7 @@ dd.fromBlobRef = fromBlobRef;
 dd.takeStaticRequest = takeStaticRequest;
 dd.fromHostRequest = fromHostRequest;
 dd.getResponseHeaderPairs = getResponseHeaderPairs;
+dd.getResponseStatus = getResponseStatus;
 dd.tryTakeStaticResponseBody = tryTakeStaticResponseBody;
 dd.headerPairs = headerPairs;
 dd.appendHeaderPairs = appendHeaderPairs;

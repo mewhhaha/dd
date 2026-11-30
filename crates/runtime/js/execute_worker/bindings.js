@@ -100,19 +100,12 @@ const defineLazyValue = (target, propertyName, factory) => {
 // Each worker's env, built from the deployment's bindings on the worker's
 // first request; a binding is made the first time the worker reads it.
 const workerEnvs = new SafeWeakMap();
-let cachedEnvWorker = null;
-let cachedEnvDeployment = null;
-let cachedEnvValue = null;
+let installedWorker;
+let installedWorkerEnv = null;
 
 const workerEnv = (worker, deployment) => {
-  if (worker === cachedEnvWorker && deployment === cachedEnvDeployment) {
-    return cachedEnvValue;
-  }
   const cached = workerEnvs.get(worker);
   if (cached) {
-    cachedEnvWorker = worker;
-    cachedEnvDeployment = deployment;
-    cachedEnvValue = cached;
     return cached;
   }
   const env = {};
@@ -141,9 +134,6 @@ const workerEnv = (worker, deployment) => {
 
   ObjectFreeze(env);
   workerEnvs.set(worker, env);
-  cachedEnvWorker = worker;
-  cachedEnvDeployment = deployment;
-  cachedEnvValue = env;
   return env;
 };
 
@@ -636,7 +626,7 @@ const completeSettledResponse = (requestContext, response) => {
     }
     const status = isWebSocketAcceptResponse
       ? Number(response.status ?? 101)
-      : ResponsePrototypeGetStatus(response);
+      : getResponseStatus(response);
     const staticBody = isWebSocketAcceptResponse
       ? null
       : tryTakeStaticResponseBody(response);
@@ -766,7 +756,7 @@ ExecutionContextPrototype.sleep = sleep;
 
 // One request: its context, the worker run under it, and the report of how
 // it went.
-const executeWorker = (requestContext, url, headers, inputRequestId, body, memoryCall) => {
+const executeWorker = (requestContext, url, headers, inputRequestId, body, memoryCall, knownMethod) => {
   const deployment = workerDeployment;
   if (deployment === null) {
     throw new Error("Worker deployment config is not installed");
@@ -777,7 +767,9 @@ const executeWorker = (requestContext, url, headers, inputRequestId, body, memor
   }
   const previous = asyncContext.enterWorkerRequest(requestContext);
   try {
-    const env = workerEnv(worker, deployment);
+    const env = worker === installedWorker
+      ? installedWorkerEnv ??= workerEnv(worker, deployment)
+      : workerEnv(worker, deployment);
     let outcome;
     if (memoryCall) {
       outcome = invokeMemoryCall(memoryCall, env, worker);
@@ -792,6 +784,7 @@ const executeWorker = (requestContext, url, headers, inputRequestId, body, memor
         requestBody,
         headers,
         () => requestSignalOf(requestContext),
+        knownMethod,
       );
       const ctx = new ExecutionContext(inputRequestId, requestContext);
       outcome = worker.fetch(request, env, ctx);
@@ -831,6 +824,8 @@ dd.installWorker = (workerModule) => {
     throw new Error("Default export must define fetch(request, env, ctx)");
   }
   dd.worker = worker;
+  installedWorker = worker;
+  installedWorkerEnv = null;
 };
 
 dd.executeWorkerHandle = (requestHandle) => {
@@ -867,11 +862,13 @@ dd.executeWorkerDirect = (
   headers,
 ) => {
   setTime(nowMs, perfMs);
+  const normalizedMethod = method ?? DIRECT_METHODS[methodCode];
   executeWorker(new RequestContext(
     requestId, null, requestContextHandle, completionHandle, memoryRequestScopeHandle,
     requestBodyStreamHandle, maxRequestBodyBytes, (flags & 2) !== 0,
-    method ?? DIRECT_METHODS[methodCode], maxResponseBodyBytes, (flags & 1) !== 0,
-  ), url, headers ?? EMPTY_HEADERS, inputRequestId ?? requestId, null, null);
+    normalizedMethod, maxResponseBodyBytes, (flags & 1) !== 0,
+  ), url, headers ?? EMPTY_HEADERS, inputRequestId ?? requestId, null, null,
+  method == null && normalizedMethod !== undefined);
 };
 
 const listOf = (input) => (ArrayIsArray(input) ? input : []);
@@ -917,6 +914,7 @@ dd.installWorkerDeploymentHandle = (deploymentHandle) => {
     memory_bindings: bindingNames(payload.memory_bindings),
     service_bindings: serviceBindingPairs(payload.service_bindings),
   });
+  installedWorkerEnv = null;
 };
 
 dd.abortWorkerRequestHandle = (requestContextHandle) => {
