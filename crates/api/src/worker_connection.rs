@@ -20,11 +20,16 @@ const RECLAIMED: u8 = 3;
 
 const WORKER_PROBE_INTERVAL: Duration = Duration::from_millis(5);
 const WORKER_PROBE_TIMEOUT: Duration = Duration::from_millis(4);
+const SMALL_WRITE_CAPACITY: usize = 256;
 
 static LOCAL_REACTOR: LazyLock<bool> =
     LazyLock::new(|| std::env::var("DD_HTTP_LOCAL_REACTOR").as_deref() == Ok("1"));
 static SINGLE_REACTOR: LazyLock<bool> = LazyLock::new(|| {
     cfg!(target_os = "linux") && std::env::var("DD_HTTP_SINGLE_REACTOR").as_deref() == Ok("1")
+});
+static COALESCE_SMALL_WRITES: LazyLock<bool> = LazyLock::new(|| {
+    cfg!(target_os = "linux")
+        && std::env::var("DD_HTTP_COALESCE_SMALL_WRITES").as_deref() == Ok("1")
 });
 
 pub(super) struct Affinity {
@@ -96,6 +101,7 @@ impl Affinity {
 pub(super) struct LaneTcpStream {
     home: HomeSocket,
     local: Option<LocalSocket>,
+    coalesce_small_writes: bool,
 }
 
 enum HomeSocket {
@@ -143,6 +149,7 @@ impl LaneTcpStream {
             });
         Self {
             home: HomeSocket::Registered(home),
+            coalesce_small_writes: local.is_some() && *COALESCE_SMALL_WRITES,
             local,
         }
     }
@@ -234,7 +241,20 @@ impl AsyncWrite for LaneTcpStream {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(self.active()?).poll_write_vectored(cx, bufs)
+        let coalesce = self.coalesce_small_writes;
+        let socket = Pin::new(self.active()?);
+        if coalesce
+            && let [first, second] = bufs
+            && let Some(len) = first.len().checked_add(second.len())
+            && len <= SMALL_WRITE_CAPACITY
+        {
+            // A short write still consumes the same prefix of the caller's slices.
+            let mut buffer = [0; SMALL_WRITE_CAPACITY];
+            buffer[..first.len()].copy_from_slice(first);
+            buffer[first.len()..len].copy_from_slice(second);
+            return socket.poll_write(cx, &buffer[..len]);
+        }
+        socket.poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
