@@ -17,6 +17,8 @@ use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, LazyLock, Mutex};
 
+mod worker_projection;
+
 pub type ModuleId = usize;
 
 /// What a module evaluates to, chosen by the import's `type` attribute.
@@ -129,6 +131,8 @@ pub(crate) struct ModuleRecord {
     pub(crate) module_type: ModuleType,
     pub(crate) is_main: bool,
     pub(crate) payload: CompiledPayload,
+    // Installation-only evidence. The guest binds it to a weak callable key.
+    pub(crate) fetch_projection_source: Option<Arc<str>>,
     pub(crate) dep_ids: Vec<ModuleId>,
     pub(crate) registered_in_js: bool,
 }
@@ -321,6 +325,7 @@ impl ModuleMap {
                 module_type,
                 is_main,
                 payload,
+                fetch_projection_source: None,
                 dep_ids,
                 registered_in_js,
             });
@@ -339,11 +344,13 @@ impl ModuleMap {
 struct ParsedJsModule {
     requests: Vec<(String, ModuleType)>,
     transformed_body: Arc<str>,
+    fetch_projection_source: Option<Arc<str>>,
 }
 
 const MAX_TRANSFORM_ENTRIES: usize = 128;
 const MAX_TRANSFORM_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TRANSFORM_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FETCH_PROJECTION_SOURCE_BYTES: usize = 8 * 1024;
 
 struct CachedTransform {
     name: Box<str>,
@@ -390,6 +397,12 @@ fn cached_js_transform(
         name.len()
             .saturating_add(source.len())
             .saturating_add(parsed.transformed_body.len())
+            .saturating_add(
+                parsed
+                    .fetch_projection_source
+                    .as_deref()
+                    .map_or(0, str::len),
+            )
             .saturating_add(size_of::<CachedTransform>())
             .saturating_add(
                 parsed
@@ -504,6 +517,15 @@ fn transform_js_module(
             .copied()
             .unwrap_or(source.len())
             .min(source.len())
+    };
+
+    let fetch_projection_source = if inspector.is_none() {
+        worker_projection::projectable_fetch_source(&module, &interner)
+            .and_then(|span| source.get(to_byte(span.start().pos())..to_byte(span.end().pos())))
+            .filter(|text| !text.is_empty() && text.len() <= MAX_FETCH_PROJECTION_SOURCE_BYTES)
+            .map(Arc::from)
+    } else {
+        None
     };
 
     let mut requests: Vec<(String, ModuleType)> = Vec::new();
@@ -783,6 +805,7 @@ fn transform_js_module(
     Ok(ParsedJsModule {
         requests,
         transformed_body: body.into(),
+        fetch_projection_source,
     })
 }
 
@@ -1130,6 +1153,9 @@ fn load_recursive(
         module_type,
         is_main: main,
         payload,
+        fetch_projection_source: parsed
+            .as_ref()
+            .and_then(|entry| entry.fetch_projection_source.clone()),
         dep_ids: Vec::new(),
         registered_in_js: false,
     });

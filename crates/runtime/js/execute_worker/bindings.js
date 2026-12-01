@@ -102,6 +102,7 @@ const defineLazyValue = (target, propertyName, factory) => {
 const workerEnvs = new SafeWeakMap();
 let installedWorker;
 let installedWorkerEnv = null;
+let workerFetchProjection = null;
 
 const workerEnv = (worker, deployment) => {
   const cached = workerEnvs.get(worker);
@@ -765,11 +766,12 @@ class ExecutionContext {
   }
 }
 const ExecutionContextPrototype = ExecutionContext.prototype;
+const executionContextParent = ObjectGetPrototypeOf(ExecutionContextPrototype);
 ExecutionContextPrototype.sleep = sleep;
 
 // One request: its context, the worker run under it, and the report of how
 // it went.
-const executeWorker = (requestContext, url, headers, inputRequestId, body, memoryCall, knownMethod) => {
+const executeWorker = (requestContext, url, headers, inputRequestId, body, memoryCall, knownMethod, projectRequestUrl) => {
   const deployment = workerDeployment;
   if (deployment === null) {
     throw new Error("Worker deployment config is not installed");
@@ -791,14 +793,24 @@ const executeWorker = (requestContext, url, headers, inputRequestId, body, memor
       const requestBody = streamHandle > 0
         ? () => createRequestBodyStream(streamHandle)
         : body ? () => body : undefined;
-      const request = fromHostRequest(
-        url,
-        requestContext.method || "GET",
-        requestBody,
-        headers,
-        () => requestSignalOf(requestContext),
-        knownMethod,
-      );
+      const method = requestContext.method || "GET";
+      const liveFetch = projectRequestUrl && requestBody === undefined
+        && worker === installedWorker && workerFetchProjection !== null
+        ? peekRequestProjection(worker, ExecutionContextPrototype, executionContextParent)
+        : undefined;
+      let request;
+      if (liveFetch !== undefined && workerFetchProjection.has(liveFetch)) {
+        request = { url };
+      } else {
+        request = fromHostRequest(
+          url,
+          method,
+          requestBody,
+          headers,
+          () => requestSignalOf(requestContext),
+          knownMethod,
+        );
+      }
       const ctx = new ExecutionContext(inputRequestId, requestContext);
       outcome = worker.fetch(request, env, ctx);
     }
@@ -825,7 +837,7 @@ const executeWorker = (requestContext, url, headers, inputRequestId, body, memor
 };
 
 // Takes the worker module's namespace once it has evaluated.
-dd.installWorker = (workerModule) => {
+dd.installWorker = (workerModule, fetchProjectionSource) => {
   const worker = workerModule.default;
   if (worker === undefined) {
     throw new Error("Worker must export default");
@@ -833,12 +845,27 @@ dd.installWorker = (workerModule) => {
   if (typeof worker !== "object" || worker === null) {
     throw new Error("Default export must be an object");
   }
-  if (typeof worker.fetch !== "function") {
+  const fetch = worker.fetch;
+  if (typeof fetch !== "function") {
     throw new Error("Default export must define fetch(request, env, ctx)");
   }
   dd.worker = worker;
   installedWorker = worker;
   installedWorkerEnv = null;
+  workerFetchProjection = null;
+  if (typeof fetchProjectionSource === "string") {
+    try {
+      // Capture the existing validation result without adding another Get or
+      // keeping a replaced method alive. The hot path still checks live shape.
+      if (FunctionPrototypeToString(fetch) === fetchProjectionSource) {
+        const witness = new SafeWeakSet();
+        witness.add(fetch);
+        workerFetchProjection = witness;
+      }
+    } catch {
+      // Projection is optional, including when allocating its witness fails.
+    }
+  }
 };
 
 dd.executeWorkerHandle = (requestHandle) => {
@@ -881,7 +908,7 @@ dd.executeWorkerDirect = (
     requestBodyStreamHandle, maxRequestBodyBytes, (flags & 2) !== 0,
     normalizedMethod, maxResponseBodyBytes, (flags & 1) !== 0,
   ), url, headers ?? EMPTY_HEADERS, inputRequestId ?? requestId, null, null,
-  method == null && normalizedMethod !== undefined);
+  method == null && normalizedMethod !== undefined, (flags & 4) !== 0);
 };
 
 const listOf = (input) => (ArrayIsArray(input) ? input : []);

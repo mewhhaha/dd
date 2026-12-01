@@ -88,7 +88,7 @@ const { URL, URLSearchParams } = core.loadExtScript("ext:web/url.js");
 const { performance } = core.loadExtScript("ext:web/performance.js");
 const { Headers, iterableHeaders } = core.loadExtScript("ext:web/headers.js");
 const { FormData } = core.loadExtScript("ext:web/form_data.js");
-const { fromHostRequest, requestBlob, Request, takeStaticRequest } = core.loadExtScript("ext:web/request.js");
+const { fromHostRequest, peekRequestProjection, requestBlob, Request, takeStaticRequest } = core.loadExtScript("ext:web/request.js");
 const {
   defaultTextResponseHeader,
   fromInnerResponse,
@@ -512,6 +512,7 @@ dd.claimNativeStream = claimNativeStream;
 dd.fromBlobRef = fromBlobRef;
 dd.takeStaticRequest = takeStaticRequest;
 dd.fromHostRequest = fromHostRequest;
+dd.peekRequestProjection = peekRequestProjection;
 dd.defaultTextResponseHeader = defaultTextResponseHeader;
 dd.getResponseHeaderPairs = getResponseHeaderPairs;
 dd.getResponseStatus = getResponseStatus;

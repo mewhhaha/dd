@@ -309,9 +309,15 @@ async fn load_worker(runtime: &mut JsRuntime, source: &str) -> Result<()> {
     let module_id = evaluate_module(runtime, WORKER_SPECIFIER, source).await?;
     let namespace = runtime.module_namespace(module_id).map_err(runtime_error)?;
     let install = cached_entrypoint(runtime, |entrypoints| entrypoints.install_worker.clone());
-    runtime
-        .call_function(&install, &[namespace])
-        .map_err(runtime_error)?;
+    let proof = runtime.take_module_fetch_projection_source(module_id);
+    let proof = proof
+        .as_deref()
+        .and_then(|text| runtime.string_value(text).ok());
+    match proof {
+        Some(proof) => runtime.call_function(&install, &[namespace, proof]),
+        None => runtime.call_function(&install, &[namespace]),
+    }
+    .map_err(runtime_error)?;
     Ok(())
 }
 
@@ -490,13 +496,16 @@ pub fn dispatch_worker_request(
         }
         cache.is_some()
     };
+    // URL entries are only retained after HTTP(S) normalization.
+    let mut http_url = seen_url;
     if memory_call.is_none() {
         if !seen_url {
             let url = Url::parse(&request.url)
                 .map_err(|_| PlatformError::runtime(format!("Invalid URL: '{}'", request.url)))?;
+            http_url = matches!(url.scheme(), "http" | "https");
             remember_url = cache_enabled
                 && url.as_str().len() <= 512
-                && matches!(url.scheme(), "http" | "https")
+                && http_url
                 && url.username().is_empty()
                 && url.password().is_none()
                 && url.query().is_none()
@@ -528,7 +537,11 @@ pub fn dispatch_worker_request(
         };
         let time = crate::ops::current_time_boundary();
         let method_code = direct_method_code(&request.method);
-        let flags = u32::from(stream_response) | (u32::from(cache_bypass_stale) << 1);
+        let project_request_url =
+            http_url && request_body_stream_handle == 0 && matches!(method_code, Some(0 | 2));
+        let flags = u32::from(stream_response)
+            | (u32::from(cache_bypass_stale) << 1)
+            | (u32::from(project_request_url) << 2);
         let headers = (guest_headers.is_none() && !request.headers.is_empty())
             .then(|| serde_json::to_string(&request.headers))
             .transpose()

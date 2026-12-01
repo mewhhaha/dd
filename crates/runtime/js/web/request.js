@@ -263,6 +263,19 @@ return (() => {
   const requestPrototype = Request.prototype;
   const borrowUrlState = core.ops.__asyncContextAccessor;
   const urlStateWitness = typeof borrowUrlState === "function" ? defaults("", "GET") : undefined;
+  const requestParent = p.ObjectGetPrototypeOf(requestPrototype);
+  const requestUrlGetter = p.ObjectGetOwnPropertyDescriptor(requestPrototype, "url").get;
+
+  // The host-side proof admits a normal, bodyless HTTP(S) request. This probe
+  // checks that replacing the Request with its URL has no intervening effects
+  // and returns the live own data method, leaving unknown layouts to dispatch.
+  function peekRequestProjection(worker, contextPrototype, contextParent) {
+    if (urlStateWitness === undefined) return undefined;
+    return borrowUrlState(
+      5, worker, requestPrototype, requestParent, requestUrlGetter,
+      brand, slot, contextPrototype, contextParent,
+    );
+  }
   function fromHostRequest(url, method, makeBody, headers, makeSignal, knownMethod) {
     const normalized = knownMethod ? method : methodOf(method);
     if (makeBody != null && (normalized === "GET" || normalized === "HEAD"))
@@ -295,6 +308,7 @@ return (() => {
     Request,
     takeStaticRequest,
     fromHostRequest,
+    peekRequestProjection,
     requestBlob: (request) => state(request).blob,
   };
 })();

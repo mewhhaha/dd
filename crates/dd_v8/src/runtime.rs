@@ -1566,6 +1566,18 @@ impl JsRuntime {
         Ok(JsValue::live(ns))
     }
 
+    /// Takes the original method source proven during this module's transform.
+    #[doc(hidden)]
+    pub fn take_module_fetch_projection_source(&mut self, id: ModuleId) -> Option<Arc<str>> {
+        self.state
+            .modules
+            .borrow_mut()
+            .modules
+            .get_mut(id)?
+            .fetch_projection_source
+            .take()
+    }
+
     /// Resolves `value` if it is a promise, running the event loop until it settles.
     pub async fn resolve(&mut self, value: JsValue) -> Result<JsValue, Error> {
         let live = value.as_live()?.clone();
