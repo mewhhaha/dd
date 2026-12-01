@@ -3,8 +3,11 @@
 use super::*;
 use crate::worker_http::WorkerRetirement;
 use std::cell::{Cell, RefCell};
+use std::future::Future;
+use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::task::{Context, Poll, Waker};
 use tokio::sync::watch;
 
@@ -18,14 +21,14 @@ pub(super) const IDLE_GC_DELAY: Duration = Duration::from_millis(500);
 thread_local! {
     static HTTP_POLL: Cell<bool> = const { Cell::new(false) };
     static IDLE: RefCell<Option<LocalIsolate>> = const { RefCell::new(None) };
-    static DELIVERED: Cell<Option<bool>> = const { Cell::new(None) };
+    static DELIVERED: Cell<Option<Option<Instant>>> = const { Cell::new(None) };
 }
 
 #[derive(Clone)]
 pub(super) struct LocalIsolate(Rc<Isolate>);
 
 struct Isolate {
-    worker: String,
+    worker: Arc<str>,
     generation: u64,
     id: u64,
     handle: tokio::runtime::Handle,
@@ -35,13 +38,264 @@ struct Isolate {
     shutdown: watch::Receiver<()>,
     event_tx: RuntimeEventSender,
     runtime: RefCell<Option<Box<dd_v8::JsRuntime>>>,
-    command: Cell<Option<IsolateCommand>>,
+    command: Cell<Option<IsolateExecutePayload>>,
     launch_error: Cell<Option<RuntimeEvent>>,
     request_headers: RefCell<Vec<(String, String)>>,
+    request_strings: RefCell<Option<(String, String, String)>>,
+    reply_slot: Arc<LocalReplySlot>,
     failure: Cell<Option<LocalFailure>>,
     last_activity: Cell<Option<Instant>>,
     gc_watch: Cell<bool>,
     awaiting_actor: Cell<bool>,
+}
+
+pub(crate) struct LocalReplySlot {
+    active: AtomicU8,
+    inner: StdMutex<LocalReplyInner>,
+}
+
+struct LocalReplyInner {
+    generation: u64,
+    value: Option<Result<WorkerStreamOutput>>,
+    waker: Option<Waker>,
+    rx_alive: bool,
+    tx_closed: bool,
+}
+
+impl LocalReplySlot {
+    fn new() -> Self {
+        Self {
+            active: AtomicU8::new(0),
+            inner: StdMutex::new(LocalReplyInner {
+                generation: 0,
+                value: None,
+                waker: None,
+                rx_alive: false,
+                tx_closed: false,
+            }),
+        }
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<(LocalReplyTx, LocalReplyRx)> {
+        self.active
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+            .ok()?;
+        let generation = {
+            let mut inner = self.inner.lock().expect("local reply slot mutex poisoned");
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.value = None;
+            inner.rx_alive = true;
+            inner.tx_closed = false;
+            inner.generation
+        };
+        Some((
+            LocalReplyTx {
+                slot: Arc::clone(self),
+                generation,
+                sent: false,
+            },
+            LocalReplyRx {
+                slot: Arc::clone(self),
+                generation,
+                done: false,
+            },
+        ))
+    }
+
+    fn release_handle(&self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) struct LocalReplyTx {
+    slot: Arc<LocalReplySlot>,
+    generation: u64,
+    sent: bool,
+}
+
+impl LocalReplyTx {
+    fn send_inner(
+        mut self,
+        result: Result<WorkerStreamOutput>,
+        allow_skip_wake: bool,
+    ) -> std::result::Result<(), Result<WorkerStreamOutput>> {
+        self.sent = true;
+        let (outcome, waker) = {
+            let mut inner = self
+                .slot
+                .inner
+                .lock()
+                .expect("local reply slot mutex poisoned");
+            if !inner.rx_alive || inner.generation != self.generation {
+                (Err(result), None)
+            } else {
+                inner.value = Some(result);
+                let skip_wake =
+                    allow_skip_wake && is_current_local_reply_slot(&self.slot);
+                let waker = if skip_wake { None } else { inner.waker.clone() };
+                (Ok(()), waker)
+            }
+        };
+        self.slot.release_handle();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        outcome
+    }
+}
+
+impl Drop for LocalReplyTx {
+    fn drop(&mut self) {
+        if self.sent {
+            return;
+        }
+        let waker = {
+            let mut inner = self
+                .slot
+                .inner
+                .lock()
+                .expect("local reply slot mutex poisoned");
+            if inner.generation == self.generation && inner.rx_alive {
+                inner.tx_closed = true;
+                inner.waker.clone()
+            } else {
+                None
+            }
+        };
+        self.slot.release_handle();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+pub(crate) struct LocalReplyRx {
+    slot: Arc<LocalReplySlot>,
+    generation: u64,
+    done: bool,
+}
+
+impl Future for LocalReplyRx {
+    type Output = std::result::Result<Result<WorkerStreamOutput>, ()>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let ready = {
+            let mut inner = self
+                .slot
+                .inner
+                .lock()
+                .expect("local reply slot mutex poisoned");
+            if let Some(value) = inner.value.take() {
+                inner.rx_alive = false;
+                Some(Ok(value))
+            } else if inner.tx_closed {
+                inner.rx_alive = false;
+                Some(Err(()))
+            } else {
+                match &mut inner.waker {
+                    Some(existing) if existing.will_wake(cx.waker()) => {}
+                    slot => *slot = Some(cx.waker().clone()),
+                }
+                None
+            }
+        };
+        if let Some(result) = ready {
+            self.done = true;
+            self.slot.release_handle();
+            Poll::Ready(result)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl Drop for LocalReplyRx {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        {
+            let mut inner = self
+                .slot
+                .inner
+                .lock()
+                .expect("local reply slot mutex poisoned");
+            if inner.generation == self.generation {
+                inner.rx_alive = false;
+                inner.value = None;
+            }
+        }
+        self.slot.release_handle();
+    }
+}
+
+pub(crate) enum StreamReplySender {
+    Oneshot(oneshot::Sender<Result<WorkerStreamOutput>>),
+    Local(LocalReplyTx),
+}
+
+impl StreamReplySender {
+    pub(crate) fn send(
+        self,
+        result: Result<WorkerStreamOutput>,
+    ) -> std::result::Result<(), Result<WorkerStreamOutput>> {
+        match self {
+            Self::Oneshot(tx) => tx.send(result),
+            Self::Local(tx) => tx.send_inner(result, false),
+        }
+    }
+
+    pub(crate) fn send_local_sync(
+        self,
+        result: Result<WorkerStreamOutput>,
+    ) -> std::result::Result<(), Result<WorkerStreamOutput>> {
+        match self {
+            Self::Oneshot(tx) => tx.send(result),
+            Self::Local(tx) => tx.send_inner(result, true),
+        }
+    }
+}
+
+pub(crate) enum StreamReplyReceiver {
+    Oneshot(oneshot::Receiver<Result<WorkerStreamOutput>>),
+    Local(LocalReplyRx),
+}
+
+impl Future for StreamReplyReceiver {
+    type Output = std::result::Result<Result<WorkerStreamOutput>, ()>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.get_mut() {
+            Self::Oneshot(rx) => Pin::new(rx).poll(cx).map_err(|_| ()),
+            Self::Local(rx) => Pin::new(rx).poll(cx),
+        }
+    }
+}
+
+fn is_current_local_reply_slot(slot: &Arc<LocalReplySlot>) -> bool {
+    *ENABLED
+        && DELIVERED.get().is_some()
+        && IDLE.with_borrow(|idle| {
+            idle.as_ref()
+                .is_some_and(|isolate| Arc::ptr_eq(&isolate.0.reply_slot, slot))
+        })
+}
+
+pub(in crate::service) fn stream_reply_channel() -> (StreamReplySender, StreamReplyReceiver) {
+    if *ENABLED && HTTP_POLL.get() {
+        let local = IDLE.with_borrow(|slot| {
+            let isolate = slot.as_ref()?;
+            isolate.0.reply_slot.try_acquire()
+        });
+        if let Some((tx, rx)) = local {
+            return (StreamReplySender::Local(tx), StreamReplyReceiver::Local(rx));
+        }
+    }
+    let (tx, rx) = oneshot::channel();
+    (
+        StreamReplySender::Oneshot(tx),
+        StreamReplyReceiver::Oneshot(rx),
+    )
 }
 
 // Only the parked isolate owns this buffer. A connection reclaimed by the
@@ -54,6 +308,39 @@ pub(crate) fn take_request_header_buffer() -> Option<Vec<(String, String)>> {
         let isolate = slot.as_ref()?;
         Some(isolate.0.request_headers.take())
     })
+}
+
+pub(crate) fn take_request_strings() -> (String, String, String) {
+    if !HTTP_POLL.get() {
+        return (String::new(), String::new(), String::new());
+    }
+    IDLE.with_borrow(|slot| {
+        slot.as_ref()
+            .and_then(|isolate| isolate.0.request_strings.take())
+    })
+    .unwrap_or_default()
+}
+
+pub(crate) fn recycle_request_buffers(
+    mut method: String,
+    mut url: String,
+    mut request_id: String,
+    headers: Vec<(String, String)>,
+) {
+    recycle_request_header_buffer(headers);
+    if method.capacity() > 16 || url.capacity() > 1024 || request_id.capacity() > 64 {
+        return;
+    }
+    IDLE.with_borrow(|slot| {
+        let Some(isolate) = slot.as_ref() else { return };
+        method.clear();
+        url.clear();
+        request_id.clear();
+        isolate
+            .0
+            .request_strings
+            .replace(Some((method, url, request_id)));
+    });
 }
 
 pub(crate) fn recycle_request_header_buffer(mut headers: Vec<(String, String)>) {
@@ -89,7 +376,7 @@ impl LocalIsolate {
     ) -> Option<Self> {
         (*ENABLED && crate::worker_http::worker_name() == Some(worker)).then(|| {
             Self(Rc::new(Isolate {
-                worker: worker.to_string(),
+                worker: Arc::<str>::from(worker),
                 generation,
                 id,
                 handle: tokio::runtime::Handle::current(),
@@ -102,6 +389,8 @@ impl LocalIsolate {
                 command: Cell::new(None),
                 launch_error: Cell::new(None),
                 request_headers: RefCell::new(Vec::new()),
+                request_strings: RefCell::new(None),
+                reply_slot: Arc::new(LocalReplySlot::new()),
                 failure: Cell::new(None),
                 last_activity: Cell::new(None),
                 gc_watch: Cell::new(false),
@@ -110,7 +399,7 @@ impl LocalIsolate {
         })
     }
 
-    pub(super) fn schedule(self, command: IsolateCommand) {
+    pub(super) fn schedule(self, command: IsolateExecutePayload) {
         assert!(self.0.command.replace(Some(command)).is_none());
     }
 
@@ -152,7 +441,7 @@ pub(super) enum LocalFailure {
 impl Isolate {
     fn report_failure(&self, error: PlatformError) {
         let event = RuntimeEvent::IsolateFailed {
-            worker_name: self.worker.clone(),
+            worker_name: self.worker.as_ref().to_owned(),
             generation: self.generation,
             isolate_id: self.id,
             error,
@@ -220,7 +509,7 @@ pub(super) fn available(worker: &str, generation: u64, id: u64) -> Option<LocalI
         slot.as_ref()
             .filter(|isolate| {
                 let isolate = &isolate.0;
-                isolate.worker == worker
+                isolate.worker.as_ref() == worker
                     && isolate.generation == generation
                     && isolate.id == id
                     && !isolate.awaiting_actor.get()
@@ -233,9 +522,9 @@ pub(super) fn available(worker: &str, generation: u64, id: u64) -> Option<LocalI
 
 /// The manager validates the active request and completion token before this call.
 /// While running locally there is only one matching terminal receipt on this thread.
-pub(super) fn mark_delivered() {
+pub(super) fn mark_delivered(finished_at: Instant) {
     if *ENABLED && DELIVERED.get().is_some() {
-        DELIVERED.set(Some(true));
+        DELIVERED.set(Some(Some(finished_at)));
     }
 }
 
@@ -281,7 +570,7 @@ fn run_pending() -> LocalTurn {
         runtime: isolate.runtime.take(),
     };
     let runtime = lease.runtime.as_mut().expect("parked runtime");
-    DELIVERED.set(Some(false));
+    DELIVERED.set(Some(None));
     let launch_error = super::runtime::launch_isolate_execute(
         runtime,
         &isolate.worker,
@@ -289,7 +578,8 @@ fn run_pending() -> LocalTurn {
         isolate.id,
         command,
     );
-    let completed = DELIVERED.take() == Some(true);
+    let delivered_at = DELIVERED.take().flatten();
+    let completed = delivered_at.is_some();
     let mut turn = if completed {
         LocalTurn::Complete
     } else {
@@ -326,7 +616,9 @@ fn run_pending() -> LocalTurn {
     } else {
         true
     };
-    isolate.last_activity.set(Some(Instant::now()));
+    isolate
+        .last_activity
+        .set(Some(delivered_at.unwrap_or_else(Instant::now)));
     isolate.awaiting_actor.set(must_notify);
     drop(lease);
     if must_notify {
@@ -363,5 +655,60 @@ pub(crate) fn poll_connection(
             poll(cx)
         }
         _ => polled,
+    }
+}
+
+#[cfg(test)]
+mod local_reply_slot_tests {
+    use super::*;
+
+    fn sample_output(status: u16) -> WorkerStreamOutput {
+        WorkerStreamOutput {
+            status,
+            headers: Vec::new(),
+            known_content_type: Some("text/plain;charset=UTF-8"),
+            body: WorkerStreamBody::completed_admitted(Bytes::from_static(b"ok"), None),
+        }
+    }
+
+    #[tokio::test]
+    async fn local_reply_slot_reuses_and_handles_drop_and_async_wake() {
+        let slot = Arc::new(LocalReplySlot::new());
+
+        // 1. Synchronous delivery + reuse
+        let (tx, rx) = slot.try_acquire().expect("acquire 1");
+        assert!(slot.try_acquire().is_none(), "second acquire must fail while active");
+        assert!(tx.send_inner(Ok(sample_output(200)), false).is_ok());
+        let output = rx.await.expect("ready").expect("ok");
+        assert_eq!(output.status, 200);
+        assert_eq!(slot.active.load(Ordering::Acquire), 0);
+
+        // 2. Async delivery from another task wakes receiver
+        let (tx, rx) = slot.try_acquire().expect("acquire 2");
+        let sender = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            assert!(tx.send_inner(Ok(sample_output(201)), false).is_ok());
+        });
+        let output = rx.await.expect("ready async").expect("ok");
+        sender.await.unwrap();
+        assert_eq!(output.status, 201);
+        assert_eq!(slot.active.load(Ordering::Acquire), 0);
+
+        // 3. Dropped sender reports closed channel and releases slot
+        let (tx, rx) = slot.try_acquire().expect("acquire 3");
+        drop(tx);
+        assert!(rx.await.is_err());
+        assert_eq!(slot.active.load(Ordering::Acquire), 0);
+
+        // 4. Dropped receiver rejects late send and releases slot
+        let (tx, rx) = slot.try_acquire().expect("acquire 4");
+        drop(rx);
+        assert!(tx.send_inner(Ok(sample_output(204)), false).is_err());
+        assert_eq!(slot.active.load(Ordering::Acquire), 0);
+
+        // 5. Slot remains reusable after all edge cases
+        let (tx, rx) = slot.try_acquire().expect("acquire 5");
+        assert!(tx.send_inner(Ok(sample_output(202)), false).is_ok());
+        assert_eq!(rx.await.unwrap().unwrap().status, 202);
     }
 }

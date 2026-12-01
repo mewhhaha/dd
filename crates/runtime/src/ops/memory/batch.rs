@@ -312,22 +312,27 @@ pub(in crate::ops) async fn op_memory_atomic_begin(
         mutations: Vec::new(),
         effects: Vec::new(),
     };
-    let batch_handle = match state
-        .borrow_mut()
-        .borrow_mut::<MemoryBatchHandles>()
-        .insert(batch, MEMORY_MAX_BATCH_HANDLES_PER_REQUEST)
-    {
-        Ok(handle) => handle,
-        Err(error) => {
-            let time = current_time_boundary();
-            return Ok(MemoryAtomicBeginResult::Failed(
-                lease_handle,
-                0,
-                time.now_ms,
-                time.perf_ms,
-                0,
-                error.to_string(),
-            ));
+    let batch_handle = {
+        let mut op_state = state.borrow_mut();
+        match op_state
+            .borrow_mut::<MemoryBatchHandles>()
+            .insert(batch, MEMORY_MAX_BATCH_HANDLES_PER_REQUEST)
+        {
+            Ok(handle) => {
+                super::mark_memory_handles_touched(&mut op_state);
+                handle
+            }
+            Err(error) => {
+                let time = current_time_boundary();
+                return Ok(MemoryAtomicBeginResult::Failed(
+                    lease_handle,
+                    0,
+                    time.now_ms,
+                    time.perf_ms,
+                    0,
+                    error.to_string(),
+                ));
+            }
         }
     };
     let time = current_time_boundary();
@@ -402,11 +407,15 @@ pub(in crate::ops) async fn op_memory_batch_begin(
         mutations: Vec::new(),
         effects: Vec::new(),
     };
-    let handle = state
-        .borrow_mut()
-        .borrow_mut::<MemoryBatchHandles>()
-        .insert(batch, MEMORY_MAX_BATCH_HANDLES_PER_REQUEST)
-        .map_err(js_error)?;
+    let handle = {
+        let mut op_state = state.borrow_mut();
+        let handle = op_state
+            .borrow_mut::<MemoryBatchHandles>()
+            .insert(batch, MEMORY_MAX_BATCH_HANDLES_PER_REQUEST)
+            .map_err(js_error)?;
+        super::mark_memory_handles_touched(&mut op_state);
+        handle
+    };
     let time = current_time_boundary();
     Ok((handle, time.now_ms, time.perf_ms))
 }

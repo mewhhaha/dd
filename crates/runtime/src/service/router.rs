@@ -4,7 +4,7 @@ use assist::{IdleScheduler, Mailbox, SchedulerState, Turn};
 
 #[derive(Clone, Default)]
 pub(super) struct WorkerRoutes {
-    snapshot: Arc<ArcSwap<HashMap<String, WorkerRoute>>>,
+    snapshot: Arc<ArcSwap<HashMap<String, Arc<WorkerRoute>>>>,
 }
 
 #[derive(Clone)]
@@ -17,14 +17,14 @@ pub(super) struct WorkerRoute {
 }
 
 impl WorkerRoutes {
-    pub(super) fn get(&self, worker: &str) -> Option<WorkerRoute> {
+    pub(super) fn get(&self, worker: &str) -> Option<Arc<WorkerRoute>> {
         self.snapshot.load().get(worker).cloned()
     }
 
-    pub(super) fn insert(&self, worker: String, route: WorkerRoute) {
+    pub(super) fn insert(&self, worker: String, route: Arc<WorkerRoute>) {
         self.snapshot.rcu(|snapshot| {
             let mut next = (**snapshot).clone();
-            next.insert(worker.clone(), route.clone());
+            next.insert(worker.clone(), Arc::clone(&route));
             next
         });
     }
@@ -47,7 +47,7 @@ impl WorkerRoutes {
         self.snapshot.store(Arc::new(HashMap::new()));
     }
 
-    pub(super) fn all(&self) -> Arc<HashMap<String, WorkerRoute>> {
+    pub(super) fn all(&self) -> Arc<HashMap<String, Arc<WorkerRoute>>> {
         self.snapshot.load_full()
     }
 }
@@ -139,8 +139,9 @@ impl RuntimeCommandSender {
         &self,
         worker: &str,
     ) -> Option<std::sync::Weak<IdleScheduler>> {
-        let assist = self.routes.get(worker)?.assist?;
-        assist.terminal.then(|| Arc::downgrade(&assist))
+        let routes = self.routes.snapshot.load();
+        let assist = routes.get(worker)?.assist.as_ref()?;
+        assist.terminal.then(|| Arc::downgrade(assist))
     }
 
     fn destination(&self, command: &RuntimeCommand) -> mpsc::Sender<RuntimeCommand> {
@@ -154,20 +155,43 @@ impl RuntimeCommandSender {
         {
             return self.coordinator.clone();
         }
-        let route = command
-            .worker_name()
-            .and_then(|worker| self.routes.get(worker));
+        let routes = self.routes.snapshot.load();
+        let route = command.worker_name().and_then(|worker| routes.get(worker));
         match (route, self.lane) {
-            (Some(route), CommandLane::Request) => route.commands,
-            (Some(route), CommandLane::Internal) => route.internal,
+            (Some(route), CommandLane::Request) => route.commands.clone(),
+            (Some(route), CommandLane::Internal) => route.internal.clone(),
             (None, _) => self.coordinator.clone(),
         }
     }
 
     pub(crate) async fn send(
         &self,
-        command: RuntimeCommand,
+        mut command: RuntimeCommand,
     ) -> std::result::Result<(), Box<mpsc::error::SendError<RuntimeCommand>>> {
+        if !self.coordinator.is_closed()
+            && matches!(self.lane, CommandLane::Request)
+            && let RuntimeCommand::InvokeStream {
+                target,
+                request,
+                request_body: None,
+                ..
+            } = &command
+            && matches!(request.method.as_str(), "GET" | "HEAD")
+            && request.body.is_empty()
+        {
+            let bytes = super::dispatch::estimate_pending_invoke_bytes(request, false);
+            if self.admission.can_admit_direct(bytes) {
+                let routes = self.routes.snapshot.load();
+                if let Some(route) = routes.get(target.worker_name())
+                    && let Some(assist) = &route.assist
+                {
+                    match assist.try_dispatch_direct(command) {
+                        Ok(()) => return Ok(()),
+                        Err(unsent) => command = unsent,
+                    }
+                }
+            }
+        }
         let command = match self.admit(command) {
             Ok(command) => command,
             Err(failure) => {
@@ -335,10 +359,12 @@ pub(super) struct AdmissionSnapshot {
 
 pub(super) struct RuntimeAdmission {
     counters: StdMutex<AdmissionSnapshot>,
+    queued_requests: AtomicUsize,
+    queued_bytes: AtomicUsize,
     max_queued_requests: usize,
     max_queued_bytes: usize,
     reserved_internal_requests: usize,
-    idle_candidates: StdMutex<HashMap<String, (Instant, String, u64, u64)>>,
+    idle_candidates: StdMutex<HashMap<Arc<str>, (Instant, Arc<str>, u64, u64)>>,
     idle_retirement: AtomicBool,
     pub(super) response_bytes: Arc<tokio::sync::Semaphore>,
     pub(super) websocket_bytes: Arc<tokio::sync::Semaphore>,
@@ -350,6 +376,8 @@ impl RuntimeAdmission {
     pub(super) fn new(config: &RuntimeConfig) -> Arc<Self> {
         Arc::new(Self {
             counters: StdMutex::new(AdmissionSnapshot::default()),
+            queued_requests: AtomicUsize::new(0),
+            queued_bytes: AtomicUsize::new(0),
             max_queued_requests: config.max_global_queued_requests,
             max_queued_bytes: config.max_global_queued_bytes,
             reserved_internal_requests: config.reserved_internal_queued_requests_per_worker,
@@ -366,14 +394,35 @@ impl RuntimeAdmission {
         })
     }
 
-    fn publish_idle_isolate(&self, worker: &str, candidate: Option<(Instant, String, u64, u64)>) {
+    #[inline]
+    pub(super) fn can_admit_direct(&self, bytes: usize) -> bool {
+        let requests = self.queued_requests.load(Ordering::Acquire);
+        let used_bytes = self.queued_bytes.load(Ordering::Acquire);
+        requests < self.max_queued_requests
+            && used_bytes.saturating_add(bytes) <= self.max_queued_bytes
+    }
+
+    fn publish_idle_isolate(
+        &self,
+        worker: &str,
+        candidate: Option<(Instant, Arc<str>, u64, u64)>,
+    ) {
         let mut candidates = self
             .idle_candidates
             .lock()
             .expect("idle isolate lock poisoned");
         match candidate {
             Some(candidate) => {
-                candidates.insert(worker.to_string(), candidate);
+                if let Some(entry) = candidates.get_mut(worker) {
+                    *entry = candidate;
+                } else {
+                    let key = if candidate.1.as_ref() == worker {
+                        Arc::clone(&candidate.1)
+                    } else {
+                        Arc::<str>::from(worker)
+                    };
+                    candidates.insert(key, candidate);
+                }
             }
             None => {
                 candidates.remove(worker);
@@ -381,7 +430,7 @@ impl RuntimeAdmission {
         }
     }
 
-    pub(super) fn claim_idle_isolate(&self, candidate: &(Instant, String, u64, u64)) -> bool {
+    pub(super) fn claim_idle_isolate(&self, candidate: &(Instant, Arc<str>, u64, u64)) -> bool {
         let mut candidates = self
             .idle_candidates
             .lock()
@@ -391,7 +440,7 @@ impl RuntimeAdmission {
         {
             return false;
         }
-        candidates.remove(&candidate.1);
+        candidates.remove(candidate.1.as_ref());
         true
     }
 
@@ -430,6 +479,10 @@ impl RuntimeAdmission {
         }
         counters.queue.requests += 1;
         counters.queue.bytes += bytes;
+        self.queued_requests
+            .store(counters.queue.requests, Ordering::Release);
+        self.queued_bytes
+            .store(counters.queue.bytes, Ordering::Release);
         Ok(QueueAdmission {
             admission: Arc::clone(self),
             bytes,
@@ -498,6 +551,9 @@ impl QueueAdmission {
             )));
         }
         counters.queue.bytes = retained + bytes;
+        self.admission
+            .queued_bytes
+            .store(counters.queue.bytes, Ordering::Release);
         self.bytes = bytes;
         Ok(())
     }
@@ -511,6 +567,12 @@ impl QueueAdmission {
                 .expect("runtime admission lock poisoned");
             counters.queue.requests -= 1;
             counters.queue.bytes -= self.bytes;
+            self.admission
+                .queued_requests
+                .store(counters.queue.requests, Ordering::Release);
+            self.admission
+                .queued_bytes
+                .store(counters.queue.bytes, Ordering::Release);
         }
     }
 }
@@ -680,8 +742,8 @@ pub(super) async fn run_runtime_coordinator(
                             let (cancellation, cancellation_rx) = mpsc::unbounded_channel();
                             let (events, events_rx) = mpsc::channel(4096);
                             let assist = (std::env::var("DD_IDLE_MANAGER_ASSIST").as_deref()==Ok("1")).then(|| Arc::new(IdleScheduler::new()));
-                            let route = WorkerRoute { commands, internal, cancellation, events, assist:assist.clone() };
-                            routes.insert(worker.clone(), route.clone());
+                            let route = Arc::new(WorkerRoute { commands, internal, cancellation, events, assist:assist.clone() });
+                            routes.insert(worker.clone(), Arc::clone(&route));
                             let scheduler_worker = worker.clone();
                             let scheduler_init = init.clone();
                             let retired_commands = route.commands.clone();

@@ -1,6 +1,180 @@
 use super::*;
+use std::borrow::Borrow;
 use std::cell::{Cell, OnceCell};
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
 use std::sync::LazyLock;
+
+/// Stack-backed short UTF-8 token (up to 23 bytes inline, zero heap allocations
+/// and zero atomics on clone/drop), falling back to `Arc<str>` for longer keys.
+#[derive(Clone)]
+pub(crate) enum CompactToken {
+    Inline { len: u8, bytes: [u8; 23] },
+    Heap(Arc<str>),
+}
+
+impl CompactToken {
+    pub(crate) fn from_str(value: &str) -> Self {
+        let raw = value.as_bytes();
+        if raw.len() <= 23 {
+            let mut bytes = [0u8; 23];
+            bytes[..raw.len()].copy_from_slice(raw);
+            Self::Inline {
+                len: raw.len() as u8,
+                bytes,
+            }
+        } else {
+            Self::Heap(Arc::from(value))
+        }
+    }
+
+    pub(crate) fn from_hex_token(prefix: &str, mut value: u64) -> Self {
+        let mut digits = [0u8; 16];
+        let mut start = digits.len();
+        loop {
+            start -= 1;
+            digits[start] = b"0123456789abcdef"[(value & 15) as usize];
+            value >>= 4;
+            if value == 0 {
+                break;
+            }
+        }
+        let hex = &digits[start..];
+        let total = prefix.len() + 1 + hex.len();
+        if total <= 23 {
+            let mut bytes = [0u8; 23];
+            bytes[..prefix.len()].copy_from_slice(prefix.as_bytes());
+            bytes[prefix.len()] = b'-';
+            bytes[prefix.len() + 1..total].copy_from_slice(hex);
+            Self::Inline {
+                len: total as u8,
+                bytes,
+            }
+        } else {
+            let hex_str = std::str::from_utf8(hex).expect("hex digits are ASCII");
+            let mut out = String::with_capacity(total);
+            out.push_str(prefix);
+            out.push('-');
+            out.push_str(hex_str);
+            Self::Heap(Arc::from(out))
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, bytes } => {
+                // SAFETY: `Inline` is only constructed from valid UTF-8 slices or ASCII hex.
+                unsafe { std::str::from_utf8_unchecked(&bytes[..usize::from(*len)]) }
+            }
+            Self::Heap(value) => value,
+        }
+    }
+}
+
+impl Deref for CompactToken {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for CompactToken {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for CompactToken {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for CompactToken {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for CompactToken {}
+
+impl PartialEq<str> for CompactToken {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for CompactToken {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for CompactToken {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<CompactToken> for String {
+    #[inline]
+    fn eq(&self, other: &CompactToken) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Hash for CompactToken {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl fmt::Display for CompactToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for CompactToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl From<&str> for CompactToken {
+    #[inline]
+    fn from(value: &str) -> Self {
+        Self::from_str(value)
+    }
+}
+
+impl From<String> for CompactToken {
+    #[inline]
+    fn from(value: String) -> Self {
+        if value.len() <= 23 {
+            Self::from_str(&value)
+        } else {
+            Self::Heap(Arc::from(value))
+        }
+    }
+}
+
+impl From<CompactToken> for String {
+    #[inline]
+    fn from(value: CompactToken) -> Self {
+        value.as_str().to_owned()
+    }
+}
 
 static REQUEST_CONTEXT_SLOT: LazyLock<bool> =
     LazyLock::new(|| std::env::var("DD_REQUEST_CONTEXT_SLOT").as_deref() == Ok("1"));
@@ -210,7 +384,7 @@ pub struct ActiveRequestContextHandles {
     use_slot: bool,
     slot: Option<ActiveRequestContext>,
     next_completion: u32,
-    request_ids: HashMap<String, u32>,
+    request_ids: HashMap<CompactToken, u32>,
     contexts: HashMap<u32, ActiveRequestContext>,
     /// The request context handle behind each completion handle.
     completion_handles: HashMap<u32, u32>,
@@ -359,30 +533,46 @@ impl ActiveRequestContextHandles {
 pub(crate) struct ActiveRequestContext {
     pub(crate) request_context_handle: u32,
     pub(crate) completion_handle: u32,
-    pub(crate) request_id: String,
-    pub(crate) completion_token: String,
+    pub(crate) request_id: CompactToken,
+    pub(crate) completion_token: CompactToken,
     pub(crate) wait_until_count: usize,
     pub(crate) wait_until_done_sent: bool,
 }
 
 pub(crate) type RequestSecretContexts = HandleTable<RequestSecretContext>;
 
-#[derive(Clone)]
-pub(crate) struct RequestExecutionContext {
+pub(crate) struct RequestExecutionContextInner {
     pub(crate) worker_name: Arc<str>,
     pub(crate) generation: u64,
     pub(crate) service_bindings: Arc<HashMap<String, String>>,
     pub(crate) egress_allow_hosts: Arc<Vec<EgressAllowHost>>,
 }
 
-impl Default for RequestExecutionContext {
-    fn default() -> Self {
-        Self {
+#[derive(Clone)]
+pub(crate) struct RequestExecutionContext(Arc<RequestExecutionContextInner>);
+
+impl Deref for RequestExecutionContext {
+    type Target = RequestExecutionContextInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+static DEFAULT_REQUEST_EXECUTION_CONTEXT: LazyLock<Arc<RequestExecutionContextInner>> =
+    LazyLock::new(|| {
+        Arc::new(RequestExecutionContextInner {
             worker_name: Arc::<str>::from(""),
             generation: 0,
             service_bindings: Arc::new(HashMap::new()),
             egress_allow_hosts: Arc::new(Vec::new()),
-        }
+        })
+    });
+
+impl Default for RequestExecutionContext {
+    fn default() -> Self {
+        Self(Arc::clone(&DEFAULT_REQUEST_EXECUTION_CONTEXT))
     }
 }
 
@@ -486,12 +676,12 @@ impl RequestExecutionContext {
             .filter_map(|host| parse_egress_allow_host(&host))
             .collect();
 
-        Self {
+        Self(Arc::new(RequestExecutionContextInner {
             worker_name: Arc::<str>::from(worker_name),
             generation,
             service_bindings: Arc::new(service_bindings),
             egress_allow_hosts: Arc::new(egress_allow_hosts),
-        }
+        }))
     }
 }
 
@@ -643,8 +833,8 @@ mod tests {
         let completion = handles.insert(ActiveRequestContext {
             request_context_handle: 42,
             completion_handle: 0,
-            request_id: "runtime-1".to_string(),
-            completion_token: "token-1".to_string(),
+            request_id: CompactToken::from("runtime-1"),
+            completion_token: CompactToken::from("token-1"),
             wait_until_count: 0,
             wait_until_done_sent: false,
         });
@@ -672,8 +862,8 @@ mod tests {
         let context = |handle, request: &str| ActiveRequestContext {
             request_context_handle: handle,
             completion_handle: 0,
-            request_id: request.to_string(),
-            completion_token: format!("token-{handle}"),
+            request_id: CompactToken::from(request),
+            completion_token: CompactToken::from(format!("token-{handle}")),
             wait_until_count: 0,
             wait_until_done_sent: false,
         };

@@ -170,9 +170,33 @@ impl Extractor for TraceparentExtractor<'_> {
     }
 }
 
-pub(super) fn next_runtime_token(prefix: &str) -> String {
-    format!(
-        "{prefix}-{:x}",
-        NEXT_RUNTIME_TOKEN.fetch_add(1, Ordering::Relaxed)
+pub(super) fn next_runtime_token_compact(prefix: &str) -> crate::ops::CompactToken {
+    crate::ops::CompactToken::from_hex_token(
+        prefix,
+        NEXT_RUNTIME_TOKEN.fetch_add(1, Ordering::Relaxed),
     )
+}
+
+pub(super) fn next_runtime_token(prefix: &str) -> String {
+    let mut value = NEXT_RUNTIME_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let mut digits = [0u8; 16];
+    let mut start = digits.len();
+    loop {
+        start -= 1;
+        digits[start] = b"0123456789abcdef"[(value & 15) as usize];
+        value >>= 4;
+        if value == 0 {
+            break;
+        }
+    }
+    let hex = std::str::from_utf8(&digits[start..]).expect("hex digits are ASCII");
+    let length = prefix
+        .len()
+        .checked_add(1 + hex.len())
+        .expect("token length overflow");
+    let mut token = String::with_capacity(length);
+    token.push_str(prefix);
+    token.push('-');
+    token.push_str(hex);
+    token
 }

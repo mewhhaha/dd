@@ -18,6 +18,10 @@ pub fn worker_name() -> Option<&'static str> {
 }
 
 /// Collects current request headers, reusing a parked worker's strings when available.
+pub fn take_request_strings() -> (String, String, String) {
+    crate::service::local_execution::take_request_strings()
+}
+
 pub fn collect_request_headers<'a, E>(
     headers: impl Iterator<Item = std::result::Result<(&'a str, &'a str), E>>,
 ) -> std::result::Result<Vec<(String, String)>, E> {

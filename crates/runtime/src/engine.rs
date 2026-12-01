@@ -301,6 +301,7 @@ pub fn transfer_hibernated_host_state(
     move_if_present::<crate::ops::MemoryByteHandles>(&mut src, &mut dst);
     move_if_present::<crate::ops::MemoryBatchHandles>(&mut src, &mut dst);
     move_if_present::<crate::ops::MemoryReadHandles>(&mut src, &mut dst);
+    move_if_present::<crate::ops::MemoryHandlesTouched>(&mut src, &mut dst);
     move_if_present::<crate::ops::ServiceFetchAborts>(&mut src, &mut dst);
     move_if_present::<crate::ops::UnscopedFetch>(&mut src, &mut dst);
 }
@@ -461,6 +462,7 @@ pub struct WorkerDispatchRequest<'a> {
     pub request_body_stream_handle: u32,
     pub stream_response: bool,
     pub memory_call: Option<&'a MemoryExecutionCall>,
+    pub dispatched_at: Option<std::time::Instant>,
     pub request: WorkerInvocation,
 }
 
@@ -489,6 +491,7 @@ pub fn dispatch_worker_request(
         request_body_stream_handle,
         stream_response,
         memory_call,
+        dispatched_at,
         mut request,
     } = dispatch;
 
@@ -570,7 +573,10 @@ pub fn dispatch_worker_request(
                 packed,
             )
         };
-        let time = crate::ops::current_time_boundary();
+        let time = match dispatched_at {
+            Some(now) => crate::ops::current_time_boundary_at(now),
+            None => crate::ops::current_time_boundary(),
+        };
         let project_request_url =
             http_url && request_body_stream_handle == 0 && matches!(method_code, Some(0 | 2));
         let flags = u32::from(stream_response)
@@ -665,6 +671,7 @@ pub fn dispatch_worker_request(
         }
         // A first observation retains only the already-validated host data. A
         // repeated value earns a guest root; unique inputs use ordinary copying.
+        let mut recycle_url = true;
         if remember_url || remember_headers || promote_url || promote_headers {
             let mut state = op_state.borrow_mut();
             let cache = state
@@ -673,13 +680,23 @@ pub fn dispatch_worker_request(
                 .as_mut()
                 .expect("enabled");
             if promote_url || remember_url {
-                cache.url = Some((request.url, guest_url));
+                cache.url = Some((mem::take(&mut request.url), guest_url));
+                recycle_url = false;
             }
             if promote_headers || remember_headers {
                 cache.headers = Some((mem::take(&mut request.headers), guest_headers));
             }
         }
-        crate::service::local_execution::recycle_request_header_buffer(request.headers);
+        crate::service::local_execution::recycle_request_buffers(
+            request.method,
+            if recycle_url {
+                request.url
+            } else {
+                String::new()
+            },
+            request.request_id,
+            request.headers,
+        );
         return Ok(());
     }
 

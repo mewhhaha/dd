@@ -74,20 +74,45 @@ struct ResolvedMemoryScope {
     owner_epoch: i64,
 }
 
+pub(in crate::ops) fn mark_memory_handles_touched(state: &mut OpState) {
+    if let Some(touched) = state.try_borrow_mut::<MemoryHandlesTouched>() {
+        touched.0 = true;
+    }
+}
+
 /// Drops every memory handle a request holds.
 pub(crate) fn clear_memory_handles(state: &mut OpState, request_context_handle: u32) {
-    state
-        .borrow_mut::<MemoryCommandHandles>()
-        .clear_owner(request_context_handle);
-    state
-        .borrow_mut::<MemoryByteHandles>()
-        .clear_owner(request_context_handle);
-    state
-        .borrow_mut::<MemoryBatchHandles>()
-        .clear_owner(request_context_handle);
-    state
-        .borrow_mut::<MemoryReadHandles>()
-        .clear_owner(request_context_handle);
+    if state
+        .try_borrow::<MemoryHandlesTouched>()
+        .is_some_and(|touched| !touched.0)
+    {
+        return;
+    }
+    let commands_empty = {
+        let handles = state.borrow_mut::<MemoryCommandHandles>();
+        handles.clear_owner(request_context_handle);
+        handles.is_empty()
+    };
+    let bytes_empty = {
+        let handles = state.borrow_mut::<MemoryByteHandles>();
+        handles.clear_owner(request_context_handle);
+        handles.is_empty()
+    };
+    let batches_empty = {
+        let handles = state.borrow_mut::<MemoryBatchHandles>();
+        handles.clear_owner(request_context_handle);
+        handles.is_empty()
+    };
+    let reads_empty = {
+        let handles = state.borrow_mut::<MemoryReadHandles>();
+        handles.clear_owner(request_context_handle);
+        handles.is_empty()
+    };
+    if commands_empty && bytes_empty && batches_empty && reads_empty
+        && let Some(touched) = state.try_borrow_mut::<MemoryHandlesTouched>()
+    {
+        touched.0 = false;
+    }
 }
 
 fn memory_bytes_for_handle_state(
@@ -108,13 +133,15 @@ fn memory_output_bytes_insert(
     if value.is_empty() {
         return Ok(0);
     }
-    state.borrow_mut::<MemoryByteHandles>().insert(
+    let handle = state.borrow_mut::<MemoryByteHandles>().insert(
         MemoryByteHandle {
             request_context_handle,
             value,
         },
         MEMORY_BATCH_MAX_STAGED_BYTES,
-    )
+    )?;
+    mark_memory_handles_touched(state);
+    Ok(handle)
 }
 
 pub(super) fn op_memory_bytes_take(
@@ -268,19 +295,23 @@ pub(super) async fn op_memory_command_begin(
             value_handle,
         });
     }
-    let handle = state
-        .borrow_mut()
-        .borrow_mut::<MemoryCommandHandles>()
-        .insert(
-            MemoryCommandHandle {
-                request_context_handle,
-                namespace,
-                memory_key,
-                idempotency_key,
-            },
-            MEMORY_MAX_COMMAND_HANDLES_PER_REQUEST,
-        )
-        .map_err(js_error)?;
+    let handle = {
+        let mut op_state = state.borrow_mut();
+        let handle = op_state
+            .borrow_mut::<MemoryCommandHandles>()
+            .insert(
+                MemoryCommandHandle {
+                    request_context_handle,
+                    namespace,
+                    memory_key,
+                    idempotency_key,
+                },
+                MEMORY_MAX_COMMAND_HANDLES_PER_REQUEST,
+            )
+            .map_err(js_error)?;
+        mark_memory_handles_touched(&mut op_state);
+        handle
+    };
     Ok(MemoryCommandBegin {
         handle,
         hit: false,

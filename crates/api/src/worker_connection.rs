@@ -61,24 +61,30 @@ impl Affinity {
         if request.version() != http::Version::HTTP_11
             || !matches!(*request.method(), http::Method::GET | http::Method::HEAD)
             || !host.eq_ignore_ascii_case(&self.host)
-            || request.headers().contains_key(http::header::UPGRADE)
-            || request
-                .headers()
-                .contains_key(http::header::TRANSFER_ENCODING)
-            || request
-                .headers()
-                .get(http::header::CONTENT_LENGTH)
-                .is_some_and(|v| v.as_bytes() != b"0")
+            || (request.headers().len() > 1
+                && (request.headers().contains_key(http::header::UPGRADE)
+                    || request
+                        .headers()
+                        .contains_key(http::header::TRANSFER_ENCODING)
+                    || request
+                        .headers()
+                        .get(http::header::CONTENT_LENGTH)
+                        .is_some_and(|v| v.as_bytes() != b"0")))
         {
             self.reclaim();
         }
     }
 
+    pub(super) fn needs_response_notification(&self) -> bool {
+        matches!(self.phase.load(Ordering::Acquire), HOME | OFFER)
+    }
+
     pub(super) fn responded(&self) {
-        if self
-            .phase
-            .compare_exchange(HOME, OFFER, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        if self.phase.load(Ordering::Relaxed) == HOME
+            && self
+                .phase
+                .compare_exchange(HOME, OFFER, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
         {
             self.changed.notify_one();
         }

@@ -1,5 +1,5 @@
 use super::*;
-use dd_v8::InlineResponse;
+use dd_v8::{InlineResponse, InlineResponseHeaders};
 
 pub(crate) fn op_response_complete(
     state: &mut OpState,
@@ -48,6 +48,12 @@ pub(super) fn complete_buffered_inline(
         finish_wait_until,
     } = response;
     if let Some(context) = active_request_context_for_completion(state, completion_handle) {
+        let headers = match headers {
+            InlineResponseHeaders::KnownContentType(ct) => {
+                vec![("content-type".to_owned(), ct.to_owned())]
+            }
+            InlineResponseHeaders::Custom(headers) => crate::web::sorted_headers(headers),
+        };
         emit_completion_result(
             state,
             context.request_id,
@@ -56,7 +62,7 @@ pub(super) fn complete_buffered_inline(
             context.wait_until_count,
             Ok(WorkerOutput {
                 status,
-                headers: crate::web::sorted_headers(headers),
+                headers,
                 body,
             }),
         );
@@ -107,7 +113,7 @@ pub(crate) fn op_response_complete_inline(
             request_context_handle,
             memory_scope_handle,
             status,
-            headers,
+            headers: InlineResponseHeaders::Custom(headers),
             body: body.into_bytes(),
             finish_wait_until,
         },
@@ -133,7 +139,7 @@ pub(crate) fn op_try_response_complete_stream_inline(
             request_context_handle,
             memory_scope_handle,
             status,
-            headers,
+            headers: InlineResponseHeaders::Custom(headers),
             body: body.into_bytes(),
             finish_wait_until,
         },
@@ -154,11 +160,17 @@ pub(super) fn try_complete_stream_inline(
         finish_wait_until,
     } = response;
     let context = active_request_context_for_completion(state, completion_handle)?;
-    let body = if body.is_empty() {
-        Bytes::new()
+    let (body, body_permit) = if body.is_empty() {
+        (Bytes::new(), None)
     } else {
-        try_admit_response_chunk(state, body)?
+        let (bytes, permit) = try_admit_complete_body(state, body)?;
+        (bytes, Some(permit))
     };
+    let (known_content_type, headers) = match headers {
+        InlineResponseHeaders::KnownContentType(ct) => (Some(ct), Vec::new()),
+        InlineResponseHeaders::Custom(headers) => (None, crate::web::sorted_headers(headers)),
+    };
+    let finished_at = Instant::now();
     emit_isolate_event(
         state,
         IsolateEventPayload::Completion {
@@ -166,9 +178,12 @@ pub(super) fn try_complete_stream_inline(
             completion_token: context.completion_token,
             wait_until_count: context.wait_until_count,
             completed_stream_body: Some(body),
+            body_permit,
+            known_content_type,
+            finished_at: Some(finished_at),
             result: Ok(WorkerOutput {
                 status,
-                headers: crate::web::sorted_headers(headers),
+                headers,
                 body: Vec::new(),
             }),
         },
@@ -185,7 +200,7 @@ pub(super) fn try_complete_stream_inline(
             clear_request_secret_context(state, request_context_handle);
         }
     }
-    let time = current_time_boundary();
+    let time = current_time_boundary_at(finished_at);
     Some((time.now_ms, time.perf_ms))
 }
 
@@ -207,7 +222,7 @@ pub(crate) fn op_response_complete_inline_bytes(
             request_context_handle,
             memory_scope_handle,
             status,
-            headers,
+            headers: InlineResponseHeaders::Custom(headers),
             body: body.into_vec(),
             finish_wait_until,
         },
@@ -235,8 +250,8 @@ pub(crate) fn op_response_fail(state: &mut OpState, completion_handle: u32, erro
 
 fn emit_completion_result(
     state: &mut OpState,
-    request_id: String,
-    completion_token: String,
+    request_id: CompactToken,
+    completion_token: CompactToken,
     request_context_handle: u32,
     wait_until_count: usize,
     result: Result<WorkerOutput>,
@@ -251,6 +266,9 @@ fn emit_completion_result(
             completion_token,
             wait_until_count,
             completed_stream_body: None,
+            body_permit: None,
+            known_content_type: None,
+            finished_at: None,
             result,
         },
     );
@@ -270,8 +288,8 @@ pub(crate) fn op_request_wait_until_finish(state: &mut OpState, completion_handl
     let _ = emit_isolate_event(
         state,
         IsolateEventPayload::WaitUntilDone {
-            request_id: context.request_id,
-            completion_token: context.completion_token,
+            request_id: context.request_id.to_string(),
+            completion_token: context.completion_token.to_string(),
         },
     );
     true
@@ -298,8 +316,8 @@ pub(crate) fn op_response_start(
     emit_isolate_event(
         state,
         IsolateEventPayload::ResponseStart {
-            request_id: context.request_id,
-            completion_token: context.completion_token,
+            request_id: context.request_id.to_string(),
+            completion_token: context.completion_token.to_string(),
             status,
             headers: crate::web::sorted_headers(headers),
             first_chunk,
@@ -309,7 +327,10 @@ pub(crate) fn op_response_start(
         && admitted
 }
 
-fn try_admit_response_chunk(state: &OpState, body: Vec<u8>) -> Option<Bytes> {
+fn try_admit_complete_body(
+    state: &OpState,
+    body: Vec<u8>,
+) -> Option<(Bytes, tokio::sync::OwnedSemaphorePermit)> {
     let limits = state.borrow::<RuntimeExecutionLimits>();
     if body.is_empty()
         || body.len()
@@ -324,10 +345,12 @@ fn try_admit_response_chunk(state: &OpState, body: Vec<u8>) -> Option<Bytes> {
         .clone()
         .try_acquire_many_owned(body.len() as u32)
         .ok()?;
-    Some(admitted_response_chunk(
-        body.into_boxed_slice().into(),
-        permit,
-    ))
+    Some((Bytes::from(body), permit))
+}
+
+fn try_admit_response_chunk(state: &OpState, body: Vec<u8>) -> Option<Bytes> {
+    let (bytes, permit) = try_admit_complete_body(state, body)?;
+    Some(admitted_response_chunk(bytes, permit))
 }
 
 fn response_chunk_limit(limits: &RuntimeExecutionLimits) -> usize {
@@ -440,8 +463,8 @@ impl ResponseSink {
     async fn send_chunk(&self, chunk: Bytes) -> Result<()> {
         let (reply, ack) = oneshot::channel();
         if !(self.sender)(IsolateEventPayload::ResponseChunk {
-            request_id: self.context.request_id.clone(),
-            completion_token: self.context.completion_token.clone(),
+            request_id: self.context.request_id.to_string(),
+            completion_token: self.context.completion_token.to_string(),
             chunk,
             reply,
         }) {

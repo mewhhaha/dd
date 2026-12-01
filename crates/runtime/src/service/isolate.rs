@@ -1,18 +1,20 @@
 use super::*;
+pub(super) struct IsolateExecutePayload {
+    pub(super) wasm_cancel: Option<dd_v8::PureWasmCancellation>,
+    pub(super) runtime_request_id: crate::ops::CompactToken,
+    pub(super) completion_token: crate::ops::CompactToken,
+    pub(super) request_context: RequestExecutionContext,
+    pub(super) request: WorkerInvocation,
+    pub(super) request_body: Option<InvokeRequestBodyReceiver>,
+    pub(super) stream_response: bool,
+    pub(super) memory_call: Option<Box<MemoryExecutionCall>>,
+    pub(super) memory_route: Option<Box<MemoryRoute>>,
+    pub(super) dispatched_at: Instant,
+    pub(super) profile_memory_atomic: bool,
+}
+
 pub(super) enum IsolateCommand {
-    Execute {
-        wasm_cancel: Option<dd_v8::PureWasmCancellation>,
-        runtime_request_id: String,
-        completion_token: String,
-        request_context: Box<RequestExecutionContext>,
-        request: Box<WorkerInvocation>,
-        request_body: Option<InvokeRequestBodyReceiver>,
-        stream_response: bool,
-        memory_call: Box<Option<MemoryExecutionCall>>,
-        memory_route: Box<Option<MemoryRoute>>,
-        dispatched_at: Instant,
-        profile_memory_atomic: bool,
-    },
+    Execute(Box<IsolateExecutePayload>),
     Abort {
         runtime_request_id: String,
     },

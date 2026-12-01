@@ -351,10 +351,10 @@ impl WorkerManager {
         }
     }
 
-    pub(super) fn oldest_idle_isolate(&self) -> Option<(Instant, String, u64, u64)> {
+    pub(super) fn oldest_idle_isolate(&self) -> Option<(Instant, Arc<str>, u64, u64)> {
         self.workers
-            .iter()
-            .flat_map(|(worker_name, entry)| {
+            .values()
+            .flat_map(|entry| {
                 entry.pools.iter().flat_map(move |(generation, pool)| {
                     pool.isolates.iter().filter_map(move |isolate| {
                         if !pool.queue.is_empty()
@@ -366,13 +366,18 @@ impl WorkerManager {
                         {
                             return None;
                         }
-                        Some((isolate.last_used_at, worker_name, *generation, isolate.id))
+                        Some((
+                            isolate.last_used_at,
+                            &pool.request_context.worker_name,
+                            *generation,
+                            isolate.id,
+                        ))
                     })
                 })
             })
             .min()
             .map(|(last_used, worker, generation, isolate)| {
-                (last_used, worker.clone(), generation, isolate)
+                (last_used, Arc::clone(worker), generation, isolate)
             })
     }
 
@@ -396,7 +401,7 @@ impl WorkerManager {
         };
         let isolate_idx = self
             .workers
-            .get(&worker_name)
+            .get(worker_name.as_ref())
             .and_then(|entry| entry.pools.get(&generation))
             .and_then(|pool| pool.isolate_idx(isolate_id));
         let Some(isolate_idx) = isolate_idx else {

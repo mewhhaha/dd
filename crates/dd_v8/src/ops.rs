@@ -76,13 +76,44 @@ pub(crate) enum OpKind {
     RawBuffer(RawBufferOpFn),
 }
 
+/// Headers carried by an admitted inline HTTP response.
+#[derive(Debug)]
+pub enum InlineResponseHeaders {
+    KnownContentType(&'static str),
+    Custom(Vec<(String, String)>),
+}
+
+impl InlineResponseHeaders {
+    pub fn into_vec(self) -> Vec<(String, String)> {
+        match self {
+            Self::KnownContentType(value) => vec![("content-type".to_owned(), value.to_owned())],
+            Self::Custom(headers) => headers,
+        }
+    }
+}
+
+impl PartialEq for InlineResponseHeaders {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::KnownContentType(a), Self::KnownContentType(b)) => a == b,
+            (Self::Custom(a), Self::Custom(b)) => a == b,
+            (Self::KnownContentType(ct), Self::Custom(headers))
+            | (Self::Custom(headers), Self::KnownContentType(ct)) => {
+                matches!(headers.as_slice(), [(name, value)] if name == "content-type" && value == ct)
+            }
+        }
+    }
+}
+
+impl Eq for InlineResponseHeaders {}
+
 /// An admitted inline HTTP response with its body ready to transfer to the host.
 pub struct InlineResponse {
     pub completion_handle: u32,
     pub request_context_handle: u32,
     pub memory_scope_handle: u32,
     pub status: u16,
-    pub headers: Vec<(String, String)>,
+    pub headers: InlineResponseHeaders,
     pub body: Vec<u8>,
     pub finish_wait_until: bool,
 }

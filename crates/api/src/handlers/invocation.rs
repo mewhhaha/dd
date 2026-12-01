@@ -119,14 +119,64 @@ where
     let (parts, body) = request.into_parts();
     let host = request_host_for_matching(&parts.headers, &parts.uri)
         .ok_or_else(|| PlatformError::not_found("not found"))?;
-    let worker_name = parse_worker_from_host(host, &state.public_base_domain)?;
-    let url = public_request_target_for_host(host.trim(), &parts.uri);
+    let worker_name = parse_worker_from_host_cow(host, &state.public_base_domain)?;
     if ws_upgrade.is_some() {
         ensure_public_worker(&state, &worker_name)?;
-        return invoke_worker_websocket_public(state, Request::from_parts(parts, body), ws_upgrade)
-            .await;
+        drop(worker_name);
+        return Box::pin(invoke_worker_websocket_public(
+            state,
+            Request::from_parts(parts, body),
+            ws_upgrade,
+        ))
+        .await;
     }
-    invoke_worker_with_target(state, parts, body, worker_name, url, true).await
+    let url = public_request_target_for_host(host.trim(), &parts.uri);
+    let max_body_bytes = state.invoke_max_body_bytes;
+    validate_request_body_headers(&parts.method, &parts.headers, max_body_bytes)?;
+    let request_body_stream = if request_method_forbids_body(&parts.method) {
+        if !body.is_end_stream() {
+            drop(worker_name);
+            Box::pin(drain_forbidden_request_body(
+                &parts.method,
+                body,
+                max_body_bytes,
+            ))
+            .await?;
+            let host = request_host_for_matching(&parts.headers, &parts.uri)
+                .ok_or_else(|| PlatformError::not_found("not found"))?;
+            let worker_name = parse_worker_from_host_cow(host, &state.public_base_domain)?;
+            let prepared = prepare_invocation(
+                &state,
+                &parts,
+                WorkerTargetSpec::Public(&worker_name),
+                url,
+                None,
+            )?;
+            drop(worker_name);
+            drop(parts);
+            return execute_prepared_invocation(state, prepared).await;
+        }
+        drop(body);
+        None
+    } else {
+        let (budget, chunk_bytes) = state.runtime.request_body_budget();
+        Some(build_request_body_stream(
+            body,
+            max_body_bytes,
+            budget,
+            chunk_bytes,
+        ))
+    };
+    let prepared = prepare_invocation(
+        &state,
+        &parts,
+        WorkerTargetSpec::Public(&worker_name),
+        url,
+        request_body_stream,
+    )?;
+    drop(worker_name);
+    drop(parts);
+    execute_prepared_invocation(state, prepared).await
 }
 
 async fn invoke_worker_with_target<B>(
@@ -145,7 +195,12 @@ where
     validate_request_body_headers(&parts.method, &parts.headers, max_body_bytes)?;
     let request_body_stream = if request_method_forbids_body(&parts.method) {
         if !body.is_end_stream() {
-            drain_forbidden_request_body(&parts.method, body, max_body_bytes).await?;
+            Box::pin(drain_forbidden_request_body(
+                &parts.method,
+                body,
+                max_body_bytes,
+            ))
+            .await?;
         }
         None
     } else {
@@ -157,141 +212,414 @@ where
             chunk_bytes,
         ))
     };
-    invoke_worker_from_body_stream(
-        state,
-        parts,
-        request_body_stream,
-        worker_name,
-        url,
-        require_public_worker,
-    )
-    .await
+    let target_spec = if require_public_worker {
+        WorkerTargetSpec::Public(&worker_name)
+    } else {
+        WorkerTargetSpec::Private(worker_name)
+    };
+    let prepared = prepare_invocation(&state, &parts, target_spec, url, request_body_stream)?;
+    drop(parts);
+    execute_prepared_invocation(state, prepared).await
 }
 
-async fn invoke_worker_from_body_stream(
-    state: AppState,
-    parts: http::request::Parts,
-    request_body_stream: Option<runtime::InvokeRequestBodyReceiver>,
-    worker_name: String,
+enum WorkerTargetSpec<'a> {
+    Public(&'a str),
+    Private(String),
+}
+
+impl WorkerTargetSpec<'_> {
+    fn worker_name(&self) -> &str {
+        match self {
+            Self::Public(name) => name,
+            Self::Private(name) => name.as_str(),
+        }
+    }
+}
+
+pub(super) fn prepare_public_get_sync(
+    state: &AppState,
+    parts: &http::request::Parts,
+) -> ApiResult<PreparedInvocation> {
+    let host = request_host_for_matching(&parts.headers, &parts.uri)
+        .ok_or_else(|| PlatformError::not_found("not found"))?;
+    let worker_name = parse_worker_from_host_cow(host, &state.public_base_domain)?;
+    let (method_buf, url_buf, request_id_buf) = runtime::worker_http::take_request_strings();
+    let url = public_request_target_for_host_into(host.trim(), &parts.uri, url_buf);
+    validate_request_body_headers(&parts.method, &parts.headers, state.invoke_max_body_bytes)?;
+    prepare_invocation_with_buffers(
+        state,
+        parts,
+        WorkerTargetSpec::Public(&worker_name),
+        url,
+        None,
+        method_buf,
+        request_id_buf,
+    )
+}
+
+pub(crate) enum PreparedInvocation {
+    Direct(Response<ResponseBody>),
+    Run {
+        invoke_span: Span,
+        target: InvocationTarget,
+        invocation: WorkerInvocation,
+        request_body_stream: Option<runtime::InvokeRequestBodyReceiver>,
+        cache_deployment: Option<FrontCacheDeployment>,
+    },
+}
+
+fn prepare_invocation(
+    state: &AppState,
+    parts: &http::request::Parts,
+    target_spec: WorkerTargetSpec<'_>,
     url: WorkerRequestUrl,
-    require_public_worker: bool,
-) -> ApiResult<Response<ResponseBody>> {
+    request_body_stream: Option<runtime::InvokeRequestBodyReceiver>,
+) -> ApiResult<PreparedInvocation> {
+    prepare_invocation_with_buffers(
+        state,
+        parts,
+        target_spec,
+        url,
+        request_body_stream,
+        String::new(),
+        String::new(),
+    )
+}
+
+fn prepare_invocation_with_buffers(
+    state: &AppState,
+    parts: &http::request::Parts,
+    target_spec: WorkerTargetSpec<'_>,
+    url: WorkerRequestUrl,
+    request_body_stream: Option<runtime::InvokeRequestBodyReceiver>,
+    mut method_buf: String,
+    mut request_id_buf: String,
+) -> ApiResult<PreparedInvocation> {
     let method = parts.method.as_str();
     let invoke_span = tracing::info_span!(
         "http.invoke",
-        worker.name = %worker_name,
+        worker.name = %target_spec.worker_name(),
         http.method = %method,
         http.route = %parts.uri.path()
     );
     set_span_parent_from_http_headers(&invoke_span, &parts.headers);
-    async move {
-        let mut headers = runtime::worker_http::collect_request_headers(parts.headers.iter().map(
-            |(name, value)| {
-                let value = value.to_str().map_err(|error| {
-                    PlatformError::bad_request(format!("invalid header value for {name}: {error}"))
-                })?;
-                Ok::<_, PlatformError>((name.as_str(), value))
-            },
-        ))?;
-        let path = url.asset_path()?;
-        let host = url
-            .public_authority()
-            .or_else(|| request_host_for_matching(&parts.headers, &parts.uri));
-        let target = if require_public_worker {
+    let _entered = (!invoke_span.is_disabled()).then(|| invoke_span.enter());
+
+    let mut headers = runtime::worker_http::collect_request_headers(parts.headers.iter().map(
+        |(name, value)| {
+            let value = value.to_str().map_err(|error| {
+                PlatformError::bad_request(format!("invalid header value for {name}: {error}"))
+            })?;
+            Ok::<_, PlatformError>((name.as_str(), value))
+        },
+    ))?;
+    let path = url.asset_path()?;
+    let host = url
+        .public_authority()
+        .or_else(|| request_host_for_matching(&parts.headers, &parts.uri));
+    let target = match target_spec {
+        WorkerTargetSpec::Public(worker_name) => {
             let route = state
                 .runtime
-                .public_worker_route(&worker_name)
+                .public_worker_route(worker_name)
                 .ok_or_else(|| PlatformError::not_found("not found"))?;
             InvocationTarget::Public(route)
-        } else {
-            InvocationTarget::Worker(worker_name)
-        };
-        let asset = match &target {
-            InvocationTarget::Public(route) => route.resolve_asset(method, host, &path, &headers),
-            InvocationTarget::Worker(worker) => state
-                .runtime
-                .resolve_asset(worker, method, host, &path, &headers)?,
-        };
-        if let Some(asset) = asset {
-            return build_direct_buffered_response(asset.status, asset.headers, asset.body);
         }
-        inject_current_trace_context(&mut headers);
-        let request_id = Uuid::new_v4().to_string();
+        WorkerTargetSpec::Private(worker_name) => InvocationTarget::Worker(worker_name),
+    };
+    let asset = match &target {
+        InvocationTarget::Public(route) => route.resolve_asset(method, host, &path, &headers),
+        InvocationTarget::Worker(worker) => state
+            .runtime
+            .resolve_asset(worker, method, host, &path, &headers)?,
+    };
+    if let Some(asset) = asset {
+        return Ok(PreparedInvocation::Direct(build_direct_buffered_response(
+            asset.status,
+            asset.headers,
+            asset.body,
+        )?));
+    }
+    inject_current_trace_context(&mut headers);
+    next_request_id_into(&mut request_id_buf);
+    method_buf.clear();
+    method_buf.push_str(method);
 
-        let invocation = WorkerInvocation {
-            method: method.to_string(),
-            url: url.value,
-            headers,
-            body: Vec::new(),
-            request_id,
+    let invocation = WorkerInvocation {
+        method: method_buf,
+        url: url.value,
+        headers,
+        body: Vec::new(),
+        request_id: request_id_buf,
+    };
+    tracing::debug!(request_id = %invocation.request_id, "invoke request accepted");
+
+    let cache_deployment = if request_body_stream.is_none()
+        && matches!(invocation.method.as_str(), "GET" | "HEAD")
+    {
+        let deployment = match &target {
+            InvocationTarget::Public(route) => route.front_cache_deployment(),
+            InvocationTarget::Worker(worker) => state.runtime.front_cache_deployment(worker),
         };
-        tracing::debug!(request_id = %invocation.request_id, "invoke request accepted");
+        deployment.filter(|_| is_front_cacheable_request(&invocation, false))
+    } else {
+        None
+    };
 
-        let cache_deployment =
-            is_front_cacheable_request(&invocation, request_body_stream.is_some())
-                .then(|| match &target {
-                    InvocationTarget::Public(route) => route.front_cache_deployment(),
-                    InvocationTarget::Worker(worker) => {
-                        state.runtime.front_cache_deployment(worker)
-                    }
-                })
-                .flatten();
-        if let Some(cache_deployment) = cache_deployment {
-            let cache_request = front_cache_request(cache_deployment.namespace(), &invocation);
-            match state.runtime.cache_match(cache_request.clone()).await? {
-                CacheLookup::Fresh(response) => {
-                    return build_front_cached_response(response, method, "HIT");
-                }
-                CacheLookup::StaleWhileRevalidate(response) => {
-                    spawn_front_cache_revalidation(
-                        state.clone(),
+    drop(_entered);
+    Ok(PreparedInvocation::Run {
+        invoke_span,
+        target,
+        invocation,
+        request_body_stream,
+        cache_deployment,
+    })
+}
+
+pub(crate) async fn execute_prepared_invocation(
+    state: AppState,
+    prepared: PreparedInvocation,
+) -> ApiResult<Response<ResponseBody>> {
+    match prepared {
+        PreparedInvocation::Direct(response) => Ok(response),
+        PreparedInvocation::Run {
+            invoke_span,
+            target,
+            invocation,
+            request_body_stream,
+            cache_deployment,
+        } => {
+            if invoke_span.is_disabled() {
+                execute_invocation_body(
+                    state,
+                    target,
+                    invocation,
+                    request_body_stream,
+                    cache_deployment,
+                )
+                .await
+            } else {
+                Box::pin(
+                    execute_invocation_body(
+                        state,
                         target,
                         invocation,
-                        cache_request,
+                        request_body_stream,
                         cache_deployment,
                     )
-                    .await;
-                    return build_front_cached_response(response, method, "STALE");
-                }
-                CacheLookup::StaleIfError(stale) => {
-                    return match state
-                        .runtime
-                        .invoke_target(target, invocation, request_body_stream)
-                        .await
-                    {
-                        Ok(output) if output.status < 500 => {
-                            maybe_store_front_cache(
-                                &state,
-                                &cache_request,
-                                &cache_deployment,
-                                &output,
-                            )
-                            .await;
-                            build_front_origin_response(output, method, "MISS")
-                        }
-                        Ok(_) | Err(_) => build_front_cached_response(stale, method, "STALE"),
-                    };
-                }
-                CacheLookup::Miss => {
-                    let output = state
-                        .runtime
-                        .invoke_target(target, invocation, request_body_stream)
-                        .await?;
-                    maybe_store_front_cache(&state, &cache_request, &cache_deployment, &output)
-                        .await;
-                    return build_front_origin_response(output, method, "MISS");
-                }
+                    .instrument(invoke_span),
+                )
+                .await
             }
         }
-
-        let output = state
-            .runtime
-            .invoke_stream_target(target, invocation, request_body_stream)
-            .await?;
-        build_worker_stream_response(output)
     }
-    .instrument(invoke_span)
-    .await
+}
+
+async fn execute_invocation_body(
+    state: AppState,
+    target: InvocationTarget,
+    invocation: WorkerInvocation,
+    request_body_stream: Option<runtime::InvokeRequestBodyReceiver>,
+    cache_deployment: Option<FrontCacheDeployment>,
+) -> ApiResult<Response<ResponseBody>> {
+    if let Some(cache_deployment) = cache_deployment {
+        return Box::pin(handle_front_cache_invocation(
+            state,
+            target,
+            invocation,
+            request_body_stream,
+            cache_deployment,
+        ))
+        .await;
+    }
+
+    let output = state
+        .runtime
+        .invoke_stream_target(target, invocation, request_body_stream)
+        .await?;
+    build_worker_stream_response(output)
+}
+
+async fn handle_front_cache_invocation(
+    state: AppState,
+    target: InvocationTarget,
+    invocation: WorkerInvocation,
+    request_body_stream: Option<runtime::InvokeRequestBodyReceiver>,
+    cache_deployment: FrontCacheDeployment,
+) -> ApiResult<Response<ResponseBody>> {
+    let cache_request = front_cache_request(cache_deployment.namespace(), &invocation);
+    match state.runtime.cache_match(cache_request.clone()).await? {
+        CacheLookup::Fresh(response) => {
+            build_front_cached_response(response, &invocation.method, "HIT")
+        }
+        CacheLookup::StaleWhileRevalidate(response) => {
+            let method = invocation.method.clone();
+            spawn_front_cache_revalidation(
+                state.clone(),
+                target,
+                invocation,
+                cache_request,
+                cache_deployment,
+            )
+            .await;
+            build_front_cached_response(response, &method, "STALE")
+        }
+        CacheLookup::StaleIfError(stale) => {
+            let method = invocation.method.clone();
+            match state
+                .runtime
+                .invoke_target(target, invocation, request_body_stream)
+                .await
+            {
+                Ok(output) if output.status < 500 => {
+                    maybe_store_front_cache(&state, &cache_request, &cache_deployment, &output)
+                        .await;
+                    build_front_origin_response(output, &method, "MISS")
+                }
+                Ok(_) | Err(_) => build_front_cached_response(stale, &method, "STALE"),
+            }
+        }
+        CacheLookup::Miss => {
+            let method = invocation.method.clone();
+            let output = state
+                .runtime
+                .invoke_target(target, invocation, request_body_stream)
+                .await?;
+            maybe_store_front_cache(&state, &cache_request, &cache_deployment, &output).await;
+            build_front_origin_response(output, &method, "MISS")
+        }
+    }
+}
+
+const CHACHA_CONSTANTS: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+
+struct ThreadRequestIdRng {
+    key: [u32; 8],
+    nonce: [u32; 3],
+    counter: u32,
+    block: [u8; 64],
+    offset: usize,
+}
+
+impl ThreadRequestIdRng {
+    fn from_os_entropy() -> Self {
+        let s0 = Uuid::new_v4().into_bytes();
+        let s1 = Uuid::new_v4().into_bytes();
+        let s2 = Uuid::new_v4().into_bytes();
+        let mut init_key = [0u32; 8];
+        for i in 0..4 {
+            init_key[i] = u32::from_le_bytes(s0[i * 4..i * 4 + 4].try_into().unwrap());
+            init_key[i + 4] = u32::from_le_bytes(s1[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let init_nonce = [
+            u32::from_le_bytes(s2[0..4].try_into().unwrap()),
+            u32::from_le_bytes(s2[4..8].try_into().unwrap()),
+            u32::from_le_bytes(s2[8..12].try_into().unwrap()),
+        ];
+        // Mix all three OS-random UUIDs through one ChaCha20 block so every key
+        // and nonce bit is uniformly derived from OS entropy.
+        let seed = chacha20_block(&init_key, 0, &init_nonce);
+        let mut key = [0u32; 8];
+        for i in 0..8 {
+            key[i] = u32::from_le_bytes(seed[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let nonce = [
+            u32::from_le_bytes(seed[32..36].try_into().unwrap()),
+            u32::from_le_bytes(seed[36..40].try_into().unwrap()),
+            u32::from_le_bytes(seed[40..44].try_into().unwrap()),
+        ];
+        Self {
+            key,
+            nonce,
+            counter: 1,
+            block: [0u8; 64],
+            offset: 64,
+        }
+    }
+
+    fn write_uuid_into(&mut self, out: &mut String) {
+        if self.offset == self.block.len() {
+            if self.counter == u32::MAX {
+                *self = Self::from_os_entropy();
+            }
+            self.block = chacha20_block(&self.key, self.counter, &self.nonce);
+            self.counter += 1;
+            self.offset = 0;
+        }
+        let bytes: [u8; 16] = self.block[self.offset..self.offset + 16]
+            .try_into()
+            .unwrap();
+        self.offset += 16;
+        let uuid = uuid::Builder::from_random_bytes(bytes).into_uuid();
+        let mut encoded = [0u8; uuid::fmt::Hyphenated::LENGTH];
+        out.clear();
+        out.push_str(uuid.hyphenated().encode_lower(&mut encoded));
+    }
+}
+
+#[inline]
+fn quarter_round(state: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] = (state[d] ^ state[a]).rotate_left(16);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_left(12);
+    state[a] = state[a].wrapping_add(state[b]);
+    state[d] = (state[d] ^ state[a]).rotate_left(8);
+    state[c] = state[c].wrapping_add(state[d]);
+    state[b] = (state[b] ^ state[c]).rotate_left(7);
+}
+
+fn chacha20_block(key: &[u32; 8], counter: u32, nonce: &[u32; 3]) -> [u8; 64] {
+    let initial = [
+        CHACHA_CONSTANTS[0],
+        CHACHA_CONSTANTS[1],
+        CHACHA_CONSTANTS[2],
+        CHACHA_CONSTANTS[3],
+        key[0],
+        key[1],
+        key[2],
+        key[3],
+        key[4],
+        key[5],
+        key[6],
+        key[7],
+        counter,
+        nonce[0],
+        nonce[1],
+        nonce[2],
+    ];
+    let mut state = initial;
+    for _ in 0..10 {
+        quarter_round(&mut state, 0, 4, 8, 12);
+        quarter_round(&mut state, 1, 5, 9, 13);
+        quarter_round(&mut state, 2, 6, 10, 14);
+        quarter_round(&mut state, 3, 7, 11, 15);
+        quarter_round(&mut state, 0, 5, 10, 15);
+        quarter_round(&mut state, 1, 6, 11, 12);
+        quarter_round(&mut state, 2, 7, 8, 13);
+        quarter_round(&mut state, 3, 4, 9, 14);
+    }
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let word = state[i].wrapping_add(initial[i]).to_le_bytes();
+        out[i * 4..i * 4 + 4].copy_from_slice(&word);
+    }
+    out
+}
+
+fn next_request_id_into(out: &mut String) {
+    thread_local! {
+        static RNG: std::cell::RefCell<ThreadRequestIdRng> =
+            std::cell::RefCell::new(ThreadRequestIdRng::from_os_entropy());
+    }
+    RNG.with_borrow_mut(|rng| rng.write_uuid_into(out));
+}
+
+#[cfg(test)]
+fn next_request_id() -> String {
+    let mut out = String::with_capacity(uuid::fmt::Hyphenated::LENGTH);
+    next_request_id_into(&mut out);
+    out
 }
 
 fn is_front_cacheable_request(invocation: &WorkerInvocation, has_body_stream: bool) -> bool {
@@ -662,6 +990,14 @@ fn build_public_request_target(
 }
 
 fn public_request_target_for_host(host: &str, uri: &http::Uri) -> WorkerRequestUrl {
+    public_request_target_for_host_into(host, uri, String::new())
+}
+
+fn public_request_target_for_host_into(
+    host: &str,
+    uri: &http::Uri,
+    mut value: String,
+) -> WorkerRequestUrl {
     let normalized_path = if uri.path().is_empty() {
         "/"
     } else {
@@ -671,12 +1007,21 @@ fn public_request_target_for_host(host: &str, uri: &http::Uri) -> WorkerRequestU
         let value = path_and_query.as_str();
         value.find('?').map_or("", |start| &value[start..])
     });
-    let scheme = uri
-        .scheme_str()
-        .map(normalize_public_request_scheme)
-        .unwrap_or("https");
-    let value = format!("{scheme}://{host}{normalized_path}{query_suffix}");
-    let authority = scheme.len() + 3..scheme.len() + 3 + host.len();
+    let scheme_prefix = match uri.scheme_str().map(normalize_public_request_scheme) {
+        Some("http") => "http://",
+        _ => "https://",
+    };
+    value.clear();
+    let total_len =
+        scheme_prefix.len() + host.len() + normalized_path.len() + query_suffix.len();
+    if value.capacity() < total_len {
+        value.reserve_exact(total_len);
+    }
+    value.push_str(scheme_prefix);
+    value.push_str(host);
+    value.push_str(normalized_path);
+    value.push_str(query_suffix);
+    let authority = scheme_prefix.len()..scheme_prefix.len() + host.len();
     // The incoming URI has already validated the path and query. For a plain
     // DNS authority, they can be reused at their offsets in the generated URL.
     let asset_path = (normalized_path.starts_with('/')
@@ -749,27 +1094,42 @@ pub(super) fn parse_worker_from_host(
     host: impl AsRef<str>,
     public_base_domain: &str,
 ) -> Result<String, PlatformError> {
-    let Some(host) = normalize_host(host.as_ref()) else {
+    parse_worker_from_host_cow(host.as_ref(), public_base_domain).map(Cow::into_owned)
+}
+
+fn parse_worker_from_host_cow<'a>(
+    host: &'a str,
+    public_base_domain: &str,
+) -> Result<Cow<'a, str>, PlatformError> {
+    let Some(host) = normalize_host(host) else {
         return Err(PlatformError::not_found("not found"));
     };
     let Some(base_domain) = normalize_host(public_base_domain) else {
         return Err(PlatformError::internal("invalid PUBLIC_BASE_DOMAIN"));
     };
-    let Some(prefix) = host
-        .strip_suffix(base_domain.as_ref())
-        .and_then(|prefix| prefix.strip_suffix('.'))
-    else {
-        return Err(PlatformError::not_found("not found"));
+    let worker_name = {
+        let Some(prefix) = host
+            .strip_suffix(base_domain.as_ref())
+            .and_then(|prefix| prefix.strip_suffix('.'))
+        else {
+            return Err(PlatformError::not_found("not found"));
+        };
+        if prefix.contains('.') {
+            return Err(PlatformError::not_found("not found"));
+        }
+        let worker_name = prefix.trim();
+        if worker_name.is_empty() {
+            return Err(PlatformError::not_found("not found"));
+        }
+        worker_name
     };
-    if prefix.contains('.') {
-        return Err(PlatformError::not_found("not found"));
+    match host {
+        Cow::Borrowed(borrowed) => {
+            let offset = worker_name.as_ptr() as usize - borrowed.as_ptr() as usize;
+            Ok(Cow::Borrowed(&borrowed[offset..offset + worker_name.len()]))
+        }
+        Cow::Owned(_) => Ok(Cow::Owned(worker_name.to_owned())),
     }
-    let worker_name = prefix.trim();
-    if worker_name.is_empty() {
-        return Err(PlatformError::not_found("not found"));
-    }
-
-    Ok(worker_name.to_string())
 }
 
 fn normalize_host(host: &str) -> Option<Cow<'_, str>> {
@@ -913,12 +1273,15 @@ where
 fn build_worker_stream_response(
     mut worker_response: runtime::WorkerStreamOutput,
 ) -> ApiResult<Response<ResponseBody>> {
-    let body = if let Some(bytes) = worker_response
+    let body = if let Some((bytes, permit)) = worker_response
         .body
-        .take_completed()
-        .filter(|body| !body.is_empty())
+        .take_completed_admitted()
+        .filter(|(body, _)| !body.is_empty())
     {
-        full_body(bytes)
+        ResponseBody::Full {
+            body: Full::new(bytes),
+            permit,
+        }
     } else {
         let stream = futures_util::stream::unfold(worker_response.body, |mut body| async move {
             body.recv().await.map(|chunk| (chunk, body))
@@ -928,14 +1291,22 @@ fn build_worker_stream_response(
                 .map(Frame::data)
                 .map_err(|error| -> BoxError { std::io::Error::other(error.to_string()).into() })
         });
-        BodyExt::boxed(StreamBody::new(stream))
+        ResponseBody::Boxed(BodyExt::boxed(StreamBody::new(stream)))
     };
     let mut response = Response::builder()
         .status(worker_response.status)
         .body(body)
         .map_err(|error| PlatformError::internal(error.to_string()))?;
 
-    append_safe_worker_headers(response.headers_mut(), worker_response.headers);
+    if let Some(content_type) = worker_response.known_content_type {
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static(content_type),
+        );
+    }
+    if !worker_response.headers.is_empty() {
+        append_safe_worker_headers(response.headers_mut(), worker_response.headers);
+    }
     annotate_response_with_trace_id(&mut response);
 
     Ok(response)
@@ -1038,5 +1409,62 @@ mod tests {
         timeout(Duration::from_secs(1), network.closed())
             .await
             .expect("canceling a queued upload drops its pending network stream");
+    }
+
+    #[test]
+    fn chacha20_block_matches_rfc8439_vector() {
+        let key = [
+            0x0302_0100,
+            0x0706_0504,
+            0x0b0a_0908,
+            0x0f0e_0d0c,
+            0x1312_1110,
+            0x1716_1514,
+            0x1b1a_1918,
+            0x1f1e_1d1c,
+        ];
+        let nonce = [0x0900_0000, 0x4a00_0000, 0x0000_0000];
+        let block = chacha20_block(&key, 1, &nonce);
+        let expected_first_words: [u32; 4] = [0xe4e7_f110, 0x1559_3bd1, 0x1fdd_0f50, 0xc471_20a3];
+        for (i, expected) in expected_first_words.into_iter().enumerate() {
+            let actual = u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
+            assert_eq!(actual, expected, "word {i} mismatch");
+        }
+    }
+
+    #[test]
+    fn next_request_id_produces_unique_rfc4122_v4_uuids() {
+        let mut seen = HashSet::new();
+        for _ in 0..256 {
+            let id = next_request_id();
+            assert_eq!(id.len(), 36);
+            assert_eq!(id, id.to_ascii_lowercase());
+            let parsed = Uuid::parse_str(&id).expect("valid uuid");
+            assert_eq!(parsed.get_version(), Some(uuid::Version::Random));
+            assert_eq!(parsed.get_variant(), uuid::Variant::RFC4122);
+            assert!(seen.insert(id), "request ids must be unique");
+        }
+    }
+
+    #[tokio::test]
+    async fn tracked_full_response_body_releases_guard_on_collect_and_drop() {
+        let ops = crate::state::OperationalState::default();
+        let guard = ops.try_begin_request().expect("begin");
+        assert_eq!(ops.active_requests(), 1);
+        let response = track_response(Response::new(full_body(Bytes::from_static(b"hello"))), guard);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("collect")
+            .to_bytes();
+        assert_eq!(body, Bytes::from_static(b"hello"));
+        assert_eq!(ops.active_requests(), 0);
+
+        let guard = ops.try_begin_request().expect("begin");
+        assert_eq!(ops.active_requests(), 1);
+        let response = track_response(Response::new(full_body(Bytes::from_static(b"drop"))), guard);
+        drop(response);
+        assert_eq!(ops.active_requests(), 0);
     }
 }

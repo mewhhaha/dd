@@ -7,7 +7,7 @@ impl WorkerManager {
         &mut self,
         worker_name: String,
         runtime_request_id: String,
-        ready: oneshot::Sender<Result<WorkerStreamOutput>>,
+        ready: super::super::local_execution::StreamReplySender,
     ) {
         self.stream_registrations.insert(
             runtime_request_id,
@@ -38,6 +38,8 @@ impl WorkerManager {
             finished_at,
             wait_until_count,
             completed_stream_body,
+            body_permit,
+            known_content_type,
             mut result,
         } = finish;
         let completion_started_at = Instant::now();
@@ -294,6 +296,8 @@ impl WorkerManager {
                             completion_token,
                             stream_result,
                             completed_stream_body,
+                            body_permit,
+                            known_content_type,
                         )
                         .map(|mut delivery| {
                             delivery.unused_reply = unused_reply;

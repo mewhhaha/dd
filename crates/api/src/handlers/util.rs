@@ -170,12 +170,17 @@ pub(super) fn validate_internal_config(
 }
 pub(super) fn set_span_parent_from_http_headers(span: &Span, headers: &HeaderMap) {
     #[cfg(feature = "otel")]
-    global::get_text_map_propagator(|propagator| {
-        let parent = propagator.extract(&HttpHeaderExtractor(headers));
-        if parent.span().span_context().is_valid() {
-            let _ = span.set_parent(parent);
+    {
+        if span.is_disabled() || !headers.contains_key("traceparent") {
+            return;
         }
-    });
+        global::get_text_map_propagator(|propagator| {
+            let parent = propagator.extract(&HttpHeaderExtractor(headers));
+            if parent.span().span_context().is_valid() {
+                let _ = span.set_parent(parent);
+            }
+        });
+    }
     #[cfg(not(feature = "otel"))]
     let _ = (span, headers);
 }
@@ -183,7 +188,11 @@ pub(super) fn set_span_parent_from_http_headers(span: &Span, headers: &HeaderMap
 pub(crate) fn inject_current_trace_context(headers: &mut Vec<(String, String)>) {
     #[cfg(feature = "otel")]
     {
-        let context = Span::current().context();
+        let current = Span::current();
+        if current.is_disabled() {
+            return;
+        }
+        let context = current.context();
         global::get_text_map_propagator(|propagator| {
             let mut injector = InvocationHeaderInjector(headers);
             propagator.inject_context(&context, &mut injector);
@@ -194,21 +203,34 @@ pub(crate) fn inject_current_trace_context(headers: &mut Vec<(String, String)>) 
 }
 
 pub(super) fn append_safe_worker_headers(target: &mut HeaderMap, source: Vec<(String, String)>) {
-    let connection_tokens = source
+    let has_connection = source
         .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
-        .flat_map(|(_, value)| value.split(','))
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect::<HashSet<_>>();
+        .any(|(name, _)| name.eq_ignore_ascii_case("connection"));
+    let connection_tokens = has_connection.then(|| {
+        source
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+            .flat_map(|(_, value)| value.split(','))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect::<HashSet<_>>()
+    });
 
     for (name, value) in source {
-        let normalized = name.trim().to_ascii_lowercase();
+        let trimmed = name.trim();
+        let normalized: std::borrow::Cow<'_, str> =
+            if trimmed.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                std::borrow::Cow::Owned(trimmed.to_ascii_lowercase())
+            } else {
+                std::borrow::Cow::Borrowed(trimmed)
+            };
         if normalized.starts_with("x-dd-")
-            || connection_tokens.contains(&normalized)
+            || connection_tokens
+                .as_ref()
+                .is_some_and(|tokens| tokens.contains(normalized.as_ref()))
             || matches!(
-                normalized.as_str(),
+                normalized.as_ref(),
                 "connection"
                     | "content-length"
                     | "keep-alive"
@@ -224,7 +246,7 @@ pub(super) fn append_safe_worker_headers(target: &mut HeaderMap, source: Vec<(St
         }
         if let (Ok(name), Ok(value)) = (
             HeaderName::from_bytes(name.as_bytes()),
-            HeaderValue::from_str(&value),
+            HeaderValue::try_from(value),
         ) {
             target.append(name, value);
         }
@@ -245,7 +267,11 @@ pub(crate) fn annotate_response_with_trace_id(response: &mut Response<ResponseBo
 fn current_trace_id() -> Option<String> {
     #[cfg(feature = "otel")]
     {
-        let context = Span::current().context();
+        let current = Span::current();
+        if current.is_disabled() {
+            return None;
+        }
+        let context = current.context();
         let span = context.span();
         let span_context = span.span_context();
         span_context
@@ -335,7 +361,7 @@ impl ApiError {
     }
 }
 
-pub(super) fn respond(result: ApiResult<Response<ResponseBody>>) -> Response<ResponseBody> {
+pub(crate) fn respond(result: ApiResult<Response<ResponseBody>>) -> Response<ResponseBody> {
     match result {
         Ok(response) => response,
         Err(error) => error.into_http_response(),
@@ -344,19 +370,17 @@ pub(super) fn respond(result: ApiResult<Response<ResponseBody>>) -> Response<Res
 
 #[cfg(feature = "websocket")]
 pub(crate) fn empty_body() -> ResponseBody {
-    Empty::<Bytes>::new()
-        .map_err(infallible_to_box_error)
-        .boxed()
+    ResponseBody::Full {
+        body: Full::new(Bytes::new()),
+        permit: None,
+    }
 }
 
 pub(crate) fn full_body(body: impl Into<Bytes>) -> ResponseBody {
-    Full::new(body.into())
-        .map_err(infallible_to_box_error)
-        .boxed()
-}
-
-fn infallible_to_box_error(value: Infallible) -> BoxError {
-    match value {}
+    ResponseBody::Full {
+        body: Full::new(body.into()),
+        permit: None,
+    }
 }
 
 pub(super) fn json_response<T: serde::Serialize>(

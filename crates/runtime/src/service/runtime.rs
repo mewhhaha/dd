@@ -255,7 +255,7 @@ async fn flush_pending_isolate_events(
 }
 
 fn runtime_event_from_isolate_payload(
-    worker_name: &str,
+    worker_name: &Arc<str>,
     generation: u64,
     isolate_id: u64,
     payload: IsolateEventPayload,
@@ -266,23 +266,28 @@ fn runtime_event_from_isolate_payload(
             completion_token,
             wait_until_count,
             completed_stream_body,
+            body_permit,
+            known_content_type,
+            finished_at,
             result,
         } => RuntimeEvent::RequestFinished {
-            worker_name: worker_name.to_string(),
+            worker_name: Arc::clone(worker_name),
             generation,
             isolate_id,
             request_id,
             completion_token,
-            finished_at: Instant::now(),
+            finished_at: finished_at.unwrap_or_else(Instant::now),
             wait_until_count,
             completed_stream_body,
+            body_permit,
+            known_content_type,
             result,
         },
         IsolateEventPayload::WaitUntilDone {
             request_id,
             completion_token,
         } => RuntimeEvent::WaitUntilFinished {
-            worker_name: worker_name.to_string(),
+            worker_name: worker_name.as_ref().to_owned(),
             generation,
             isolate_id,
             request_id,
@@ -295,7 +300,7 @@ fn runtime_event_from_isolate_payload(
             headers,
             first_chunk,
         } => RuntimeEvent::ResponseStart {
-            worker_name: worker_name.to_string(),
+            worker_name: worker_name.as_ref().to_owned(),
             request_id,
             completion_token,
             status,
@@ -308,14 +313,14 @@ fn runtime_event_from_isolate_payload(
             chunk,
             reply,
         } => RuntimeEvent::ResponseChunk {
-            worker_name: worker_name.to_string(),
+            worker_name: worker_name.as_ref().to_owned(),
             request_id,
             completion_token,
             chunk,
             reply,
         },
         IsolateEventPayload::CacheRevalidate(payload) => RuntimeEvent::CacheRevalidate {
-            worker_name: worker_name.to_string(),
+            worker_name: worker_name.as_ref().to_owned(),
             generation,
             payload,
         },
@@ -615,7 +620,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                         {
                             let event_sender = {
                                 let pending_isolate_events = Rc::clone(&pending_isolate_events);
-                                let worker_name = worker_name.clone();
+                                let worker_name: Arc<str> = Arc::from(worker_name.as_str());
                                 let event_loop_notify = Arc::clone(&event_loop_notify);
                                 let event_tx = event_tx.clone();
                                 let terminal_assist = runtime_fast_sender.terminal_assist(&worker_name);
@@ -669,6 +674,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             op_state.put(crate::ops::MemoryByteHandles::default());
                             op_state.put(crate::ops::MemoryBatchHandles::default());
                             op_state.put(crate::ops::MemoryReadHandles::default());
+                            op_state.put(crate::ops::MemoryHandlesTouched::default());
                             op_state.put(crate::ops::MemoryRequestScopes::default());
                             op_state.put(crate::ops::ActiveRequestContextHandles::default());
                             op_state.put(crate::ops::RequestSecretContexts::default());
@@ -1081,9 +1087,9 @@ pub(super) fn launch_isolate_execute(
     worker_name: &str,
     generation: u64,
     isolate_id: u64,
-    command: IsolateCommand,
+    command: IsolateExecutePayload,
 ) -> Option<RuntimeEvent> {
-    let IsolateCommand::Execute {
+    let IsolateExecutePayload {
         wasm_cancel: _,
         runtime_request_id,
         completion_token,
@@ -1095,10 +1101,7 @@ pub(super) fn launch_isolate_execute(
         memory_route,
         dispatched_at,
         profile_memory_atomic,
-    } = command
-    else {
-        unreachable!("expected an isolate invocation")
-    };
+    } = command;
     if profile_memory_atomic {
         let store = js_runtime
             .op_state()
@@ -1111,10 +1114,6 @@ pub(super) fn launch_isolate_execute(
             1,
         );
     }
-    let request_context = *request_context;
-    let request = *request;
-    let memory_call = *memory_call;
-    let memory_route = *memory_route;
     let mut request_body_stream_handle = 0;
     let request_context_handle;
     let completion_handle;
@@ -1130,6 +1129,7 @@ pub(super) fn launch_isolate_execute(
                 register_request_body_stream(&mut op_state, request_body, max_request_body_bytes);
         }
         if let Some(route) = memory_route {
+            let route = *route;
             memory_request_scope_handle = register_memory_request_scope(
                 &mut op_state,
                 route.binding,
@@ -1145,7 +1145,8 @@ pub(super) fn launch_isolate_execute(
             request_context_handle,
         );
     }
-    let execute_span = if tracing::enabled!(Level::DEBUG) {
+    let debug_tracing_enabled = tracing::enabled!(Level::DEBUG);
+    let execute_span = if debug_tracing_enabled {
         let span = tracing::debug_span!(
             "runtime.isolate.execute",
             worker.name = %worker_name,
@@ -1159,58 +1160,63 @@ pub(super) fn launch_isolate_execute(
     } else {
         None
     };
-    execute_span
-        .unwrap_or_else(tracing::Span::none)
-        .in_scope(|| {
-            let started_at = Instant::now();
-            if let Err(error) = dispatch_worker_request(
-                js_runtime,
-                WorkerDispatchRequest {
-                    request_id: &runtime_request_id,
-                    request_context_handle,
-                    completion_handle,
-                    memory_request_scope_handle,
-                    request_body_stream_handle,
-                    stream_response,
-                    memory_call: memory_call.as_ref(),
-                    request,
-                },
-            ) {
-                {
-                    let op_state = js_runtime.op_state();
-                    let mut op_state = op_state.borrow_mut();
-                    clear_request_body_stream(&mut op_state, request_body_stream_handle);
-                    crate::ops::clear_memory_request_scope(
-                        &mut op_state,
-                        memory_request_scope_handle,
-                    );
-                    crate::ops::clear_memory_handles(&mut op_state, request_context_handle);
-                    clear_request_secret_context(&mut op_state, request_context_handle);
-                }
-                tracing::warn!(
-                    dispatch_ms = started_at.elapsed().as_millis() as u64,
-                    error = %error,
-                    "failed to dispatch request into isolate"
-                );
-                Some(RuntimeEvent::RequestFinished {
-                    worker_name: worker_name.to_string(),
-                    generation,
-                    isolate_id,
-                    request_id: runtime_request_id,
-                    completion_token,
-                    finished_at: Instant::now(),
-                    wait_until_count: 0,
-                    completed_stream_body: None,
-                    result: Err(error),
-                })
-            } else {
+    let dispatch = || {
+        let started_at = debug_tracing_enabled.then(Instant::now);
+        if let Err(error) = dispatch_worker_request(
+            js_runtime,
+            WorkerDispatchRequest {
+                request_id: &runtime_request_id,
+                request_context_handle,
+                completion_handle,
+                memory_request_scope_handle,
+                request_body_stream_handle,
+                stream_response,
+                memory_call: memory_call.as_deref(),
+                dispatched_at: Some(dispatched_at),
+                request,
+            },
+        ) {
+            {
+                let op_state = js_runtime.op_state();
+                let mut op_state = op_state.borrow_mut();
+                clear_request_body_stream(&mut op_state, request_body_stream_handle);
+                crate::ops::clear_memory_request_scope(&mut op_state, memory_request_scope_handle);
+                crate::ops::clear_memory_handles(&mut op_state, request_context_handle);
+                clear_request_secret_context(&mut op_state, request_context_handle);
+            }
+            tracing::warn!(
+                dispatch_ms = started_at.map_or(0, |t| t.elapsed().as_millis() as u64),
+                error = %error,
+                "failed to dispatch request into isolate"
+            );
+            Some(RuntimeEvent::RequestFinished {
+                worker_name: Arc::from(worker_name),
+                generation,
+                isolate_id,
+                request_id: runtime_request_id,
+                completion_token,
+                finished_at: Instant::now(),
+                wait_until_count: 0,
+                completed_stream_body: None,
+                body_permit: None,
+                known_content_type: None,
+                result: Err(error),
+            })
+        } else {
+            if let Some(started_at) = started_at {
                 tracing::debug!(
                     dispatch_ms = started_at.elapsed().as_millis() as u64,
                     "request dispatched into isolate event loop"
                 );
-                None
             }
-        })
+            None
+        }
+    };
+    if let Some(span) = execute_span {
+        span.in_scope(dispatch)
+    } else {
+        dispatch()
+    }
 }
 
 async fn handle_isolate_command(
@@ -1222,9 +1228,9 @@ async fn handle_isolate_command(
     command: IsolateCommand,
 ) -> Result<bool> {
     match command {
-        command @ IsolateCommand::Execute { .. } => {
+        IsolateCommand::Execute(payload) => {
             if let Some(error) =
-                launch_isolate_execute(js_runtime, worker_name, generation, isolate_id, command)
+                launch_isolate_execute(js_runtime, worker_name, generation, isolate_id, *payload)
             {
                 let _ = event_tx.send(error).await;
             }
@@ -1600,17 +1606,17 @@ async fn execute_pure_wasm_command(
     command: IsolateCommand,
 ) -> bool {
     match command {
-        IsolateCommand::Execute {
-            wasm_cancel,
-            runtime_request_id,
-            completion_token,
-            request,
-            request_body,
-            stream_response,
-            ..
-        } => {
+        IsolateCommand::Execute(payload) => {
+            let IsolateExecutePayload {
+                wasm_cancel,
+                runtime_request_id,
+                completion_token,
+                mut request,
+                request_body,
+                stream_response,
+                ..
+            } = *payload;
             let cancel = wasm_cancel.expect("pure Wasm dispatch carries a cancellation token");
-            let mut request = *request;
             let invoke_result = async {
                 if let Some(mut rx) = request_body {
                     loop {
@@ -1632,7 +1638,7 @@ async fn execute_pure_wasm_command(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
-                *active_request_id.lock().expect("wasm request_id mutex poisoned") = runtime_request_id.clone();
+                *active_request_id.lock().expect("wasm request_id mutex poisoned") = runtime_request_id.to_string();
                 instance.invoke_cancelable(dd_v8::PureWasmRequest {
                     method: &request.method,
                     url: &request.url,
@@ -1653,8 +1659,8 @@ async fn execute_pure_wasm_command(
                     let _ = event_tx
                         .send(RuntimeEvent::ResponseStart {
                             worker_name: worker_name.to_string(),
-                            request_id: runtime_request_id.clone(),
-                            completion_token: completion_token.clone(),
+                            request_id: runtime_request_id.to_string(),
+                            completion_token: completion_token.to_string(),
                             status,
                             headers: resp.headers,
                             first_chunk: None,
@@ -1665,8 +1671,8 @@ async fn execute_pure_wasm_command(
                         let _ = event_tx
                             .send(RuntimeEvent::ResponseChunk {
                                 worker_name: worker_name.to_string(),
-                                request_id: runtime_request_id.clone(),
-                                completion_token: completion_token.clone(),
+                                request_id: runtime_request_id.to_string(),
+                                completion_token: completion_token.to_string(),
                                 chunk: Bytes::from(resp.body),
                                 reply: reply_tx,
                             })
@@ -1675,7 +1681,7 @@ async fn execute_pure_wasm_command(
                     }
                     let _ = event_tx
                         .send(RuntimeEvent::RequestFinished {
-                            worker_name: worker_name.to_string(),
+                            worker_name: Arc::from(worker_name),
                             generation,
                             isolate_id,
                             request_id: runtime_request_id,
@@ -1683,6 +1689,8 @@ async fn execute_pure_wasm_command(
                             finished_at: Instant::now(),
                             wait_until_count: 0,
                             completed_stream_body: None,
+                            body_permit: None,
+                            known_content_type: None,
                             result: Ok(WorkerOutput {
                                 status,
                                 headers: Vec::new(),
@@ -1694,7 +1702,7 @@ async fn execute_pure_wasm_command(
                 Ok(resp) => {
                     let _ = event_tx
                         .send(RuntimeEvent::RequestFinished {
-                            worker_name: worker_name.to_string(),
+                            worker_name: Arc::from(worker_name),
                             generation,
                             isolate_id,
                             request_id: runtime_request_id,
@@ -1702,6 +1710,8 @@ async fn execute_pure_wasm_command(
                             finished_at: Instant::now(),
                             wait_until_count: 0,
                             completed_stream_body: None,
+                            body_permit: None,
+                            known_content_type: None,
                             result: Ok(WorkerOutput {
                                 status: resp.status,
                                 headers: resp.headers,
@@ -1713,7 +1723,7 @@ async fn execute_pure_wasm_command(
                 Err(error) => {
                     let _ = event_tx
                         .send(RuntimeEvent::RequestFinished {
-                            worker_name: worker_name.to_string(),
+                            worker_name: Arc::from(worker_name),
                             generation,
                             isolate_id,
                             request_id: runtime_request_id,
@@ -1721,6 +1731,8 @@ async fn execute_pure_wasm_command(
                             finished_at: Instant::now(),
                             wait_until_count: 0,
                             completed_stream_body: None,
+                            body_permit: None,
+                            known_content_type: None,
                             result: Err(error),
                         })
                         .await;

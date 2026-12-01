@@ -7,7 +7,7 @@ use crate::instrument;
 use crate::modules::{
     self, CompiledPayload, ModuleCode, ModuleId, ModuleLoader, ModuleMap, ModuleType, NoModules,
 };
-use crate::ops::{InlineResponse, OpDecl, OpError, OpKind, RawBuffer};
+use crate::ops::{InlineResponse, InlineResponseHeaders, OpDecl, OpError, OpKind, RawBuffer};
 use crate::platform;
 use crate::serde_v8::{
     self, WireValue, decode_json_args, decode_wire_args, encode_err_envelope, encode_ok_envelope,
@@ -3304,13 +3304,13 @@ fn register_dd_foreigns(
                     if budget > state.max_op_argument_bytes {
                         return Ok(fallback());
                     }
-                    Some((vec![(CONTENT_TYPE.to_owned(), value.to_owned())], budget))
+                    Some((InlineResponseHeaders::KnownContentType(value), budget))
                 } else {
                     args.with_utf16(caller, 5, |flat| {
                         let mut headers = Vec::new();
                         let mut budget = 7 * serde_v8::VALUE_COST;
                         if flat.is_empty() {
-                            return Some((headers, budget));
+                            return Some((InlineResponseHeaders::Custom(headers), budget));
                         }
                         let mut fields = flat.split(|&unit| unit == 0);
                         while let Some(name) = fields.next() {
@@ -3326,7 +3326,7 @@ fn register_dd_foreigns(
                             }
                             headers.push((name, value));
                         }
-                        Some((headers, budget))
+                        Some((InlineResponseHeaders::Custom(headers), budget))
                     })?
                 };
                 let Some((headers, budget)) = headers else {

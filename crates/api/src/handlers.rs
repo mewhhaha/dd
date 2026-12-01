@@ -26,8 +26,6 @@ use http::header::{
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body::{Body as HttpBody, Frame as BodyFrame, SizeHint};
-#[cfg(feature = "websocket")]
-use http_body_util::Empty;
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::Frame;
@@ -43,7 +41,6 @@ use opentelemetry::propagation::{Extractor, Injector};
 use opentelemetry::trace::TraceContextExt;
 use runtime::{CacheLookup, CacheRequest, CacheResponse};
 use std::collections::HashSet;
-use std::convert::Infallible;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
@@ -60,15 +57,80 @@ use uuid::Uuid;
 
 pub type ApiResult<T> = std::result::Result<T, ApiError>;
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
-pub type ResponseBody = BoxBody<Bytes, BoxError>;
+
+pub enum ResponseBody {
+    Full {
+        body: Full<Bytes>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    },
+    TrackedFull {
+        body: Full<Bytes>,
+        request: Option<ActiveRequestGuard>,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    },
+    Boxed(BoxBody<Bytes, BoxError>),
+}
+
+impl HttpBody for ResponseBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<BodyFrame<Self::Data>, Self::Error>>> {
+        match self.get_mut() {
+            Self::Full { body, permit } => {
+                let result = Pin::new(body)
+                    .poll_frame(cx)
+                    .map(|frame| frame.map(|res| res.map_err(|never| match never {})));
+                if matches!(result, Poll::Ready(None)) {
+                    permit.take();
+                }
+                result
+            }
+            Self::TrackedFull {
+                body,
+                request,
+                permit,
+            } => {
+                let result = Pin::new(body)
+                    .poll_frame(cx)
+                    .map(|frame| frame.map(|res| res.map_err(|never| match never {})));
+                if matches!(result, Poll::Ready(None)) {
+                    permit.take();
+                    if let Some(mut guard) = request.take() {
+                        guard.finish();
+                    }
+                }
+                result
+            }
+            Self::Boxed(body) => Pin::new(body).poll_frame(cx),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match self {
+            Self::Full { body, .. } | Self::TrackedFull { body, .. } => body.is_end_stream(),
+            Self::Boxed(body) => body.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Full { body, .. } | Self::TrackedFull { body, .. } => body.size_hint(),
+            Self::Boxed(body) => body.size_hint(),
+        }
+    }
+}
 
 struct TrackedResponseBody {
-    inner: ResponseBody,
+    inner: BoxBody<Bytes, BoxError>,
     request: Option<ActiveRequestGuard>,
 }
 
 impl TrackedResponseBody {
-    fn new(inner: ResponseBody, request: ActiveRequestGuard) -> Self {
+    fn new(inner: BoxBody<Bytes, BoxError>, request: ActiveRequestGuard) -> Self {
         Self {
             inner,
             request: Some(request),
@@ -106,12 +168,35 @@ impl HttpBody for TrackedResponseBody {
     }
 }
 
-fn track_response(
+pub(crate) fn track_response(
     response: Response<ResponseBody>,
     request: ActiveRequestGuard,
 ) -> Response<ResponseBody> {
     let (parts, body) = response.into_parts();
-    Response::from_parts(parts, BoxBody::new(TrackedResponseBody::new(body, request)))
+    let tracked = match body {
+        ResponseBody::Full { body, permit } => ResponseBody::TrackedFull {
+            body,
+            request: Some(request),
+            permit,
+        },
+        ResponseBody::TrackedFull {
+            body,
+            request: existing,
+            permit,
+        } => ResponseBody::Boxed(BoxBody::new(TrackedResponseBody::new(
+            ResponseBody::TrackedFull {
+                body,
+                request: existing,
+                permit,
+            }
+            .boxed(),
+            request,
+        ))),
+        ResponseBody::Boxed(inner) => {
+            ResponseBody::Boxed(BoxBody::new(TrackedResponseBody::new(inner, request)))
+        }
+    };
+    Response::from_parts(parts, tracked)
 }
 
 #[derive(Debug)]
@@ -154,26 +239,23 @@ fn request_content_length(headers: &HeaderMap) -> std::result::Result<Option<u64
         .transpose()
 }
 
-fn request_headers_declare_body(headers: &HeaderMap) -> std::result::Result<bool, PlatformError> {
-    if request_content_length(headers)?.is_some_and(|value| value > 0) {
-        return Ok(true);
-    }
-    Ok(headers
-        .get(TRANSFER_ENCODING)
-        .is_some_and(|value| !value.as_bytes().is_empty()))
-}
-
 pub(crate) fn validate_request_body_headers(
     method: &Method,
     headers: &HeaderMap,
     max_body_bytes: usize,
 ) -> std::result::Result<(), PlatformError> {
-    if request_content_length(headers)?.is_some_and(|value| value > max_body_bytes as u64) {
+    let content_length = request_content_length(headers)?;
+    if content_length.is_some_and(|value| value > max_body_bytes as u64) {
         return Err(PlatformError::bad_request(format!(
             "request body too large (max {max_body_bytes} bytes)"
         )));
     }
-    if request_method_forbids_body(method) && request_headers_declare_body(headers)? {
+    if request_method_forbids_body(method)
+        && (content_length.is_some_and(|value| value > 0)
+            || headers
+                .get(TRANSFER_ENCODING)
+                .is_some_and(|value| !value.as_bytes().is_empty()))
+    {
         return Err(request_body_not_supported(method));
     }
     Ok(())
@@ -196,20 +278,22 @@ use self::invocation::parse_worker_from_host;
 pub(crate) use self::invocation::{
     build_public_request_url, ensure_public_worker, parse_public_worker_name_from_request,
 };
+pub(crate) use self::invocation::execute_prepared_invocation;
 pub use self::invocation::{invoke_worker_private, invoke_worker_public};
 #[cfg(test)]
 pub(crate) use self::routing::deploy_worker;
+pub(crate) use self::routing::{PublicRequestStart, start_public_request};
 pub use self::routing::{handle_private_request, handle_public_request};
 #[cfg(feature = "websocket")]
 use self::util::empty_body;
 use self::util::inject_current_trace_context;
 #[cfg(test)]
 use self::util::read_json_body;
-pub(crate) use self::util::{annotate_response_with_trace_id, full_body};
+pub(crate) use self::util::{annotate_response_with_trace_id, full_body, respond};
 use self::util::{
     append_safe_worker_headers, bearer_token_from_headers, json_response, private_auth_response,
     private_request_is_authorized, private_route_requires_auth, public_route_is_reserved,
-    read_control_json_body, respond, set_span_parent_from_http_headers, validate_deploy_bindings,
+    read_control_json_body, set_span_parent_from_http_headers, validate_deploy_bindings,
     validate_internal_config, validate_worker_name,
 };
 use self::websocket::{

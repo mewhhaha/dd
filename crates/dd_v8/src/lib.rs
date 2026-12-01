@@ -23,8 +23,8 @@ pub use error::Error;
 pub use inspector::{InspectorHandle, InspectorSession};
 pub use modules::{ModuleCode, ModuleId, ModuleLoader, ModuleSource, ModuleType, NoModules};
 pub use ops::{
-    AsyncOp, FromV8, InlineResponse, JsBuffer, OpDecl, OpError, OpErrorClass, OpResult, RawBuffer,
-    SyncOp,
+    AsyncOp, FromV8, InlineResponse, InlineResponseHeaders, JsBuffer, OpDecl, OpError,
+    OpErrorClass, OpResult, RawBuffer, SyncOp,
 };
 pub use platform::{init, set_flags};
 pub use runtime::{

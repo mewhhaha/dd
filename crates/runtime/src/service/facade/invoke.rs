@@ -80,8 +80,15 @@ impl RuntimeService {
         request: WorkerInvocation,
         request_body: Option<InvokeRequestBodyReceiver>,
     ) -> Result<WorkerStreamOutput> {
-        self.invoke_stream_target(InvocationTarget::Worker(worker_name), request, request_body)
-            .await
+        let mut output = self
+            .invoke_stream_target(InvocationTarget::Worker(worker_name), request, request_body)
+            .await?;
+        if let Some(content_type) = output.known_content_type.take() {
+            output
+                .headers
+                .push(("content-type".to_owned(), content_type.to_owned()));
+        }
+        Ok(output)
     }
 
     pub async fn invoke_stream_target(
@@ -90,12 +97,70 @@ impl RuntimeService {
         request: WorkerInvocation,
         request_body: Option<InvokeRequestBodyReceiver>,
     ) -> Result<WorkerStreamOutput> {
-        let worker_name = target.worker_name().to_string();
-        let runtime_request_id = next_runtime_token("req");
+        enum CancelWorker {
+            Public(PublicWorkerRoute),
+            Owned(String),
+        }
+
+        impl CancelWorker {
+            fn into_string(self) -> String {
+                match self {
+                    Self::Public(route) => route.worker_name().to_string(),
+                    Self::Owned(name) => name,
+                }
+            }
+        }
+
+        struct PendingStreamCancelGuard<'a> {
+            cancel_sender: &'a RuntimeCancellationSender,
+            worker: Option<CancelWorker>,
+            runtime_request_id: crate::ops::CompactToken,
+            armed: bool,
+        }
+
+        impl PendingStreamCancelGuard<'_> {
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+
+            fn into_owned(mut self) -> InvokeCancelGuard {
+                self.armed = false;
+                let worker_name = self
+                    .worker
+                    .take()
+                    .expect("armed cancel guard has worker")
+                    .into_string();
+                InvokeCancelGuard::new(
+                    self.cancel_sender.clone(),
+                    worker_name,
+                    self.runtime_request_id.to_string(),
+                )
+            }
+        }
+
+        impl Drop for PendingStreamCancelGuard<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if let Some(worker) = self.worker.take() {
+                    let _ = self.cancel_sender.send(RuntimeCommand::Cancel {
+                        worker_name: worker.into_string(),
+                        runtime_request_id: self.runtime_request_id.to_string(),
+                    });
+                }
+            }
+        }
+
+        let cancel_worker = match &target {
+            InvocationTarget::Public(route) => CancelWorker::Public(route.clone()),
+            InvocationTarget::Worker(name) => CancelWorker::Owned(name.clone()),
+        };
+        let runtime_request_id = next_runtime_token_compact("req");
         let stream_span = if tracing::enabled!(Level::DEBUG) {
             let span = tracing::debug_span!(
                 "runtime.invoke_stream",
-                worker.name = %worker_name,
+                worker.name = %target.worker_name(),
                 runtime.request_id = %runtime_request_id,
                 request.id = %request.request_id
             );
@@ -104,8 +169,8 @@ impl RuntimeService {
         } else {
             None
         };
-        async move {
-            let (ready_tx, ready_rx) = oneshot::channel();
+        let run = async move {
+            let (ready_tx, ready_rx) = super::super::local_execution::stream_reply_channel();
             self.sender
                 .send(RuntimeCommand::InvokeStream {
                     target,
@@ -116,15 +181,23 @@ impl RuntimeService {
                 })
                 .await
                 .map_err(|_| PlatformError::internal("runtime thread is not available"))?;
-            let mut cancel_guard =
-                InvokeCancelGuard::new(self.cancel_sender.clone(), worker_name, runtime_request_id);
+            let mut cancel_guard = PendingStreamCancelGuard {
+                cancel_sender: &self.cancel_sender,
+                worker: Some(cancel_worker),
+                runtime_request_id,
+                armed: true,
+            };
 
             let ready = ready_rx
                 .await
                 .map_err(|_| PlatformError::internal("runtime stream channel closed"))?;
             match ready {
                 Ok(mut output) => {
-                    output.body.attach_cancel_guard(cancel_guard);
+                    if output.body.is_completed() {
+                        cancel_guard.disarm();
+                    } else {
+                        output.body.attach_cancel_guard(cancel_guard.into_owned());
+                    }
                     Ok(output)
                 }
                 Err(error) => {
@@ -132,9 +205,12 @@ impl RuntimeService {
                     Err(error)
                 }
             }
+        };
+        if let Some(span) = stream_span {
+            run.instrument(span).await
+        } else {
+            run.await
         }
-        .instrument(stream_span.unwrap_or_else(tracing::Span::none))
-        .await
     }
 
     pub async fn open_websocket(

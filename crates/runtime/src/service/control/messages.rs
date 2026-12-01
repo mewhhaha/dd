@@ -48,10 +48,10 @@ pub(crate) enum RuntimeCommand {
     },
     InvokeStream {
         target: InvocationTarget,
-        runtime_request_id: String,
+        runtime_request_id: crate::ops::CompactToken,
         request: WorkerInvocation,
         request_body: Option<InvokeRequestBodyReceiver>,
-        ready: oneshot::Sender<Result<WorkerStreamOutput>>,
+        ready: super::super::local_execution::StreamReplySender,
     },
     ServiceBindingFetchStart {
         owner_worker: String,
@@ -119,14 +119,16 @@ pub(crate) enum RuntimeCommand {
 }
 pub(in crate::service) enum RuntimeEvent {
     RequestFinished {
-        worker_name: String,
+        worker_name: Arc<str>,
         generation: u64,
         isolate_id: u64,
-        request_id: String,
-        completion_token: String,
+        request_id: crate::ops::CompactToken,
+        completion_token: crate::ops::CompactToken,
         finished_at: Instant,
         wait_until_count: usize,
         completed_stream_body: Option<Bytes>,
+        body_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        known_content_type: Option<&'static str>,
         result: Result<WorkerOutput>,
     },
     WaitUntilFinished {

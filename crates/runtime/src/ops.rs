@@ -129,10 +129,13 @@ impl MemoryOpenHandleRegistry {
 
 pub enum IsolateEventPayload {
     Completion {
-        request_id: String,
-        completion_token: String,
+        request_id: CompactToken,
+        completion_token: CompactToken,
         wait_until_count: usize,
         completed_stream_body: Option<Bytes>,
+        body_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        known_content_type: Option<&'static str>,
+        finished_at: Option<Instant>,
         result: Result<WorkerOutput>,
     },
     WaitUntilDone {
@@ -200,12 +203,13 @@ fn emit_isolate_event_from_rc(
 }
 
 pub(crate) fn current_time_boundary() -> TimeBoundary {
+    current_time_boundary_at(Instant::now())
+}
+
+pub(crate) fn current_time_boundary_at(now: Instant) -> TimeBoundary {
+    let start = *PROCESS_MONO_START.get_or_init(|| now);
     let now_ms = wall_ms();
-    let perf_ms = PROCESS_MONO_START
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_secs_f64()
-        * 1000.0;
+    let perf_ms = now.saturating_duration_since(start).as_secs_f64() * 1000.0;
     TimeBoundary { now_ms, perf_ms }
 }
 
@@ -410,8 +414,8 @@ pub fn register_request_secret_context(
 
 pub fn register_active_request_context(
     state: &mut OpState,
-    request_id: String,
-    completion_token: String,
+    request_id: impl Into<CompactToken>,
+    completion_token: impl Into<CompactToken>,
     request_context_handle: u32,
 ) -> u32 {
     state
@@ -419,8 +423,8 @@ pub fn register_active_request_context(
         .insert(ActiveRequestContext {
             request_context_handle,
             completion_handle: 0,
-            request_id,
-            completion_token,
+            request_id: request_id.into(),
+            completion_token: completion_token.into(),
             wait_until_count: 0,
             wait_until_done_sent: false,
         })

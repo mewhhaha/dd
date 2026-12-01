@@ -57,13 +57,15 @@ pub(in crate::ops) async fn op_memory_read_begin(
         {
             return Err(PlatformError::runtime("memory read request was canceled"));
         }
-        op_state.borrow_mut::<MemoryReadHandles>().insert(
+        let handle = op_state.borrow_mut::<MemoryReadHandles>().insert(
             MemoryReadHandle {
                 request_context_handle,
                 snapshot,
             },
             MEMORY_MAX_READ_HANDLES_PER_REQUEST,
-        )
+        )?;
+        super::mark_memory_handles_touched(&mut op_state);
+        Ok(handle)
     }
     .await;
     result.map_err(|error| {

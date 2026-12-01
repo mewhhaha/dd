@@ -316,6 +316,7 @@ pub struct WorkerDebugRequest {
 pub struct WorkerStreamOutput {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    pub known_content_type: Option<&'static str>,
     pub body: WorkerStreamBody,
 }
 
@@ -325,11 +326,22 @@ pub struct WorkerStreamBody {
 }
 
 enum WorkerStreamSource {
-    Complete(Option<Bytes>),
+    Complete(Option<(Bytes, Option<tokio::sync::OwnedSemaphorePermit>)>),
     Streaming {
         receiver: mpsc::Receiver<Bytes>,
         completion: Option<oneshot::Receiver<Result<()>>>,
     },
+}
+
+struct AdmittedBodyBytes {
+    bytes: Bytes,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for AdmittedBodyBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
 }
 
 impl std::fmt::Debug for WorkerStreamBody {
@@ -355,19 +367,40 @@ impl WorkerStreamBody {
         }
     }
 
-    pub(in crate::service) fn completed(body: Bytes) -> Self {
+    pub(in crate::service) fn completed_admitted(
+        body: Bytes,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Self {
         Self {
-            source: WorkerStreamSource::Complete(Some(body)),
+            source: WorkerStreamSource::Complete(Some((body, permit))),
             cancel_guard: None,
+        }
+    }
+
+    /// Take the response body and its byte-budget permit when already completed.
+    pub fn take_completed_admitted(
+        &mut self,
+    ) -> Option<(Bytes, Option<tokio::sync::OwnedSemaphorePermit>)> {
+        match &mut self.source {
+            WorkerStreamSource::Complete(body) => body.take(),
+            WorkerStreamSource::Streaming { .. } => None,
         }
     }
 
     /// Take the response body when the producer has already completed.
     pub fn take_completed(&mut self) -> Option<Bytes> {
-        match &mut self.source {
-            WorkerStreamSource::Complete(body) => body.take(),
-            WorkerStreamSource::Streaming { .. } => None,
-        }
+        let (bytes, permit) = self.take_completed_admitted()?;
+        Some(match permit {
+            Some(permit) if !bytes.is_empty() => Bytes::from_owner(AdmittedBodyBytes {
+                bytes,
+                _permit: permit,
+            }),
+            _ => bytes,
+        })
+    }
+
+    pub(super) fn is_completed(&self) -> bool {
+        matches!(self.source, WorkerStreamSource::Complete(_))
     }
 
     pub(super) fn attach_cancel_guard(&mut self, mut cancel_guard: InvokeCancelGuard) {

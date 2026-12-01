@@ -10,7 +10,7 @@ pub(super) struct SchedulerState {
     pub(super) internal_receiver: mpsc::Receiver<RuntimeCommand>,
     pub(super) cancellation_receiver: mpsc::UnboundedReceiver<RuntimeCommand>,
     pub(super) event_rx: RuntimeEventReceiver,
-    pub(super) published_idle: Option<Option<(Instant, String, u64, u64)>>,
+    pub(super) published_idle: Option<Option<(Instant, Arc<str>, u64, u64)>>,
 }
 
 impl SchedulerState {
@@ -115,15 +115,20 @@ impl SchedulerState {
             return Err(invoke);
         }
         let isolate = &mut pool.isolates[0];
-        let Ok(permit) = isolate.sender.try_reserve() else {
-            return Err(invoke);
+        // The manager owns the isolate producers. Checking an empty mailbox
+        // under the parked manager lock lets a local isolate take the command
+        // directly without reserving and immediately dropping a channel permit.
+        let local = (keep_local_reply && isolate.sender.capacity() == isolate.sender.max_capacity())
+            .then(|| super::super::local_execution::available(worker, generation, isolate.id))
+            .flatten();
+        let permit = if local.is_none() {
+            let Ok(permit) = isolate.sender.try_reserve() else {
+                return Err(invoke);
+            };
+            Some(permit)
+        } else {
+            None
         };
-        // The manager owns the isolate producers. This reservation owns the
-        // front of an otherwise empty mailbox for the matching local isolate.
-        let local = (keep_local_reply
-            && isolate.sender.capacity() + 1 == isolate.sender.max_capacity())
-        .then(|| super::super::local_execution::available(worker, generation, isolate.id))
-        .flatten();
         let AdmittedStream {
             admission,
             runtime_request_id,
@@ -131,17 +136,18 @@ impl SchedulerState {
             ready,
         } = invoke;
         let dispatched_at = Instant::now();
-        let completion_token = next_runtime_token("done");
-        let completion_meta = Some(PendingReplyMeta {
+        let completion_token = next_runtime_token_compact("done");
+        let completion_meta = tracing::enabled!(Level::DEBUG).then(|| PendingReplyMeta {
             method: request.method.clone(),
             url: request.url.clone(),
             traceparent: None,
             user_request_id: request.request_id.clone(),
         });
-        let command = BuildExecuteCommand {
+        let payload = IsolateExecutePayload {
             wasm_cancel: None,
             runtime_request_id: runtime_request_id.clone(),
             completion_token: completion_token.clone(),
+            request_context: pool.request_context.clone(),
             request,
             request_body: None,
             stream_response: true,
@@ -149,8 +155,7 @@ impl SchedulerState {
             memory_route: None,
             dispatched_at,
             profile_memory_atomic: false,
-        }
-        .into_command(pool.request_context.clone());
+        };
         if isolate.served_requests > 0 {
             pool.stats.reuse_count += 1;
         }
@@ -184,10 +189,12 @@ impl SchedulerState {
         };
         drop(admission);
         if let Some(local) = local {
-            local.schedule(command);
             drop(permit);
+            local.schedule(payload);
         } else {
-            permit.send(command);
+            permit
+                .expect("non-local direct start holds a mailbox permit")
+                .send(IsolateCommand::Execute(Box::new(payload)));
         }
         pool.log_stats("dispatch");
         Ok(ticket)
@@ -216,8 +223,8 @@ pub(super) enum Mailbox {
 pub(super) struct AdmittedTicket {
     generation: u64,
     isolate: u64,
-    request: String,
-    completion: String,
+    request: crate::ops::CompactToken,
+    completion: crate::ops::CompactToken,
     direct: bool,
     local_reply: Option<DirectStreamReply>,
 }
@@ -228,7 +235,7 @@ struct DirectStreamReply {
     worker: Arc<str>,
     dispatched_at: Instant,
     completion_meta: Option<PendingReplyMeta>,
-    ready: oneshot::Sender<Result<WorkerStreamOutput>>,
+    ready: super::super::local_execution::StreamReplySender,
 }
 
 impl DirectStreamReply {
@@ -271,24 +278,31 @@ impl DirectStreamReply {
         );
     }
 
-    fn complete(self, output: WorkerOutput, body: Bytes) -> CompletedStreamDelivery {
+    fn complete(
+        self,
+        output: WorkerOutput,
+        body: Bytes,
+        body_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        known_content_type: Option<&'static str>,
+    ) -> CompletedStreamDelivery {
         CompletedStreamDelivery {
             unused_reply: None,
             ready: self.ready,
             output: WorkerStreamOutput {
                 status: output.status,
                 headers: output.headers,
-                body: WorkerStreamBody::completed(body),
+                known_content_type,
+                body: WorkerStreamBody::completed_admitted(body, body_permit),
             },
         }
     }
 }
 
 struct AdmittedStream {
-    admission: QueueAdmission,
-    runtime_request_id: String,
+    admission: Option<QueueAdmission>,
+    runtime_request_id: crate::ops::CompactToken,
     request: WorkerInvocation,
-    ready: oneshot::Sender<Result<WorkerStreamOutput>>,
+    ready: super::super::local_execution::StreamReplySender,
 }
 
 pub(in crate::service) struct IdleScheduler {
@@ -313,6 +327,76 @@ impl IdleScheduler {
         state.offered = true;
         assert!(slot.replace(state).is_none());
         Parked(self)
+    }
+
+    /// Dispatches a bodyless GET/HEAD InvokeStream directly to an idle local
+    /// isolate without reserving/dropping queue admission or boxing the command.
+    pub(super) fn try_dispatch_direct(
+        &self,
+        command: RuntimeCommand,
+    ) -> std::result::Result<(), RuntimeCommand> {
+        if !self.direct {
+            return Err(command);
+        }
+        let RuntimeCommand::InvokeStream {
+            target,
+            request: http,
+            request_body: None,
+            ..
+        } = &command
+        else {
+            return Err(command);
+        };
+        if !matches!(http.method.as_str(), "GET" | "HEAD") || !http.body.is_empty() {
+            return Err(command);
+        }
+        let Ok(mut slot) = self.state.try_lock() else {
+            return Err(command);
+        };
+        let Some(worker) = slot.as_mut() else {
+            return Err(command);
+        };
+        if !worker.offered || !worker.eligible(target) {
+            return Err(command);
+        }
+        let RuntimeCommand::InvokeStream {
+            target,
+            runtime_request_id,
+            request,
+            request_body: None,
+            ready,
+        } = command
+        else {
+            unreachable!()
+        };
+        let invoke = AdmittedStream {
+            admission: None,
+            runtime_request_id,
+            request,
+            ready,
+        };
+        match worker.try_start_direct(
+            target.worker_name(),
+            invoke,
+            self.terminal && self.local_reply,
+        ) {
+            Ok(ticket) => {
+                worker.offered = false;
+                if self.terminal {
+                    worker.ticket = Some(ticket);
+                }
+                worker.publish_idle(target.worker_name());
+                tracing::trace!(target: "dd_direct_admission", worker_name = target.worker_name(), "dispatched without a queue");
+                Ok(())
+            }
+            Err(unsent) => Err(RuntimeCommand::InvokeStream {
+                target,
+                runtime_request_id: unsent.runtime_request_id,
+                request: unsent.request,
+                request_body: None,
+                ready: unsent.ready,
+            }),
+        }
     }
 
     pub(super) fn try_dispatch(
@@ -348,7 +432,6 @@ impl IdleScheduler {
             return Err(command);
         }
         worker.offered = false;
-        let worker_name = target.worker_name().to_string();
         let RuntimeCommand::Admitted { command, admission } = command else {
             unreachable!()
         };
@@ -363,19 +446,23 @@ impl IdleScheduler {
             unreachable!()
         };
         let invoke = AdmittedStream {
-            admission,
+            admission: Some(admission),
             runtime_request_id,
             request,
             ready,
         };
         let invoke = if self.direct {
-            match worker.try_start_direct(&worker_name, invoke, self.terminal && self.local_reply) {
+            match worker.try_start_direct(
+                target.worker_name(),
+                invoke,
+                self.terminal && self.local_reply,
+            ) {
                 Ok(ticket) => {
                     if self.terminal {
                         worker.ticket = Some(ticket);
                     }
-                    worker.publish_idle(&worker_name);
-                    tracing::trace!(target: "dd_direct_admission", worker_name, "dispatched without a queue");
+                    worker.publish_idle(target.worker_name());
+                    tracing::trace!(target: "dd_direct_admission", worker_name = target.worker_name(), "dispatched without a queue");
                     return Ok(());
                 }
                 Err(unsent) => unsent,
@@ -389,12 +476,14 @@ impl IdleScheduler {
             request,
             ready,
         } = invoke;
+        let worker_name = target.worker_name().to_string();
         let tag = self.terminal.then(|| runtime_request_id.clone());
+        let target_generation = target.generation();
         worker.manager.enqueue_stream_request(
-            Some(admission),
-            target.worker_name().to_string(),
-            target.generation(),
-            runtime_request_id,
+            admission,
+            target.into_worker_name(),
+            target_generation,
+            runtime_request_id.to_string(),
             request,
             None,
             ready,
@@ -407,12 +496,12 @@ impl IdleScheduler {
                 let [isolate] = pool.isolates.as_slice() else {
                     return None;
                 };
-                let pending = isolate.pending_replies.get(&request)?;
+                let pending = isolate.pending_replies.get(request.as_str())?;
                 Some(AdmittedTicket {
                     generation: entry.current_generation,
                     isolate: isolate.id,
                     request,
-                    completion: pending.completion_token.clone(),
+                    completion: crate::ops::CompactToken::from(pending.completion_token.as_str()),
                     direct: false,
                     local_reply: None,
                 })
@@ -435,10 +524,12 @@ impl IdleScheduler {
             isolate_id,
             request_id,
             completion_token,
+            finished_at,
             wait_until_count: 0,
             completed_stream_body: Some(_),
+            body_permit: _,
+            known_content_type: _,
             result: Ok(_),
-            ..
         } = &event
         else {
             return Err(event);
@@ -465,7 +556,7 @@ impl IdleScheduler {
         {
             return Err(event);
         }
-        let Some(entry) = state.manager.workers.get_mut(worker_name) else {
+        let Some(entry) = state.manager.workers.get_mut(worker_name.as_ref()) else {
             return Err(event);
         };
         if entry.current_generation != *generation || entry.pools.len() != 1 {
@@ -491,27 +582,29 @@ impl IdleScheduler {
             && !tracing::enabled!(target: "runtime::service::dispatch::completion", Level::DEBUG);
         if let Some(reply) = &ticket.local_reply {
             if !direct
-                || reply.dispatched_at.elapsed() >= state.manager.config.request_wall_timeout
-                || reply.worker.as_ref() != worker_name
+                || finished_at.saturating_duration_since(reply.dispatched_at)
+                    >= state.manager.config.request_wall_timeout
+                || reply.worker.as_ref() != worker_name.as_ref()
             {
                 return Err(event);
             }
         } else {
-            let Some(pending) = isolate.pending_replies.get(request_id) else {
+            let Some(pending) = isolate.pending_replies.get(request_id.as_str()) else {
                 return Err(event);
             };
-            let Some(stream) = state.manager.stream_registrations.get(request_id) else {
+            let Some(stream) = state.manager.stream_registrations.get(request_id.as_str()) else {
                 return Err(event);
             };
-            if pending.dispatched_at.elapsed() >= state.manager.config.request_wall_timeout
+            if finished_at.saturating_duration_since(pending.dispatched_at)
+                >= state.manager.config.request_wall_timeout
                 || pending.canceled
                 || pending.internal_origin
                 || !matches!(pending.kind, PendingReplyKind::Stream)
                 || &pending.completion_token != completion_token
                 || pending.active_memory_lease.is_some()
                 || pending.memory_outbox_shard.is_some()
-                || &stream.worker_name != worker_name
-                || stream.completion_token.as_ref() != Some(completion_token)
+                || stream.worker_name.as_str() != worker_name.as_ref()
+                || stream.completion_token.as_deref() != Some(completion_token.as_str())
                 || stream.ready.is_none()
                 || stream.pending_send.is_some()
                 || stream.body_sender.is_some()
@@ -529,6 +622,8 @@ impl IdleScheduler {
             finished_at,
             wait_until_count,
             completed_stream_body,
+            body_permit,
+            known_content_type,
             result,
         } = event
         else {
@@ -537,15 +632,17 @@ impl IdleScheduler {
         let ticket = state.ticket.take().expect("checked terminal ticket");
         if direct {
             isolate.inflight_count -= 1;
-            isolate.last_used_at = Instant::now();
+            isolate.last_used_at = finished_at;
             if ticket.local_reply.is_none() {
-                isolate.pending_replies.remove(&request_id);
+                isolate.pending_replies.remove(request_id.as_str());
             }
             pool.log_stats("complete");
             let delivery = if let Some(reply) = ticket.local_reply {
                 Some(reply.complete(
                     result.expect("checked successful direct reply"),
                     completed_stream_body.expect("checked completed direct reply body"),
+                    body_permit,
+                    known_content_type,
                 ))
             } else {
                 state.manager.complete_stream_registration(
@@ -554,30 +651,34 @@ impl IdleScheduler {
                     &completion_token,
                     result,
                     completed_stream_body,
+                    body_permit,
+                    known_content_type,
                 )
             };
             state.manager.clear_revalidation_for_request(&request_id);
             state.publish_idle(&worker_name);
             state.offered = true;
             drop(slot);
-            tracing::trace!(target: "dd_direct_admission", worker_name, "completed without dispatching a pool");
+            tracing::trace!(target: "dd_direct_admission", worker_name = %worker_name, "completed without dispatching a pool");
             if let Some(delivery) = delivery {
-                if delivery.deliver() {
-                    super::super::local_execution::mark_delivered();
+                if delivery.deliver_local_sync() {
+                    super::super::local_execution::mark_delivered(finished_at);
                 }
             }
             return Ok(());
         }
         let delivery = state.manager.finish_request(
             FinishRequest {
-                worker_name: worker_name.clone(),
+                worker_name: worker_name.as_ref().to_owned(),
                 generation,
                 isolate_id,
-                request_id,
-                completion_token,
+                request_id: request_id.to_string(),
+                completion_token: completion_token.to_string(),
                 finished_at,
                 wait_until_count,
                 completed_stream_body,
+                body_permit,
+                known_content_type,
                 result,
             },
             event_tx,
@@ -590,7 +691,7 @@ impl IdleScheduler {
         state.offered = true;
         drop(slot);
         if tracing::enabled!(tracing::Level::TRACE) {
-            tracing::trace!(target:"dd_scheduler_assist",worker_name,"isolate completed admitted stream");
+            tracing::trace!(target:"dd_scheduler_assist", worker_name = %worker_name, "isolate completed admitted stream");
         }
         if let Some(delivery) = delivery {
             delivery.deliver();

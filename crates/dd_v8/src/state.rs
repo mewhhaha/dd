@@ -1,12 +1,68 @@
 use futures_util::task::AtomicWaker;
 use std::any::{Any, TypeId, type_name};
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::Arc;
+
+#[derive(Default)]
+struct TypeIdHasher(u64);
+
+impl TypeIdHasher {
+    #[inline]
+    fn mix(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 ^= self.0 >> 32;
+    }
+}
+
+impl Hasher for TypeIdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.mix(u64::from_ne_bytes(chunk.try_into().expect("8-byte chunk")));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.mix(u64::from_ne_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_u128(&mut self, i: u128) {
+        self.mix(i as u64);
+        self.mix((i >> 64) as u64);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct BuildTypeIdHasher;
+
+impl BuildHasher for BuildTypeIdHasher {
+    type Hasher = TypeIdHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        TypeIdHasher(0)
+    }
+}
 
 /// Per-runtime host state, keyed by type. Ops read and write it; the host
 /// fills it before running any script.
 pub struct OpState {
-    values: HashMap<TypeId, Box<dyn Any>>,
+    values: HashMap<TypeId, Box<dyn Any>, BuildTypeIdHasher>,
     /// Wakes the runtime's event loop. Anything that makes progress possible
     /// outside an op future (a queue the loop drains, for instance) wakes it.
     pub waker: Arc<AtomicWaker>,
@@ -15,7 +71,7 @@ pub struct OpState {
 impl OpState {
     pub(crate) fn new(waker: Arc<AtomicWaker>) -> Self {
         Self {
-            values: HashMap::new(),
+            values: HashMap::with_hasher(BuildTypeIdHasher),
             waker,
         }
     }

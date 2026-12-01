@@ -39,6 +39,7 @@ impl WorkerManager {
             let _ = ready.send(Ok(WorkerStreamOutput {
                 status,
                 headers,
+                known_content_type: None,
                 body: WorkerStreamBody::new(body, completed),
             }));
         }
@@ -271,6 +272,7 @@ impl WorkerManager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn complete_stream_registration(
         &mut self,
         worker_name: &str,
@@ -278,6 +280,8 @@ impl WorkerManager {
         completion_token: &str,
         result: Result<WorkerOutput>,
         completed_stream_body: Option<Bytes>,
+        body_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        known_content_type: Option<&'static str>,
     ) -> Option<CompletedStreamDelivery> {
         let Some(mut registration) = self.stream_registrations.remove(request_id) else {
             return None;
@@ -304,7 +308,8 @@ impl WorkerManager {
                         output: WorkerStreamOutput {
                             status: output.status,
                             headers: output.headers,
-                            body: WorkerStreamBody::completed(body),
+                            known_content_type,
+                            body: WorkerStreamBody::completed_admitted(body, body_permit),
                         },
                     });
                 }

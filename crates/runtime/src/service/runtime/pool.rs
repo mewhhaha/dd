@@ -28,19 +28,19 @@ impl BuildExecuteCommand {
             wasm_cancel,
             profile_memory_atomic,
         } = self;
-        IsolateCommand::Execute {
-            runtime_request_id,
-            completion_token,
-            request_context: Box::new(request_context),
-            request: Box::new(request),
+        IsolateCommand::Execute(Box::new(IsolateExecutePayload {
+            runtime_request_id: runtime_request_id.into(),
+            completion_token: completion_token.into(),
+            request_context,
+            request,
             request_body,
             stream_response,
-            memory_call: Box::new(memory_call),
-            memory_route: Box::new(memory_route),
+            memory_call: memory_call.map(Box::new),
+            memory_route: memory_route.map(Box::new),
             dispatched_at,
             wasm_cancel,
             profile_memory_atomic,
-        }
+        }))
     }
 }
 

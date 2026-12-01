@@ -1292,6 +1292,7 @@ fn worker_fetch_hibernates_and_resumes_across_real_http_io() {
                 request_body_stream_handle: 0,
                 stream_response: false,
                 memory_call: None,
+                dispatched_at: None,
                 request: WorkerInvocation {
                     request_id: "req-hibernate-1".to_string(),
                     method: "GET".to_string(),

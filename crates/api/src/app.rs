@@ -1,7 +1,10 @@
 #[path = "worker_connection.rs"]
 mod worker_connection;
 use crate::handlers::invocation::handle_dev_worker_request;
-use crate::handlers::{handle_private_request, handle_public_request};
+use crate::handlers::{
+    PublicRequestStart, execute_prepared_invocation, handle_private_request, respond,
+    start_public_request, track_response,
+};
 use crate::state::AppState;
 use crate::{DEFAULT_INVOKE_MAX_BODY_BYTES, ServerLimits};
 use common::{PlatformError, Result};
@@ -181,61 +184,111 @@ async fn serve_listener(
         let state = state.clone();
         let kind = kind.clone();
         let limits = limits.clone();
-        let affinity = if matches!(kind, ListenerKind::Public) {
-            worker_connection::Affinity::configure(&state.public_base_domain)
-        } else {
-            None
-        };
-        let io = TokioIo::new(worker_connection::LaneTcpStream::new(
-            stream,
-            affinity.as_ref(),
-        ));
-        let observation = affinity.clone();
-        let connection = async move {
-            let _permit = permit;
-            let service = service_fn(move |request: Request<Incoming>| {
-                let state = state.clone();
-                let kind = kind.clone();
-                let observation = observation.clone();
-                if let Some(obs) = &observation {
-                    obs.observe(&request);
-                }
-                async move {
-                    let response = match &kind {
-                        ListenerKind::Public => handle_public_request(state, request).await,
-                        ListenerKind::Private => handle_private_request(state, request).await,
-                        ListenerKind::Worker(name) => {
-                            handle_dev_worker_request(state, request, name.clone()).await
+        match kind {
+            ListenerKind::Public => {
+                let affinity = worker_connection::Affinity::configure(&state.public_base_domain);
+                let io = TokioIo::new(worker_connection::LaneTcpStream::new(
+                    stream,
+                    affinity.as_ref(),
+                ));
+                let observation = affinity.clone();
+                let connection = async move {
+                    let _permit = permit;
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let observation = if let Some(obs) = &observation {
+                            obs.observe(&request);
+                            obs.needs_response_notification().then(|| obs.clone())
+                        } else {
+                            None
+                        };
+                        let started = start_public_request(state.clone(), request);
+                        async move {
+                            let response = match started {
+                                PublicRequestStart::Ready(response) => response,
+                                PublicRequestStart::Fast {
+                                    state,
+                                    prepared,
+                                    active_request,
+                                } => track_response(
+                                    respond(execute_prepared_invocation(state, prepared).await),
+                                    active_request,
+                                ),
+                                PublicRequestStart::Slow(fut) => fut.await,
+                            };
+                            if let Some(obs) = observation
+                                && response.status().is_success()
+                            {
+                                obs.responded();
+                            }
+                            Ok::<_, Infallible>(response)
                         }
-                    };
-                    if let Some(obs) = observation
-                        && response.status().is_success()
-                    {
-                        obs.responded();
-                    }
-                    Ok::<_, Infallible>(response)
+                    });
+                    serve_http_connection(io, service, &limits, remote_addr).await;
+                };
+                if let Some(affinity) = affinity {
+                    tokio::spawn(worker_connection::serve(affinity, connection));
+                } else {
+                    tokio::spawn(connection);
                 }
-            });
-
-            let mut builder = AutoBuilder::new(TokioExecutor::new());
-            builder
-                .http1()
-                .timer(TokioTimer::new())
-                .header_read_timeout(limits.header_read_timeout)
-                .max_headers(limits.max_headers);
-            builder
-                .http2()
-                .timer(TokioTimer::new())
-                .keep_alive_interval(limits.http2_keep_alive_interval)
-                .keep_alive_timeout(limits.http2_keep_alive_timeout);
-            if let Err(error) = builder.serve_connection_with_upgrades(io, service).await {
-                error!(%remote_addr, error = %error, "http connection failed");
             }
-        };
-        if let Some(affinity) = affinity {
-            tokio::spawn(worker_connection::serve(affinity, connection));
-        } else {
-            tokio::spawn(connection);
+            ListenerKind::Private => {
+                let io = TokioIo::new(worker_connection::LaneTcpStream::new(stream, None));
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let state = state.clone();
+                        async move {
+                            Ok::<_, Infallible>(handle_private_request(state, request).await)
+                        }
+                    });
+                    serve_http_connection(io, service, &limits, remote_addr).await;
+                });
+            }
+            ListenerKind::Worker(name) => {
+                let io = TokioIo::new(worker_connection::LaneTcpStream::new(stream, None));
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let service = service_fn(move |request: Request<Incoming>| {
+                        let state = state.clone();
+                        let name = name.clone();
+                        async move {
+                            Ok::<_, Infallible>(
+                                handle_dev_worker_request(state, request, name).await,
+                            )
+                        }
+                    });
+                    serve_http_connection(io, service, &limits, remote_addr).await;
+                });
+            }
         }
+    }
+}
+
+async fn serve_http_connection<S>(
+    io: TokioIo<worker_connection::LaneTcpStream>,
+    service: S,
+    limits: &ServerLimits,
+    remote_addr: SocketAddr,
+) where
+    S: hyper::service::Service<
+            Request<Incoming>,
+            Response = http::Response<crate::handlers::ResponseBody>,
+            Error = Infallible,
+        >,
+    S::Future: Future<Output = std::result::Result<S::Response, S::Error>> + Send + 'static,
+{
+    let mut builder = AutoBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.header_read_timeout)
+        .max_headers(limits.max_headers);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(limits.http2_keep_alive_interval)
+        .keep_alive_timeout(limits.http2_keep_alive_timeout);
+    if let Err(error) = builder.serve_connection_with_upgrades(io, service).await {
+        error!(%remote_addr, error = %error, "http connection failed");
     }
 }

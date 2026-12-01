@@ -59,6 +59,14 @@ pub(super) fn op_sorted_headers(_state: &mut OpState, list: List) -> List {
 
 /// Produce the Fetch sort-and-combine order for iteration or the HTTP response.
 pub(crate) fn sorted_headers(mut list: List) -> List {
+    if list.len() <= 1 {
+        if let Some((name, _)) = list.first_mut()
+            && name.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            name.make_ascii_lowercase();
+        }
+        return list;
+    }
     for (name, _) in &mut list {
         name.make_ascii_lowercase();
     }

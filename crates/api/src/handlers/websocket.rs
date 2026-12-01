@@ -499,6 +499,9 @@ fn sanitize_websocket_handshake_headers(headers: Vec<(String, String)>) -> Vec<(
 }
 
 pub(super) fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    if headers.len() < 2 {
+        return false;
+    }
     let Some(connection_value) = headers
         .get("connection")
         .and_then(|value| value.to_str().ok())

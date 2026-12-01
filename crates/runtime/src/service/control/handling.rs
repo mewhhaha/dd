@@ -12,7 +12,7 @@ impl WorkerManager {
         runtime_request_id: String,
         request: WorkerInvocation,
         request_body: Option<InvokeRequestBodyReceiver>,
-        ready: oneshot::Sender<Result<WorkerStreamOutput>>,
+        ready: super::super::local_execution::StreamReplySender,
         event_tx: &RuntimeEventSender,
     ) {
         self.register_stream(worker_name.clone(), runtime_request_id.clone(), ready);
@@ -169,7 +169,7 @@ impl WorkerManager {
                     queue_admission,
                     target.into_worker_name(),
                     target_generation,
-                    runtime_request_id,
+                    runtime_request_id.to_string(),
                     request,
                     request_body,
                     ready,
@@ -353,18 +353,22 @@ impl WorkerManager {
                 finished_at,
                 wait_until_count,
                 completed_stream_body,
+                body_permit,
+                known_content_type,
                 result,
             } => {
                 let delivery = self.finish_request(
                     FinishRequest {
-                        worker_name: worker_name.clone(),
+                        worker_name: worker_name.as_ref().to_owned(),
                         generation,
                         isolate_id,
-                        request_id,
-                        completion_token,
+                        request_id: request_id.to_string(),
+                        completion_token: completion_token.to_string(),
                         finished_at,
                         wait_until_count,
                         completed_stream_body,
+                        body_permit,
+                        known_content_type,
                         result,
                     },
                     event_tx,

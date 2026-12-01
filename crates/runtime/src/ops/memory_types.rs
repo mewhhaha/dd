@@ -1,5 +1,8 @@
 use super::*;
 
+#[derive(Default)]
+pub(crate) struct MemoryHandlesTouched(pub(crate) bool);
+
 pub(crate) type MemoryCommandHandles = OwnedHandleTable<MemoryCommandHandle>;
 
 pub(crate) struct MemoryCommandHandle {

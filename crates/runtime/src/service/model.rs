@@ -270,7 +270,7 @@ pub(super) struct WebSocketFrameReply {
 pub(super) struct StreamRegistration {
     pub(super) worker_name: String,
     pub(super) completion_token: Option<String>,
-    pub(super) ready: Option<oneshot::Sender<Result<WorkerStreamOutput>>>,
+    pub(super) ready: Option<super::local_execution::StreamReplySender>,
     pub(super) body_sender: Option<mpsc::Sender<Bytes>>,
     pub(super) completion: Option<oneshot::Sender<Result<()>>>,
     pub(super) pending_send: Option<tokio::task::JoinHandle<()>>,
@@ -584,7 +584,7 @@ pub(super) struct TraceResultMeta {
 
 pub(super) struct CompletedStreamDelivery {
     pub(super) unused_reply: Option<InvocationReply>,
-    pub(super) ready: oneshot::Sender<Result<WorkerStreamOutput>>,
+    pub(super) ready: super::local_execution::StreamReplySender,
     pub(super) output: WorkerStreamOutput,
 }
 
@@ -592,6 +592,11 @@ impl CompletedStreamDelivery {
     pub(super) fn deliver(self) -> bool {
         drop(self.unused_reply);
         self.ready.send(Ok(self.output)).is_ok()
+    }
+
+    pub(super) fn deliver_local_sync(self) -> bool {
+        drop(self.unused_reply);
+        self.ready.send_local_sync(Ok(self.output)).is_ok()
     }
 }
 
@@ -604,6 +609,8 @@ pub(super) struct FinishRequest {
     pub(super) finished_at: Instant,
     pub(super) wait_until_count: usize,
     pub(super) completed_stream_body: Option<Bytes>,
+    pub(super) body_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub(super) known_content_type: Option<&'static str>,
     pub(super) result: Result<WorkerOutput>,
 }
 

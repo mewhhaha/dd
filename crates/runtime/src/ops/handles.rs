@@ -10,6 +10,7 @@ use std::collections::HashMap;
 /// of its own.
 pub(crate) struct HandleTable<T> {
     next: u32,
+    slot: Option<(u32, T)>,
     values: HashMap<u32, T>,
 }
 
@@ -17,6 +18,7 @@ impl<T> Default for HandleTable<T> {
     fn default() -> Self {
         Self {
             next: 0,
+            slot: None,
             values: HashMap::new(),
         }
     }
@@ -24,34 +26,73 @@ impl<T> Default for HandleTable<T> {
 
 impl<T> HandleTable<T> {
     pub(crate) fn insert(&mut self, value: T) -> u32 {
-        loop {
+        let handle = loop {
             self.next = self.next.wrapping_add(1);
-            if self.next != 0 && !self.values.contains_key(&self.next) {
-                self.values.insert(self.next, value);
-                return self.next;
+            if self.next != 0
+                && self.slot.as_ref().is_none_or(|(key, _)| *key != self.next)
+                && !self.values.contains_key(&self.next)
+            {
+                break self.next;
             }
+        };
+        if self.slot.is_none() && self.values.is_empty() {
+            self.slot = Some((handle, value));
+            return handle;
         }
+        if let Some((key, existing)) = self.slot.take() {
+            self.values.insert(key, existing);
+        }
+        self.values.insert(handle, value);
+        handle
     }
 
     pub(crate) fn get(&self, handle: u32) -> Option<&T> {
+        if let Some((key, value)) = &self.slot {
+            return (*key == handle).then_some(value);
+        }
         self.values.get(&handle)
     }
 
     pub(crate) fn get_mut(&mut self, handle: u32) -> Option<&mut T> {
+        if let Some((key, value)) = &mut self.slot {
+            return (*key == handle).then_some(value);
+        }
         self.values.get_mut(&handle)
     }
 
     pub(crate) fn remove(&mut self, handle: u32) -> Option<T> {
-        self.values.remove(&handle)
+        if let Some((key, _)) = &self.slot {
+            if *key == handle {
+                return self.slot.take().map(|(_, value)| value);
+            }
+            return None;
+        }
+        let removed = self.values.remove(&handle)?;
+        if self.values.len() == 1 {
+            self.slot = self.values.drain().next();
+        }
+        Some(removed)
     }
 
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
+        if let Some((_, value)) = &self.slot {
+            if !keep(value) {
+                self.slot = None;
+            }
+            return;
+        }
+        if self.values.is_empty() {
+            return;
+        }
         self.values.retain(|_, value| keep(value));
+        if self.values.len() == 1 {
+            self.slot = self.values.drain().next();
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.values.len()
+        self.values.len() + usize::from(self.slot.is_some())
     }
 }
 
@@ -129,8 +170,12 @@ impl<T: OwnedHandle> OwnedHandleTable<T> {
 
     /// Drops every value `owner` holds.
     pub(crate) fn clear_owner(&mut self, owner: u32) {
-        self.handles.retain(|value| value.owner() != owner);
-        self.usage.remove(&owner);
+        if self.usage.is_empty() {
+            return;
+        }
+        if self.usage.remove(&owner).is_some() {
+            self.handles.retain(|value| value.owner() != owner);
+        }
     }
 
     /// What `owner`'s values count against its limit.
@@ -152,6 +197,7 @@ mod tests {
     fn handles_skip_zero_and_live_handles_when_they_wrap() {
         let mut table = HandleTable {
             next: u32::MAX - 1,
+            slot: None,
             values: HashMap::new(),
         };
         let last = table.insert("last");

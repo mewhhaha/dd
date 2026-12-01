@@ -19,6 +19,63 @@ where
     )
 }
 
+pub(crate) enum PublicRequestStart {
+    Ready(Response<ResponseBody>),
+    Fast {
+        state: AppState,
+        prepared: invocation::PreparedInvocation,
+        active_request: ActiveRequestGuard,
+    },
+    Slow(Pin<Box<dyn std::future::Future<Output = Response<ResponseBody>> + Send>>),
+}
+
+pub(crate) fn start_public_request<B>(state: AppState, request: Request<B>) -> PublicRequestStart
+where
+    B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::fmt::Display + Send + Sync + 'static,
+{
+    let method = request.method();
+    let path = request.uri().path();
+    if request_may_run_while_draining(method, path) {
+        return PublicRequestStart::Slow(Box::pin(handle_public_request(state, request)));
+    }
+    let Some(active_request) = state.operations.try_begin_request() else {
+        return PublicRequestStart::Ready(respond(Err(
+            PlatformError::overloaded("service is draining").into(),
+        )));
+    };
+    if (*method == Method::GET && matches!(path, "/healthz" | "/readyz"))
+        || (*method == Method::POST && path == "/v1/deploy")
+        || public_route_is_reserved(path)
+        || is_websocket_upgrade(request.headers())
+        || !request_method_forbids_body(method)
+        || !request.body().is_end_stream()
+    {
+        return PublicRequestStart::Slow(Box::pin(async move {
+            track_response(
+                respond(route_public_request(state, request).await),
+                active_request,
+            )
+        }));
+    }
+    // Extract and drop `Request<B>` synchronously before Hyper's `poll_read`
+    // immediately calls `poll_read_keep_alive` -> `read_buf.reserve(8192)`, so
+    // `BytesMut` sees `is_unique() == true` and reclaims the 8 KiB read buffer
+    // in place without allocating.
+    let (parts, body) = request.into_parts();
+    drop(body);
+    let prepared = invocation::prepare_public_get_sync(&state, &parts);
+    drop(parts);
+    match prepared {
+        Ok(prepared) => PublicRequestStart::Fast {
+            state,
+            prepared,
+            active_request,
+        },
+        Err(error) => PublicRequestStart::Ready(track_response(respond(Err(error)), active_request)),
+    }
+}
+
 pub async fn handle_public_request<B>(
     state: AppState,
     request: Request<B>,
@@ -28,7 +85,7 @@ where
     B::Error: std::fmt::Display + Send + Sync + 'static,
 {
     if request_may_run_while_draining(request.method(), request.uri().path()) {
-        return respond(route_public_request(state, request).await);
+        return Box::pin(async move { respond(route_public_request(state, request).await) }).await;
     }
     let Some(active_request) = state.operations.try_begin_request() else {
         return respond(Err(PlatformError::overloaded("service is draining").into()));
@@ -206,22 +263,10 @@ where
         )?);
     }
     if request.method() == Method::GET && path == "/readyz" {
-        return readiness_response(&state).await;
+        return Box::pin(readiness_response(&state)).await;
     }
     if request.method() == Method::POST && path == "/v1/deploy" {
-        let token = bearer_token_from_headers(request.headers())
-            .ok_or_else(|| PlatformError::unauthorized("public deploy requires a token"))?
-            .to_string();
-        state.deploy_tokens.preflight(&token).await?;
-        let (payload, upload_permit): (DeployRequest, _) =
-            read_control_json_body(&state, request.into_body()).await?;
-        validate_deploy_request(&payload)?;
-        state
-            .deploy_tokens
-            .authorize_deploy(&token, &payload)
-            .await?;
-        let response = deploy_admitted_worker(state, payload, upload_permit).await?;
-        return Ok(json_response(StatusCode::OK, &response)?);
+        return Box::pin(handle_public_deploy(state, request)).await;
     }
     if public_route_is_reserved(path) {
         return Err(PlatformError::not_found("not found").into());
@@ -232,6 +277,29 @@ where
         None
     };
     invoke_worker_public(state, request, ws_upgrade).await
+}
+
+async fn handle_public_deploy<B>(
+    state: AppState,
+    request: Request<B>,
+) -> ApiResult<Response<ResponseBody>>
+where
+    B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::fmt::Display + Send + Sync + 'static,
+{
+    let token = bearer_token_from_headers(request.headers())
+        .ok_or_else(|| PlatformError::unauthorized("public deploy requires a token"))?
+        .to_string();
+    state.deploy_tokens.preflight(&token).await?;
+    let (payload, upload_permit): (DeployRequest, _) =
+        read_control_json_body(&state, request.into_body()).await?;
+    validate_deploy_request(&payload)?;
+    state
+        .deploy_tokens
+        .authorize_deploy(&token, &payload)
+        .await?;
+    let response = deploy_admitted_worker(state, payload, upload_permit).await?;
+    Ok(json_response(StatusCode::OK, &response)?)
 }
 
 async fn readiness_response(state: &AppState) -> ApiResult<Response<ResponseBody>> {
