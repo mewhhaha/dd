@@ -615,7 +615,7 @@ const tryCompleteFlatText = op_try_response_complete_stream_inline.tryFlatText;
 // Completes a settled worker response, using the zero-stream inline path for
 // buffered static responses and falling back to the async reader otherwise.
 // The private compiled continuation may supply a proved default text instead.
-const completeSettledResponse = (requestContext, response, provenDefaultText = undefined) => {
+const completeSettledResponse = (requestContext, response, provenDefaultText) => {
   try {
     let staticBody = provenDefaultText;
     let headers = defaultTextResponseHeader;
@@ -789,7 +789,7 @@ ExecutionContextPrototype.sleep = sleep;
 // it went.
 const executeWorker = (
   requestContext, url, headers, inputRequestId, body, memoryCall, knownMethod, projectRequestUrl,
-  proveDefaultText = false,
+  proveDefaultText,
 ) => {
   const deployment = workerDeployment;
   if (deployment === null) {
