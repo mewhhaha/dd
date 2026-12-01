@@ -2,6 +2,7 @@
 // hooks and callback exceptions must run as ordinary worker JavaScript.
 return (() => {
   const { core, primordials: p } = __bootstrap;
+  const { ObjectGetPrototypeOf, ObjectPrototypeIsPrototypeOf } = p;
   const { privateCustomInspect } = core.loadExtScript("ext:web/console.js");
   const converters = { __proto__: null };
   const brand = p.Symbol("web interface");
@@ -53,9 +54,12 @@ return (() => {
     if (value === null || (typeof value !== "object" && typeof value !== "function")) return false;
     // Continue the same prototype walk from the first observed parent, so a
     // Proxy's getPrototypeOf hook still runs once per link.
-    const parent = p.ObjectGetPrototypeOf(value);
-    return (parent === proto || (parent !== null && p.ObjectPrototypeIsPrototypeOf(proto, parent)))
-      && value[brand] === brand;
+    const parent = ObjectGetPrototypeOf(value);
+    if (parent !== proto && (parent === null || !ObjectPrototypeIsPrototypeOf(proto, parent))) {
+      return false;
+    }
+    const key = brand;
+    return value[key] === key;
   }
   function assertBranded(self, proto, name) {
     if (!branded(self, proto)) {
