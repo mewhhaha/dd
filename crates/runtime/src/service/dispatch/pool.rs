@@ -165,7 +165,7 @@ impl WorkerManager {
                     pool.stats.reuse_count += 1;
                 }
                 let pending_kind = pending_invoke.reply_kind.clone();
-                let completion_meta = Some(PendingReplyMeta {
+                let completion_meta = needs_completion_meta.then(|| PendingReplyMeta {
                     method: pending_invoke.request.method.clone(),
                     url: pending_invoke.request.url.clone(),
                     traceparent: traceparent.clone(),

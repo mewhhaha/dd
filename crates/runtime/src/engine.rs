@@ -95,6 +95,7 @@ fn record_bootstrap_runtime(ops: Vec<OpDecl>) -> Result<JsRuntime> {
 /// all 20 Web Platform scripts, primordials, core, web/init, dd bootstrap, and
 /// execute_worker compiled directly into native machine code by Scriptw + wtime.
 pub async fn build_bootstrap_snapshot() -> Result<&'static [u8]> {
+    crate::ops::init_process_clock();
     BOOTSTRAP_SNAPSHOT
         .get_or_init(|| {
             dd_v8::register_precompiled_bundle(
@@ -344,13 +345,15 @@ struct RuntimeEntrypoints {
     set_time: JsValue,
 }
 
+type CachedRequestHeaders = (Vec<(String, String)>, Option<JsValue>);
+
 /// Only immutable string values are shared. Every dispatch constructs its own
 /// branded Request and mutable Headers. Both roots belong to these entrypoints
 /// and are dropped before the Store can hibernate.
 #[derive(Default)]
 struct RequestMetadata {
     url: Option<(String, Option<JsValue>)>,
-    headers: Option<(Vec<(String, String)>, Option<JsValue>)>,
+    headers: Option<CachedRequestHeaders>,
 }
 
 fn reusable_headers(headers: &Vec<(String, String)>) -> bool {

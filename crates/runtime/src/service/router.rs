@@ -164,6 +164,7 @@ impl RuntimeCommandSender {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     pub(crate) fn try_dispatch_direct_public_stream(
         &self,
         route: PublicWorkerRoute,
@@ -394,6 +395,8 @@ pub(super) struct AdmissionSnapshot {
     pub(super) queue: RuntimeQueueCounters,
 }
 
+pub(super) type IdleCandidate = (Instant, Arc<str>, u64, u64);
+
 pub(super) struct RuntimeAdmission {
     counters: StdMutex<AdmissionSnapshot>,
     queued_requests: AtomicUsize,
@@ -401,7 +404,7 @@ pub(super) struct RuntimeAdmission {
     max_queued_requests: usize,
     max_queued_bytes: usize,
     reserved_internal_requests: usize,
-    idle_candidates: StdMutex<HashMap<Arc<str>, (Instant, Arc<str>, u64, u64)>>,
+    idle_candidates: StdMutex<HashMap<Arc<str>, IdleCandidate>>,
     idle_retirement: AtomicBool,
     pub(super) response_bytes: Arc<tokio::sync::Semaphore>,
     pub(super) websocket_bytes: Arc<tokio::sync::Semaphore>,
@@ -439,11 +442,7 @@ impl RuntimeAdmission {
             && used_bytes.saturating_add(bytes) <= self.max_queued_bytes
     }
 
-    fn publish_idle_isolate(
-        &self,
-        worker: &str,
-        candidate: Option<(Instant, Arc<str>, u64, u64)>,
-    ) {
+    fn publish_idle_isolate(&self, worker: &str, candidate: Option<(Instant, Arc<str>, u64, u64)>) {
         let mut candidates = self
             .idle_candidates
             .lock()
@@ -960,6 +959,7 @@ pub(super) async fn run_runtime_coordinator(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_worker_scheduler(
     worker_name: String,
     init: WorkerManagerInit,

@@ -15,9 +15,7 @@ pub(super) struct IsolateExecutePayload {
 
 pub(super) enum IsolateCommand {
     Execute(Box<IsolateExecutePayload>),
-    Abort {
-        runtime_request_id: String,
-    },
+    Abort { runtime_request_id: String },
 }
 
 pub(super) struct IsolateEventLoopWaker {

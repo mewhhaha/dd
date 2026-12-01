@@ -108,7 +108,10 @@ pub(crate) fn clear_memory_handles(state: &mut OpState, request_context_handle: 
         handles.clear_owner(request_context_handle);
         handles.is_empty()
     };
-    if commands_empty && bytes_empty && batches_empty && reads_empty
+    if commands_empty
+        && bytes_empty
+        && batches_empty
+        && reads_empty
         && let Some(touched) = state.try_borrow_mut::<MemoryHandlesTouched>()
     {
         touched.0 = false;

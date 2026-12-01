@@ -114,6 +114,7 @@ pub(crate) struct LocalReplyTx {
 }
 
 impl LocalReplyTx {
+    #[allow(clippy::result_large_err)]
     fn send_inner(
         mut self,
         result: Result<WorkerStreamOutput>,
@@ -130,8 +131,7 @@ impl LocalReplyTx {
                 (Err(result), None)
             } else {
                 inner.value = Some(result);
-                let skip_wake =
-                    allow_skip_wake && is_current_local_reply_slot(&self.slot);
+                let skip_wake = allow_skip_wake && is_current_local_reply_slot(&self.slot);
                 let waker = if skip_wake { None } else { inner.waker.clone() };
                 (Ok(()), waker)
             }
@@ -235,6 +235,7 @@ pub(crate) enum StreamReplySender {
 }
 
 impl StreamReplySender {
+    #[allow(clippy::result_large_err)]
     pub(crate) fn send(
         self,
         result: Result<WorkerStreamOutput>,
@@ -245,6 +246,7 @@ impl StreamReplySender {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     pub(crate) fn send_local_sync(
         self,
         result: Result<WorkerStreamOutput>,
@@ -364,6 +366,7 @@ pub(crate) fn recycle_request_header_buffer(mut headers: Vec<(String, String)>) 
 }
 
 impl LocalIsolate {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         worker: &str,
         generation: u64,
@@ -433,6 +436,7 @@ impl LocalIsolate {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum LocalFailure {
     Reported,
     Deferred(RuntimeEvent),
@@ -677,7 +681,10 @@ mod local_reply_slot_tests {
 
         // 1. Synchronous delivery + reuse
         let (tx, rx) = slot.try_acquire().expect("acquire 1");
-        assert!(slot.try_acquire().is_none(), "second acquire must fail while active");
+        assert!(
+            slot.try_acquire().is_none(),
+            "second acquire must fail while active"
+        );
         assert!(tx.send_inner(Ok(sample_output(200)), false).is_ok());
         let output = rx.await.expect("ready").expect("ok");
         assert_eq!(output.status, 200);

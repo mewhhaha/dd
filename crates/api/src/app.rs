@@ -312,9 +312,7 @@ async fn serve_listener(
                     let _permit = permit;
                     let service = service_fn(move |request: Request<Incoming>| {
                         let state = state.clone();
-                        async move {
-                            Ok::<_, Infallible>(handle_private_request(state, request).await)
-                        }
+                        async move { Ok::<_, Infallible>(handle_private_request(state, request).await) }
                     });
                     serve_http_connection(io, service, &limits, remote_addr).await;
                 });

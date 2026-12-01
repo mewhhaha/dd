@@ -154,6 +154,7 @@ impl RuntimeService {
     /// idle direct isolate and returns a flat `PendingDirectStream` future.
     /// Falls back cleanly to `(route, request)` if debug tracing is active or
     /// the direct isolate path cannot accept the request synchronously.
+    #[allow(clippy::result_large_err)]
     pub fn try_start_direct_public_stream(
         &self,
         route: PublicWorkerRoute,

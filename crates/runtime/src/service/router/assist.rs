@@ -10,7 +10,7 @@ pub(super) struct SchedulerState {
     pub(super) internal_receiver: mpsc::Receiver<RuntimeCommand>,
     pub(super) cancellation_receiver: mpsc::UnboundedReceiver<RuntimeCommand>,
     pub(super) event_rx: RuntimeEventReceiver,
-    pub(super) published_idle: Option<Option<(Instant, Arc<str>, u64, u64)>>,
+    pub(super) published_idle: Option<Option<IdleCandidate>>,
 }
 
 impl SchedulerState {
@@ -90,6 +90,7 @@ impl SchedulerState {
 
     // Called with this manager parked and the unique live isolate validated.
     // A mailbox reservation can fail before any dispatch state is installed.
+    #[allow(clippy::result_large_err)]
     fn try_start_direct(
         &mut self,
         worker: &str,
@@ -118,9 +119,10 @@ impl SchedulerState {
         // The manager owns the isolate producers. Checking an empty mailbox
         // under the parked manager lock lets a local isolate take the command
         // directly without reserving and immediately dropping a channel permit.
-        let local = (keep_local_reply && isolate.sender.capacity() == isolate.sender.max_capacity())
-            .then(|| super::super::local_execution::available(worker, generation, isolate.id))
-            .flatten();
+        let local = (keep_local_reply
+            && isolate.sender.capacity() == isolate.sender.max_capacity())
+        .then(|| super::super::local_execution::available(worker, generation, isolate.id))
+        .flatten();
         let permit = if local.is_none() {
             let Ok(permit) = isolate.sender.try_reserve() else {
                 return Err(invoke);
@@ -201,6 +203,7 @@ impl SchedulerState {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Turn {
     Command(RuntimeCommand),
     Event(RuntimeEvent),
@@ -331,6 +334,7 @@ impl IdleScheduler {
 
     /// Dispatches a bodyless GET/HEAD public stream directly to an idle local
     /// isolate without constructing a `RuntimeCommand` enum or boxing the command.
+    #[allow(clippy::result_large_err)]
     pub(super) fn try_dispatch_direct_parts(
         &self,
         target: InvocationTarget,
@@ -392,6 +396,7 @@ impl IdleScheduler {
 
     /// Dispatches a bodyless GET/HEAD InvokeStream directly to an idle local
     /// isolate without reserving/dropping queue admission or boxing the command.
+    #[allow(clippy::result_large_err)]
     pub(super) fn try_dispatch_direct(
         &self,
         command: RuntimeCommand,
@@ -460,6 +465,7 @@ impl IdleScheduler {
         }
     }
 
+    #[allow(clippy::result_large_err)]
     pub(super) fn try_dispatch(
         &self,
         command: RuntimeCommand,
@@ -574,6 +580,7 @@ impl IdleScheduler {
         }
         Ok(())
     }
+    #[allow(clippy::result_large_err)]
     pub(in crate::service) fn try_finish(
         &self,
         event: RuntimeEvent,
@@ -721,10 +728,10 @@ impl IdleScheduler {
             state.offered = true;
             drop(slot);
             tracing::trace!(target: "dd_direct_admission", worker_name = %worker_name, "completed without dispatching a pool");
-            if let Some(delivery) = delivery {
-                if delivery.deliver_local_sync() {
-                    super::super::local_execution::mark_delivered(finished_at);
-                }
+            if let Some(delivery) = delivery
+                && delivery.deliver_local_sync()
+            {
+                super::super::local_execution::mark_delivered(finished_at);
             }
             return Ok(());
         }

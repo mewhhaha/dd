@@ -47,7 +47,11 @@ pub(super) fn complete_buffered_inline(
         body,
         finish_wait_until,
     } = response;
+    let mut skip_wait_until_event = false;
     if let Some(context) = active_request_context_for_completion(state, completion_handle) {
+        skip_wait_until_event = context.wait_until_count == 0
+            && !context.wait_until_done_sent
+            && request_context_handle > 0;
         let headers = match headers {
             InlineResponseHeaders::KnownContentType(ct) => {
                 vec![("content-type".to_owned(), ct.to_owned())]
@@ -73,6 +77,7 @@ pub(super) fn complete_buffered_inline(
         request_context_handle,
         memory_scope_handle,
         finish_wait_until,
+        skip_wait_until_event,
     )
 }
 
@@ -82,8 +87,19 @@ fn finish_inline_response(
     request_context_handle: u32,
     memory_scope_handle: u32,
     finish_wait_until: bool,
+    skip_wait_until_event: bool,
 ) -> (u64, f64) {
-    if finish_wait_until && op_request_wait_until_finish(state, completion_handle) {
+    let should_cleanup = if !finish_wait_until {
+        false
+    } else if skip_wait_until_event {
+        // `emit_completion_result` already ran `clear_memory_handles`, `WorkerManager`
+        // skips `pending_wait_until` when `wait_until_count == 0`, and
+        // `clear_request_secret_context` immediately removes the active request context.
+        true
+    } else {
+        op_request_wait_until_finish(state, completion_handle)
+    };
+    if should_cleanup {
         if memory_scope_handle > 0 {
             clear_memory_request_scope(state, memory_scope_handle);
         }

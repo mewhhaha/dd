@@ -71,6 +71,16 @@ pub enum ResponseBody {
     Boxed(BoxBody<Bytes, BoxError>),
 }
 
+impl std::fmt::Debug for ResponseBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Full { .. } => f.write_str("ResponseBody::Full(..)"),
+            Self::TrackedFull { .. } => f.write_str("ResponseBody::TrackedFull(..)"),
+            Self::Boxed(_) => f.write_str("ResponseBody::Boxed(..)"),
+        }
+    }
+}
+
 impl HttpBody for ResponseBody {
     type Data = Bytes;
     type Error = BoxError;
@@ -282,10 +292,10 @@ pub(crate) use self::invocation::{
     build_tracked_worker_stream_response, execute_prepared_invocation,
 };
 pub use self::invocation::{invoke_worker_private, invoke_worker_public};
-#[cfg(test)]
-pub(crate) use self::routing::deploy_worker;
+pub use self::routing::handle_private_request;
 pub(crate) use self::routing::{PublicRequestStart, start_public_request};
-pub use self::routing::{handle_private_request, handle_public_request};
+#[cfg(test)]
+pub(crate) use self::routing::{deploy_worker, handle_public_request};
 #[cfg(feature = "websocket")]
 use self::util::empty_body;
 use self::util::inject_current_trace_context;

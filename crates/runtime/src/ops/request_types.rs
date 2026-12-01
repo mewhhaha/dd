@@ -283,12 +283,12 @@ impl HttpPreparedBodies {
 
     #[cfg(test)]
     pub(crate) fn active_count(&self) -> usize {
-        self.bodies.borrow().handles.len()
+        RefCell::borrow(&self.bodies).handles.len()
     }
 
     #[cfg(test)]
     pub(crate) fn retained_bytes(&self) -> usize {
-        self.bodies.borrow().retained_bytes
+        RefCell::borrow(&self.bodies).retained_bytes
     }
 }
 
@@ -318,7 +318,7 @@ impl HttpPreparedHeaders {
 
     #[cfg(test)]
     pub(crate) fn active_count(&self) -> usize {
-        self.headers.borrow().len()
+        RefCell::borrow(&self.headers).len()
     }
 }
 

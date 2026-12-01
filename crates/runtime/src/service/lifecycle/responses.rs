@@ -283,9 +283,7 @@ impl WorkerManager {
         body_permit: Option<tokio::sync::OwnedSemaphorePermit>,
         known_content_type: Option<&'static str>,
     ) -> Option<CompletedStreamDelivery> {
-        let Some(mut registration) = self.stream_registrations.remove(request_id) else {
-            return None;
-        };
+        let mut registration = self.stream_registrations.remove(request_id)?;
         if registration.worker_name != worker_name {
             self.stream_registrations
                 .insert(request_id.to_string(), registration);

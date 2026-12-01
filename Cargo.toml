@@ -126,10 +126,10 @@ opt-level = 2
 opt-level = 2
 
 [patch.crates-io]
-boa_ast = { git = "https://github.com/mewhhaha/scriptw.git", rev = "77910bf29bb0dd09b4eec8214f52a9440038b0bb" }
-boa_parser = { git = "https://github.com/mewhhaha/scriptw.git", rev = "77910bf29bb0dd09b4eec8214f52a9440038b0bb" }
-regress = { git = "https://github.com/mewhhaha/scriptw.git", rev = "77910bf29bb0dd09b4eec8214f52a9440038b0bb" }
-timezone_provider = { git = "https://github.com/mewhhaha/scriptw.git", rev = "77910bf29bb0dd09b4eec8214f52a9440038b0bb" }
+boa_ast = { git = "https://github.com/mewhhaha/scriptw.git", rev = "fa143194e95a20c0eaf7256a9f1a2b6c24e4c801" }
+boa_parser = { git = "https://github.com/mewhhaha/scriptw.git", rev = "fa143194e95a20c0eaf7256a9f1a2b6c24e4c801" }
+regress = { git = "https://github.com/mewhhaha/scriptw.git", rev = "fa143194e95a20c0eaf7256a9f1a2b6c24e4c801" }
+timezone_provider = { git = "https://github.com/mewhhaha/scriptw.git", rev = "fa143194e95a20c0eaf7256a9f1a2b6c24e4c801" }
 
 [profile.dev-runtime]
 inherits = "release"
@@ -148,10 +148,3 @@ codegen-units = 1
 lto = "thin"
 opt-level = 3
 strip = "symbols"
-
-[patch."https://github.com/mewhhaha/wtime.git"]
-wtime-aot = { path = "../wtime-host-scratch/tools/wtime-aot" }
-wtime-aot-host = { path = "../wtime-host-scratch/tools/wtime-aot/host" }
-wtime-decode = { path = "../wtime-host-scratch/crates/wtime-decode" }
-wtime-types = { path = "../wtime-host-scratch/crates/wtime-types" }
-wtime-validate = { path = "../wtime-host-scratch/crates/wtime-validate" }

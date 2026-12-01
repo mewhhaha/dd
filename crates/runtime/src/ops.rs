@@ -202,14 +202,26 @@ fn emit_isolate_event_from_rc(
     emit_isolate_event(&state, payload)
 }
 
+pub(crate) fn init_process_clock() {
+    let _ = PROCESS_MONO_START.get_or_init(Instant::now);
+}
+
 pub(crate) fn current_time_boundary() -> TimeBoundary {
     current_time_boundary_at(Instant::now())
 }
 
 pub(crate) fn current_time_boundary_at(now: Instant) -> TimeBoundary {
-    let start = *PROCESS_MONO_START.get_or_init(|| now);
     let now_ms = wall_ms();
-    let perf_ms = now.saturating_duration_since(start).as_secs_f64() * 1000.0;
+    let perf_ms = match PROCESS_MONO_START.get() {
+        Some(&start) => now.saturating_duration_since(start).as_secs_f64() * 1000.0,
+        None => {
+            let start = *PROCESS_MONO_START.get_or_init(|| now);
+            Instant::now()
+                .saturating_duration_since(start)
+                .as_secs_f64()
+                * 1000.0
+        }
+    };
     TimeBoundary { now_ms, perf_ms }
 }
 

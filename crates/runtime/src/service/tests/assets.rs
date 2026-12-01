@@ -184,7 +184,8 @@ fn asset_catalog_copy_on_write_preserves_concurrent_updates_and_redeploy_snapsho
 async fn public_route_only_dispatches_its_original_activation() {
     use crate::InvocationTarget;
 
-    let service = test_service(RuntimeConfig::default()).await;
+    let store = TestStoreDir::new("dd-route-proof");
+    let service = test_service_with_store(RuntimeConfig::default(), store, true).await;
     let name = "route-proof";
     let public_id = service
         .deploy_with_bundle_config(

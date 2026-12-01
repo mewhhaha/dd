@@ -843,10 +843,7 @@ fn coded_inline_response_preserves_header_and_fallback_behavior() {
     let state = state.borrow();
     let responses = state.borrow::<Vec<InlineResponse>>();
     assert_eq!(responses.len(), 8);
-    for pair in responses.chunks_exact(2) {
-        let [regular, coded] = pair else {
-            unreachable!();
-        };
+    for [regular, coded] in responses.as_chunks::<2>().0 {
         assert_eq!(regular.headers, coded.headers);
         assert_eq!(regular.body, coded.body);
         assert_eq!(coded.status, 201);

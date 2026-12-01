@@ -357,17 +357,16 @@ fn prepare_invocation_with_buffers(
     };
     tracing::debug!(request_id = %invocation.request_id, "invoke request accepted");
 
-    let cache_deployment = if request_body_stream.is_none()
-        && matches!(invocation.method.as_str(), "GET" | "HEAD")
-    {
-        let deployment = match &target {
-            InvocationTarget::Public(route) => route.front_cache_deployment(),
-            InvocationTarget::Worker(worker) => state.runtime.front_cache_deployment(worker),
+    let cache_deployment =
+        if request_body_stream.is_none() && matches!(invocation.method.as_str(), "GET" | "HEAD") {
+            let deployment = match &target {
+                InvocationTarget::Public(route) => route.front_cache_deployment(),
+                InvocationTarget::Worker(worker) => state.runtime.front_cache_deployment(worker),
+            };
+            deployment.filter(|_| is_front_cacheable_request(&invocation, false))
+        } else {
+            None
         };
-        deployment.filter(|_| is_front_cacheable_request(&invocation, false))
-    } else {
-        None
-    };
 
     drop(_entered);
     Ok(PreparedInvocation::Run {
@@ -1015,8 +1014,7 @@ fn public_request_target_for_host_into(
         _ => "https://",
     };
     value.clear();
-    let total_len =
-        scheme_prefix.len() + host.len() + normalized_path.len() + query_suffix.len();
+    let total_len = scheme_prefix.len() + host.len() + normalized_path.len() + query_suffix.len();
     if value.capacity() < total_len {
         value.reserve_exact(total_len);
     }
@@ -1501,7 +1499,10 @@ mod tests {
         let ops = crate::state::OperationalState::default();
         let guard = ops.try_begin_request().expect("begin");
         assert_eq!(ops.active_requests(), 1);
-        let response = track_response(Response::new(full_body(Bytes::from_static(b"hello"))), guard);
+        let response = track_response(
+            Response::new(full_body(Bytes::from_static(b"hello"))),
+            guard,
+        );
         let body = response
             .into_body()
             .collect()

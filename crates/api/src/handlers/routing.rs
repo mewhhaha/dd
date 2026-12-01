@@ -40,9 +40,10 @@ where
         return PublicRequestStart::Slow(Box::pin(handle_public_request(state.clone(), request)));
     }
     let Some(active_request) = state.operations.try_begin_request() else {
-        return PublicRequestStart::Ready(respond(Err(
-            PlatformError::overloaded("service is draining").into(),
-        )));
+        return PublicRequestStart::Ready(respond(Err(PlatformError::overloaded(
+            "service is draining",
+        )
+        .into())));
     };
     let single_host_header = request.headers().len() == 1 && request.headers().contains_key(HOST);
     if (*method == Method::GET && matches!(path, "/healthz" | "/readyz"))
