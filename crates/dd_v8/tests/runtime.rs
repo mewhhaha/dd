@@ -820,6 +820,25 @@ fn coded_inline_response_preserves_header_and_fallback_behavior() {
         results,
         "[[[123,8.5],[123,8.5]],[null,null],[null,null],[null,null],[[123,8.5],[123,8.5]],[[123,8.5],[123,8.5]]]"
     );
+    assert_eq!(
+        eval(
+            &mut runtime,
+            r#"
+            (() => {
+              const { tryFlatText } = ops.op_try_response_complete_stream_inline;
+              const header = "content-type\0text/plain;charset=UTF-8";
+              const wouldCoerce = { [Symbol.toPrimitive]() { throw "coercion"; } };
+              const invalid = [-0, -1, 0.5, 0x80000000, NaN, Infinity, "1", wouldCoerce];
+              return invalid.every(value =>
+                tryFlatText(value, 2, 3, 201, header, "body", true) === null &&
+                tryFlatText(1, value, 3, 201, header, "body", true) === null &&
+                tryFlatText(1, 2, value, 201, header, "body", true) === null &&
+                tryFlatText(1, 2, 3, value, header, "body", true) === null);
+            })()
+            "#,
+        ),
+        "true"
+    );
     let state = runtime.op_state();
     let state = state.borrow();
     let responses = state.borrow::<Vec<InlineResponse>>();

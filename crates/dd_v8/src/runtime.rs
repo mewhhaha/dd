@@ -3174,10 +3174,18 @@ fn register_dd_foreigns(
                 let Some(complete) = state.ops.get(op_id).and_then(|op| op.inline_response) else {
                     return Ok(fallback());
                 };
+                let known_text = matches!(mode, InlineResponseMode::KnownText);
                 let to_u32 = |index| -> wasmtime::Result<Option<u32>> {
                     let value = args.number(index)?;
                     let integer = value as u32;
-                    Ok((f64::from(integer) == value).then_some(integer))
+                    // This entry also accepts Number arguments checked directly
+                    // here. Preserve _isI32's upper bound and rejection of -0.
+                    if f64::from(integer) != value
+                        || (known_text && (integer > i32::MAX as u32 || value.is_sign_negative()))
+                    {
+                        return Ok(None);
+                    }
+                    Ok(Some(integer))
                 };
                 let (
                     Some(completion_handle),
@@ -3196,7 +3204,7 @@ fn register_dd_foreigns(
 
                 let binary = matches!(mode, InlineResponseMode::Bytes);
                 const CONTENT_TYPE: &str = "content-type";
-                let known_header = if matches!(mode, InlineResponseMode::KnownText) {
+                let known_header = if known_text {
                     let code = args.number(5)?;
                     if code == 0.0 {
                         Some("text/plain;charset=UTF-8")

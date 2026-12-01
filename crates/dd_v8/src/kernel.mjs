@@ -2543,16 +2543,26 @@ function _makeSyncOp(opId, name) {
     };
     if (optional) {
       // The private dispatcher has already classified the header and body
-      // inputs as flat strings. Keep the same size and numeric guards as the
-      // generic optional completion before entering the unchanged foreign op.
+      // inputs as flat strings. The decoder can validate known text directly.
       _ObjectDefineProperty(fn, "tryFlatText", {
         __proto__: null,
         value(comp, reqCtx, memScope, status, flat, body, finish) {
+          const knownText = flat === "content-type\0text/plain;charset=UTF-8";
+          if (knownText && typeof body === "string") {
+            // The typed import needs Numbers. The host decoder checks their
+            // signed range and charges the same argument budget it will consume.
+            if (typeof comp !== "number" || typeof reqCtx !== "number"
+                || typeof memScope !== "number" || typeof status !== "number") {
+              return null;
+            }
+            const result = call_sync_resp_inline_known_text(opId, comp, reqCtx, memScope, status, 0, body, finish ? 1 : 0);
+            return result[0] >= 0 ? result : null;
+          }
           if (!_isI32(comp) || !_isI32(reqCtx) || !_isI32(memScope) || !_isI32(status)
               || (flat.length + body.length) * 2 > _maxOpArgBytes) {
             return null;
           }
-          const known = flat === "content-type\0text/plain;charset=UTF-8" ? 0
+          const known = knownText ? 0
             : flat === "content-type\0application/json" ? 1 : -1;
           const result = known < 0
             ? call_sync_resp_inline(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0)
