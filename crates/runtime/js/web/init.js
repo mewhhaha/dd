@@ -90,12 +90,14 @@ const { Headers, iterableHeaders } = core.loadExtScript("ext:web/headers.js");
 const { FormData } = core.loadExtScript("ext:web/form_data.js");
 const { fromHostRequest, requestBlob, Request, takeStaticRequest } = core.loadExtScript("ext:web/request.js");
 const {
+  defaultTextResponseHeader,
   fromInnerResponse,
   getResponseHeaderPairs,
   getResponseStatus,
   newInnerResponse,
   nullBodyStatus,
   Response,
+  tryTakeDefaultResponseText,
   tryTakeStaticResponseBody,
 } = core.loadExtScript("ext:web/response.js");
 const { InnerBody } = core.loadExtScript("ext:web/body.js");
@@ -510,8 +512,10 @@ dd.claimNativeStream = claimNativeStream;
 dd.fromBlobRef = fromBlobRef;
 dd.takeStaticRequest = takeStaticRequest;
 dd.fromHostRequest = fromHostRequest;
+dd.defaultTextResponseHeader = defaultTextResponseHeader;
 dd.getResponseHeaderPairs = getResponseHeaderPairs;
 dd.getResponseStatus = getResponseStatus;
+dd.tryTakeDefaultResponseText = tryTakeDefaultResponseText;
 dd.tryTakeStaticResponseBody = tryTakeStaticResponseBody;
 dd.headerPairs = headerPairs;
 dd.appendHeaderPairs = appendHeaderPairs;

@@ -609,32 +609,37 @@ const tryCompleteFlatText = op_try_response_complete_stream_inline.tryFlatText;
 // buffered static responses and falling back to the async reader otherwise.
 const completeSettledResponse = (requestContext, response) => {
   try {
-    const parent = response !== null && (typeof response === "object" || typeof response === "function")
-      ? ObjectGetPrototypeOf(response) : null;
-    const isResponse = parent === ResponsePrototype
-      || (parent !== null && ObjectPrototypeIsPrototypeOf(ResponsePrototype, parent));
-    const isWebSocketAcceptResponse = !isResponse
-      && response !== null
-      && typeof response === "object"
-      && response.__dd_websocket_accept === true;
-    if (!isResponse && !isWebSocketAcceptResponse) {
-      throw new Error("Worker fetch() must return a Response");
-    }
+    let staticBody = requestContext.streamResponse ? tryTakeDefaultResponseText(response) : undefined;
+    let headers = defaultTextResponseHeader;
+    let status = 200;
+    let isWebSocketAcceptResponse = false;
+    if (staticBody === undefined) {
+      const parent = response !== null && (typeof response === "object" || typeof response === "function")
+        ? ObjectGetPrototypeOf(response) : null;
+      const isResponse = parent === ResponsePrototype
+        || (parent !== null && ObjectPrototypeIsPrototypeOf(ResponsePrototype, parent));
+      isWebSocketAcceptResponse = !isResponse
+        && response !== null
+        && typeof response === "object"
+        && response.__dd_websocket_accept === true;
+      if (!isResponse && !isWebSocketAcceptResponse) {
+        throw new Error("Worker fetch() must return a Response");
+      }
 
-    let headers;
-    if (!isWebSocketAcceptResponse) {
-      headers = getResponseHeaderPairs(response, requestContext.streamResponse);
-    } else if (ObjectPrototypeIsPrototypeOf(HeadersPrototype, response.headers)) {
-      headers = headerPairs(response.headers);
-    } else {
-      headers = headerPairs(new Headers(response.headers ?? undefined));
+      if (!isWebSocketAcceptResponse) {
+        headers = getResponseHeaderPairs(response, requestContext.streamResponse);
+      } else if (ObjectPrototypeIsPrototypeOf(HeadersPrototype, response.headers)) {
+        headers = headerPairs(response.headers);
+      } else {
+        headers = headerPairs(new Headers(response.headers ?? undefined));
+      }
+      status = isWebSocketAcceptResponse
+        ? Number(response.status ?? 101)
+        : getResponseStatus(response);
+      staticBody = isWebSocketAcceptResponse
+        ? null
+        : tryTakeStaticResponseBody(response);
     }
-    const status = isWebSocketAcceptResponse
-      ? Number(response.status ?? 101)
-      : getResponseStatus(response);
-    const staticBody = isWebSocketAcceptResponse
-      ? null
-      : tryTakeStaticResponseBody(response);
 
     if (requestContext.streamResponse && requestContext.requestBodyStreamHandle === 0
         && staticBody !== undefined) {

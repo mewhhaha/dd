@@ -211,6 +211,21 @@ return (() => {
   idl.configureInterface(Response);
   B.mixinBody(Response.prototype, body, mime);
   c.Response = idl.createInterfaceConverter("Response", Response.prototype);
+  const responsePrototype = Response.prototype;
+  const borrowResponseState = core.ops.__asyncContextAccessor;
+  const textStateWitness = typeof borrowResponseState === "function"
+    ? new Response("")[slot] : undefined;
+  function tryTakeDefaultResponseText(response) {
+    if (textStateWitness === undefined) return undefined;
+    // The native probe does not run hooks. The witness proves the slot and
+    // the record's own data descriptors. Recheck all values before consuming.
+    const s = borrowResponseState(4, response, responsePrototype, brand, slot, textStateWitness);
+    if (s === undefined || s.inner !== null || s.contentType !== textType) return undefined;
+    const text = s.text;
+    if (typeof text !== "string") return undefined;
+    s.text = consumedText;
+    return text;
+  }
   function getResponseHeaderPairs(response, inline = false) {
     const s = response[slot];
     if (inline) {
@@ -239,10 +254,12 @@ return (() => {
   }
   return {
     Response,
+    defaultTextResponseHeader: textHeader,
     newInnerResponse,
     fromInnerResponse,
     getResponseHeaderPairs,
     getResponseStatus,
+    tryTakeDefaultResponseText,
     tryTakeStaticResponseBody,
     nullBodyStatus,
   };

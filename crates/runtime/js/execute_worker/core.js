@@ -155,6 +155,7 @@ const {
   appendHeaderPairs,
   asyncContext,
   consoleWarn,
+  defaultTextResponseHeader,
   fromHostRequest,
   fromBlobRef,
   takeStaticRequest,
@@ -170,6 +171,7 @@ const {
   setTime,
   syncTimeBoundary: syncFrozenTime,
   syncTimeBoundaryNow: syncFrozenTimeNow,
+  tryTakeDefaultResponseText,
   tryTakeStaticResponseBody,
 } = dd;
 const {
