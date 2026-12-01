@@ -92,6 +92,7 @@ const { fromHostRequest, peekRequestProjection, requestBlob, Request, takeStatic
 const {
   defaultTextResponseHeader,
   fromInnerResponse,
+  getDefaultTextResponseHeaderPairs,
   getResponseHeaderPairs,
   getResponseStatus,
   newInnerResponse,
@@ -514,6 +515,7 @@ dd.takeStaticRequest = takeStaticRequest;
 dd.fromHostRequest = fromHostRequest;
 dd.peekRequestProjection = peekRequestProjection;
 dd.defaultTextResponseHeader = defaultTextResponseHeader;
+dd.getDefaultTextResponseHeaderPairs = getDefaultTextResponseHeaderPairs;
 dd.getResponseHeaderPairs = getResponseHeaderPairs;
 dd.getResponseStatus = getResponseStatus;
 dd.tryTakeDefaultResponseText = tryTakeDefaultResponseText;

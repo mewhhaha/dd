@@ -614,12 +614,18 @@ const tryCompleteFlatText = op_try_response_complete_stream_inline.tryFlatText;
 
 // Completes a settled worker response, using the zero-stream inline path for
 // buffered static responses and falling back to the async reader otherwise.
-const completeSettledResponse = (requestContext, response) => {
+// The private compiled continuation may supply a proved default text instead.
+const completeSettledResponse = (requestContext, response, provenDefaultText = undefined) => {
   try {
-    let staticBody = requestContext.streamResponse ? tryTakeDefaultResponseText(response) : undefined;
+    let staticBody = provenDefaultText;
     let headers = defaultTextResponseHeader;
     let status = 200;
     let isWebSocketAcceptResponse = false;
+    if (provenDefaultText === undefined) {
+      if (requestContext.streamResponse) staticBody = tryTakeDefaultResponseText(response);
+    } else if (!requestContext.streamResponse) {
+      headers = getDefaultTextResponseHeaderPairs();
+    }
     if (staticBody === undefined) {
       const parent = response !== null && (typeof response === "object" || typeof response === "function")
         ? ObjectGetPrototypeOf(response) : null;
@@ -739,7 +745,11 @@ const completeSettledResponse = (requestContext, response) => {
       return;
     }
 
-    if (typeof headers === "string") headers = getResponseHeaderPairs(response);
+    if (typeof headers === "string") {
+      headers = provenDefaultText === undefined
+        ? getResponseHeaderPairs(response)
+        : getDefaultTextResponseHeaderPairs();
+    }
     if (!requestContext.streamResponse) syncFrozenTimeNow();
     trackInflightRequest(requestContext);
     completeStreamOrAsyncResponse(
@@ -777,7 +787,10 @@ ExecutionContextPrototype.sleep = sleep;
 
 // One request: its context, the worker run under it, and the report of how
 // it went.
-const executeWorker = (requestContext, url, headers, inputRequestId, body, memoryCall, knownMethod, projectRequestUrl) => {
+const executeWorker = (
+  requestContext, url, headers, inputRequestId, body, memoryCall, knownMethod, projectRequestUrl,
+  proveDefaultText = false,
+) => {
   const deployment = workerDeployment;
   if (deployment === null) {
     throw new Error("Worker deployment config is not installed");
@@ -819,6 +832,13 @@ const executeWorker = (requestContext, url, headers, inputRequestId, body, memor
         ctx = new ExecutionContext(inputRequestId, requestContext);
       }
       outcome = worker.fetch(request, env, ctx);
+    }
+    if (proveDefaultText && requestContext.streamResponse) {
+      const text = tryTakeDefaultResponseText(outcome, true);
+      if (text !== undefined) {
+        completeSettledResponse(requestContext, undefined, text);
+        return;
+      }
     }
     if (
       outcome !== null
@@ -917,6 +937,11 @@ dd.executeWorkerDirect = (
   method == null && normalizedMethod !== undefined, (flags & 4) !== 0);
 };
 
+let packedDefaultTextEnabled = false;
+dd.configurePackedDefaultText = (enabled) => {
+  packedDefaultTextEnabled = enabled === true;
+};
+
 // DD calls this entry for a bodyless request with a known method and no
 // memory scope. The same dispatcher still constructs and settles the request.
 dd.executeWorkerPacked = (
@@ -939,7 +964,7 @@ dd.executeWorkerPacked = (
     requestId, null, requestContextHandle, completionHandle, 0, 0,
     maxRequestBodyBytes, (flags & 2) !== 0, method, maxResponseBodyBytes, (flags & 1) !== 0,
   ), url, headers ?? EMPTY_HEADERS, inputRequestId ?? requestId, null, null,
-  method !== undefined, (flags & 4) !== 0);
+  method !== undefined, (flags & 4) !== 0, packedDefaultTextEnabled);
 };
 
 const listOf = (input) => (ArrayIsArray(input) ? input : []);

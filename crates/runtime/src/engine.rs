@@ -423,6 +423,16 @@ fn cache_runtime_entrypoints(runtime: &mut JsRuntime, allow_packed: bool) -> Res
         } else {
             None
         };
+    if execute_worker_packed.is_some() {
+        let configure_text = internal_function(runtime, &dd, "configurePackedDefaultText")?;
+        let prove_text = std::env::var("DD_HTTP_KNOWN_TEXT_OUTCOME").as_deref() == Ok("1");
+        runtime
+            .call_function_with_host_arguments(
+                &configure_text,
+                &[dd_v8::HostArgument::Boolean(prove_text)],
+            )
+            .map_err(runtime_error)?;
+    }
     let entrypoints = RuntimeEntrypoints {
         install_worker: internal_function(runtime, &dd, "installWorker")?,
         install_worker_deployment_handle: internal_function(

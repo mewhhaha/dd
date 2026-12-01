@@ -161,6 +161,7 @@ const {
   peekRequestProjection,
   fromBlobRef,
   takeStaticRequest,
+  getDefaultTextResponseHeaderPairs,
   getResponseHeaderPairs,
   getResponseStatus,
   headerPairs,
