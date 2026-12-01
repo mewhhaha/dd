@@ -7,8 +7,9 @@ use common::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Mutex as AsyncMutex;
 use turso::transaction::{Transaction, TransactionBehavior};
 use turso::{Builder, Connection, Database, Row};
 
@@ -59,10 +60,69 @@ const CONTROL_V1_TABLE_COLUMNS: &[(&str, &[&str])] = &[
     ),
 ];
 
+struct ControlDatabaseSlot {
+    path: PathBuf,
+    open_lock: AsyncMutex<()>,
+    active: Mutex<Weak<Database>>,
+}
+
+impl ControlDatabaseSlot {
+    async fn acquire(&self) -> Result<Arc<Database>> {
+        if let Some(database) = self
+            .active
+            .lock()
+            .expect("control database slot lock poisoned")
+            .upgrade()
+        {
+            return Ok(database);
+        }
+        let _guard = self.open_lock.lock().await;
+        if let Some(database) = self
+            .active
+            .lock()
+            .expect("control database slot lock poisoned")
+            .upgrade()
+        {
+            return Ok(database);
+        }
+        let database = Arc::new(
+            Builder::new_local(&self.path.to_string_lossy())
+                .build()
+                .await
+                .map_err(control_error)?,
+        );
+        *self
+            .active
+            .lock()
+            .expect("control database slot lock poisoned") = Arc::downgrade(&database);
+        Ok(database)
+    }
+
+    fn is_open(&self) -> bool {
+        self.active
+            .lock()
+            .expect("control database slot lock poisoned")
+            .strong_count()
+            > 0
+    }
+}
+
+struct ControlConnection {
+    _database: Arc<Database>,
+    conn: Connection,
+}
+
+impl std::ops::Deref for ControlConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
 #[derive(Clone)]
 pub struct ControlStore {
-    database: Arc<Database>,
-    path: Arc<PathBuf>,
+    db: Arc<ControlDatabaseSlot>,
 }
 
 #[derive(Debug, Clone)]
@@ -136,24 +196,28 @@ impl ControlStore {
                 ))
             })?;
         let path = store_dir.join("control.db");
-        let database = Builder::new_local(&path.to_string_lossy())
-            .build()
-            .await
-            .map_err(control_error)?;
         let store = Self {
-            database: Arc::new(database),
-            path: Arc::new(path),
+            db: Arc::new(ControlDatabaseSlot {
+                path,
+                open_lock: AsyncMutex::new(()),
+                active: Mutex::new(Weak::new()),
+            }),
         };
         store.migrate().await?;
         Ok(store)
     }
 
     pub fn path(&self) -> &Path {
-        self.path.as_ref()
+        &self.db.path
     }
 
-    async fn connect(&self) -> Result<Connection> {
-        let conn = self.database.connect().map_err(control_error)?;
+    pub fn is_database_open(&self) -> bool {
+        self.db.is_open()
+    }
+
+    async fn connect(&self) -> Result<ControlConnection> {
+        let database = self.db.acquire().await?;
+        let conn = database.connect().map_err(control_error)?;
         configure_turso_connection(&conn, control_error)?;
         conn.execute("PRAGMA foreign_keys = ON", ())
             .await
@@ -161,7 +225,10 @@ impl ControlStore {
         conn.execute("PRAGMA synchronous = FULL", ())
             .await
             .map_err(control_error)?;
-        Ok(conn)
+        Ok(ControlConnection {
+            _database: database,
+            conn,
+        })
     }
 
     async fn migrate(&self) -> Result<()> {
@@ -684,9 +751,8 @@ impl ControlStore {
     }
 
     pub async fn checkpoint(&self) -> Result<()> {
-        checkpoint_database(&self.database)
-            .await
-            .map_err(control_error)
+        let database = self.db.acquire().await?;
+        checkpoint_database(&database).await.map_err(control_error)
     }
 
     pub async fn health_check(&self) -> Result<()> {
@@ -1130,6 +1196,34 @@ mod tests {
             .get::<i64>(0)
             .map_err(control_error)?;
         assert_eq!(value, 2);
+        let _ = tokio::fs::remove_dir_all(root).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn control_store_releases_database_when_idle_and_shares_concurrent_handle() -> Result<()>
+    {
+        let root = temp_dir("idle-release");
+        let store = ControlStore::open(&root).await?;
+        assert!(!store.is_database_open());
+
+        let first = store.connect().await?;
+        let second = store.connect().await?;
+        assert!(store.is_database_open());
+        assert!(Arc::ptr_eq(&first._database, &second._database));
+        drop(first);
+        assert!(store.is_database_open());
+        drop(second);
+        assert!(!store.is_database_open());
+
+        store.insert_deployment(&deployment("w1", 10)).await?;
+        assert!(!store.is_database_open());
+        assert_eq!(store.list_deployments(Some("w1")).await?.len(), 1);
+        assert!(!store.is_database_open());
+        store.checkpoint().await?;
+        store.health_check().await?;
+        assert!(!store.is_database_open());
+
         let _ = tokio::fs::remove_dir_all(root).await;
         Ok(())
     }
