@@ -103,6 +103,12 @@ const workerEnvs = new SafeWeakMap();
 let installedWorker;
 let installedWorkerEnv = null;
 let workerFetchProjection = null;
+let requestProjectionEnabled = true;
+
+dd.disableRequestProjection = () => {
+  requestProjectionEnabled = false;
+  workerFetchProjection = null;
+};
 
 const workerEnv = (worker, deployment) => {
   const cached = workerEnvs.get(worker);
@@ -853,7 +859,7 @@ dd.installWorker = (workerModule, fetchProjectionSource) => {
   installedWorker = worker;
   installedWorkerEnv = null;
   workerFetchProjection = null;
-  if (typeof fetchProjectionSource === "string") {
+  if (requestProjectionEnabled && typeof fetchProjectionSource === "string") {
     try {
       // Capture the existing validation result without adding another Get or
       // keeping a replaced method alive. The hot path still checks live shape.

@@ -588,6 +588,67 @@ export default {
 
 #[tokio::test]
 #[serial]
+async fn exposed_internals_cannot_forge_request_projection() {
+    let service = test_service(test_pool_config(1, 1, 1)).await;
+    let worker = "forged-request-projection";
+    service
+        .deploy(
+            worker.into(),
+            r#"
+const replacement = {
+  fetch(request) {
+    return Response.json({
+      branded: request instanceof Request,
+      receiver: this === replacement,
+      url: request.url,
+    });
+  },
+};
+const matchingSource = Function.prototype.toString.call(replacement.fetch);
+
+export default {
+  fetch() {
+    __dd_internals.dd.installWorker({ default: replacement }, matchingSource);
+    return new Response("reinstalled");
+  },
+};
+"#
+            .into(),
+        )
+        .await
+        .expect("worker deploys");
+
+    let first = service
+        .invoke(
+            worker.into(),
+            test_invocation_with_path("/install", "projection-install"),
+        )
+        .await
+        .expect("worker reinstalls its fetch method");
+    assert_eq!(first.status, 200);
+    assert_eq!(first.body, b"reinstalled");
+
+    let second = service
+        .invoke(
+            worker.into(),
+            test_invocation_with_path("/observe", "projection-observe"),
+        )
+        .await
+        .expect("replacement handles a bodyless request");
+    assert_eq!(second.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&second.body).expect("replacement returns JSON"),
+        serde_json::json!({
+            "branded": true,
+            "receiver": true,
+            "url": "http://worker/observe",
+        })
+    );
+    service.shutdown().await.expect("service shuts down");
+}
+
+#[tokio::test]
+#[serial]
 async fn forged_and_invalid_completion_payloads_are_ignored() {
     let service = test_service(test_pool_config(1, 1, 2)).await;
 

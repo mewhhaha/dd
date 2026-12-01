@@ -722,11 +722,13 @@ fn new_runtime(
         )?;
     }
     if policy.expose_internals {
+        // Guest code can call the worker installer with arbitrary arguments
+        // once the bootstrap object is exposed. Discard its proof authority.
         expose_global(
             &mut runtime,
             "<dd:internals>",
             "__dd_internals",
-            "__bootstrap",
+            "(__bootstrap.dd.disableRequestProjection?.(), __bootstrap)",
         )?;
     }
     Ok(runtime)
