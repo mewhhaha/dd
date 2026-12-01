@@ -804,7 +804,7 @@ const executeWorker = (requestContext, url, headers, inputRequestId, body, memor
         && worker === installedWorker && workerFetchProjection !== null
         ? peekRequestProjection(worker, ExecutionContextPrototype, executionContextParent)
         : undefined;
-      let request;
+      let request, ctx;
       if (liveFetch !== undefined && workerFetchProjection.has(liveFetch)) {
         request = { url };
       } else {
@@ -816,8 +816,8 @@ const executeWorker = (requestContext, url, headers, inputRequestId, body, memor
           () => requestSignalOf(requestContext),
           knownMethod,
         );
+        ctx = new ExecutionContext(inputRequestId, requestContext);
       }
-      const ctx = new ExecutionContext(inputRequestId, requestContext);
       outcome = worker.fetch(request, env, ctx);
     }
     if (
