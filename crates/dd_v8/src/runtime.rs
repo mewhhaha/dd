@@ -20,9 +20,9 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use futures_util::task::AtomicWaker;
 use scriptw_engine::{
     CompileOptions, EmbeddedEvaluation, EmbeddedInstance, EmbeddedRuntime, EmbeddedSnapshot,
-    Engine as ScriptwCompiler, ForeignValue, HostArgument, JsCompletion, JsPromiseState,
-    JsValue as ScriptwJsValue, NativeCompilationPolicy, RealmBuilder, WasmStoreState,
-    configure_wasm_runtime,
+    Engine as ScriptwCompiler, ForeignValue, HostArgument, HttpRequestArguments, HttpRequestEntry,
+    JsCompletion, JsPromiseState, JsValue as ScriptwJsValue, NativeCompilationPolicy, RealmBuilder,
+    WasmStoreState, configure_wasm_runtime,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1323,6 +1323,37 @@ impl JsRuntime {
         let vm = self.vm.as_mut().expect("live vm");
         let result = call_js_with_host_arguments(vm, &self.terminated, function.as_live()?, args)?;
         Ok(JsValue::live(result))
+    }
+
+    /// Prepare a compiled private request entry for this live Store.
+    pub fn prepare_http_request_entry(
+        &mut self,
+        function: &JsValue,
+    ) -> Result<Option<HttpRequestEntry>, Error> {
+        self.check_terminated()?;
+        let vm = self.vm.as_mut().expect("live vm");
+        vm.instance
+            .prepare_http_request_call(&mut vm.store, function.as_live()?)
+            .map_err(|error| map_engine_err(&self.terminated, error))
+    }
+
+    /// Call the prepared entry. An active inspector delegates execution to
+    /// the ordinary entry before either path can run JavaScript.
+    pub fn try_call_http_request_entry(
+        &mut self,
+        entry: &HttpRequestEntry,
+        arguments: HttpRequestArguments<'_>,
+    ) -> Result<bool, Error> {
+        self.check_terminated()?;
+        if self.inspector_handle.get().is_some() {
+            return Ok(false);
+        }
+        let vm = self.vm.as_mut().expect("live vm");
+        let completion = vm
+            .instance
+            .call_http_request(&mut vm.store, entry, arguments);
+        resolve_call_result(vm, &self.terminated, completion)?;
+        Ok(true)
     }
 
     /// Materialize an immutable string in this runtime and retain its GC root.

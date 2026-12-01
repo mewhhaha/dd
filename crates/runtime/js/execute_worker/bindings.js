@@ -917,6 +917,31 @@ dd.executeWorkerDirect = (
   method == null && normalizedMethod !== undefined, (flags & 4) !== 0);
 };
 
+// DD calls this entry for a bodyless request with a known method and no
+// memory scope. The same dispatcher still constructs and settles the request.
+dd.executeWorkerPacked = (
+  requestId,
+  requestContextHandle,
+  completionHandle,
+  flags,
+  maxResponseBodyBytes,
+  maxRequestBodyBytes,
+  nowMs,
+  perfMs,
+  methodCode,
+  url,
+  inputRequestId,
+  headers,
+) => {
+  setTime(nowMs, perfMs);
+  const method = DIRECT_METHODS[methodCode];
+  executeWorker(new RequestContext(
+    requestId, null, requestContextHandle, completionHandle, 0, 0,
+    maxRequestBodyBytes, (flags & 2) !== 0, method, maxResponseBodyBytes, (flags & 1) !== 0,
+  ), url, headers ?? EMPTY_HEADERS, inputRequestId ?? requestId, null, null,
+  method !== undefined, (flags & 4) !== 0);
+};
+
 const listOf = (input) => (ArrayIsArray(input) ? input : []);
 const trimmed = (value) => StringPrototypeTrim(String(value ?? ""));
 

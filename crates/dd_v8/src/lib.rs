@@ -33,7 +33,7 @@ pub use runtime::{
     has_precompiled_bundle, precompile_snapshot_bundle, reclaim_process_allocator_pages,
     register_precompiled_bundle,
 };
-pub use scriptw_engine::HostArgument;
+pub use scriptw_engine::{HostArgument, HttpRequestArguments, HttpRequestEntry};
 pub use serde_v8::{ToJsBuffer, WireValue};
 pub use state::OpState;
 pub use wasm_api::{

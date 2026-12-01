@@ -20,8 +20,8 @@ use crate::service::MemoryExecutionCall;
 use base64::Engine;
 use common::{PlatformError, Result, WorkerInvocation};
 use dd_v8::{
-    JsRuntime, JsValue, ModuleCode, ModuleId, ModuleLoader, ModuleSource, ModuleType, OpDecl,
-    RuntimeOptions,
+    HttpRequestArguments, HttpRequestEntry, JsRuntime, JsValue, ModuleCode, ModuleId, ModuleLoader,
+    ModuleSource, ModuleType, OpDecl, RuntimeOptions,
 };
 use std::borrow::Cow;
 use std::future::poll_fn;
@@ -221,7 +221,7 @@ pub fn wake_runtime_from_hibernation(
     woken
         .runtime
         .set_allow_code_generation(policy.allow_code_generation);
-    cache_runtime_entrypoints(&mut woken.runtime)?;
+    cache_runtime_entrypoints(&mut woken.runtime, !policy.expose_internals)?;
     sync_isolate_clock(&mut woken.runtime)?;
     if policy.unscoped_fetch {
         woken
@@ -260,7 +260,7 @@ pub fn wake_runtime_from_hibernation_with_op_state(
     woken
         .runtime
         .set_allow_code_generation(policy.allow_code_generation);
-    cache_runtime_entrypoints(&mut woken.runtime)?;
+    cache_runtime_entrypoints(&mut woken.runtime, !policy.expose_internals)?;
     sync_isolate_clock(&mut woken.runtime)?;
     Ok(woken)
 }
@@ -337,6 +337,7 @@ struct RuntimeEntrypoints {
     install_worker_deployment_handle: JsValue,
     execute_worker_handle: JsValue,
     execute_worker_direct: JsValue,
+    execute_worker_packed: Option<HttpRequestEntry>,
     request_metadata: Option<RequestMetadata>,
     abort_worker_request_handle: JsValue,
     set_time: JsValue,
@@ -395,7 +396,7 @@ pub fn install_worker_deployment_config(
     }
 }
 
-fn cache_runtime_entrypoints(runtime: &mut JsRuntime) -> Result<()> {
+fn cache_runtime_entrypoints(runtime: &mut JsRuntime, allow_packed: bool) -> Result<()> {
     let internals = runtime
         .internals()
         .ok_or_else(|| PlatformError::runtime("the bootstrap snapshot has no runtime internals"))?;
@@ -407,6 +408,21 @@ fn cache_runtime_entrypoints(runtime: &mut JsRuntime) -> Result<()> {
             "the runtime internals have no dd object",
         ));
     }
+    let execute_worker_packed =
+        if allow_packed && std::env::var("DD_HTTP_PACKED_ENTRY").as_deref() == Ok("1") {
+            let callable = runtime
+                .get_property(&dd, "executeWorkerPacked")
+                .map_err(runtime_error)?;
+            if callable.is_undefined() {
+                None
+            } else {
+                runtime
+                    .prepare_http_request_entry(&callable)
+                    .map_err(runtime_error)?
+            }
+        } else {
+            None
+        };
     let entrypoints = RuntimeEntrypoints {
         install_worker: internal_function(runtime, &dd, "installWorker")?,
         install_worker_deployment_handle: internal_function(
@@ -416,6 +432,7 @@ fn cache_runtime_entrypoints(runtime: &mut JsRuntime) -> Result<()> {
         )?,
         execute_worker_handle: internal_function(runtime, &dd, "executeWorkerHandle")?,
         execute_worker_direct: internal_function(runtime, &dd, "executeWorkerDirect")?,
+        execute_worker_packed,
         request_metadata: (std::env::var("DD_REQUEST_METADATA_SLOT").as_deref() == Ok("1"))
             .then(RequestMetadata::default),
         abort_worker_request_handle: internal_function(runtime, &dd, "abortWorkerRequestHandle")?,
@@ -522,21 +539,28 @@ pub fn dispatch_worker_request(
     if memory_call.is_none() && request.body.is_empty() {
         use dd_v8::HostArgument::{Null, Number, String as Text};
 
-        let (response_limit, request_limit, direct) = {
-            let op_state = runtime.op_state();
+        let method_code = direct_method_code(&request.method);
+        let (response_limit, request_limit, direct, packed) = {
             let state = op_state.borrow();
             let limits = state.borrow::<crate::ops::RuntimeExecutionLimits>();
+            let entrypoints = state.borrow::<RuntimeEntrypoints>();
+            let packed = if http_url
+                && request_body_stream_handle == 0
+                && memory_request_scope_handle == 0
+                && method_code.is_some()
+            {
+                entrypoints.execute_worker_packed.clone()
+            } else {
+                None
+            };
             (
                 limits.max_response_body_bytes,
                 limits.max_request_body_bytes,
-                state
-                    .borrow::<RuntimeEntrypoints>()
-                    .execute_worker_direct
-                    .clone(),
+                entrypoints.execute_worker_direct.clone(),
+                packed,
             )
         };
         let time = crate::ops::current_time_boundary();
-        let method_code = direct_method_code(&request.method);
         let project_request_url =
             http_url && request_body_stream_handle == 0 && matches!(method_code, Some(0 | 2));
         let flags = u32::from(stream_response)
@@ -567,37 +591,68 @@ pub fn dispatch_worker_request(
             Some(value) => value.as_host_argument().map_err(runtime_error)?,
             None => headers.as_deref().map_or(Null, Text),
         };
-        let input_request_id = if request.request_id == request_id {
-            Null
-        } else {
-            Text(request.request_id.as_str())
-        };
-        runtime
-            .call_function_with_host_arguments(
-                &direct,
-                &[
-                    Text(request_id),
-                    Number(f64::from(request_context_handle)),
-                    Number(f64::from(completion_handle)),
-                    Number(f64::from(memory_request_scope_handle)),
-                    Number(f64::from(request_body_stream_handle)),
-                    Number(f64::from(flags)),
-                    Number(response_limit as f64),
-                    Number(request_limit as f64),
-                    Number(time.now_ms as f64),
-                    Number(time.perf_ms),
-                    Number(f64::from(method_code.unwrap_or(u32::MAX))),
-                    url_argument,
-                    input_request_id,
-                    if method_code.is_some() {
-                        Null
-                    } else {
-                        Text(request.method.as_str())
+        let input_request_id =
+            (request.request_id != request_id).then_some(request.request_id.as_str());
+        let used_packed = match (
+            packed.as_ref(),
+            method_code,
+            u32::try_from(response_limit),
+            u32::try_from(request_limit),
+        ) {
+            (
+                Some(entry),
+                Some(method_code),
+                Ok(max_response_body_bytes),
+                Ok(max_request_body_bytes),
+            ) => runtime
+                .try_call_http_request_entry(
+                    entry,
+                    HttpRequestArguments {
+                        request_id,
+                        url: url_argument,
+                        input_request_id,
+                        headers: headers_argument,
+                        request_context_handle,
+                        completion_handle,
+                        max_response_body_bytes,
+                        max_request_body_bytes,
+                        flags,
+                        method_code,
+                        now_ms: time.now_ms as f64,
+                        perf_ms: time.perf_ms,
                     },
-                    headers_argument,
-                ],
-            )
-            .map_err(runtime_error)?;
+                )
+                .map_err(runtime_error)?,
+            _ => false,
+        };
+        if !used_packed {
+            runtime
+                .call_function_with_host_arguments(
+                    &direct,
+                    &[
+                        Text(request_id),
+                        Number(f64::from(request_context_handle)),
+                        Number(f64::from(completion_handle)),
+                        Number(f64::from(memory_request_scope_handle)),
+                        Number(f64::from(request_body_stream_handle)),
+                        Number(f64::from(flags)),
+                        Number(response_limit as f64),
+                        Number(request_limit as f64),
+                        Number(time.now_ms as f64),
+                        Number(time.perf_ms),
+                        Number(f64::from(method_code.unwrap_or(u32::MAX))),
+                        url_argument,
+                        input_request_id.map_or(Null, Text),
+                        if method_code.is_some() {
+                            Null
+                        } else {
+                            Text(request.method.as_str())
+                        },
+                        headers_argument,
+                    ],
+                )
+                .map_err(runtime_error)?;
+        }
         // A first observation retains only the already-validated host data. A
         // repeated value earns a guest root; unique inputs use ordinary copying.
         if remember_url || remember_headers || promote_url || promote_headers {
@@ -707,7 +762,7 @@ fn new_runtime(
     .map_err(runtime_error)?;
     runtime.op_state().borrow_mut().put(module_registry);
     runtime.set_allow_code_generation(policy.allow_code_generation);
-    cache_runtime_entrypoints(&mut runtime)?;
+    cache_runtime_entrypoints(&mut runtime, !policy.expose_internals)?;
     sync_isolate_clock(&mut runtime)?;
     if policy.unscoped_fetch {
         runtime
