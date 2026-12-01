@@ -129,6 +129,29 @@ fn fetch_classes_work_from_bootstrap_snapshot() {
         "http://example.com/test"
     );
     assert_eq!(
+        eval(
+            r#"(() => {
+              const request = new Request("https://example.com/original");
+              const slot = Object.getOwnPropertySymbols(request)
+                .find(key => key.description === "request state");
+              const events = [];
+              request[slot].url = "live";
+              const live = request.url;
+              Object.defineProperty(request[slot], "url", {
+                get() { events.push("accessor"); return "custom"; },
+              });
+              const proxy = new Proxy(request, {
+                getPrototypeOf(target) {
+                  events.push("prototype");
+                  return Reflect.getPrototypeOf(target);
+                },
+              });
+              return JSON.stringify([live, proxy.url, events]);
+            })()"#,
+        ),
+        r#"["live","custom",["prototype","accessor"]]"#
+    );
+    assert_eq!(
         eval("globalThis.__dd_test_response.text()"),
         r#"{"ok":true}"#
     );

@@ -200,7 +200,9 @@ return (() => {
       return state(this).method;
     }
     get url() {
-      return state(this).url;
+      const s = urlStateWitness === undefined
+        ? undefined : borrowUrlState(4, this, requestPrototype, brand, slot, urlStateWitness);
+      return (s === undefined ? state(this) : s).url;
     }
     get headers() {
       const s = state(this);
@@ -256,6 +258,11 @@ return (() => {
   idl.configureInterface(Request);
   B.mixinBody(Request.prototype, body, mime);
   c.Request = idl.createInterfaceConverter("Request", Request.prototype);
+  // The probe checks the live own brand, state slot, and record shape.
+  // Receivers with observable property hooks still go through state().
+  const requestPrototype = Request.prototype;
+  const borrowUrlState = core.ops.__asyncContextAccessor;
+  const urlStateWitness = typeof borrowUrlState === "function" ? defaults("", "GET") : undefined;
   function fromHostRequest(url, method, makeBody, headers, makeSignal, knownMethod) {
     const normalized = knownMethod ? method : methodOf(method);
     if (makeBody != null && (normalized === "GET" || normalized === "HEAD"))
