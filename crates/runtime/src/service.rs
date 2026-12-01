@@ -83,9 +83,9 @@ type AssetCatalogSnapshot = Arc<ArcSwap<HashMap<String, Arc<AssetCatalogEntry>>>
 pub(crate) use self::control::{RuntimeCommand, RuntimeFastCommandSender};
 pub use self::facade::{
     FrontCacheDeployment, InvocationTarget, InvokeRequestBodyReceiver, IoHibernationStorage,
-    MemoryOutboxDebug, MemorySchedulerDebug, MemoryShardDebug, PublicRouteAssetResolution,
-    PublicWorkerRoute, RuntimeAdminSnapshot, RuntimeCheckpointResult, RuntimeConfig,
-    RuntimeReadiness, RuntimeRestoreFailure, RuntimeService, RuntimeServiceConfig,
+    MemoryOutboxDebug, MemorySchedulerDebug, MemoryShardDebug, PendingDirectStream,
+    PublicRouteAssetResolution, PublicWorkerRoute, RuntimeAdminSnapshot, RuntimeCheckpointResult,
+    RuntimeConfig, RuntimeReadiness, RuntimeRestoreFailure, RuntimeService, RuntimeServiceConfig,
     RuntimeStorageConfig, RuntimeWorkerStatus, WebSocketFrameLease, WebSocketFrameOutput,
     WebSocketOpen, WorkerDebugDump, WorkerDebugIsolate, WorkerDebugRequest, WorkerStats,
     WorkerStreamBody, WorkerStreamOutput,

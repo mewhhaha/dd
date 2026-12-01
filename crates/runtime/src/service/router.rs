@@ -164,6 +164,43 @@ impl RuntimeCommandSender {
         }
     }
 
+    pub(crate) fn try_dispatch_direct_public_stream(
+        &self,
+        route: PublicWorkerRoute,
+        runtime_request_id: crate::ops::CompactToken,
+        request: WorkerInvocation,
+        ready: local_execution::StreamReplySender,
+    ) -> std::result::Result<(), (PublicWorkerRoute, WorkerInvocation)> {
+        if self.coordinator.is_closed()
+            || !matches!(self.lane, CommandLane::Request)
+            || !matches!(request.method.as_str(), "GET" | "HEAD")
+            || !request.body.is_empty()
+        {
+            return Err((route, request));
+        }
+        let bytes = super::dispatch::estimate_pending_invoke_bytes(&request, false);
+        if !self.admission.can_admit_direct(bytes) {
+            return Err((route, request));
+        }
+        let routes = self.routes.snapshot.load();
+        let Some(assist) = routes
+            .get(route.worker_name())
+            .and_then(|entry| entry.assist.as_ref())
+        else {
+            return Err((route, request));
+        };
+        match assist.try_dispatch_direct_parts(
+            InvocationTarget::Public(route),
+            runtime_request_id,
+            request,
+            ready,
+        ) {
+            Ok(()) => Ok(()),
+            Err((InvocationTarget::Public(route), _, request, _)) => Err((route, request)),
+            Err((InvocationTarget::Worker(_), _, _, _)) => unreachable!(),
+        }
+    }
+
     pub(crate) async fn send(
         &self,
         mut command: RuntimeCommand,

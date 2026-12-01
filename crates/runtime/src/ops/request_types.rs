@@ -98,7 +98,19 @@ impl Borrow<str> for CompactToken {
 impl PartialEq for CompactToken {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
+        match (self, other) {
+            (
+                Self::Inline {
+                    len: a_len,
+                    bytes: a_bytes,
+                },
+                Self::Inline {
+                    len: b_len,
+                    bytes: b_bytes,
+                },
+            ) => *a_len == *b_len && *a_bytes == *b_bytes,
+            _ => self.as_str() == other.as_str(),
+        }
     }
 }
 

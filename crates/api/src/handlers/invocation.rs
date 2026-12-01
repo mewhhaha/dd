@@ -239,13 +239,16 @@ impl WorkerTargetSpec<'_> {
 pub(super) fn prepare_public_get_sync(
     state: &AppState,
     parts: &http::request::Parts,
+    single_host_header: bool,
 ) -> ApiResult<PreparedInvocation> {
     let host = request_host_for_matching(&parts.headers, &parts.uri)
         .ok_or_else(|| PlatformError::not_found("not found"))?;
     let worker_name = parse_worker_from_host_cow(host, &state.public_base_domain)?;
     let (method_buf, url_buf, request_id_buf) = runtime::worker_http::take_request_strings();
     let url = public_request_target_for_host_into(host.trim(), &parts.uri, url_buf);
-    validate_request_body_headers(&parts.method, &parts.headers, state.invoke_max_body_bytes)?;
+    if !single_host_header {
+        validate_request_body_headers(&parts.method, &parts.headers, state.invoke_max_body_bytes)?;
+    }
     prepare_invocation_with_buffers(
         state,
         parts,
@@ -1268,6 +1271,53 @@ where
         return Err(request_body_not_supported(method).into());
     }
     Ok(())
+}
+
+pub(crate) fn build_tracked_worker_stream_response(
+    mut worker_response: runtime::WorkerStreamOutput,
+    recycled_headers: HeaderMap,
+    active_request: ActiveRequestGuard,
+) -> ApiResult<Response<ResponseBody>> {
+    let status = StatusCode::from_u16(worker_response.status)
+        .map_err(|error| PlatformError::internal(error.to_string()))?;
+    let body = if let Some((bytes, permit)) = worker_response
+        .body
+        .take_completed_admitted()
+        .filter(|(body, _)| !body.is_empty())
+    {
+        ResponseBody::TrackedFull {
+            body: Full::new(bytes),
+            request: Some(active_request),
+            permit,
+        }
+    } else {
+        let stream = futures_util::stream::unfold(worker_response.body, |mut body| async move {
+            body.recv().await.map(|chunk| (chunk, body))
+        })
+        .map(|chunk| {
+            chunk
+                .map(Frame::data)
+                .map_err(|error| -> BoxError { std::io::Error::other(error.to_string()).into() })
+        });
+        ResponseBody::Boxed(BoxBody::new(TrackedResponseBody::new(
+            BodyExt::boxed(StreamBody::new(stream)),
+            active_request,
+        )))
+    };
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = recycled_headers;
+    if let Some(content_type) = worker_response.known_content_type {
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static(content_type),
+        );
+    }
+    if !worker_response.headers.is_empty() {
+        append_safe_worker_headers(response.headers_mut(), worker_response.headers);
+    }
+    annotate_response_with_trace_id(&mut response);
+    Ok(response)
 }
 
 fn build_worker_stream_response(

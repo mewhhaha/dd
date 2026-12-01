@@ -2,6 +2,65 @@
 
 use super::*;
 
+pub struct PendingDirectStream {
+    cancel_sender: RuntimeCancellationSender,
+    route: Option<PublicWorkerRoute>,
+    runtime_request_id: crate::ops::CompactToken,
+    ready_rx: super::super::local_execution::StreamReplyReceiver,
+    armed: bool,
+}
+
+impl std::future::Future for PendingDirectStream {
+    type Output = Result<WorkerStreamOutput>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        match std::pin::Pin::new(&mut this.ready_rx).poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(())) => {
+                this.armed = false;
+                std::task::Poll::Ready(Err(PlatformError::internal(
+                    "runtime stream channel closed",
+                )))
+            }
+            std::task::Poll::Ready(Ok(Ok(mut output))) => {
+                this.armed = false;
+                if !output.body.is_completed()
+                    && let Some(route) = this.route.take()
+                {
+                    output.body.attach_cancel_guard(InvokeCancelGuard::new(
+                        this.cancel_sender.clone(),
+                        route.worker_name().to_string(),
+                        this.runtime_request_id.to_string(),
+                    ));
+                }
+                std::task::Poll::Ready(Ok(output))
+            }
+            std::task::Poll::Ready(Ok(Err(error))) => {
+                this.armed = false;
+                std::task::Poll::Ready(Err(error))
+            }
+        }
+    }
+}
+
+impl Drop for PendingDirectStream {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(route) = self.route.take() {
+            let _ = self.cancel_sender.send(RuntimeCommand::Cancel {
+                worker_name: route.worker_name().to_string(),
+                runtime_request_id: self.runtime_request_id.to_string(),
+            });
+        }
+    }
+}
+
 impl RuntimeService {
     pub async fn invoke(
         &self,
@@ -89,6 +148,38 @@ impl RuntimeService {
                 .push(("content-type".to_owned(), content_type.to_owned()));
         }
         Ok(output)
+    }
+
+    /// Synchronously dispatches a bodyless public GET/HEAD invocation onto an
+    /// idle direct isolate and returns a flat `PendingDirectStream` future.
+    /// Falls back cleanly to `(route, request)` if debug tracing is active or
+    /// the direct isolate path cannot accept the request synchronously.
+    pub fn try_start_direct_public_stream(
+        &self,
+        route: PublicWorkerRoute,
+        request: WorkerInvocation,
+    ) -> std::result::Result<PendingDirectStream, (PublicWorkerRoute, WorkerInvocation)> {
+        if tracing::enabled!(Level::DEBUG) {
+            return Err((route, request));
+        }
+        let runtime_request_id = next_runtime_token_compact("req");
+        let (ready_tx, ready_rx) = super::super::local_execution::stream_reply_channel();
+        let cancel_route = route.clone();
+        match self.sender.try_dispatch_direct_public_stream(
+            route,
+            runtime_request_id.clone(),
+            request,
+            ready_tx,
+        ) {
+            Ok(()) => Ok(PendingDirectStream {
+                cancel_sender: self.cancel_sender.clone(),
+                route: Some(cancel_route),
+                runtime_request_id,
+                ready_rx,
+                armed: true,
+            }),
+            Err((route, request)) => Err((route, request)),
+        }
     }
 
     pub async fn invoke_stream_target(

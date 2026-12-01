@@ -2,13 +2,13 @@
 mod worker_connection;
 use crate::handlers::invocation::handle_dev_worker_request;
 use crate::handlers::{
-    PublicRequestStart, execute_prepared_invocation, handle_private_request, respond,
-    start_public_request, track_response,
+    PublicRequestStart, ResponseBody, build_tracked_worker_stream_response, handle_private_request,
+    respond, start_public_request, track_response,
 };
-use crate::state::AppState;
+use crate::state::{ActiveRequestGuard, AppState};
 use crate::{DEFAULT_INVOKE_MAX_BODY_BYTES, ServerLimits};
 use common::{PlatformError, Result};
-use http::Request;
+use http::{HeaderMap, Request, Response};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -16,9 +16,81 @@ use hyper_util::server::conn::auto::Builder as AutoBuilder;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
+
+/// Flat, compact future for public HTTP requests so Hyper's connection state
+/// machine never embeds nested invocation async frames or copies them on poll.
+enum PublicServiceFuture {
+    Ready(Option<Response<ResponseBody>>),
+    DirectStream {
+        stream: runtime::PendingDirectStream,
+        response_headers: HeaderMap,
+        active_request: Option<ActiveRequestGuard>,
+        observation: Option<Arc<worker_connection::Affinity>>,
+    },
+    Slow {
+        future: Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send>>,
+        observation: Option<Arc<worker_connection::Affinity>>,
+    },
+}
+
+impl Future for PublicServiceFuture {
+    type Output = std::result::Result<Response<ResponseBody>, Infallible>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.as_mut().get_mut() {
+            Self::Ready(response) => {
+                Poll::Ready(Ok(response.take().expect("ready response polled twice")))
+            }
+            Self::DirectStream {
+                stream,
+                response_headers,
+                active_request,
+                observation,
+            } => match Pin::new(stream).poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(result) => {
+                    let active_request = active_request
+                        .take()
+                        .expect("direct stream future polled twice");
+                    let recycled_headers = std::mem::take(response_headers);
+                    let response = match result {
+                        Ok(output) => respond(build_tracked_worker_stream_response(
+                            output,
+                            recycled_headers,
+                            active_request,
+                        )),
+                        Err(error) => track_response(respond(Err(error.into())), active_request),
+                    };
+                    if let Some(obs) = observation.take()
+                        && response.status().is_success()
+                    {
+                        obs.responded();
+                    }
+                    Poll::Ready(Ok(response))
+                }
+            },
+            Self::Slow {
+                future,
+                observation,
+            } => match future.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(response) => {
+                    if let Some(obs) = observation.take()
+                        && response.status().is_success()
+                    {
+                        obs.responded();
+                    }
+                    Poll::Ready(Ok(response))
+                }
+            },
+        }
+    }
+}
 
 pub async fn serve(
     public_addr: SocketAddr,
@@ -201,26 +273,29 @@ async fn serve_listener(
                         } else {
                             None
                         };
-                        let started = start_public_request(state.clone(), request);
-                        async move {
-                            let response = match started {
-                                PublicRequestStart::Ready(response) => response,
-                                PublicRequestStart::Fast {
-                                    state,
-                                    prepared,
-                                    active_request,
-                                } => track_response(
-                                    respond(execute_prepared_invocation(state, prepared).await),
-                                    active_request,
-                                ),
-                                PublicRequestStart::Slow(fut) => fut.await,
-                            };
-                            if let Some(obs) = observation
-                                && response.status().is_success()
-                            {
-                                obs.responded();
+                        match start_public_request(&state, request) {
+                            PublicRequestStart::Ready(response) => {
+                                if let Some(obs) = observation
+                                    && response.status().is_success()
+                                {
+                                    obs.responded();
+                                }
+                                PublicServiceFuture::Ready(Some(response))
                             }
-                            Ok::<_, Infallible>(response)
+                            PublicRequestStart::DirectStream {
+                                stream,
+                                response_headers,
+                                active_request,
+                            } => PublicServiceFuture::DirectStream {
+                                stream,
+                                response_headers,
+                                active_request: Some(active_request),
+                                observation,
+                            },
+                            PublicRequestStart::Slow(future) => PublicServiceFuture::Slow {
+                                future,
+                                observation,
+                            },
                         }
                     });
                     serve_http_connection(io, service, &limits, remote_addr).await;

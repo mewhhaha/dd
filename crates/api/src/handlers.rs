@@ -278,7 +278,9 @@ use self::invocation::parse_worker_from_host;
 pub(crate) use self::invocation::{
     build_public_request_url, ensure_public_worker, parse_public_worker_name_from_request,
 };
-pub(crate) use self::invocation::execute_prepared_invocation;
+pub(crate) use self::invocation::{
+    build_tracked_worker_stream_response, execute_prepared_invocation,
+};
 pub use self::invocation::{invoke_worker_private, invoke_worker_public};
 #[cfg(test)]
 pub(crate) use self::routing::deploy_worker;

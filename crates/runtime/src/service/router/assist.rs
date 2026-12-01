@@ -329,6 +329,67 @@ impl IdleScheduler {
         Parked(self)
     }
 
+    /// Dispatches a bodyless GET/HEAD public stream directly to an idle local
+    /// isolate without constructing a `RuntimeCommand` enum or boxing the command.
+    pub(super) fn try_dispatch_direct_parts(
+        &self,
+        target: InvocationTarget,
+        runtime_request_id: crate::ops::CompactToken,
+        request: WorkerInvocation,
+        ready: local_execution::StreamReplySender,
+    ) -> std::result::Result<
+        (),
+        (
+            InvocationTarget,
+            crate::ops::CompactToken,
+            WorkerInvocation,
+            local_execution::StreamReplySender,
+        ),
+    > {
+        if !self.direct
+            || !matches!(request.method.as_str(), "GET" | "HEAD")
+            || !request.body.is_empty()
+        {
+            return Err((target, runtime_request_id, request, ready));
+        }
+        let Ok(mut slot) = self.state.try_lock() else {
+            return Err((target, runtime_request_id, request, ready));
+        };
+        let Some(worker) = slot.as_mut() else {
+            return Err((target, runtime_request_id, request, ready));
+        };
+        if !worker.offered || !worker.eligible(&target) {
+            return Err((target, runtime_request_id, request, ready));
+        }
+        let invoke = AdmittedStream {
+            admission: None,
+            runtime_request_id,
+            request,
+            ready,
+        };
+        match worker.try_start_direct(
+            target.worker_name(),
+            invoke,
+            self.terminal && self.local_reply,
+        ) {
+            Ok(ticket) => {
+                worker.offered = false;
+                if self.terminal {
+                    worker.ticket = Some(ticket);
+                }
+                worker.publish_idle(target.worker_name());
+                tracing::trace!(target: "dd_direct_admission", worker_name = target.worker_name(), "dispatched without a queue");
+                Ok(())
+            }
+            Err(unsent) => Err((
+                target,
+                unsent.runtime_request_id,
+                unsent.request,
+                unsent.ready,
+            )),
+        }
+    }
+
     /// Dispatches a bodyless GET/HEAD InvokeStream directly to an idle local
     /// isolate without reserving/dropping queue admission or boxing the command.
     pub(super) fn try_dispatch_direct(

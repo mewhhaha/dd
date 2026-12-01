@@ -21,15 +21,15 @@ where
 
 pub(crate) enum PublicRequestStart {
     Ready(Response<ResponseBody>),
-    Fast {
-        state: AppState,
-        prepared: invocation::PreparedInvocation,
+    DirectStream {
+        stream: runtime::PendingDirectStream,
+        response_headers: HeaderMap,
         active_request: ActiveRequestGuard,
     },
     Slow(Pin<Box<dyn std::future::Future<Output = Response<ResponseBody>> + Send>>),
 }
 
-pub(crate) fn start_public_request<B>(state: AppState, request: Request<B>) -> PublicRequestStart
+pub(crate) fn start_public_request<B>(state: &AppState, request: Request<B>) -> PublicRequestStart
 where
     B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
     B::Error: std::fmt::Display + Send + Sync + 'static,
@@ -37,20 +37,22 @@ where
     let method = request.method();
     let path = request.uri().path();
     if request_may_run_while_draining(method, path) {
-        return PublicRequestStart::Slow(Box::pin(handle_public_request(state, request)));
+        return PublicRequestStart::Slow(Box::pin(handle_public_request(state.clone(), request)));
     }
     let Some(active_request) = state.operations.try_begin_request() else {
         return PublicRequestStart::Ready(respond(Err(
             PlatformError::overloaded("service is draining").into(),
         )));
     };
+    let single_host_header = request.headers().len() == 1 && request.headers().contains_key(HOST);
     if (*method == Method::GET && matches!(path, "/healthz" | "/readyz"))
         || (*method == Method::POST && path == "/v1/deploy")
         || public_route_is_reserved(path)
-        || is_websocket_upgrade(request.headers())
+        || (!single_host_header && is_websocket_upgrade(request.headers()))
         || !request_method_forbids_body(method)
         || !request.body().is_end_stream()
     {
+        let state = state.clone();
         return PublicRequestStart::Slow(Box::pin(async move {
             track_response(
                 respond(route_public_request(state, request).await),
@@ -61,18 +63,69 @@ where
     // Extract and drop `Request<B>` synchronously before Hyper's `poll_read`
     // immediately calls `poll_read_keep_alive` -> `read_buf.reserve(8192)`, so
     // `BytesMut` sees `is_unique() == true` and reclaims the 8 KiB read buffer
-    // in place without allocating.
-    let (parts, body) = request.into_parts();
+    // in place without allocating. Clearing `parts.headers` releases all header
+    // `Bytes` references synchronously while retaining the HeaderMap backing
+    // buffers for the outgoing response.
+    let (mut parts, body) = request.into_parts();
     drop(body);
-    let prepared = invocation::prepare_public_get_sync(&state, &parts);
+    let prepared = invocation::prepare_public_get_sync(state, &parts, single_host_header);
+    let mut response_headers = std::mem::take(&mut parts.headers);
+    if response_headers.capacity() > 32 {
+        response_headers = HeaderMap::new();
+    } else {
+        response_headers.clear();
+    }
     drop(parts);
     match prepared {
-        Ok(prepared) => PublicRequestStart::Fast {
-            state,
-            prepared,
-            active_request,
-        },
-        Err(error) => PublicRequestStart::Ready(track_response(respond(Err(error)), active_request)),
+        Ok(invocation::PreparedInvocation::Direct(response)) => {
+            PublicRequestStart::Ready(track_response(response, active_request))
+        }
+        Ok(invocation::PreparedInvocation::Run {
+            invoke_span,
+            target: runtime::InvocationTarget::Public(route),
+            invocation,
+            request_body_stream: None,
+            cache_deployment: None,
+        }) if invoke_span.is_disabled() => {
+            match state
+                .runtime
+                .try_start_direct_public_stream(route, invocation)
+            {
+                Ok(stream) => PublicRequestStart::DirectStream {
+                    stream,
+                    response_headers,
+                    active_request,
+                },
+                Err((route, invocation)) => {
+                    let state = state.clone();
+                    let fallback = invocation::PreparedInvocation::Run {
+                        invoke_span,
+                        target: runtime::InvocationTarget::Public(route),
+                        invocation,
+                        request_body_stream: None,
+                        cache_deployment: None,
+                    };
+                    PublicRequestStart::Slow(Box::pin(async move {
+                        track_response(
+                            respond(execute_prepared_invocation(state, fallback).await),
+                            active_request,
+                        )
+                    }))
+                }
+            }
+        }
+        Ok(prepared) => {
+            let state = state.clone();
+            PublicRequestStart::Slow(Box::pin(async move {
+                track_response(
+                    respond(execute_prepared_invocation(state, prepared).await),
+                    active_request,
+                )
+            }))
+        }
+        Err(error) => {
+            PublicRequestStart::Ready(track_response(respond(Err(error)), active_request))
+        }
     }
 }
 
