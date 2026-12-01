@@ -10,6 +10,8 @@ use tokio::sync::watch;
 
 static ENABLED: LazyLock<bool> =
     LazyLock::new(|| std::env::var("DD_HTTP_INLINE_DISPATCH").as_deref() == Ok("1"));
+static QUIET_CHECKPOINT: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("DD_HTTP_QUIET_CHECKPOINT").as_deref() == Ok("1"));
 
 pub(super) const IDLE_GC_DELAY: Duration = Duration::from_millis(500);
 
@@ -300,7 +302,13 @@ fn run_pending() -> LocalTurn {
     } else if completed {
         // Synchronous completion can still queue promises, exceptions, and Rust
         // operations. Drive them with the isolate's waker before repolling HTTP.
-        match pump_event_loop_once(runtime, &isolate.waker) {
+        let pump = if *QUIET_CHECKPOINT && runtime.try_skip_idle_checkpoint(&isolate.waker) {
+            tracing::trace!(target: "dd_quiet_checkpoint", "skipped an idle worker checkpoint");
+            Ok(())
+        } else {
+            pump_event_loop_once(runtime, &isolate.waker)
+        };
+        match pump {
             Ok(()) => {
                 !isolate.gc_watch.get()
                     || runtime.pending_io_count() != 0

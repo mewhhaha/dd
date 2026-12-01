@@ -1641,6 +1641,30 @@ impl JsRuntime {
         poll_fn(|cx| self.poll_event_loop(cx)).await
     }
 
+    /// The caller still owns this Store immediately after its drained guest
+    /// call. An inspector or any Rust or native pending work keeps the pump.
+    pub fn try_skip_idle_checkpoint(&mut self, waker: &Waker) -> bool {
+        if self.terminated.load(Ordering::Acquire)
+            || self.inspector_handle.get().is_some()
+            || self.state.has_pending_work()
+            || !self.state.pending_meta.borrow().is_empty()
+        {
+            return false;
+        }
+        let Some(vm) = self.vm.as_mut() else {
+            return false;
+        };
+        if !vm
+            .instance
+            .checkpoint_has_no_work(&mut vm.store)
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        self.state.waker.register(waker);
+        !self.terminated.load(Ordering::Acquire)
+    }
+
     /// One turn of the event loop: drains JS microtasks, polls settled async ops,
     /// resolves their promises, drains microtasks again, and checks unhandled rejections.
     pub fn poll_event_loop(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
