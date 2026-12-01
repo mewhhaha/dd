@@ -46,6 +46,7 @@ async fn checkpoint(database: &turso::Database) {
 async fn state_preserves_isolation_tombstones_and_fencing_across_restart() {
     let root = temporary_root();
     let state = StateStore::open(&root).await.unwrap();
+    assert_eq!(state.opened_shard_count(), 0);
     assert_eq!(
         std::fs::read_dir(&root)
             .unwrap()
@@ -55,7 +56,8 @@ async fn state_preserves_isolation_tombstones_and_fencing_across_restart() {
                 .extension()
                 .is_some_and(|extension| extension == "db"))
             .count(),
-        32
+        0,
+        "fresh state store should materialize shards lazily on first write"
     );
     assert!(
         StateStore::open(&root).await.is_err(),
@@ -906,5 +908,125 @@ async fn committed_snapshots_compact_deletes_preserve_versions_and_cache_byte_li
         before.snapshot_misses + 2
     );
     drop(memory);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn lazy_shards_stay_closed_across_reads_outbox_polling_and_restart() {
+    use storage::memory::MemoryCommit;
+    use storage::state::STATE_SHARDS;
+
+    let root = temporary_root();
+    let state = StateStore::open(&root).await.unwrap();
+    let kv = KvStore::from_state(Arc::clone(&state));
+    let memory = MemoryStore::from_state(Arc::clone(&state));
+    let namespace = worker_namespace("lazy", "MEMORY");
+
+    // Empty reads, list, health/checkpoint, and outbox scans across all 32 shards
+    // must not materialize or open any shard database.
+    assert!(kv.get("lazy", "KV", "missing").await.unwrap().is_none());
+    assert!(kv.list("lazy", "KV", "", 10).await.unwrap().is_empty());
+    assert!(
+        memory
+            .snapshot(&namespace, "missing")
+            .await
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+    assert!(
+        memory
+            .point_read(&namespace, "missing", "k")
+            .await
+            .unwrap()
+            .record
+            .is_none()
+    );
+    assert!(
+        memory
+            .outbox_records(&namespace, "missing")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for shard in 0..STATE_SHARDS {
+        assert!(
+            memory
+                .claim_due_outbox_records_for_shard_index(
+                    shard,
+                    64,
+                    Duration::from_secs(30),
+                    &["audit.*"],
+                )
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+    state.checkpoint().await.unwrap();
+    state.health_check().await.unwrap();
+    assert_eq!(state.opened_shard_count(), 0);
+
+    // One KV write opens only its single target shard.
+    kv.put("lazy", "KV", "one", "value").await.unwrap();
+    assert_eq!(state.opened_shard_count(), 1);
+
+    // One memory write with an outbox effect on a known entity persists and tracks fencing.
+    let lease = memory.acquire_lease(&namespace, "ent").await.unwrap();
+    let owner = lease.owner_epoch();
+    memory
+        .apply_batch(
+            &namespace,
+            "ent",
+            MemoryCommit {
+                mutations: vec![mutation("a", b"1")],
+                outbox_effects: vec![MemoryOutboxEffectWrite {
+                    kind: "audit.lazy".into(),
+                    payload: b"ping".to_vec(),
+                }],
+                owner_epoch: Some(owner),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    drop(lease);
+    drop(memory);
+    drop(kv);
+    drop(state);
+
+    // Restart validates existing shards, recovers owner_epoch and pending outbox flags,
+    // and keeps all shards closed until actually accessed.
+    let restarted = StateStore::open(&root).await.unwrap();
+    assert_eq!(restarted.opened_shard_count(), 0);
+    assert!(restarted.owner_epoch_floor() >= owner as u64);
+    restarted.health_check().await.unwrap();
+    assert_eq!(restarted.opened_shard_count(), 0);
+
+    let memory = MemoryStore::from_state(Arc::clone(&restarted));
+    let mut claimed = 0usize;
+    for shard in 0..STATE_SHARDS {
+        claimed += memory
+            .claim_due_outbox_records_for_shard_index(
+                shard,
+                64,
+                Duration::from_secs(30),
+                &["audit.*"],
+            )
+            .await
+            .unwrap()
+            .len();
+    }
+    assert_eq!(claimed, 1);
+    assert_eq!(restarted.opened_shard_count(), 1);
+
+    let kv = KvStore::from_state(Arc::clone(&restarted));
+    assert_eq!(
+        kv.get("lazy", "KV", "one").await.unwrap().unwrap().value,
+        b"value".as_slice()
+    );
+    drop(kv);
+    drop(memory);
+    drop(restarted);
     std::fs::remove_dir_all(root).unwrap();
 }

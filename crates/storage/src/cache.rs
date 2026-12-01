@@ -6,8 +6,9 @@ use crate::turso_util::{
 use bytes::Bytes;
 use common::{PlatformError, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
 #[cfg(test)]
@@ -78,9 +79,40 @@ pub enum CacheLookup {
     Miss,
 }
 
+struct LazyCacheDatabase {
+    path: PathBuf,
+    exists_on_disk: AtomicBool,
+    init_lock: AsyncMutex<()>,
+    database: OnceLock<Arc<Database>>,
+}
+
+impl LazyCacheDatabase {
+    async fn ensure_database(&self) -> Result<&Arc<Database>> {
+        if let Some(database) = self.database.get() {
+            return Ok(database);
+        }
+        let _guard = self.init_lock.lock().await;
+        if let Some(database) = self.database.get() {
+            return Ok(database);
+        }
+        let database = Arc::new(
+            Builder::new_local(self.path.to_string_lossy().as_ref())
+                .build()
+                .await
+                .map_err(cache_error)?,
+        );
+        if !self.exists_on_disk.load(Ordering::Acquire) {
+            initialize_cache_schema(&database).await?;
+            self.exists_on_disk.store(true, Ordering::Release);
+        }
+        let _ = self.database.set(database);
+        Ok(self.database.get().expect("cache database initialized"))
+    }
+}
+
 #[derive(Clone)]
 pub struct CacheStore {
-    database: Arc<Database>,
+    db: Arc<LazyCacheDatabase>,
     config: CacheConfig,
     access_seq: Arc<AtomicU64>,
     mutation_epoch: Arc<AtomicU64>,
@@ -487,25 +519,61 @@ impl HotCacheState {
 
 impl CacheStore {
     pub async fn open(path: impl AsRef<std::path::Path>, config: CacheConfig) -> Result<Self> {
-        let database = Arc::new(
-            Builder::new_local(path.as_ref().to_string_lossy().as_ref())
+        let path = path.as_ref().to_path_buf();
+        let mut exists_on_disk = false;
+        let mut initial_access_seq = 1u64;
+        if path.exists() {
+            // Validate schema and recover persisted access sequence for existing
+            // cache databases, then drop the handle so unused cache stores do not
+            // retain Turso BufferPool arenas at idle.
+            let database = Builder::new_local(path.to_string_lossy().as_ref())
                 .build()
                 .await
-                .map_err(cache_error)?,
-        );
-        initialize_cache_schema(&database).await?;
-        let store = Self {
-            database: Arc::clone(&database),
+                .map_err(cache_error)?;
+            initialize_cache_schema(&database).await?;
+            let conn = database.connect().map_err(cache_error)?;
+            configure_cache_connection(&conn).await?;
+            let mut rows = query_cached(
+                &conn,
+                "SELECT COALESCE(MAX(last_access_seq), 0)
+                 FROM worker_cache_entries",
+                (),
+            )
+            .await
+            .map_err(cache_error)?;
+            let persisted_max = rows
+                .next()
+                .await
+                .map_err(cache_error)?
+                .map(|row| row.get::<i64>(0).map_err(cache_error))
+                .transpose()?
+                .unwrap_or(0)
+                .max(0) as u64;
+            initial_access_seq = persisted_max.saturating_add(1);
+            drop(rows);
+            drop(conn);
+            drop(database);
+            exists_on_disk = true;
+        }
+        Ok(Self {
+            db: Arc::new(LazyCacheDatabase {
+                path,
+                exists_on_disk: AtomicBool::new(exists_on_disk),
+                init_lock: AsyncMutex::new(()),
+                database: OnceLock::new(),
+            }),
             hot_cache: Arc::new(HotCache::new(&config)),
             config,
-            access_seq: Arc::new(AtomicU64::new(1)),
+            access_seq: Arc::new(AtomicU64::new(initial_access_seq)),
             mutation_epoch: Arc::new(AtomicU64::new(0)),
             mutation_lock: Arc::new(AsyncMutex::new(())),
             #[cfg(test)]
             test_hooks: Arc::new(CacheTestHooks::default()),
-        };
-        store.initialize_access_seq().await?;
-        Ok(store)
+        })
+    }
+
+    pub fn is_database_open(&self) -> bool {
+        self.db.database.get().is_some()
     }
 
     pub async fn get(&self, request: &CacheRequest) -> Result<CacheLookup> {
@@ -527,6 +595,9 @@ impl CacheStore {
         {
             self.hot_cache.record_access(id, self.next_access_seq());
             return Ok(lookup);
+        }
+        if !self.db.exists_on_disk.load(Ordering::Acquire) {
+            return Ok(CacheLookup::Miss);
         }
 
         let mutation_epoch = self.mutation_epoch.load(Ordering::Acquire);
@@ -839,6 +910,9 @@ impl CacheStore {
         let base_key = CacheBaseKey::new(cache_name.clone(), method.clone(), request.url.clone());
         let _mutation_guard = self.mutation_lock.lock().await;
         self.hot_cache.invalidate_base(&base_key);
+        if !self.db.exists_on_disk.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         let conn = self.connect().await?;
         let records = self
             .load_candidates(&conn, &cache_name, &method, &request.url)
@@ -874,29 +948,6 @@ impl CacheStore {
         self.remove_records(&conn, &to_delete).await?;
         self.hot_cache.invalidate_base(&base_key);
         Ok(true)
-    }
-
-    async fn initialize_access_seq(&self) -> Result<()> {
-        let conn = self.connect().await?;
-        let mut rows = query_cached(
-            &conn,
-            "SELECT COALESCE(MAX(last_access_seq), 0)
-                 FROM worker_cache_entries",
-            (),
-        )
-        .await
-        .map_err(cache_error)?;
-        let persisted_max = rows
-            .next()
-            .await
-            .map_err(cache_error)?
-            .map(|row| row.get::<i64>(0).map_err(cache_error))
-            .transpose()?
-            .unwrap_or(0)
-            .max(0) as u64;
-        self.access_seq
-            .store(persisted_max.saturating_add(1), Ordering::Release);
-        Ok(())
     }
 
     async fn load_candidates(
@@ -1085,7 +1136,8 @@ impl CacheStore {
     }
 
     async fn connect(&self) -> Result<Connection> {
-        let conn = self.database.connect().map_err(cache_error)?;
+        let database = self.db.ensure_database().await?;
+        let conn = database.connect().map_err(cache_error)?;
         configure_cache_connection(&conn).await?;
         Ok(conn)
     }
@@ -1097,27 +1149,47 @@ impl CacheStore {
     }
 
     pub async fn checkpoint(&self) -> Result<()> {
-        checkpoint_database(&self.database)
+        if !self.db.exists_on_disk.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(database) = self.db.database.get() {
+            return checkpoint_database(database).await.map_err(cache_error);
+        }
+        let database = Builder::new_local(self.db.path.to_string_lossy().as_ref())
+            .build()
             .await
-            .map_err(cache_error)
+            .map_err(cache_error)?;
+        checkpoint_database(&database).await.map_err(cache_error)
     }
 
     pub async fn health_check(&self) -> Result<()> {
-        health_check_database(&self.database)
-            .await
-            .map_err(cache_error)?;
-        let conn = self.database.connect().map_err(cache_error)?;
-        configure_cache_connection(&conn).await?;
-        let version = storage_schema_version(&conn, "cache")
-            .await
-            .map_err(cache_error)?;
-        if version != CACHE_SCHEMA_VERSION {
-            return Err(PlatformError::runtime(format!(
-                "cache error: schema version {version} is not ready; expected {CACHE_SCHEMA_VERSION}"
-            )));
+        if !self.db.exists_on_disk.load(Ordering::Acquire) {
+            return Ok(());
         }
-        Ok(())
+        if let Some(database) = self.db.database.get() {
+            return health_check_cache_database(database).await;
+        }
+        let database = Builder::new_local(self.db.path.to_string_lossy().as_ref())
+            .build()
+            .await
+            .map_err(cache_error)?;
+        health_check_cache_database(&database).await
     }
+}
+
+async fn health_check_cache_database(database: &Database) -> Result<()> {
+    health_check_database(database).await.map_err(cache_error)?;
+    let conn = database.connect().map_err(cache_error)?;
+    configure_cache_connection(&conn).await?;
+    let version = storage_schema_version(&conn, "cache")
+        .await
+        .map_err(cache_error)?;
+    if version != CACHE_SCHEMA_VERSION {
+        return Err(PlatformError::runtime(format!(
+            "cache error: schema version {version} is not ready; expected {CACHE_SCHEMA_VERSION}"
+        )));
+    }
+    Ok(())
 }
 
 fn row_to_record(row: &turso::Row) -> Result<CacheRecord> {
@@ -2201,6 +2273,45 @@ mod tests {
         assert!(store.delete(&req).await?);
         assert!(matches!(store.get(&req).await?, CacheLookup::Miss));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lazy_cache_skips_database_open_until_first_write_and_across_idle_restart() -> Result<()>
+    {
+        let root = std::env::temp_dir().join(format!("dd-cache-lazy-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&root).map_err(super::cache_error)?;
+        let db_path = root.join("cache.db");
+
+        let store = CacheStore::open(&db_path, CacheConfig::default()).await?;
+        assert!(!store.is_database_open());
+        assert!(!db_path.exists());
+
+        let req = request("/lazy");
+        assert!(matches!(store.get(&req).await?, CacheLookup::Miss));
+        assert!(!store.delete(&req).await?);
+        store.checkpoint().await?;
+        store.health_check().await?;
+        assert!(!store.is_database_open());
+        assert!(!db_path.exists());
+
+        assert!(store.put(&req, response("cached")).await?);
+        assert!(store.is_database_open());
+        assert!(db_path.exists());
+        drop(store);
+
+        let reopened = CacheStore::open(&db_path, CacheConfig::default()).await?;
+        assert!(!reopened.is_database_open());
+        reopened.health_check().await?;
+        reopened.checkpoint().await?;
+        assert!(!reopened.is_database_open());
+        match reopened.get(&req).await? {
+            CacheLookup::Fresh(value) => assert_eq!(value.body.as_ref(), b"cached"),
+            other => panic!("expected fresh value after reopen, got {:?}", other),
+        }
+        assert!(reopened.is_database_open());
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

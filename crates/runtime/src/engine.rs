@@ -102,9 +102,11 @@ pub async fn build_bootstrap_snapshot() -> Result<&'static [u8]> {
                 *PRECOMPILED_BOOTSTRAP_SHA256,
                 PRECOMPILED_BOOTSTRAP_BYTES,
             );
-            record_bootstrap_runtime(runtime_ops())?
+            let result = record_bootstrap_runtime(runtime_ops())?
                 .snapshot()
-                .map_err(runtime_error)
+                .map_err(runtime_error);
+            dd_v8::reclaim_process_allocator_pages();
+            result
         })
         .as_deref()
         .map_err(Clone::clone)

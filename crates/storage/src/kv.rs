@@ -297,20 +297,22 @@ impl KvStore {
                 return Ok(value);
             }
         }
-        let conn = self.state.read(shard).await?;
-        let mut rows = query_cached(&conn, "SELECT value, encoding FROM worker_kv WHERE worker = ?1 AND binding = ?2 AND key = ?3 AND deleted = 0", (worker_name, binding, key)).await.map_err(storage_error)?;
-        let value = rows
-            .next()
-            .await
-            .map_err(storage_error)?
-            .map(|row| {
-                Ok::<_, turso::Error>(KvValue {
-                    value: row.get::<Vec<u8>>(0)?.into(),
-                    encoding: row.get(1)?,
+        let value = if let Some(conn) = self.state.read_if_present(shard).await? {
+            let mut rows = query_cached(&conn, "SELECT value, encoding FROM worker_kv WHERE worker = ?1 AND binding = ?2 AND key = ?3 AND deleted = 0", (worker_name, binding, key)).await.map_err(storage_error)?;
+            rows.next()
+                .await
+                .map_err(storage_error)?
+                .map(|row| {
+                    Ok::<_, turso::Error>(KvValue {
+                        value: row.get::<Vec<u8>>(0)?.into(),
+                        encoding: row.get(1)?,
+                    })
                 })
-            })
-            .transpose()
-            .map_err(storage_error)?;
+                .transpose()
+                .map_err(storage_error)?
+        } else {
+            None
+        };
         if self.state.epoch(shard) == epoch {
             self.read_cache
                 .lock()
@@ -426,7 +428,9 @@ impl KvStore {
         let upper = prefix_upper_bound(prefix);
         let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
         for shard in 0..STATE_SHARDS {
-            let conn = self.state.read(shard).await?;
+            let Some(conn) = self.state.read_if_present(shard).await? else {
+                continue;
+            };
             let mut rows = if let Some(upper) = &upper {
                 query_cached(&conn, "SELECT key FROM worker_kv WHERE worker = ?1 AND binding = ?2 AND deleted = 0 AND key >= ?3 AND key < ?4 ORDER BY key LIMIT ?5", (worker_name, binding, prefix, upper.as_str(), sql_limit)).await
             } else {

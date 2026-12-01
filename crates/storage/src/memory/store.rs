@@ -211,28 +211,29 @@ impl MemoryStore {
         let epoch = self.state.epoch(shard);
         self.profile
             .record(MemoryProfileMetricKind::StoreSnapshotCacheMiss, 0, 1);
-        let conn = self.state.read(shard).await?;
-        let mut rows = query_cached(&conn, "SELECT m.max_version, s.item_key, s.value, s.encoding, s.version, s.deleted
-                 FROM memory_meta m LEFT JOIN memory_state s ON s.worker=m.worker AND s.binding=m.binding AND s.entity_key=m.entity_key AND s.deleted=0
-                 WHERE m.worker=?1 AND m.binding=?2 AND m.entity_key=?3 ORDER BY s.item_key", (worker, binding, memory_key)).await.map_err(storage_error)?;
         let mut snapshot = MemorySnapshot {
             entries: Vec::new(),
             max_version: -1,
         };
-        while let Some(row) = rows.next().await.map_err(storage_error)? {
-            snapshot.max_version = row.get(0).map_err(storage_error)?;
-            if let Some(key) = row.get::<Option<String>>(1).map_err(storage_error)? {
-                snapshot.entries.push(MemorySnapshotEntry {
-                    key,
-                    value: row.get::<Vec<u8>>(2).map_err(storage_error)?.into(),
-                    encoding: row.get(3).map_err(storage_error)?,
-                    version: row.get(4).map_err(storage_error)?,
-                    deleted: row.get::<i64>(5).map_err(storage_error)? != 0,
-                });
+        if let Some(conn) = self.state.read_if_present(shard).await? {
+            let mut rows = query_cached(&conn, "SELECT m.max_version, s.item_key, s.value, s.encoding, s.version, s.deleted
+                 FROM memory_meta m LEFT JOIN memory_state s ON s.worker=m.worker AND s.binding=m.binding AND s.entity_key=m.entity_key AND s.deleted=0
+                 WHERE m.worker=?1 AND m.binding=?2 AND m.entity_key=?3 ORDER BY s.item_key", (worker, binding, memory_key)).await.map_err(storage_error)?;
+            while let Some(row) = rows.next().await.map_err(storage_error)? {
+                snapshot.max_version = row.get(0).map_err(storage_error)?;
+                if let Some(key) = row.get::<Option<String>>(1).map_err(storage_error)? {
+                    snapshot.entries.push(MemorySnapshotEntry {
+                        key,
+                        value: row.get::<Vec<u8>>(2).map_err(storage_error)?.into(),
+                        encoding: row.get(3).map_err(storage_error)?,
+                        version: row.get(4).map_err(storage_error)?,
+                        deleted: row.get::<i64>(5).map_err(storage_error)? != 0,
+                    });
+                }
             }
+            drop(rows);
+            drop(conn);
         }
-        drop(rows);
-        drop(conn);
         #[cfg(test)]
         {
             let pause = self.snapshots.lock().unwrap().before_fill.take();
@@ -287,10 +288,16 @@ impl MemoryStore {
         key: &str,
     ) -> Result<MemoryPointRead> {
         let (worker, binding) = namespace_owner(namespace)?;
-        let conn = self
+        let Some(conn) = self
             .state
-            .read(StateStore::shard_index(worker, binding, memory_key))
-            .await?;
+            .read_if_present(StateStore::shard_index(worker, binding, memory_key))
+            .await?
+        else {
+            return Ok(MemoryPointRead {
+                record: None,
+                max_version: -1,
+            });
+        };
         let mut rows = query_cached(&conn, "SELECT m.max_version, s.item_key, s.value, s.encoding, s.version, s.deleted
                  FROM memory_meta m LEFT JOIN memory_state s ON s.worker=m.worker AND s.binding=m.binding AND s.entity_key=m.entity_key AND s.item_key=?4 AND s.deleted=0
                  WHERE m.worker=?1 AND m.binding=?2 AND m.entity_key=?3", (worker, binding, memory_key, key)).await.map_err(storage_error)?;
@@ -327,10 +334,13 @@ impl MemoryStore {
         known_version: i64,
     ) -> Result<Option<i64>> {
         let (worker, binding) = namespace_owner(namespace)?;
-        let conn = self
+        let Some(conn) = self
             .state
-            .read(StateStore::shard_index(worker, binding, memory_key))
-            .await?;
+            .read_if_present(StateStore::shard_index(worker, binding, memory_key))
+            .await?
+        else {
+            return Ok((-1 > known_version).then_some(-1));
+        };
         let mut rows = query_cached(
             &conn,
             "SELECT max_version FROM memory_meta WHERE worker=?1 AND binding=?2 AND entity_key=?3",
@@ -446,9 +456,13 @@ impl MemoryStore {
         let worker = worker.to_owned();
         let binding = binding.to_owned();
         let entity = memory_key.to_owned();
+        let has_outbox_effects = !commit.outbox_effects.is_empty();
+        if has_outbox_effects {
+            self.state.mark_outbox_pending(shard);
+        }
         let commit = Arc::new(commit);
         let now = epoch_ms()?;
-        self.state
+        let result = self.state
             .write(shard, bytes, WriteOptions {
                 invalidate_memory: Some((namespace.to_owned(), memory_key.to_owned())),
             }, move |conn, version| {
@@ -552,7 +566,11 @@ impl MemoryStore {
                         }),
                     })
                 })
-            }).await
+            }).await?;
+        if has_outbox_effects {
+            self.state.mark_outbox_pending(shard);
+        }
+        Ok(result)
     }
 
     pub async fn command_result(
@@ -562,10 +580,13 @@ impl MemoryStore {
         idempotency_key: &str,
     ) -> Result<Option<MemoryCommandResult>> {
         let (worker, binding) = namespace_owner(namespace)?;
-        let conn = self
+        let Some(conn) = self
             .state
-            .read(StateStore::shard_index(worker, binding, memory_key))
-            .await?;
+            .read_if_present(StateStore::shard_index(worker, binding, memory_key))
+            .await?
+        else {
+            return Ok(None);
+        };
         let mut rows=query_cached(&conn, "SELECT result_blob,revision FROM memory_commands WHERE worker=?1 AND binding=?2 AND entity_key=?3 AND idempotency_key=?4", (worker,binding,memory_key,idempotency_key)).await.map_err(storage_error)?;
         rows.next()
             .await
@@ -585,10 +606,13 @@ impl MemoryStore {
         memory_key: &str,
     ) -> Result<Vec<MemoryOutboxRecord>> {
         let (worker, binding) = namespace_owner(namespace)?;
-        let conn = self
+        let Some(conn) = self
             .state
-            .read(StateStore::shard_index(worker, binding, memory_key))
-            .await?;
+            .read_if_present(StateStore::shard_index(worker, binding, memory_key))
+            .await?
+        else {
+            return Ok(Vec::new());
+        };
         let mut rows = query_cached(
             &conn,
             "SELECT effect_id,kind,payload_blob,revision,status,attempt_count,next_attempt_at_ms,ordinal
@@ -649,6 +673,10 @@ impl MemoryStore {
             )));
         }
         if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let outbox_state = self.state.outbox_state(shard);
+        if (outbox_state & 1) == 0 {
             return Ok(Vec::new());
         }
         let now = epoch_ms()?;
@@ -723,12 +751,28 @@ impl MemoryStore {
             return Ok(Vec::new());
         }
         {
-            let conn = self.state.read(shard).await?;
+            let Some(conn) = self.state.read_if_present(shard).await? else {
+                self.state
+                    .clear_outbox_pending_if_unchanged(shard, outbox_state);
+                return Ok(Vec::new());
+            };
             let mut rows = conn
                 .query(&sql, params.clone())
                 .await
                 .map_err(storage_error)?;
             if rows.next().await.map_err(storage_error)?.is_none() {
+                drop(rows);
+                let mut remaining = query_cached(
+                    &conn,
+                    "SELECT 1 FROM memory_outbox WHERE status IN ('pending','inflight') LIMIT 1",
+                    (),
+                )
+                .await
+                .map_err(storage_error)?;
+                if remaining.next().await.map_err(storage_error)?.is_none() {
+                    self.state
+                        .clear_outbox_pending_if_unchanged(shard, outbox_state);
+                }
                 return Ok(Vec::new());
             }
         }
@@ -793,6 +837,10 @@ impl MemoryStore {
             let worker = worker.to_owned();
             let binding = binding.to_owned();
             let outcome = outcome.clone();
+            let is_retry = matches!(outcome.action, MemoryOutboxDeliveryAction::Retry { .. });
+            if is_retry {
+                self.state.mark_outbox_pending(shard);
+            }
             let bytes =
                 outcome.namespace.len() + outcome.memory_key.len() + outcome.effect_id.len() + 256;
             self.state
@@ -830,6 +878,9 @@ impl MemoryStore {
                     })
                 })
                 .await?;
+            if is_retry {
+                self.state.mark_outbox_pending(shard);
+            }
         }
         Ok(())
     }

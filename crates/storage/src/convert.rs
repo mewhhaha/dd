@@ -295,7 +295,9 @@ pub async fn convert(
         .map(|(table, _, _)| ((*table).into(), Vec::new()))
         .collect();
     for shard in 0..STATE_SHARDS {
-        let conn = state.read(shard).await?;
+        let Some(conn) = state.read_if_present(shard).await? else {
+            continue;
+        };
         for (table, columns, _) in TABLES {
             let mut rows = conn
                 .query(&format!("SELECT {columns} FROM {table}"), ())
@@ -366,7 +368,9 @@ pub async fn convert(
     // Verify the complete imported history first, then retain only live memory
     // rows. Entity metadata and state_floor already preserve deletion revisions.
     for shard in 0..STATE_SHARDS {
-        let conn = state.read(shard).await?;
+        let Some(conn) = state.read_if_present(shard).await? else {
+            continue;
+        };
         conn.execute("DELETE FROM memory_state WHERE deleted<>0", ())
             .await
             .map_err(storage_error)?;

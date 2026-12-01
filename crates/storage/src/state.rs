@@ -5,10 +5,10 @@ use std::any::Any;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -109,15 +109,126 @@ impl Drop for WritePhaseTiming<'_> {
     }
 }
 
-struct StateShard {
+struct OpenedShard {
     database: Arc<Database>,
     readers: Arc<ReadPool>,
+}
+
+struct ShardWriter {
     sender: Option<mpsc::Sender<WriteCommand>>,
-    writer: Option<JoinHandle<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for ShardWriter {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("state writer panicked");
+        }
+    }
+}
+
+struct StateShard {
+    index: usize,
+    path: PathBuf,
+    exists_on_disk: AtomicBool,
+    /// Bit 0 is `1` when this shard may have `pending` or `inflight` outbox rows.
+    /// Bits 1..63 hold a monotonic generation incremented on every outbox enqueue/retry.
+    outbox_state: AtomicU64,
+    init_lock: tokio::sync::Mutex<()>,
+    opened: OnceLock<OpenedShard>,
+    writer_lock: Mutex<()>,
+    writer: OnceLock<ShardWriter>,
     bytes: Arc<Semaphore>,
     commands: Arc<Semaphore>,
     epoch: Arc<AtomicU64>,
     metrics: Arc<WriterMetrics>,
+}
+
+impl StateShard {
+    async fn ensure_opened(&self) -> Result<&OpenedShard> {
+        if let Some(opened) = self.opened.get() {
+            return Ok(opened);
+        }
+        let _guard = self.init_lock.lock().await;
+        if let Some(opened) = self.opened.get() {
+            return Ok(opened);
+        }
+        let database = Arc::new(
+            Builder::new_local(self.path.to_string_lossy().as_ref())
+                .build()
+                .await
+                .map_err(storage_error)?,
+        );
+        if !self.exists_on_disk.load(Ordering::Acquire) {
+            let conn = database.connect().map_err(storage_error)?;
+            configure_connection(&conn).await?;
+            for statement in include_str!("state_schema.sql")
+                .split(';')
+                .filter(|sql| !sql.trim().is_empty())
+            {
+                conn.execute(statement, ()).await.map_err(storage_error)?;
+            }
+            migrate_state_schema(&conn).await?;
+            drop(conn);
+            self.exists_on_disk.store(true, Ordering::Release);
+        }
+        let opened = OpenedShard {
+            database,
+            readers: Arc::new(ReadPool {
+                idle: Mutex::new(Vec::new()),
+                permits: Arc::new(Semaphore::new(2)),
+            }),
+        };
+        let _ = self.opened.set(opened);
+        Ok(self.opened.get().expect("state shard initialized"))
+    }
+
+    async fn ensure_writer(
+        &self,
+        memory_snapshots: &Arc<Mutex<SnapshotCache>>,
+    ) -> Result<&mpsc::Sender<WriteCommand>> {
+        if let Some(writer) = self.writer.get() {
+            return Ok(writer.sender.as_ref().expect("live state writer"));
+        }
+        let opened = self.ensure_opened().await?;
+        let _guard = self.writer_lock.lock().expect("state writer lock poisoned");
+        if let Some(writer) = self.writer.get() {
+            return Ok(writer.sender.as_ref().expect("live state writer"));
+        }
+        let (sender, receiver) = mpsc::channel(QUEUE_COMMANDS);
+        let writer_database = Arc::clone(&opened.database);
+        let writer_epoch = Arc::clone(&self.epoch);
+        let writer_metrics = Arc::clone(&self.metrics);
+        let writer_snapshots = Arc::clone(memory_snapshots);
+        let thread = std::thread::Builder::new()
+            .name(format!("state-{:02}", self.index))
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("state writer runtime");
+                runtime.block_on(run_writer(
+                    writer_database,
+                    writer_epoch,
+                    writer_metrics,
+                    writer_snapshots,
+                    receiver,
+                ));
+            })
+            .map_err(storage_error)?;
+        let _ = self.writer.set(ShardWriter {
+            sender: Some(sender),
+            thread: Some(thread),
+        });
+        Ok(self
+            .writer
+            .get()
+            .expect("state writer initialized")
+            .sender
+            .as_ref()
+            .expect("live state writer"))
+    }
 }
 
 struct ReadPool {
@@ -304,21 +415,20 @@ impl StateStore {
         let mut owner_epoch = 0i64;
         for index in 0..STATE_SHARDS {
             let path = root.join(format!("shard-{index:02}.db"));
-            if existing && !path.exists() {
-                return Err(storage_error(format!(
-                    "state shard {} is missing from completed layout",
-                    path.display()
-                )));
-            }
-            let database = Arc::new(
-                Builder::new_local(path.to_string_lossy().as_ref())
+            let mut exists_on_disk = false;
+            let mut has_pending_outbox = false;
+            if existing && path.exists() {
+                exists_on_disk = true;
+                // Open each existing shard sequentially to validate schema, run
+                // migrations, recover owner_epoch, and detect pending outbox rows,
+                // then drop it immediately so unused shards do not retain Turso
+                // BufferPool arenas or writer threads while idle.
+                let database = Builder::new_local(path.to_string_lossy().as_ref())
                     .build()
                     .await
-                    .map_err(storage_error)?,
-            );
-            let conn = database.connect().map_err(storage_error)?;
-            configure_connection(&conn).await?;
-            if existing {
+                    .map_err(storage_error)?;
+                let conn = database.connect().map_err(storage_error)?;
+                configure_connection(&conn).await?;
                 let mut rows = query_cached(&conn, "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN ('state_floor','worker_kv','memory_state','memory_meta','memory_commands','memory_outbox')", ()).await.map_err(storage_error)?;
                 let count = rows
                     .next()
@@ -333,8 +443,7 @@ impl StateStore {
                         path.display()
                     )));
                 }
-            }
-            if existing {
+                drop(rows);
                 let mut rows = query_cached(
                     &conn,
                     "SELECT version FROM state_floor WHERE singleton = 1",
@@ -348,62 +457,44 @@ impl StateStore {
                         path.display()
                     )));
                 }
-            } else {
-                for statement in include_str!("state_schema.sql")
-                    .split(';')
-                    .filter(|sql| !sql.trim().is_empty())
-                {
-                    conn.execute(statement, ()).await.map_err(storage_error)?;
-                }
-            }
-            migrate_state_schema(&conn).await?;
-            let mut rows = query_cached(
-                &conn,
-                "SELECT COALESCE(MAX(owner_epoch), 0) FROM memory_meta",
-                (),
-            )
-            .await
-            .map_err(storage_error)?;
-            if let Some(row) = rows.next().await.map_err(storage_error)? {
-                owner_epoch = owner_epoch.max(row.get::<i64>(0).map_err(storage_error)?);
-            }
-            drop(rows);
-            drop(conn);
-            let epoch = Arc::new(AtomicU64::new(0));
-            let (sender, receiver) = mpsc::channel(QUEUE_COMMANDS);
-            let writer_database = Arc::clone(&database);
-            let writer_epoch = Arc::clone(&epoch);
-            let metrics = Arc::new(WriterMetrics::default());
-            let writer_metrics = Arc::clone(&metrics);
-            let writer_snapshots = Arc::clone(&memory_snapshots);
-            let writer = std::thread::Builder::new()
-                .name(format!("state-{index:02}"))
-                .spawn(move || {
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .expect("state writer runtime");
-                    runtime.block_on(run_writer(
-                        writer_database,
-                        writer_epoch,
-                        writer_metrics,
-                        writer_snapshots,
-                        receiver,
-                    ));
-                })
+                drop(rows);
+                migrate_state_schema(&conn).await?;
+                let mut rows = query_cached(
+                    &conn,
+                    "SELECT COALESCE(MAX(owner_epoch), 0) FROM memory_meta",
+                    (),
+                )
+                .await
                 .map_err(storage_error)?;
+                if let Some(row) = rows.next().await.map_err(storage_error)? {
+                    owner_epoch = owner_epoch.max(row.get::<i64>(0).map_err(storage_error)?);
+                }
+                drop(rows);
+                let mut rows = query_cached(
+                    &conn,
+                    "SELECT 1 FROM memory_outbox WHERE status IN ('pending','inflight') LIMIT 1",
+                    (),
+                )
+                .await
+                .map_err(storage_error)?;
+                has_pending_outbox = rows.next().await.map_err(storage_error)?.is_some();
+                drop(rows);
+                drop(conn);
+                drop(database);
+            }
             shards.push(StateShard {
-                database,
-                readers: Arc::new(ReadPool {
-                    idle: Mutex::new(Vec::new()),
-                    permits: Arc::new(Semaphore::new(2)),
-                }),
-                sender: Some(sender),
-                writer: Some(writer),
+                index,
+                path,
+                exists_on_disk: AtomicBool::new(exists_on_disk),
+                outbox_state: AtomicU64::new(u64::from(has_pending_outbox)),
+                init_lock: tokio::sync::Mutex::new(()),
+                opened: OnceLock::new(),
+                writer_lock: Mutex::new(()),
+                writer: OnceLock::new(),
                 bytes: Arc::new(Semaphore::new(QUEUE_BYTES)),
                 commands: Arc::new(Semaphore::new(QUEUE_COMMANDS)),
-                epoch,
-                metrics,
+                epoch: Arc::new(AtomicU64::new(0)),
+                metrics: Arc::new(WriterMetrics::default()),
             });
         }
         if !converting && !root.join(COMPLETE).exists() {
@@ -480,17 +571,47 @@ impl StateStore {
         self.owner_epoch.load(Ordering::SeqCst) as u64
     }
 
+    pub fn opened_shard_count(&self) -> usize {
+        self.shards
+            .iter()
+            .filter(|shard| shard.opened.get().is_some())
+            .count()
+    }
+
     pub(crate) fn epoch(&self, shard: usize) -> u64 {
         self.shards[shard].epoch.load(Ordering::Acquire)
     }
 
-    pub(crate) async fn read(&self, shard: usize) -> Result<ReadConnection> {
-        let shard = &self.shards[shard];
-        let permit = Arc::clone(&shard.readers.permits)
+    pub(crate) fn outbox_state(&self, shard: usize) -> u64 {
+        self.shards[shard].outbox_state.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_outbox_pending(&self, shard: usize) {
+        let _ = self.shards[shard].outbox_state.try_update(
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+            |state| Some((state & !1).wrapping_add(2) | 1),
+        );
+    }
+
+    pub(crate) fn clear_outbox_pending_if_unchanged(&self, shard: usize, expected: u64) {
+        if (expected & 1) != 0 {
+            let _ = self.shards[shard].outbox_state.compare_exchange(
+                expected,
+                expected & !1,
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    async fn read_opened(shard: &StateShard) -> Result<ReadConnection> {
+        let opened = shard.ensure_opened().await?;
+        let permit = Arc::clone(&opened.readers.permits)
             .acquire_owned()
             .await
             .map_err(storage_error)?;
-        let conn = shard
+        let conn = opened
             .readers
             .idle
             .lock()
@@ -499,16 +620,28 @@ impl StateStore {
         let conn = match conn {
             Some(conn) => conn,
             None => {
-                let conn = shard.database.connect().map_err(storage_error)?;
+                let conn = opened.database.connect().map_err(storage_error)?;
                 configure_connection(&conn).await?;
                 conn
             }
         };
         Ok(ReadConnection {
             conn: Some(conn),
-            pool: Arc::clone(&shard.readers),
+            pool: Arc::clone(&opened.readers),
             _permit: permit,
         })
+    }
+
+    pub(crate) async fn read(&self, shard: usize) -> Result<ReadConnection> {
+        Self::read_opened(&self.shards[shard]).await
+    }
+
+    pub(crate) async fn read_if_present(&self, shard: usize) -> Result<Option<ReadConnection>> {
+        let shard = &self.shards[shard];
+        if !shard.exists_on_disk.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        Ok(Some(Self::read_opened(shard).await?))
     }
 
     pub(crate) async fn write<T: Any + Send, F>(
@@ -530,6 +663,7 @@ impl StateStore {
                 "state mutation size {bytes} exceeds maximum {QUEUE_BYTES} bytes"
             )));
         }
+        let sender = shard.ensure_writer(&self.memory_snapshots).await?;
         let bytes = bytes.max(1) as u32;
         let byte_permit = Arc::clone(&shard.bytes)
             .try_acquire_many_owned(bytes)
@@ -567,14 +701,9 @@ impl StateStore {
             _bytes: byte_permit,
             _command: command_permit,
         };
-        shard
-            .sender
-            .as_ref()
-            .expect("live state writer")
-            .try_send(command)
-            .map_err(|error| {
-                PlatformError::runtime(format!("state writer admission failed: {error}"))
-            })?;
+        sender.try_send(command).map_err(|error| {
+            PlatformError::runtime(format!("state writer admission failed: {error}"))
+        })?;
         let result = completion.await.map_err(|error| {
             PlatformError::runtime(format!("state writer stopped before commit: {error}"))
         })??;
@@ -617,48 +746,77 @@ impl StateStore {
 
     pub async fn checkpoint(&self) -> Result<()> {
         for index in 0..STATE_SHARDS {
-            let conn = self.read(index).await?;
-            let mut rows = conn
-                .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
-                .await
-                .map_err(storage_error)?;
-            while let Some(row) = rows.next().await.map_err(storage_error)? {
-                if row.get::<i64>(0).map_err(storage_error)? != 0 {
-                    return Err(PlatformError::storage_unavailable(format!(
-                        "state shard {index} checkpoint is busy"
-                    )));
-                }
+            let shard = &self.shards[index];
+            if !shard.exists_on_disk.load(Ordering::Acquire) {
+                continue;
+            }
+            if shard.opened.get().is_some() {
+                let conn = self.read(index).await?;
+                checkpoint_state_connection(index, &conn).await?;
+            } else {
+                let database = Builder::new_local(shard.path.to_string_lossy().as_ref())
+                    .build()
+                    .await
+                    .map_err(storage_error)?;
+                let conn = database.connect().map_err(storage_error)?;
+                configure_connection(&conn).await?;
+                checkpoint_state_connection(index, &conn).await?;
             }
         }
         Ok(())
     }
     pub async fn health_check(&self) -> Result<()> {
         for index in 0..STATE_SHARDS {
-            let conn = self.read(index).await?;
-            let mut rows = query_cached(
-                &conn,
-                "SELECT version FROM state_floor WHERE singleton = 1",
-                (),
-            )
-            .await
-            .map_err(storage_error)?;
-            if rows.next().await.map_err(storage_error)?.is_none() {
-                return Err(storage_error(format!(
-                    "state shard {index} is missing its version floor"
-                )));
+            let shard = &self.shards[index];
+            if !shard.exists_on_disk.load(Ordering::Acquire) {
+                continue;
+            }
+            if shard.opened.get().is_some() {
+                let conn = self.read(index).await?;
+                health_check_state_connection(index, &conn).await?;
+            } else {
+                let database = Builder::new_local(shard.path.to_string_lossy().as_ref())
+                    .build()
+                    .await
+                    .map_err(storage_error)?;
+                let conn = database.connect().map_err(storage_error)?;
+                configure_connection(&conn).await?;
+                health_check_state_connection(index, &conn).await?;
             }
         }
         Ok(())
     }
 }
 
-impl Drop for StateShard {
-    fn drop(&mut self) {
-        self.sender.take();
-        if let Some(writer) = self.writer.take() {
-            writer.join().expect("state writer panicked");
+async fn checkpoint_state_connection(index: usize, conn: &Connection) -> Result<()> {
+    let mut rows = conn
+        .query("PRAGMA wal_checkpoint(TRUNCATE)", ())
+        .await
+        .map_err(storage_error)?;
+    while let Some(row) = rows.next().await.map_err(storage_error)? {
+        if row.get::<i64>(0).map_err(storage_error)? != 0 {
+            return Err(PlatformError::storage_unavailable(format!(
+                "state shard {index} checkpoint is busy"
+            )));
         }
     }
+    Ok(())
+}
+
+async fn health_check_state_connection(index: usize, conn: &Connection) -> Result<()> {
+    let mut rows = query_cached(
+        conn,
+        "SELECT version FROM state_floor WHERE singleton = 1",
+        (),
+    )
+    .await
+    .map_err(storage_error)?;
+    if rows.next().await.map_err(storage_error)?.is_none() {
+        return Err(storage_error(format!(
+            "state shard {index} is missing its version floor"
+        )));
+    }
+    Ok(())
 }
 
 async fn run_writer(
@@ -1312,8 +1470,9 @@ mod migration_tests {
         let root =
             std::env::temp_dir().join(format!("dd-state-migration-{}", uuid::Uuid::new_v4()));
         let state = StateStore::open(&root).await.unwrap();
-        drop(state);
         let shard = StateStore::shard_index("worker", "MEMORY", "entity");
+        drop(state.read(shard).await.unwrap());
+        drop(state);
         let database = Builder::new_local(
             root.join(format!("shard-{shard:02}.db"))
                 .to_string_lossy()
