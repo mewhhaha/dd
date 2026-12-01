@@ -598,9 +598,10 @@ pub fn dispatch_worker_request(
                 cache.url = Some((request.url, guest_url));
             }
             if promote_headers || remember_headers {
-                cache.headers = Some((request.headers, guest_headers));
+                cache.headers = Some((mem::take(&mut request.headers), guest_headers));
             }
         }
+        crate::service::local_execution::recycle_request_header_buffer(request.headers);
         return Ok(());
     }
 

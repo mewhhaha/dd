@@ -35,10 +35,43 @@ struct Isolate {
     runtime: RefCell<Option<Box<dd_v8::JsRuntime>>>,
     command: Cell<Option<IsolateCommand>>,
     launch_error: Cell<Option<RuntimeEvent>>,
+    request_headers: RefCell<Vec<(String, String)>>,
     failure: Cell<Option<LocalFailure>>,
     last_activity: Cell<Option<Instant>>,
     gc_watch: Cell<bool>,
     awaiting_actor: Cell<bool>,
+}
+
+// Only the parked isolate owns this buffer. A connection reclaimed by the
+// independent executor acquires fresh storage through the normal path.
+pub(crate) fn take_request_header_buffer() -> Option<Vec<(String, String)>> {
+    if !HTTP_POLL.get() {
+        return None;
+    }
+    IDLE.with_borrow(|slot| {
+        let isolate = slot.as_ref()?;
+        Some(isolate.0.request_headers.take())
+    })
+}
+
+pub(crate) fn recycle_request_header_buffer(mut headers: Vec<(String, String)>) {
+    if headers.is_empty() || headers.capacity() > 32 {
+        return;
+    }
+    IDLE.with_borrow(|slot| {
+        let Some(isolate) = slot.as_ref() else { return };
+        let mut bytes = 0usize;
+        for (name, value) in &mut headers {
+            bytes = bytes
+                .saturating_add(name.capacity())
+                .saturating_add(value.capacity());
+            name.clear();
+            value.clear();
+        }
+        if bytes <= 4096 {
+            isolate.0.request_headers.replace(headers);
+        }
+    });
 }
 
 impl LocalIsolate {
@@ -66,6 +99,7 @@ impl LocalIsolate {
                 runtime: RefCell::new(None),
                 command: Cell::new(None),
                 launch_error: Cell::new(None),
+                request_headers: RefCell::new(Vec::new()),
                 failure: Cell::new(None),
                 last_activity: Cell::new(None),
                 gc_watch: Cell::new(false),

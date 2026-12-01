@@ -17,6 +17,27 @@ pub fn worker_name() -> Option<&'static str> {
     NAME.as_deref()
 }
 
+/// Collects current request headers, reusing a parked worker's strings when available.
+pub fn collect_request_headers<'a, E>(
+    headers: impl Iterator<Item = std::result::Result<(&'a str, &'a str), E>>,
+) -> std::result::Result<Vec<(String, String)>, E> {
+    let mut result = crate::service::local_execution::take_request_header_buffer()
+        .unwrap_or_else(|| Vec::with_capacity(headers.size_hint().0));
+    let mut used = 0;
+    for pair in headers {
+        let (name, value) = pair?;
+        if let Some((name_buffer, value_buffer)) = result.get_mut(used) {
+            name_buffer.push_str(name);
+            value_buffer.push_str(value);
+        } else {
+            result.push((name.to_owned(), value.to_owned()));
+        }
+        used += 1;
+    }
+    result.truncate(used);
+    Ok(result)
+}
+
 pub struct WorkerRetirement(Pin<Box<dyn Future<Output = ()> + Send>>);
 
 impl WorkerRetirement {

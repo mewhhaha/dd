@@ -185,13 +185,14 @@ async fn invoke_worker_from_body_stream(
     );
     set_span_parent_from_http_headers(&invoke_span, &parts.headers);
     async move {
-        let mut headers = Vec::with_capacity(parts.headers.len());
-        for (name, value) in &parts.headers {
-            let value = value.to_str().map_err(|error| {
-                PlatformError::bad_request(format!("invalid header value for {name}: {error}"))
-            })?;
-            headers.push((name.as_str().to_string(), value.to_string()));
-        }
+        let mut headers = runtime::worker_http::collect_request_headers(parts.headers.iter().map(
+            |(name, value)| {
+                let value = value.to_str().map_err(|error| {
+                    PlatformError::bad_request(format!("invalid header value for {name}: {error}"))
+                })?;
+                Ok::<_, PlatformError>((name.as_str(), value))
+            },
+        ))?;
         let path = url.asset_path()?;
         let host = url
             .public_authority()
