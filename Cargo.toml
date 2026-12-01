@@ -148,3 +148,10 @@ codegen-units = 1
 lto = "thin"
 opt-level = 3
 strip = "symbols"
+
+[patch."https://github.com/mewhhaha/wtime.git"]
+wtime-aot = { path = "../wtime-host-scratch/tools/wtime-aot" }
+wtime-aot-host = { path = "../wtime-host-scratch/tools/wtime-aot/host" }
+wtime-decode = { path = "../wtime-host-scratch/crates/wtime-decode" }
+wtime-types = { path = "../wtime-host-scratch/crates/wtime-types" }
+wtime-validate = { path = "../wtime-host-scratch/crates/wtime-validate" }
