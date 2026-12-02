@@ -1,5 +1,7 @@
+use sha2::{Digest, Sha256};
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 macro_rules! ext_scripts {
@@ -54,6 +56,7 @@ fn generate_execute_worker_bundle() -> String {
 fn precompile_bootstrap_bundle(execute_worker_js: &str) {
     println!("cargo:rerun-if-changed=../dd_v8/src/kernel.mjs");
     println!("cargo:rerun-if-env-changed=DD_SKIP_PRECOMPILE_BOOTSTRAP");
+    println!("cargo:rerun-if-env-changed=DD_EXPORT_ASSETS_DIR");
 
     for path in [
         "js/core/00_primordials.js",
@@ -70,12 +73,14 @@ fn precompile_bootstrap_bundle(execute_worker_js: &str) {
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR should be set"));
     let wtmn_path = out_dir.join("dd_bootstrap.wtmn");
     let sha_path = out_dir.join("dd_bootstrap.sha256");
+    let file_sha_path = out_dir.join("dd_bootstrap.wtmn.sha256");
 
     let host = env::var("HOST").unwrap_or_default();
     let target = env::var("TARGET").unwrap_or_default();
     if host != target || env::var_os("DD_SKIP_PRECOMPILE_BOOTSTRAP").is_some() {
         fs::write(&wtmn_path, []).expect("write empty precompiled bootstrap placeholder");
         fs::write(&sha_path, [0u8; 32]).expect("write placeholder bootstrap sha256");
+        fs::write(&file_sha_path, [0u8; 32]).expect("write placeholder bootstrap file sha256");
         return;
     }
 
@@ -130,6 +135,33 @@ fn precompile_bootstrap_bundle(execute_worker_js: &str) {
         .expect("render bootstrap bundle source");
     let (sha256, bytes) = dd_v8::precompile_snapshot_bundle(&bundle_src)
         .expect("precompile dd runtime bootstrap snapshot bundle");
-    fs::write(&wtmn_path, bytes).expect("write precompiled dd bootstrap image");
+    fs::write(&wtmn_path, &bytes).expect("write precompiled dd bootstrap image");
     fs::write(&sha_path, sha256).expect("write precompiled dd bootstrap sha256");
+    fs::write(&file_sha_path, Sha256::digest(&bytes))
+        .expect("write precompiled dd bootstrap file sha256");
+
+    if !bytes.is_empty()
+        && let Some(dir) = env::var_os("DD_EXPORT_ASSETS_DIR")
+    {
+        let dir = Path::new(&dir);
+        export_bootstrap(dir, &bytes).unwrap_or_else(|error| {
+            panic!("failed to export bootstrap to {}: {error}", dir.display())
+        });
+    }
+}
+
+fn export_bootstrap(dir: &Path, bytes: &[u8]) -> io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let temp_path = dir.join(format!(".bootstrap.wtmn.{}.tmp", std::process::id()));
+    let mut temp = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)?;
+    let written = temp.write_all(bytes);
+    drop(temp);
+    let result = written.and_then(|()| fs::rename(&temp_path, dir.join("bootstrap.wtmn")));
+    if result.is_err() {
+        let _ = fs::remove_file(&temp_path);
+    }
+    result
 }

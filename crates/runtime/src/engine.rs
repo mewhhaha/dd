@@ -35,18 +35,6 @@ const CORE_JS: &str = include_str!("../js/core/core.js");
 const WEB_INIT_JS: &str = include_str!("../js/web/init.js");
 const NODE_ASYNC_HOOKS_SOURCE: &str =
     include_str!("../../../packages/dd-vite/src/shims/node_async_hooks.js");
-#[repr(C, align(65536))]
-struct PageAligned<T: ?Sized>(T);
-
-const PRECOMPILED_BOOTSTRAP_SHA256: &[u8; 32] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/dd_bootstrap.sha256"));
-static PRECOMPILED_BOOTSTRAP_STORAGE: PageAligned<
-    [u8; include_bytes!(concat!(env!("OUT_DIR"), "/dd_bootstrap.wtmn")).len()],
-> = PageAligned(*include_bytes!(concat!(
-    env!("OUT_DIR"),
-    "/dd_bootstrap.wtmn"
-)));
-const PRECOMPILED_BOOTSTRAP_BYTES: &[u8] = &PRECOMPILED_BOOTSTRAP_STORAGE.0;
 
 static BOOTSTRAP_SNAPSHOT: OnceLock<Result<Box<[u8]>>> = OnceLock::new();
 
@@ -97,10 +85,7 @@ pub async fn build_bootstrap_snapshot() -> Result<&'static [u8]> {
     crate::ops::init_process_clock();
     BOOTSTRAP_SNAPSHOT
         .get_or_init(|| {
-            dd_v8::register_precompiled_bundle(
-                *PRECOMPILED_BOOTSTRAP_SHA256,
-                PRECOMPILED_BOOTSTRAP_BYTES,
-            );
+            crate::external_assets::register_bootstrap_bundle()?;
             let result = record_bootstrap_runtime(runtime_ops())?
                 .snapshot()
                 .map_err(runtime_error);
@@ -917,10 +902,9 @@ mod tests;
 #[cfg(test)]
 #[test]
 fn precompiled_bootstrap_matches_runtime_bundle() {
-    assert!(
-        !PRECOMPILED_BOOTSTRAP_BYTES.is_empty(),
-        "build.rs should embed a precompiled bootstrap native image on native targets"
-    );
+    use crate::external_assets::{PRECOMPILED_BOOTSTRAP_SHA256, register_bootstrap_bundle};
+
+    register_bootstrap_bundle().expect("register precompiled bootstrap");
     let source = record_bootstrap_runtime(Vec::new())
         .expect("record bootstrap")
         .snapshot_bundle_source()
@@ -930,6 +914,5 @@ fn precompiled_bootstrap_matches_runtime_bundle() {
         *PRECOMPILED_BOOTSTRAP_SHA256,
         "build.rs precompiled bootstrap SHA-256 must match runtime bootstrap bundle"
     );
-    dd_v8::register_precompiled_bundle(*PRECOMPILED_BOOTSTRAP_SHA256, PRECOMPILED_BOOTSTRAP_BYTES);
     assert!(dd_v8::has_precompiled_bundle(*PRECOMPILED_BOOTSTRAP_SHA256));
 }

@@ -21,6 +21,7 @@ use opentelemetry_sdk::trace::{SpanData, SpanExporter};
 #[cfg(feature = "otel")]
 use std::env;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::layer::SubscriberExt;
@@ -30,9 +31,13 @@ use tracing_subscriber::util::SubscriberInitExt;
 #[command(name = "dd_server")]
 #[command(about = "Single-node dd worker runtime server")]
 #[command(
-    after_help = "Config defaults come from env or built-in defaults.\n\nKey env vars:\n  BIND_PUBLIC_ADDR\n  BIND_PRIVATE_ADDR\n  PUBLIC_BASE_DOMAIN\n  DD_PRIVATE_TOKEN\n  PRIVATE_BEARER_TOKEN\n  DD_ALLOW_INSECURE_PRIVATE_LOOPBACK\n  ALLOW_INSECURE_PRIVATE_LOOPBACK\n  OTEL_EXPORTER_OTLP_ENDPOINT\n  DD_OTEL_ENDPOINT\n  DD_OTEL_COLLECTOR_VERIFIED\n  DD_RUNTIME_MAX_GLOBAL_ISOLATES\n  DD_RUNTIME_MAX_ISOLATES_PER_WORKER\n  DD_RUNTIME_MAX_INFLIGHT_PER_ISOLATE\n  DD_RUNTIME_MIN_ISOLATES_PER_WORKER\n  DD_MEMORY_OUTBOX_MAX_CONCURRENT_SHARDS\n  DD_MEMORY_SNAPSHOT_CACHE_MAX_ENTRIES\n  DD_MEMORY_SNAPSHOT_CACHE_MAX_BYTES"
+    after_help = "Config defaults come from env or built-in defaults.\n\nKey env vars:\n  BIND_PUBLIC_ADDR\n  BIND_PRIVATE_ADDR\n  PUBLIC_BASE_DOMAIN\n  DD_ASSETS_DIR\n  DD_PRIVATE_TOKEN\n  PRIVATE_BEARER_TOKEN\n  DD_ALLOW_INSECURE_PRIVATE_LOOPBACK\n  ALLOW_INSECURE_PRIVATE_LOOPBACK\n  OTEL_EXPORTER_OTLP_ENDPOINT\n  DD_OTEL_ENDPOINT\n  DD_OTEL_COLLECTOR_VERIFIED\n  DD_RUNTIME_MAX_GLOBAL_ISOLATES\n  DD_RUNTIME_MAX_ISOLATES_PER_WORKER\n  DD_RUNTIME_MAX_INFLIGHT_PER_ISOLATE\n  DD_RUNTIME_MIN_ISOLATES_PER_WORKER\n  DD_MEMORY_OUTBOX_MAX_CONCURRENT_SHARDS\n  DD_MEMORY_SNAPSHOT_CACHE_MAX_ENTRIES\n  DD_MEMORY_SNAPSHOT_CACHE_MAX_BYTES"
 )]
 struct Cli {
+    /// Directory containing the companion runtime assets for this server build.
+    #[arg(long, env = "DD_ASSETS_DIR", value_name = "PATH")]
+    assets_dir: Option<PathBuf>,
+
     #[arg(long, env = "BIND_PUBLIC_ADDR", default_value = DEFAULT_PUBLIC_BIND_ADDR)]
     bind_public_addr: String,
 
@@ -147,6 +152,9 @@ struct Cli {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(dir) = cli.assets_dir {
+        runtime::configure_external_assets_dir(&dir)?;
+    }
     let otel_provider = init_tracing()?;
 
     let public_addr: SocketAddr = cli
@@ -438,6 +446,16 @@ mod tests {
     fn token_selection_returns_none_when_all_tokens_are_empty() {
         let token = first_non_empty_trimmed(["", " "]);
         assert!(token.is_none());
+    }
+
+    #[test]
+    fn assets_dir_flag_parses() {
+        let cli = Cli::try_parse_from(["dd_server", "--assets-dir", "/app/assets"])
+            .expect("assets directory flag should parse");
+        assert_eq!(
+            cli.assets_dir.as_deref(),
+            Some(std::path::Path::new("/app/assets"))
+        );
     }
 
     #[test]

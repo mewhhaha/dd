@@ -4,6 +4,7 @@ use storage::control as control_store;
 pub(crate) use storage::{cache, json, kv, memory, turso_util};
 pub mod conformance;
 mod engine;
+mod external_assets;
 mod module_registry;
 mod ops;
 mod service;
@@ -12,6 +13,10 @@ mod web;
 pub mod worker_http;
 
 pub use cache::{CacheLookup, CacheRequest, CacheResponse};
+pub use external_assets::{
+    BOOTSTRAP_ASSET_FILENAME, INTL_DATA_ASSET_FILENAME, RUNTIME_NATIVE_ASSET_FILENAME,
+    configure_external_assets_dir,
+};
 pub use kv::KvStore;
 pub use memory::{MemoryBatchMutation, MemoryStore};
 pub use ops::{WorkerConsoleLevel, WorkerConsoleLine};
