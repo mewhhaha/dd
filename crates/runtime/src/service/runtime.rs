@@ -528,6 +528,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
         isolate_id,
         event_tx,
         thread_tracker,
+        worker_http_lanes,
         activate,
     } = start;
     let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(());
@@ -636,8 +637,10 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                     if matches!(event, RuntimeEvent::RequestFinished { completed_stream_body: Some(_), .. })
                                         && pending_isolate_events.borrow().is_empty()
                                     {
-                                        if let Some(assist) = terminal_assist.as_ref().and_then(std::sync::Weak::upgrade) {
-                                            event = match assist.try_finish(event, &event_tx) {
+                                        if let Some(assist) = terminal_assist.as_ref().and_then(std::sync::Weak::upgrade)
+                                            && assist.can_finish_fast()
+                                        {
+                                            event = match assist.try_finish(event) {
                                                 Ok(()) => return true,
                                                 Err(untouched) => untouched,
                                             };
@@ -721,7 +724,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             return;
                         }
 
-                        let _worker_http_lane = crate::worker_http::ready(&worker_name);
+                        let _worker_http_lane = worker_http_lanes.ready(&worker_name);
                         let local_isolate = super::local_execution::LocalIsolate::new(
                             &worker_name,
                             generation,
@@ -776,13 +779,18 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                         }
                                     }
 
-                                    if let Err(error) = pump_event_loop_once(&mut runtime, &event_loop_waker) {
-                                        let _ = event_tx.send(RuntimeEvent::IsolateFailed {
-                                            worker_name: worker_name.clone(),
-                                            generation,
-                                            isolate_id,
-                                            error,
-                                        }).await;
+                                    if !runtime.try_skip_idle_checkpoint(&event_loop_waker)
+                                        && let Err(error) =
+                                            pump_event_loop_once(&mut runtime, &event_loop_waker)
+                                    {
+                                        let _ = event_tx
+                                            .send(RuntimeEvent::IsolateFailed {
+                                                worker_name: worker_name.clone(),
+                                                generation,
+                                                isolate_id,
+                                                error,
+                                            })
+                                            .await;
                                         break;
                                     }
                                     if !flush_pending_isolate_events(&pending_isolate_events, &event_tx).await {
@@ -790,9 +798,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                     }
 
                                     if made_progress {
-                                        if let Some(local) = &local_isolate {
-                                            local.clear_activity();
-                                        }
+                                        local_isolate.clear_activity();
                                         vm_state = IsolateVmState::Awake {
                                             runtime,
                                             gc_reclaimed_while_idle: false,
@@ -895,12 +901,9 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             Event,
                                             Collect,
                                         }
-                                        let wait = local_isolate
-                                            .as_ref()
-                                            .map_or(super::local_execution::IDLE_GC_DELAY,
-                                                super::local_execution::LocalIsolate::gc_wait);
+                                        let wait = local_isolate.gc_wait();
                                         let parked = super::local_execution::ParkedRuntime::new(
-                                            local_isolate.as_ref(),
+                                            Some(&local_isolate),
                                             runtime,
                                             !gc_reclaimed_while_idle,
                                         );
@@ -911,16 +914,14 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                                 if !gc_reclaimed_while_idle => IdleTurn::Collect,
                                         };
                                         let mut runtime = parked.unpark();
-                                        if let Some(local) = &local_isolate
-                                            && local.take_actor_turn()
-                                        {
-                                            if let Some(failure) = local.take_failure() {
+                                        if local_isolate.take_actor_turn() {
+                                            if let Some(failure) = local_isolate.take_failure() {
                                                 if let super::local_execution::LocalFailure::Deferred(event) = failure {
                                                     let _ = event_tx.send(event).await;
                                                 }
                                                 break;
                                             }
-                                            if let Some(error) = local.take_launch_error() {
+                                            if let Some(error) = local_isolate.take_launch_error() {
                                                 let _ = event_tx.send(error).await;
                                             }
                                             // Publish the previous command's buffered events before
@@ -932,9 +933,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                         match turn {
                                             IdleTurn::Command(command) => {
                                                 gc_reclaimed_while_idle = false;
-                                                if let Some(local) = &local_isolate {
-                                                    local.clear_activity();
-                                                }
+                                                local_isolate.clear_activity();
                                                 let Some(command) = command else {
                                                     return;
                                                 };
@@ -954,12 +953,10 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             }
                                             IdleTurn::Event => {
                                                 gc_reclaimed_while_idle = false;
-                                                if let Some(local) = &local_isolate {
-                                                    local.clear_activity();
-                                                }
+                                                local_isolate.clear_activity();
                                             }
                                             IdleTurn::Collect => {
-                                                if local_isolate.as_ref().is_none_or(super::local_execution::LocalIsolate::can_collect) {
+                                                if local_isolate.can_collect() {
                                                     runtime.reclaim_inactive_gc_space();
                                                     gc_reclaimed_while_idle = true;
                                                 }

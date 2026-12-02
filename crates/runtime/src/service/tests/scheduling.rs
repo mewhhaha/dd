@@ -353,3 +353,215 @@ export default {
     assert!(stats.global_isolates_total <= 4);
     assert!((1..=2).contains(&stats.global_internal_rescue_isolates));
 }
+
+#[tokio::test]
+#[serial]
+async fn direct_dispatch_handles_concurrent_inflight_promotion_cancellation_streaming_and_rollover()
+{
+    use crate::InvocationTarget;
+    let service = test_service(RuntimeConfig {
+        max_global_isolates: 2,
+        max_isolates_per_worker: 1,
+        max_inflight_per_isolate: 4,
+        ..RuntimeConfig::default()
+    })
+    .await;
+    service
+        .deploy_with_config(
+            "direct-multi".into(),
+            r#"
+export default {
+  async fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === "/slow") {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return new Response("slow-ok");
+    }
+    if (path === "/stream") {
+      return new Response(new ReadableStream({
+        async start(controller) {
+          controller.enqueue("chunk-1-");
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          controller.enqueue("chunk-2");
+          controller.close();
+        }
+      }));
+    }
+    if (path === "/json") {
+      return Response.json({ ok: true, path });
+    }
+    return new Response("v1:" + path);
+  }
+};
+"#
+            .into(),
+            DeployConfig {
+                public: true,
+                ..DeployConfig::default()
+            },
+        )
+        .await
+        .expect("deploy v1");
+
+    // Warm the isolate so the scheduler parks with direct dispatch ready.
+    let warm = service
+        .invoke_stream_target(
+            InvocationTarget::Public(service.public_worker_route("direct-multi").expect("route")),
+            test_invocation_with_path("/warm", "warm"),
+            None,
+        )
+        .await
+        .expect("warm invoke");
+    assert_eq!(warm.status, 200);
+    // Allow the scheduler a brief moment to settle if warm finished before parking.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let route = service.public_worker_route("direct-multi").expect("route");
+
+    // 1. Dispatch 4 concurrent bodyless GETs directly (1st uses local_reply,
+    // 2nd promotes local_reply to pending maps, 3rd & 4th dispatch directly).
+    let mut direct_streams = Vec::new();
+    for i in 0..4 {
+        let pending = service
+            .try_start_direct_public_stream(
+                route.clone(),
+                test_invocation_with_path("/slow", &format!("slow-{i}")),
+            )
+            .ok()
+            .expect("up to max_inflight_per_isolate should dispatch directly");
+        direct_streams.push(pending);
+    }
+
+    // 2. While 4 requests are in-flight, a 5th request must fail direct dispatch
+    // immediately (atomic hint cleared) and succeed via the queued fallback.
+    let overflow = service
+        .try_start_direct_public_stream(
+            route.clone(),
+            test_invocation_with_path("/overflow", "overflow-5"),
+        )
+        .err()
+        .expect("saturated isolate must fall back cleanly");
+    let overflow_task = tokio::spawn({
+        let service = service.clone();
+        async move {
+            let mut out = service
+                .invoke_stream_target(InvocationTarget::Public(overflow.0), overflow.1, None)
+                .await
+                .expect("queued overflow succeeds");
+            let mut body = Vec::new();
+            while let Some(chunk) = out.body.recv().await {
+                body.extend_from_slice(&chunk.expect("chunk"));
+            }
+            body
+        }
+    });
+
+    // 3. Cancel one of the in-flight direct requests by dropping its PendingDirectStream.
+    let canceled = direct_streams.pop().expect("4th stream");
+    drop(canceled);
+
+    for stream in direct_streams {
+        let mut out = timeout(Duration::from_secs(2), stream)
+            .await
+            .expect("direct stream completes")
+            .expect("direct stream ok");
+        let mut body = Vec::new();
+        while let Some(chunk) = out.body.recv().await {
+            body.extend_from_slice(&chunk.expect("chunk"));
+        }
+        assert_eq!(body, b"slow-ok");
+    }
+    let overflow_body = timeout(Duration::from_secs(2), overflow_task)
+        .await
+        .expect("overflow finishes")
+        .expect("overflow join");
+    assert_eq!(overflow_body, b"v1:/overflow");
+
+    // 4. Cancel a single-inflight local_reply direct request by dropping it.
+    let single_cancel = service
+        .try_start_direct_public_stream(
+            route.clone(),
+            test_invocation_with_path("/slow", "single-cancel"),
+        )
+        .ok()
+        .expect("single direct dispatch");
+    drop(single_cancel);
+
+    // 5. Streamed ReadableStream response started through direct dispatch must
+    // promote cleanly when ResponseStart arrives.
+    let mut streamed = timeout(
+        Duration::from_secs(2),
+        service.invoke_stream_target(
+            InvocationTarget::Public(route.clone()),
+            test_invocation_with_path("/stream", "direct-stream"),
+            None,
+        ),
+    )
+    .await
+    .expect("streamed response starts")
+    .expect("streamed ok");
+    let mut stream_body = Vec::new();
+    while let Some(chunk) = streamed.body.recv().await {
+        stream_body.extend_from_slice(&chunk.expect("chunk"));
+    }
+    assert_eq!(stream_body, b"chunk-1-chunk-2");
+
+    // 6. Redeploy generation 2 and verify old route never direct-dispatches to v2
+    // and only ever hits v1 or returns NotFound, while the new route serves v2.
+    service
+        .deploy_with_config(
+            "direct-multi".into(),
+            "export default { fetch() { return new Response('v2-ok'); } };".into(),
+            DeployConfig {
+                public: true,
+                ..DeployConfig::default()
+            },
+        )
+        .await
+        .expect("deploy v2");
+    assert!(
+        service
+            .try_start_direct_public_stream(
+                route.clone(),
+                test_invocation_with_path("/stale", "stale-direct"),
+            )
+            .is_err(),
+        "stale generation route must not direct-dispatch to generation 2"
+    );
+    match service
+        .invoke_stream_target(
+            InvocationTarget::Public(route),
+            test_invocation_with_path("/stale", "stale"),
+            None,
+        )
+        .await
+    {
+        Ok(mut out) => {
+            let mut body = Vec::new();
+            while let Some(chunk) = out.body.recv().await {
+                body.extend_from_slice(&chunk.expect("chunk"));
+            }
+            assert_eq!(body, b"v1:/stale");
+        }
+        Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound),
+    }
+
+    let route_v2 = service
+        .public_worker_route("direct-multi")
+        .expect("route v2");
+    let mut v2_out = service
+        .invoke_stream_target(
+            InvocationTarget::Public(route_v2),
+            test_invocation_with_path("/fresh", "v2"),
+            None,
+        )
+        .await
+        .expect("v2 invoke");
+    let mut v2_body = Vec::new();
+    while let Some(chunk) = v2_out.body.recv().await {
+        v2_body.extend_from_slice(&chunk.expect("chunk"));
+    }
+    assert_eq!(v2_body, b"v2-ok");
+
+    service.shutdown().await.expect("shutdown");
+}

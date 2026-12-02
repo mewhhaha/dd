@@ -1,7 +1,7 @@
 pub(crate) mod invocation;
 mod observability;
 mod routing;
-mod util;
+pub(crate) mod util;
 #[cfg(feature = "websocket")]
 mod websocket;
 #[cfg(not(feature = "websocket"))]

@@ -188,9 +188,6 @@ impl From<CompactToken> for String {
     }
 }
 
-static REQUEST_CONTEXT_SLOT: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("DD_REQUEST_CONTEXT_SLOT").as_deref() == Ok("1"));
-
 pub type RequestBodyChunk = std::result::Result<Bytes, String>;
 pub type RequestBodyReceiver = mpsc::Receiver<RequestBodyChunk>;
 
@@ -392,27 +389,14 @@ pub(crate) struct MemoryRequestScope {
     pub(crate) owner_epoch: i64,
 }
 
+#[derive(Default)]
 pub struct ActiveRequestContextHandles {
-    use_slot: bool,
     slot: Option<ActiveRequestContext>,
     next_completion: u32,
     request_ids: HashMap<CompactToken, u32>,
     contexts: HashMap<u32, ActiveRequestContext>,
     /// The request context handle behind each completion handle.
     completion_handles: HashMap<u32, u32>,
-}
-
-impl Default for ActiveRequestContextHandles {
-    fn default() -> Self {
-        Self {
-            use_slot: *REQUEST_CONTEXT_SLOT,
-            slot: None,
-            next_completion: 0,
-            request_ids: HashMap::new(),
-            contexts: HashMap::new(),
-            completion_handles: HashMap::new(),
-        }
-    }
 }
 
 impl ActiveRequestContextHandles {
@@ -436,7 +420,7 @@ impl ActiveRequestContextHandles {
             }
         };
         context.completion_handle = completion_handle;
-        if self.use_slot && self.slot.is_none() && self.contexts.is_empty() {
+        if self.slot.is_none() && self.contexts.is_empty() {
             self.slot = Some(context);
             return completion_handle;
         }
@@ -532,7 +516,7 @@ impl ActiveRequestContextHandles {
         let context = self.contexts.remove(&handle)?;
         self.request_ids.remove(&context.request_id);
         self.completion_handles.remove(&context.completion_handle);
-        if self.use_slot && self.contexts.len() == 1 {
+        if self.contexts.len() == 1 {
             self.slot = self.contexts.drain().next().map(|(_, context)| context);
             self.request_ids.clear();
             self.completion_handles.clear();
@@ -712,15 +696,11 @@ pub(crate) struct RequestSecretContext {
 
 impl RequestSecretContext {
     pub(crate) fn new(execution: RequestExecutionContext) -> Self {
-        let context = Self {
+        Self {
             execution,
             canceled: Cell::new(false),
             observers: OnceCell::new(),
-        };
-        if !*REQUEST_CONTEXT_SLOT {
-            context.observers();
         }
-        context
     }
 
     fn observers(&self) -> &(Arc<AtomicBool>, Arc<Notify>) {
@@ -880,7 +860,6 @@ mod tests {
             wait_until_done_sent: false,
         };
         let mut handles = ActiveRequestContextHandles {
-            use_slot: true,
             next_completion: u32::MAX - 1,
             ..Default::default()
         };

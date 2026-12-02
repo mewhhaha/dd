@@ -1,21 +1,10 @@
-//! Optional HTTP/1 polling on one explicitly selected live worker's executor.
+//! Per-runtime HTTP/1 connection lanes on single-isolate worker executors.
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-
-static NAME: LazyLock<Option<String>> = LazyLock::new(|| {
-    std::env::var("DD_HTTP_PIN_WORKER")
-        .ok()
-        .filter(|s| !s.is_empty())
-});
-static LIVE: Mutex<Vec<Weak<WorkerLane>>> = Mutex::new(Vec::new());
-static CHANGES: LazyLock<watch::Sender<()>> = LazyLock::new(|| watch::channel(()).0);
-
-pub fn worker_name() -> Option<&'static str> {
-    NAME.as_deref()
-}
 
 /// Collects current request headers, reusing a parked worker's strings when available.
 pub fn take_request_strings() -> (String, String, String) {
@@ -64,41 +53,72 @@ pub fn poll_connection(
     crate::service::local_execution::poll_connection(cx, poll, retire)
 }
 
+struct WorkerLaneEntry {
+    lanes: Vec<Weak<WorkerLane>>,
+    changes: watch::Sender<()>,
+}
+
+/// Scoped per `RuntimeService` so independent runtime instances never share
+/// or collide on worker lane leases.
+#[derive(Clone, Default)]
+pub(crate) struct WorkerHttpLanes {
+    inner: Arc<Mutex<HashMap<Arc<str>, WorkerLaneEntry>>>,
+}
+
 pub(crate) struct WorkerLane {
+    worker: Arc<str>,
+    registry: Arc<Mutex<HashMap<Arc<str>, WorkerLaneEntry>>>,
     handle: Handle,
     slot: Arc<Semaphore>,
 }
+
 impl Drop for WorkerLane {
     fn drop(&mut self) {
-        CHANGES.send_replace(());
+        if let Ok(mut map) = self.registry.lock()
+            && let Some(entry) = map.get_mut(&self.worker)
+        {
+            entry.lanes.retain(|lane| lane.strong_count() > 0);
+            entry.changes.send_replace(());
+            if entry.lanes.is_empty() {
+                map.remove(&self.worker);
+            }
+        }
     }
-}
-pub(crate) fn ready(worker: &str) -> Option<Arc<WorkerLane>> {
-    if Some(worker) != worker_name() {
-        return None;
-    }
-    let lane = Arc::new(WorkerLane {
-        handle: Handle::current(),
-        slot: Arc::new(Semaphore::new(1)),
-    });
-    let mut live = LIVE.lock().expect("HTTP lane mutex poisoned");
-    live.retain(|entry| entry.strong_count() > 0);
-    live.push(Arc::downgrade(&lane));
-    CHANGES.send_replace(());
-    Some(lane)
 }
 
-pub fn lease() -> Option<(Handle, OwnedSemaphorePermit, watch::Receiver<()>)> {
-    let changes = CHANGES.subscribe();
-    let mut live = LIVE.lock().ok()?;
-    live.retain(|entry| entry.strong_count() > 0);
-    let [single] = live.as_slice() else {
-        return None;
-    };
-    let lane = single.upgrade()?;
-    Some((
-        lane.handle.clone(),
-        lane.slot.clone().try_acquire_owned().ok()?,
-        changes,
-    ))
+impl WorkerHttpLanes {
+    pub(crate) fn ready(&self, worker: &str) -> Arc<WorkerLane> {
+        let worker_arc: Arc<str> = Arc::from(worker);
+        let lane = Arc::new(WorkerLane {
+            worker: Arc::clone(&worker_arc),
+            registry: Arc::clone(&self.inner),
+            handle: Handle::current(),
+            slot: Arc::new(Semaphore::new(1)),
+        });
+        let mut map = self.inner.lock().expect("HTTP lane mutex poisoned");
+        let entry = map.entry(worker_arc).or_insert_with(|| WorkerLaneEntry {
+            lanes: Vec::with_capacity(1),
+            changes: watch::channel(()).0,
+        });
+        entry.lanes.retain(|existing| existing.strong_count() > 0);
+        entry.lanes.push(Arc::downgrade(&lane));
+        entry.changes.send_replace(());
+        lane
+    }
+
+    pub(crate) fn lease(
+        &self,
+        worker: &str,
+    ) -> Option<(Handle, OwnedSemaphorePermit, watch::Receiver<()>)> {
+        let mut map = self.inner.lock().ok()?;
+        let entry = map.get_mut(worker)?;
+        entry.lanes.retain(|existing| existing.strong_count() > 0);
+        let [single] = entry.lanes.as_slice() else {
+            return None;
+        };
+        let lane = single.upgrade()?;
+        let permit = lane.slot.clone().try_acquire_owned().ok()?;
+        let changes = entry.changes.subscribe();
+        Some((lane.handle.clone(), permit, changes))
+    }
 }

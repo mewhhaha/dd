@@ -7,14 +7,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll, Waker};
 use tokio::sync::watch;
-
-static ENABLED: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("DD_HTTP_INLINE_DISPATCH").as_deref() == Ok("1"));
-static QUIET_CHECKPOINT: LazyLock<bool> =
-    LazyLock::new(|| std::env::var("DD_HTTP_QUIET_CHECKPOINT").as_deref() == Ok("1"));
 
 pub(super) const IDLE_GC_DELAY: Duration = Duration::from_millis(500);
 
@@ -58,6 +53,7 @@ struct LocalReplyInner {
     generation: u64,
     value: Option<Result<WorkerStreamOutput>>,
     waker: Option<Waker>,
+    waker_is_local: bool,
     rx_alive: bool,
     tx_closed: bool,
 }
@@ -70,6 +66,7 @@ impl LocalReplySlot {
                 generation: 0,
                 value: None,
                 waker: None,
+                waker_is_local: false,
                 rx_alive: false,
                 tx_closed: false,
             }),
@@ -84,6 +81,7 @@ impl LocalReplySlot {
             let mut inner = self.inner.lock().expect("local reply slot mutex poisoned");
             inner.generation = inner.generation.wrapping_add(1);
             inner.value = None;
+            inner.waker_is_local = false;
             inner.rx_alive = true;
             inner.tx_closed = false;
             inner.generation
@@ -131,7 +129,9 @@ impl LocalReplyTx {
                 (Err(result), None)
             } else {
                 inner.value = Some(result);
-                let skip_wake = allow_skip_wake && is_current_local_reply_slot(&self.slot);
+                let skip_wake = allow_skip_wake
+                    && inner.waker_is_local
+                    && is_current_local_reply_slot(&self.slot);
                 let waker = if skip_wake { None } else { inner.waker.clone() };
                 (Ok(()), waker)
             }
@@ -192,6 +192,7 @@ impl Future for LocalReplyRx {
                 inner.rx_alive = false;
                 Some(Err(()))
             } else {
+                inner.waker_is_local = HTTP_POLL.get();
                 match &mut inner.waker {
                     Some(existing) if existing.will_wake(cx.waker()) => {}
                     slot => *slot = Some(cx.waker().clone()),
@@ -275,8 +276,7 @@ impl Future for StreamReplyReceiver {
 }
 
 fn is_current_local_reply_slot(slot: &Arc<LocalReplySlot>) -> bool {
-    *ENABLED
-        && DELIVERED.get().is_some()
+    DELIVERED.get().is_some()
         && IDLE.with_borrow(|idle| {
             idle.as_ref()
                 .is_some_and(|isolate| Arc::ptr_eq(&isolate.0.reply_slot, slot))
@@ -284,7 +284,7 @@ fn is_current_local_reply_slot(slot: &Arc<LocalReplySlot>) -> bool {
 }
 
 pub(in crate::service) fn stream_reply_channel() -> (StreamReplySender, StreamReplyReceiver) {
-    if *ENABLED && HTTP_POLL.get() {
+    if HTTP_POLL.get() {
         let local = IDLE.with_borrow(|slot| {
             let isolate = slot.as_ref()?;
             isolate.0.reply_slot.try_acquire()
@@ -376,30 +376,28 @@ impl LocalIsolate {
         waker: Waker,
         shutdown: watch::Receiver<()>,
         event_tx: RuntimeEventSender,
-    ) -> Option<Self> {
-        (*ENABLED && crate::worker_http::worker_name() == Some(worker)).then(|| {
-            Self(Rc::new(Isolate {
-                worker: Arc::<str>::from(worker),
-                generation,
-                id,
-                handle: tokio::runtime::Handle::current(),
-                pending_events,
-                notified,
-                waker,
-                shutdown,
-                event_tx,
-                runtime: RefCell::new(None),
-                command: Cell::new(None),
-                launch_error: Cell::new(None),
-                request_headers: RefCell::new(Vec::new()),
-                request_strings: RefCell::new(None),
-                reply_slot: Arc::new(LocalReplySlot::new()),
-                failure: Cell::new(None),
-                last_activity: Cell::new(None),
-                gc_watch: Cell::new(false),
-                awaiting_actor: Cell::new(false),
-            }))
-        })
+    ) -> Self {
+        Self(Rc::new(Isolate {
+            worker: Arc::<str>::from(worker),
+            generation,
+            id,
+            handle: tokio::runtime::Handle::current(),
+            pending_events,
+            notified,
+            waker,
+            shutdown,
+            event_tx,
+            runtime: RefCell::new(None),
+            command: Cell::new(None),
+            launch_error: Cell::new(None),
+            request_headers: RefCell::new(Vec::new()),
+            request_strings: RefCell::new(None),
+            reply_slot: Arc::new(LocalReplySlot::new()),
+            failure: Cell::new(None),
+            last_activity: Cell::new(None),
+            gc_watch: Cell::new(false),
+            awaiting_actor: Cell::new(false),
+        }))
     }
 
     pub(super) fn schedule(self, command: IsolateExecutePayload) {
@@ -506,7 +504,7 @@ impl Drop for ParkedRuntime {
 }
 
 pub(super) fn available(worker: &str, generation: u64, id: u64) -> Option<LocalIsolate> {
-    if !*ENABLED || !HTTP_POLL.get() {
+    if !HTTP_POLL.get() {
         return None;
     }
     IDLE.with_borrow(|slot| {
@@ -527,7 +525,7 @@ pub(super) fn available(worker: &str, generation: u64, id: u64) -> Option<LocalI
 /// The manager validates the active request and completion token before this call.
 /// While running locally there is only one matching terminal receipt on this thread.
 pub(super) fn mark_delivered(finished_at: Instant) {
-    if *ENABLED && DELIVERED.get().is_some() {
+    if DELIVERED.get().is_some() {
         DELIVERED.set(Some(Some(finished_at)));
     }
 }
@@ -596,7 +594,7 @@ fn run_pending() -> LocalTurn {
     } else if completed {
         // Synchronous completion can still queue promises, exceptions, and Rust
         // operations. Drive them with the isolate's waker before repolling HTTP.
-        let pump = if *QUIET_CHECKPOINT && runtime.try_skip_idle_checkpoint(&isolate.waker) {
+        let pump = if runtime.try_skip_idle_checkpoint(&isolate.waker) {
             tracing::trace!(target: "dd_quiet_checkpoint", "skipped an idle worker checkpoint");
             Ok(())
         } else {
@@ -637,9 +635,6 @@ pub(crate) fn poll_connection(
     mut poll: impl FnMut(&mut Context<'_>) -> Poll<()>,
     retire: impl FnOnce(WorkerRetirement),
 ) -> Poll<()> {
-    if !*ENABLED {
-        return poll(cx);
-    }
     struct Reset(bool);
     impl Drop for Reset {
         fn drop(&mut self) {

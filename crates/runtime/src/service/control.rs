@@ -26,6 +26,7 @@ impl WorkerManager {
             runtime_fast_sender,
             asset_catalog,
             admission,
+            worker_http_lanes,
         } = init;
         let response_byte_budget = Arc::clone(&admission.response_bytes);
         let next_memory_entity_epoch = memory_store.owner_epoch_floor();
@@ -52,6 +53,7 @@ impl WorkerManager {
             stream_registrations: HashMap::new(),
             response_byte_budget,
             admission,
+            worker_http_lanes,
             revalidation_keys: HashSet::new(),
             revalidation_requests: HashMap::new(),
             websocket_sessions: HashMap::new(),

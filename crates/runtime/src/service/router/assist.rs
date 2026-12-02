@@ -1,52 +1,66 @@
 use super::*;
 use std::future::poll_fn;
+use std::sync::atomic::AtomicU8;
 use std::task::Poll;
 
+const HINT_DISPATCH: u8 = 1 << 0;
+const HINT_FINISH: u8 = 1 << 1;
+
 pub(super) struct SchedulerState {
+    pub(super) worker_name: Arc<str>,
     pub(super) manager: WorkerManager,
-    pub(super) offered: bool,
-    pub(super) ticket: Option<AdmittedTicket>,
+    pub(super) local_reply: Option<LocalDirectReply>,
     pub(super) receiver: mpsc::Receiver<RuntimeCommand>,
     pub(super) internal_receiver: mpsc::Receiver<RuntimeCommand>,
     pub(super) cancellation_receiver: mpsc::UnboundedReceiver<RuntimeCommand>,
     pub(super) event_rx: RuntimeEventReceiver,
     pub(super) published_idle: Option<Option<IdleCandidate>>,
+    pub(super) poll_cursor: u8,
 }
 
 impl SchedulerState {
-    pub(super) fn publish_idle(&mut self, worker: &str) {
+    pub(super) fn publish_idle(&mut self) {
         let candidate = self.manager.oldest_idle_isolate();
         if self.published_idle.as_ref() != Some(&candidate) {
             self.manager
                 .admission
-                .publish_idle_isolate(worker, candidate.clone());
+                .publish_idle_isolate(&self.worker_name, candidate.clone());
             self.published_idle = Some(candidate);
         }
     }
 
-    // The scheduler recovered its manager before any ordinary turn can
-    // observe, cancel or retire this invocation.
+    pub(super) fn mailboxes_empty(&self) -> bool {
+        self.receiver.is_empty()
+            && self.internal_receiver.is_empty()
+            && self.cancellation_receiver.is_empty()
+            && self.event_rx.is_empty()
+    }
+
+    fn mailboxes_quiet(&self) -> bool {
+        self.mailboxes_empty()
+            && self.manager.staged_deployment.is_none()
+            && self.manager.runtime_batch_depth == 0
+    }
+
+    // The scheduler recovered its manager (or a second concurrent direct
+    // request arrived) before any ordinary turn can observe, cancel or retire
+    // this invocation.
     pub(super) fn restore_direct_reply(&mut self) {
-        let Some(ticket) = &mut self.ticket else {
-            return;
-        };
-        let Some(reply) = ticket.local_reply.take() else {
+        let Some(reply) = self.local_reply.take() else {
             return;
         };
         let manager = &mut self.manager;
         let pool = manager
             .workers
             .get_mut(reply.worker.as_ref())
-            .and_then(|worker| worker.pools.get_mut(&ticket.generation))
+            .and_then(|worker| worker.pools.get_mut(&reply.generation))
             .expect("parked direct reply retains its originating pool");
         let isolate = pool
             .isolates
             .iter_mut()
-            .find(|isolate| isolate.id == ticket.isolate)
+            .find(|isolate| isolate.id == reply.isolate)
             .expect("parked direct reply retains its originating isolate");
         reply.register(
-            &ticket.request,
-            &ticket.completion,
             &mut isolate.pending_replies,
             &mut manager.stream_registrations,
             manager.config.max_response_body_bytes,
@@ -54,75 +68,152 @@ impl SchedulerState {
         tracing::trace!(target: "dd_direct_admission", "gave direct reply back to worker scheduler");
     }
 
-    fn eligible(&self, target: &InvocationTarget) -> bool {
-        if !self.receiver.is_empty()
-            || !self.internal_receiver.is_empty()
-            || !self.cancellation_receiver.is_empty()
-            || !self.event_rx.is_empty()
-            || self.manager.staged_deployment.is_some()
-            || self.manager.runtime_batch_depth != 0
-        {
-            return false;
+    fn compute_hints(&self) -> u8 {
+        if !self.mailboxes_quiet() {
+            return 0;
         }
-        let Some(entry) = self.manager.workers.get(target.worker_name()) else {
-            return false;
+        let worker = self.worker_name.as_ref();
+        let Some(entry) = self.manager.workers.get(worker) else {
+            return 0;
         };
+        if entry.pools.len() != 1 {
+            return 0;
+        }
         let Some(pool) = entry.pools.get(&entry.current_generation) else {
-            return false;
+            return 0;
         };
-        let [isolate] = pool.isolates.as_slice() else {
-            return false;
+        if !pool.queue.is_empty()
+            || pool.retired_at.is_some()
+            || pool.expires_at_ms.is_some()
+            || pool.internal_trace.is_some()
+            || matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
+        {
+            return 0;
+        }
+        let max_inflight = if pool.strict_request_isolation {
+            1
+        } else {
+            self.manager.config.max_inflight_per_isolate
         };
-        target.permits(pool)
-            && entry.pools.len() == 1
-            && pool.queue.is_empty()
-            && pool.retired_at.is_none()
-            && pool.expires_at_ms.is_none()
-            && !matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
-            && isolate.startup.is_ready()
-            && !isolate.hibernated
-            && !isolate.internal_rescue
-            && isolate.inflight_count == 0
-            && isolate.active_websocket_sessions == 0
-            && isolate.pending_replies.is_empty()
-            && isolate.pending_wait_until.is_empty()
+        let dispatch_allowed = worker.trim() == worker
+            && !self.manager.pre_canceled.contains_key(worker)
+            && !self
+                .manager
+                .config
+                .queue_warn_thresholds
+                .first()
+                .is_some_and(|&n| n <= 1);
+        let mut hints = 0u8;
+        for isolate in &pool.isolates {
+            if dispatch_allowed
+                && isolate.startup.is_ready()
+                && !isolate.hibernated
+                && !isolate.internal_rescue
+                && isolate.inflight_count < max_inflight
+                && isolate.active_websocket_sessions == 0
+                && isolate.pending_wait_until.is_empty()
+            {
+                hints |= HINT_DISPATCH;
+            }
+            if isolate.inflight_count > 0 && isolate.pending_wait_until.is_empty() {
+                hints |= HINT_FINISH;
+            }
+            if hints == (HINT_DISPATCH | HINT_FINISH) {
+                break;
+            }
+        }
+        hints
     }
 
-    // Called with this manager parked and the unique live isolate validated.
-    // A mailbox reservation can fail before any dispatch state is installed.
-    #[allow(clippy::result_large_err)]
-    fn try_start_direct(
-        &mut self,
-        worker: &str,
-        invoke: AdmittedStream,
-        keep_local_reply: bool,
-    ) -> std::result::Result<AdmittedTicket, AdmittedStream> {
-        let manager = &mut self.manager;
+    fn select_direct_isolate(&self, target: &InvocationTarget) -> Option<usize> {
+        if !self.mailboxes_quiet() {
+            return None;
+        }
+        let worker = target.worker_name();
         if worker.trim() != worker
-            || manager.pre_canceled.contains_key(worker)
-            || manager
+            || self.manager.pre_canceled.contains_key(worker)
+            || self
+                .manager
                 .config
                 .queue_warn_thresholds
                 .first()
                 .is_some_and(|&n| n <= 1)
             || tracing::enabled!(target: "runtime::service::dispatch::pool", Level::DEBUG)
+            || tracing::enabled!(Level::DEBUG)
         {
-            return Err(invoke);
+            return None;
         }
+        let entry = self.manager.workers.get(worker)?;
+        if entry.pools.len() != 1 {
+            return None;
+        }
+        let pool = entry.pools.get(&entry.current_generation)?;
+        if !target.permits(pool)
+            || !pool.queue.is_empty()
+            || pool.retired_at.is_some()
+            || pool.expires_at_ms.is_some()
+            || pool.internal_trace.is_some()
+            || matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
+        {
+            return None;
+        }
+        let max_inflight = if pool.strict_request_isolation {
+            1
+        } else {
+            self.manager.config.max_inflight_per_isolate
+        };
+        pool.isolates
+            .iter()
+            .enumerate()
+            .filter(|(_, isolate)| {
+                isolate.startup.is_ready()
+                    && !isolate.hibernated
+                    && !isolate.internal_rescue
+                    && isolate.inflight_count < max_inflight
+                    && isolate.active_websocket_sessions == 0
+                    && isolate.pending_wait_until.is_empty()
+            })
+            .min_by_key(|(_, isolate)| isolate.inflight_count)
+            .map(|(idx, _)| idx)
+    }
+
+    // Called with this manager parked and `isolate_idx` validated.
+    // A mailbox reservation can fail before any dispatch state is installed.
+    #[allow(clippy::result_large_err)]
+    fn try_start_direct(
+        &mut self,
+        worker: &str,
+        isolate_idx: usize,
+        invoke: AdmittedStream,
+    ) -> std::result::Result<(), AdmittedStream> {
+        let (generation, use_local_reply, local) = {
+            let entry = self.manager.workers.get(worker).expect("validated worker");
+            let generation = entry.current_generation;
+            let pool = entry.pools.get(&generation).expect("validated pool");
+            let isolate = &pool.isolates[isolate_idx];
+            if isolate.sender.capacity() == 0 {
+                return Err(invoke);
+            }
+            let use_local_reply = self.local_reply.is_none()
+                && pool.isolates.len() == 1
+                && isolate.inflight_count == 0
+                && isolate.pending_replies.is_empty();
+            // The manager owns the isolate producers. Checking an empty mailbox
+            // under the parked manager lock lets a local isolate take the command
+            // directly without reserving and immediately dropping a channel permit.
+            let local = (use_local_reply
+                && isolate.sender.capacity() == isolate.sender.max_capacity())
+            .then(|| super::super::local_execution::available(worker, generation, isolate.id))
+            .flatten();
+            (generation, use_local_reply, local)
+        };
+        if !use_local_reply && self.local_reply.is_some() {
+            self.restore_direct_reply();
+        }
+        let manager = &mut self.manager;
         let entry = manager.workers.get_mut(worker).expect("validated worker");
-        let generation = entry.current_generation;
         let pool = entry.pools.get_mut(&generation).expect("validated pool");
-        if pool.internal_trace.is_some() {
-            return Err(invoke);
-        }
-        let isolate = &mut pool.isolates[0];
-        // The manager owns the isolate producers. Checking an empty mailbox
-        // under the parked manager lock lets a local isolate take the command
-        // directly without reserving and immediately dropping a channel permit.
-        let local = (keep_local_reply
-            && isolate.sender.capacity() == isolate.sender.max_capacity())
-        .then(|| super::super::local_execution::available(worker, generation, isolate.id))
-        .flatten();
+        let isolate = &mut pool.isolates[isolate_idx];
         let permit = if local.is_none() {
             let Ok(permit) = isolate.sender.try_reserve() else {
                 return Err(invoke);
@@ -132,19 +223,12 @@ impl SchedulerState {
             None
         };
         let AdmittedStream {
-            admission,
             runtime_request_id,
             request,
             ready,
         } = invoke;
         let dispatched_at = Instant::now();
         let completion_token = next_runtime_token_compact("done");
-        let completion_meta = tracing::enabled!(Level::DEBUG).then(|| PendingReplyMeta {
-            method: request.method.clone(),
-            url: request.url.clone(),
-            traceparent: None,
-            user_request_id: request.request_id.clone(),
-        });
         let payload = IsolateExecutePayload {
             wasm_cancel: None,
             runtime_request_id: runtime_request_id.clone(),
@@ -163,33 +247,17 @@ impl SchedulerState {
         }
         isolate.served_requests += 1;
         isolate.inflight_count += 1;
-        let reply = DirectStreamReply {
-            worker: Arc::clone(&pool.request_context.worker_name),
-            dispatched_at,
-            completion_meta,
-            ready,
-        };
-        let local_reply = if keep_local_reply {
-            Some(reply)
-        } else {
-            reply.register(
-                &runtime_request_id,
-                &completion_token,
-                &mut isolate.pending_replies,
-                &mut manager.stream_registrations,
-                manager.config.max_response_body_bytes,
-            );
-            None
-        };
-        let ticket = AdmittedTicket {
+        let isolate_id = isolate.id;
+        let reply = LocalDirectReply {
             generation,
-            isolate: isolate.id,
+            isolate: isolate_id,
             request: runtime_request_id,
             completion: completion_token,
-            direct: true,
-            local_reply,
+            worker: Arc::clone(&pool.request_context.worker_name),
+            dispatched_at,
+            completion_meta: None,
+            ready,
         };
-        drop(admission);
         if let Some(local) = local {
             drop(permit);
             local.schedule(payload);
@@ -198,8 +266,18 @@ impl SchedulerState {
                 .expect("non-local direct start holds a mailbox permit")
                 .send(IsolateCommand::Execute(Box::new(payload)));
         }
-        pool.log_stats("dispatch");
-        Ok(ticket)
+        if use_local_reply {
+            pool.log_stats("dispatch");
+            self.local_reply = Some(reply);
+        } else {
+            reply.register(
+                &mut isolate.pending_replies,
+                &mut manager.stream_registrations,
+                manager.config.max_response_body_bytes,
+            );
+            pool.log_stats("dispatch");
+        }
+        Ok(())
     }
 }
 
@@ -214,47 +292,34 @@ pub(super) enum Turn {
     Stop,
 }
 
-pub(super) enum Mailbox {
-    Request,
-    Internal,
-    Cancellation,
-    Event,
-}
-
-// A parked scheduler lends its *only* manager and mailboxes. No state about a
-// request, route generation or a completion ever has to be reconciled later.
-pub(super) struct AdmittedTicket {
+/// The single-inflight reply stays with the parked manager while only the
+/// direct dispatch and finish paths can observe it. Any scheduler turn or
+/// concurrent direct request promotes it into normal registrations.
+pub(super) struct LocalDirectReply {
     generation: u64,
     isolate: u64,
     request: crate::ops::CompactToken,
     completion: crate::ops::CompactToken,
-    direct: bool,
-    local_reply: Option<DirectStreamReply>,
-}
-
-/// The reply stays with the parked manager while only the direct dispatch and
-/// finish paths can observe it. Any scheduler turn restores normal registrations.
-struct DirectStreamReply {
     worker: Arc<str>,
     dispatched_at: Instant,
     completion_meta: Option<PendingReplyMeta>,
     ready: super::super::local_execution::StreamReplySender,
 }
 
-impl DirectStreamReply {
+impl LocalDirectReply {
     fn register(
         self,
-        request_id: &str,
-        completion: &str,
         pending_replies: &mut HashMap<String, PendingReply>,
         streams: &mut HashMap<String, StreamRegistration>,
         max_bytes: usize,
     ) {
+        let request_id = self.request.to_string();
+        let completion = self.completion.to_string();
         pending_replies.insert(
-            request_id.to_string(),
+            request_id.clone(),
             PendingReply {
                 wasm_cancel: None,
-                completion_token: completion.to_string(),
+                completion_token: completion.clone(),
                 canceled: false,
                 memory_key: None,
                 active_memory_lease: None,
@@ -267,10 +332,10 @@ impl DirectStreamReply {
             },
         );
         streams.insert(
-            request_id.to_string(),
+            request_id,
             StreamRegistration {
                 worker_name: self.worker.to_string(),
-                completion_token: Some(completion.to_string()),
+                completion_token: Some(completion),
                 ready: Some(self.ready),
                 body_sender: None,
                 completion: None,
@@ -302,38 +367,47 @@ impl DirectStreamReply {
 }
 
 struct AdmittedStream {
-    admission: Option<QueueAdmission>,
     runtime_request_id: crate::ops::CompactToken,
     request: WorkerInvocation,
     ready: super::super::local_execution::StreamReplySender,
 }
 
 pub(in crate::service) struct IdleScheduler {
-    pub(super) terminal: bool,
-    direct: bool,
-    local_reply: bool,
+    hints: AtomicU8,
     state: StdMutex<Option<Box<SchedulerState>>>,
 }
 
 impl IdleScheduler {
     pub(super) fn new() -> Self {
         Self {
+            hints: AtomicU8::new(0),
             state: StdMutex::new(None),
-            terminal: std::env::var("DD_IDLE_MANAGER_FINISH").as_deref() == Ok("1"),
-            direct: std::env::var("DD_IDLE_MANAGER_DIRECT").as_deref() == Ok("1"),
-            local_reply: std::env::var("DD_IDLE_MANAGER_LOCAL_REPLY").as_deref() == Ok("1"),
         }
     }
 
-    pub(super) fn park(&self, mut state: Box<SchedulerState>) -> Parked<'_> {
-        let mut slot = self.state.lock().expect("scheduler lock poisoned");
-        state.offered = true;
-        assert!(slot.replace(state).is_none());
-        Parked(self)
+    #[inline]
+    pub(super) fn can_dispatch_fast(&self) -> bool {
+        (self.hints.load(Ordering::Acquire) & HINT_DISPATCH) != 0
     }
 
-    /// Dispatches a bodyless GET/HEAD public stream directly to an idle local
-    /// isolate without constructing a `RuntimeCommand` enum or boxing the command.
+    #[inline]
+    pub(in crate::service) fn can_finish_fast(&self) -> bool {
+        (self.hints.load(Ordering::Acquire) & HINT_FINISH) != 0
+    }
+
+    pub(super) fn park(&self, state: Box<SchedulerState>) -> Parked<'_> {
+        let mut slot = self.state.lock().expect("scheduler lock poisoned");
+        let hints = state.compute_hints();
+        assert!(slot.replace(state).is_none());
+        self.hints.store(hints, Ordering::Release);
+        Parked {
+            scheduler: self,
+            taken: AtomicBool::new(false),
+        }
+    }
+
+    /// Dispatches a bodyless GET/HEAD public stream directly to a ready isolate
+    /// without constructing a `RuntimeCommand` enum or boxing the command.
     #[allow(clippy::result_large_err)]
     pub(super) fn try_dispatch_direct_parts(
         &self,
@@ -350,58 +424,52 @@ impl IdleScheduler {
             local_execution::StreamReplySender,
         ),
     > {
-        if !self.direct
+        if !self.can_dispatch_fast()
             || !matches!(request.method.as_str(), "GET" | "HEAD")
             || !request.body.is_empty()
         {
             return Err((target, runtime_request_id, request, ready));
         }
-        let Ok(mut slot) = self.state.try_lock() else {
-            return Err((target, runtime_request_id, request, ready));
-        };
+        let mut slot = self.state.lock().expect("scheduler lock poisoned");
         let Some(worker) = slot.as_mut() else {
             return Err((target, runtime_request_id, request, ready));
         };
-        if !worker.offered || !worker.eligible(&target) {
+        let Some(isolate_idx) = worker.select_direct_isolate(&target) else {
+            self.hints.store(worker.compute_hints(), Ordering::Release);
             return Err((target, runtime_request_id, request, ready));
-        }
+        };
         let invoke = AdmittedStream {
-            admission: None,
             runtime_request_id,
             request,
             ready,
         };
-        match worker.try_start_direct(
-            target.worker_name(),
-            invoke,
-            self.terminal && self.local_reply,
-        ) {
-            Ok(ticket) => {
-                worker.offered = false;
-                if self.terminal {
-                    worker.ticket = Some(ticket);
-                }
-                worker.publish_idle(target.worker_name());
+        match worker.try_start_direct(target.worker_name(), isolate_idx, invoke) {
+            Ok(()) => {
+                worker.publish_idle();
+                self.hints.store(worker.compute_hints(), Ordering::Release);
                 tracing::trace!(target: "dd_direct_admission", worker_name = target.worker_name(), "dispatched without a queue");
                 Ok(())
             }
-            Err(unsent) => Err((
-                target,
-                unsent.runtime_request_id,
-                unsent.request,
-                unsent.ready,
-            )),
+            Err(unsent) => {
+                self.hints.store(worker.compute_hints(), Ordering::Release);
+                Err((
+                    target,
+                    unsent.runtime_request_id,
+                    unsent.request,
+                    unsent.ready,
+                ))
+            }
         }
     }
 
-    /// Dispatches a bodyless GET/HEAD InvokeStream directly to an idle local
-    /// isolate without reserving/dropping queue admission or boxing the command.
+    /// Dispatches a bodyless GET/HEAD InvokeStream directly to a ready isolate
+    /// without reserving/dropping queue admission or boxing the command.
     #[allow(clippy::result_large_err)]
     pub(super) fn try_dispatch_direct(
         &self,
         command: RuntimeCommand,
     ) -> std::result::Result<(), RuntimeCommand> {
-        if !self.direct {
+        if !self.can_dispatch_fast() {
             return Err(command);
         }
         let RuntimeCommand::InvokeStream {
@@ -416,15 +484,14 @@ impl IdleScheduler {
         if !matches!(http.method.as_str(), "GET" | "HEAD") || !http.body.is_empty() {
             return Err(command);
         }
-        let Ok(mut slot) = self.state.try_lock() else {
-            return Err(command);
-        };
+        let mut slot = self.state.lock().expect("scheduler lock poisoned");
         let Some(worker) = slot.as_mut() else {
             return Err(command);
         };
-        if !worker.offered || !worker.eligible(target) {
+        let Some(isolate_idx) = worker.select_direct_isolate(target) else {
+            self.hints.store(worker.compute_hints(), Ordering::Release);
             return Err(command);
-        }
+        };
         let RuntimeCommand::InvokeStream {
             target,
             runtime_request_id,
@@ -436,156 +503,41 @@ impl IdleScheduler {
             unreachable!()
         };
         let invoke = AdmittedStream {
-            admission: None,
             runtime_request_id,
             request,
             ready,
         };
-        match worker.try_start_direct(
-            target.worker_name(),
-            invoke,
-            self.terminal && self.local_reply,
-        ) {
-            Ok(ticket) => {
-                worker.offered = false;
-                if self.terminal {
-                    worker.ticket = Some(ticket);
-                }
-                worker.publish_idle(target.worker_name());
+        match worker.try_start_direct(target.worker_name(), isolate_idx, invoke) {
+            Ok(()) => {
+                worker.publish_idle();
+                self.hints.store(worker.compute_hints(), Ordering::Release);
                 tracing::trace!(target: "dd_direct_admission", worker_name = target.worker_name(), "dispatched without a queue");
                 Ok(())
             }
-            Err(unsent) => Err(RuntimeCommand::InvokeStream {
-                target,
-                runtime_request_id: unsent.runtime_request_id,
-                request: unsent.request,
-                request_body: None,
-                ready: unsent.ready,
-            }),
+            Err(unsent) => {
+                self.hints.store(worker.compute_hints(), Ordering::Release);
+                Err(RuntimeCommand::InvokeStream {
+                    target,
+                    runtime_request_id: unsent.runtime_request_id,
+                    request: unsent.request,
+                    request_body: None,
+                    ready: unsent.ready,
+                })
+            }
         }
     }
 
     #[allow(clippy::result_large_err)]
-    pub(super) fn try_dispatch(
-        &self,
-        command: RuntimeCommand,
-        event_tx: &RuntimeEventSender,
-    ) -> std::result::Result<(), RuntimeCommand> {
-        let RuntimeCommand::Admitted {
-            command: request, ..
-        } = &command
-        else {
-            return Err(command);
-        };
-        let RuntimeCommand::InvokeStream {
-            target,
-            request: http,
-            request_body: None,
-            ..
-        } = request.as_ref()
-        else {
-            return Err(command);
-        };
-        if !matches!(http.method.as_str(), "GET" | "HEAD") || !http.body.is_empty() {
-            return Err(command);
-        }
-        let Ok(mut slot) = self.state.try_lock() else {
-            return Err(command);
-        };
-        let Some(worker) = slot.as_mut() else {
-            return Err(command);
-        };
-        if !worker.offered || !worker.eligible(target) {
-            return Err(command);
-        }
-        worker.offered = false;
-        let RuntimeCommand::Admitted { command, admission } = command else {
-            unreachable!()
-        };
-        let RuntimeCommand::InvokeStream {
-            target,
-            runtime_request_id,
-            request,
-            request_body: None,
-            ready,
-        } = *command
-        else {
-            unreachable!()
-        };
-        let invoke = AdmittedStream {
-            admission: Some(admission),
-            runtime_request_id,
-            request,
-            ready,
-        };
-        let invoke = if self.direct {
-            match worker.try_start_direct(
-                target.worker_name(),
-                invoke,
-                self.terminal && self.local_reply,
-            ) {
-                Ok(ticket) => {
-                    if self.terminal {
-                        worker.ticket = Some(ticket);
-                    }
-                    worker.publish_idle(target.worker_name());
-                    tracing::trace!(target: "dd_direct_admission", worker_name = target.worker_name(), "dispatched without a queue");
-                    return Ok(());
-                }
-                Err(unsent) => unsent,
-            }
-        } else {
-            invoke
-        };
-        let AdmittedStream {
-            admission,
-            runtime_request_id,
-            request,
-            ready,
-        } = invoke;
-        let worker_name = target.worker_name().to_string();
-        let tag = self.terminal.then(|| runtime_request_id.clone());
-        let target_generation = target.generation();
-        worker.manager.enqueue_stream_request(
-            admission,
-            target.into_worker_name(),
-            target_generation,
-            runtime_request_id.to_string(),
-            request,
-            None,
-            ready,
-            event_tx,
-        );
-        if let Some(request) = tag {
-            worker.ticket = (|| {
-                let entry = worker.manager.workers.get(&worker_name)?;
-                let pool = entry.pools.get(&entry.current_generation)?;
-                let [isolate] = pool.isolates.as_slice() else {
-                    return None;
-                };
-                let pending = isolate.pending_replies.get(request.as_str())?;
-                Some(AdmittedTicket {
-                    generation: entry.current_generation,
-                    isolate: isolate.id,
-                    request,
-                    completion: crate::ops::CompactToken::from(pending.completion_token.as_str()),
-                    direct: false,
-                    local_reply: None,
-                })
-            })();
-        }
-        worker.publish_idle(&worker_name);
-        if tracing::enabled!(tracing::Level::TRACE) {
-            tracing::trace!(target: "dd_scheduler_assist", worker_name, "caller dispatched admitted stream");
-        }
-        Ok(())
-    }
-    #[allow(clippy::result_large_err)]
     pub(in crate::service) fn try_finish(
         &self,
         event: RuntimeEvent,
-        event_tx: &RuntimeEventSender,
     ) -> std::result::Result<(), RuntimeEvent> {
+        if !self.can_finish_fast()
+            || tracing::enabled!(Level::DEBUG)
+            || tracing::enabled!(target: "runtime::service::dispatch::completion", Level::DEBUG)
+        {
+            return Err(event);
+        }
         let RuntimeEvent::RequestFinished {
             worker_name,
             generation,
@@ -602,26 +554,12 @@ impl IdleScheduler {
         else {
             return Err(event);
         };
-        let Ok(mut slot) = self.state.try_lock() else {
-            return Err(event);
-        };
+        let mut slot = self.state.lock().expect("scheduler lock poisoned");
         let Some(state) = slot.as_mut() else {
             return Err(event);
         };
-        let Some(ticket) = &state.ticket else {
-            return Err(event);
-        };
-        if ticket.generation != *generation
-            || ticket.isolate != *isolate_id
-            || &ticket.request != request_id
-            || &ticket.completion != completion_token
-            || !state.receiver.is_empty()
-            || !state.internal_receiver.is_empty()
-            || !state.cancellation_receiver.is_empty()
-            || !state.event_rx.is_empty()
-            || state.manager.staged_deployment.is_some()
-            || state.manager.runtime_batch_depth != 0
-        {
+        if !state.mailboxes_quiet() {
+            self.hints.store(0, Ordering::Release);
             return Err(event);
         }
         let Some(entry) = state.manager.workers.get_mut(worker_name.as_ref()) else {
@@ -633,26 +571,31 @@ impl IdleScheduler {
         let Some(pool) = entry.pools.get_mut(generation) else {
             return Err(event);
         };
-        let [isolate] = pool.isolates.as_mut_slice() else {
-            return Err(event);
-        };
-        if pool.retired_at.is_some()
-            || !pool.queue.is_empty()
-            || pool.internal_trace.is_some()
-            || isolate.id != *isolate_id
-            || isolate.inflight_count != 1
-            || !isolate.pending_wait_until.is_empty()
-            || isolate.pending_replies.len() != usize::from(ticket.local_reply.is_none())
-        {
+        if pool.retired_at.is_some() || !pool.queue.is_empty() || pool.internal_trace.is_some() {
             return Err(event);
         }
-        let direct = ticket.direct
-            && !tracing::enabled!(target: "runtime::service::dispatch::completion", Level::DEBUG);
-        if let Some(reply) = &ticket.local_reply {
-            if !direct
-                || finished_at.saturating_duration_since(reply.dispatched_at)
-                    >= state.manager.config.request_wall_timeout
-                || reply.worker.as_ref() != worker_name.as_ref()
+        let Some(isolate_idx) = pool
+            .isolates
+            .iter()
+            .position(|isolate| isolate.id == *isolate_id)
+        else {
+            return Err(event);
+        };
+        let isolate = &pool.isolates[isolate_idx];
+        if isolate.inflight_count == 0 || !isolate.pending_wait_until.is_empty() {
+            return Err(event);
+        }
+        let matches_local = state.local_reply.as_ref().is_some_and(|reply| {
+            reply.generation == *generation
+                && reply.isolate == *isolate_id
+                && &reply.request == request_id
+                && &reply.completion == completion_token
+                && reply.worker.as_ref() == worker_name.as_ref()
+        });
+        if matches_local {
+            let reply = state.local_reply.as_ref().expect("checked local reply");
+            if finished_at.saturating_duration_since(reply.dispatched_at)
+                >= state.manager.config.request_wall_timeout
             {
                 return Err(event);
             }
@@ -684,11 +627,11 @@ impl IdleScheduler {
         let RuntimeEvent::RequestFinished {
             worker_name,
             generation,
-            isolate_id,
+            isolate_id: _,
             request_id,
             completion_token,
             finished_at,
-            wait_until_count,
+            wait_until_count: _,
             completed_stream_body,
             body_permit,
             known_content_type,
@@ -697,110 +640,118 @@ impl IdleScheduler {
         else {
             unreachable!()
         };
-        let ticket = state.ticket.take().expect("checked terminal ticket");
-        if direct {
-            isolate.inflight_count -= 1;
+        let pool = state
+            .manager
+            .workers
+            .get_mut(worker_name.as_ref())
+            .and_then(|entry| entry.pools.get_mut(&generation))
+            .expect("validated pool");
+        let isolate = &mut pool.isolates[isolate_idx];
+        isolate.inflight_count -= 1;
+        if isolate.inflight_count == 0 {
             isolate.last_used_at = finished_at;
-            if ticket.local_reply.is_none() {
-                isolate.pending_replies.remove(request_id.as_str());
-            }
-            pool.log_stats("complete");
-            let delivery = if let Some(reply) = ticket.local_reply {
-                Some(reply.complete(
-                    result.expect("checked successful direct reply"),
-                    completed_stream_body.expect("checked completed direct reply body"),
-                    body_permit,
-                    known_content_type,
-                ))
-            } else {
-                state.manager.complete_stream_registration(
-                    &worker_name,
-                    &request_id,
-                    &completion_token,
-                    result,
-                    completed_stream_body,
-                    body_permit,
-                    known_content_type,
-                )
-            };
-            state.manager.clear_revalidation_for_request(&request_id);
-            state.publish_idle(&worker_name);
-            state.offered = true;
-            drop(slot);
-            tracing::trace!(target: "dd_direct_admission", worker_name = %worker_name, "completed without dispatching a pool");
-            if let Some(delivery) = delivery
-                && delivery.deliver_local_sync()
-            {
-                super::super::local_execution::mark_delivered(finished_at);
-            }
-            return Ok(());
         }
-        let delivery = state.manager.finish_request(
-            FinishRequest {
-                worker_name: worker_name.as_ref().to_owned(),
-                generation,
-                isolate_id,
-                request_id: request_id.to_string(),
-                completion_token: completion_token.to_string(),
-                finished_at,
-                wait_until_count,
+        if !matches_local {
+            isolate.pending_replies.remove(request_id.as_str());
+        }
+        pool.log_stats("complete");
+        let delivery = if matches_local {
+            let reply = state.local_reply.take().expect("checked local reply");
+            Some(reply.complete(
+                result.expect("checked successful direct reply"),
+                completed_stream_body.expect("checked completed direct reply body"),
+                body_permit,
+                known_content_type,
+            ))
+        } else {
+            state.manager.complete_stream_registration(
+                &worker_name,
+                &request_id,
+                &completion_token,
+                result,
                 completed_stream_body,
                 body_permit,
                 known_content_type,
-                result,
-            },
-            event_tx,
-        );
-        state
-            .manager
-            .dispatch_pool(&worker_name, generation, event_tx);
-        state.manager.cleanup_drained_generations_for(&worker_name);
-        state.publish_idle(&worker_name);
-        state.offered = true;
+            )
+        };
+        state.manager.clear_revalidation_for_request(&request_id);
+        state.publish_idle();
+        self.hints.store(state.compute_hints(), Ordering::Release);
         drop(slot);
-        if tracing::enabled!(tracing::Level::TRACE) {
-            tracing::trace!(target:"dd_scheduler_assist", worker_name = %worker_name, "isolate completed admitted stream");
-        }
-        if let Some(delivery) = delivery {
-            delivery.deliver();
+        tracing::trace!(target: "dd_direct_admission", worker_name = %worker_name, "completed without dispatching a pool");
+        if let Some(delivery) = delivery
+            && delivery.deliver_local_sync()
+        {
+            super::super::local_execution::mark_delivered(finished_at);
         }
         Ok(())
     }
 }
 
-pub(super) struct Parked<'a>(&'a IdleScheduler);
+pub(super) struct Parked<'a> {
+    scheduler: &'a IdleScheduler,
+    taken: AtomicBool,
+}
+
 impl Parked<'_> {
     pub(super) fn take(&self) -> Box<SchedulerState> {
-        self.0
+        let mut slot = self
+            .scheduler
             .state
             .lock()
-            .expect("scheduler lock poisoned")
-            .take()
-            .expect("parked scheduler")
+            .expect("scheduler lock poisoned");
+        self.scheduler.hints.store(0, Ordering::Release);
+        self.taken.store(true, Ordering::Relaxed);
+        slot.take().expect("parked scheduler")
     }
 
-    pub(super) async fn recv(&self, which: Mailbox) -> Option<(Turn, Box<SchedulerState>)> {
+    pub(super) async fn recv_any(&self) -> Option<(Turn, Box<SchedulerState>)> {
         poll_fn(|cx| {
-            let mut slot = self.0.state.lock().expect("scheduler lock poisoned");
+            let mut slot = self
+                .scheduler
+                .state
+                .lock()
+                .expect("scheduler lock poisoned");
             let state = slot.as_mut().expect("parked scheduler");
-            let polled = match which {
-                Mailbox::Request => state.receiver.poll_recv(cx).map(|c| c.map(Turn::Command)),
-                Mailbox::Internal => state
-                    .internal_receiver
-                    .poll_recv(cx)
-                    .map(|c| c.map(Turn::Command)),
-                Mailbox::Cancellation => state
-                    .cancellation_receiver
-                    .poll_recv(cx)
-                    .map(|c| c.map(Turn::Command)),
-                Mailbox::Event => state.event_rx.poll_recv(cx).map(|e| e.map(Turn::Event)),
-            };
-            match polled {
-                Poll::Ready(Some(turn)) => {
-                    Poll::Ready(Some((turn, slot.take().expect("parked scheduler"))))
+            let mut all_closed = match state.cancellation_receiver.poll_recv(cx) {
+                Poll::Ready(Some(command)) => {
+                    self.scheduler.hints.store(0, Ordering::Release);
+                    self.taken.store(true, Ordering::Relaxed);
+                    return Poll::Ready(Some((
+                        Turn::Command(command),
+                        slot.take().expect("parked scheduler"),
+                    )));
                 }
-                Poll::Ready(None) => Poll::Ready(None),
-                Poll::Pending => Poll::Pending,
+                Poll::Ready(None) => true,
+                Poll::Pending => false,
+            };
+            let start = state.poll_cursor;
+            state.poll_cursor = (start + 1) % 3;
+            for offset in 0..3 {
+                let polled = match (start + offset) % 3 {
+                    0 => state
+                        .internal_receiver
+                        .poll_recv(cx)
+                        .map(|c| c.map(Turn::Command)),
+                    1 => state.event_rx.poll_recv(cx).map(|e| e.map(Turn::Event)),
+                    _ => state.receiver.poll_recv(cx).map(|c| c.map(Turn::Command)),
+                };
+                match polled {
+                    Poll::Ready(Some(turn)) => {
+                        self.scheduler.hints.store(0, Ordering::Release);
+                        self.taken.store(true, Ordering::Relaxed);
+                        return Poll::Ready(Some((turn, slot.take().expect("parked scheduler"))));
+                    }
+                    Poll::Ready(None) => {}
+                    Poll::Pending => {
+                        all_closed = false;
+                    }
+                }
+            }
+            if all_closed {
+                Poll::Ready(None)
+            } else {
+                Poll::Pending
             }
         })
         .await
@@ -809,8 +760,17 @@ impl Parked<'_> {
 
 impl Drop for Parked<'_> {
     fn drop(&mut self) {
-        // An aborted scheduler future must release the parked manager and route references.
-        let state = self.0.state.lock().expect("scheduler lock poisoned").take();
-        drop(state);
+        if !*self.taken.get_mut() {
+            // An aborted scheduler future must release the parked manager and route references.
+            let mut slot = self
+                .scheduler
+                .state
+                .lock()
+                .expect("scheduler lock poisoned");
+            self.scheduler.hints.store(0, Ordering::Release);
+            let state = slot.take();
+            drop(slot);
+            drop(state);
+        }
     }
 }

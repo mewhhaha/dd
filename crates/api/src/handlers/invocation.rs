@@ -1098,7 +1098,7 @@ pub(super) fn parse_worker_from_host(
     parse_worker_from_host_cow(host.as_ref(), public_base_domain).map(Cow::into_owned)
 }
 
-fn parse_worker_from_host_cow<'a>(
+pub(crate) fn parse_worker_from_host_cow<'a>(
     host: &'a str,
     public_base_domain: &str,
 ) -> Result<Cow<'a, str>, PlatformError> {

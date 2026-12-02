@@ -342,7 +342,7 @@ struct RuntimeEntrypoints {
     execute_worker_handle: JsValue,
     execute_worker_direct: JsValue,
     execute_worker_packed: Option<HttpRequestEntry>,
-    request_metadata: Option<RequestMetadata>,
+    request_metadata: RequestMetadata,
     abort_worker_request_handle: JsValue,
     set_time: JsValue,
 }
@@ -414,28 +414,26 @@ fn cache_runtime_entrypoints(runtime: &mut JsRuntime, allow_packed: bool) -> Res
             "the runtime internals have no dd object",
         ));
     }
-    let execute_worker_packed =
-        if allow_packed && std::env::var("DD_HTTP_PACKED_ENTRY").as_deref() == Ok("1") {
-            let callable = runtime
-                .get_property(&dd, "executeWorkerPacked")
-                .map_err(runtime_error)?;
-            if callable.is_undefined() {
-                None
-            } else {
-                runtime
-                    .prepare_http_request_entry(&callable)
-                    .map_err(runtime_error)?
-            }
-        } else {
+    let execute_worker_packed = if allow_packed {
+        let callable = runtime
+            .get_property(&dd, "executeWorkerPacked")
+            .map_err(runtime_error)?;
+        if callable.is_undefined() {
             None
-        };
+        } else {
+            runtime
+                .prepare_http_request_entry(&callable)
+                .map_err(runtime_error)?
+        }
+    } else {
+        None
+    };
     if execute_worker_packed.is_some() {
         let configure_text = internal_function(runtime, &dd, "configurePackedDefaultText")?;
-        let prove_text = std::env::var("DD_HTTP_KNOWN_TEXT_OUTCOME").as_deref() == Ok("1");
         runtime
             .call_function_with_host_arguments(
                 &configure_text,
-                &[dd_v8::HostArgument::Boolean(prove_text)],
+                &[dd_v8::HostArgument::Boolean(true)],
             )
             .map_err(runtime_error)?;
     }
@@ -449,8 +447,7 @@ fn cache_runtime_entrypoints(runtime: &mut JsRuntime, allow_packed: bool) -> Res
         execute_worker_handle: internal_function(runtime, &dd, "executeWorkerHandle")?,
         execute_worker_direct: internal_function(runtime, &dd, "executeWorkerDirect")?,
         execute_worker_packed,
-        request_metadata: (std::env::var("DD_REQUEST_METADATA_SLOT").as_deref() == Ok("1"))
-            .then(RequestMetadata::default),
+        request_metadata: RequestMetadata::default(),
         abort_worker_request_handle: internal_function(runtime, &dd, "abortWorkerRequestHandle")?,
         set_time: internal_function(runtime, &dd, "setTime")?,
     };
@@ -512,25 +509,23 @@ pub fn dispatch_worker_request(
     let mut seen_headers = false;
     let mut remember_url = false;
     let op_state = runtime.op_state();
-    let cache_enabled = memory_call.is_none() && request.body.is_empty() && {
+    let cache_enabled = memory_call.is_none() && request.body.is_empty();
+    if cache_enabled {
         let state = op_state.borrow();
         let cache = &state.borrow::<RuntimeEntrypoints>().request_metadata;
-        if let Some(cache) = cache {
-            if let Some((_, value)) = cache.url.as_ref().filter(|(key, _)| key == &request.url) {
-                seen_url = true;
-                guest_url = value.clone();
-            }
-            if let Some((_, value)) = cache
-                .headers
-                .as_ref()
-                .filter(|(key, _)| key == &request.headers)
-            {
-                seen_headers = true;
-                guest_headers = value.clone();
-            }
+        if let Some((_, value)) = cache.url.as_ref().filter(|(key, _)| key == &request.url) {
+            seen_url = true;
+            guest_url = value.clone();
         }
-        cache.is_some()
-    };
+        if let Some((_, value)) = cache
+            .headers
+            .as_ref()
+            .filter(|(key, _)| key == &request.headers)
+        {
+            seen_headers = true;
+            guest_headers = value.clone();
+        }
+    }
     // URL entries are only retained after HTTP(S) normalization.
     let mut http_url = seen_url;
     if memory_call.is_none() {
@@ -679,11 +674,7 @@ pub fn dispatch_worker_request(
         let mut recycle_url = true;
         if remember_url || remember_headers || promote_url || promote_headers {
             let mut state = op_state.borrow_mut();
-            let cache = state
-                .borrow_mut::<RuntimeEntrypoints>()
-                .request_metadata
-                .as_mut()
-                .expect("enabled");
+            let cache = &mut state.borrow_mut::<RuntimeEntrypoints>().request_metadata;
             if promote_url || remember_url {
                 cache.url = Some((mem::take(&mut request.url), guest_url));
                 recycle_url = false;

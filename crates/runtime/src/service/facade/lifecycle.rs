@@ -285,6 +285,7 @@ impl RuntimeService {
         let (fast_sender, cancel_receiver) = mpsc::channel(RUNTIME_FAST_COMMAND_CHANNEL_CAPACITY);
         let (cancel_sender, cancellation_receiver) = mpsc::unbounded_channel();
         let admission = RuntimeAdmission::new(&runtime);
+        let worker_http_lanes = crate::worker_http::WorkerHttpLanes::default();
         let routes = WorkerRoutes::default();
         let sender = RuntimeCommandSender::new(
             sender,
@@ -320,6 +321,7 @@ impl RuntimeService {
         let runtime_thread = spawn_runtime_thread(
             RuntimeThreadStart {
                 admission,
+                worker_http_lanes: worker_http_lanes.clone(),
                 routes,
                 receiver,
                 cancel_receiver,
@@ -351,6 +353,7 @@ impl RuntimeService {
             inspector,
             cancel_sender,
             fast_sender,
+            worker_http_lanes,
             asset_catalog,
             state_store,
             memory_store,
@@ -381,6 +384,17 @@ impl RuntimeService {
             Arc::clone(&self.request_body_budget),
             self.request_body_chunk_bytes,
         )
+    }
+
+    pub fn lease_worker_http_lane(
+        &self,
+        worker: &str,
+    ) -> Option<(
+        tokio::runtime::Handle,
+        tokio::sync::OwnedSemaphorePermit,
+        tokio::sync::watch::Receiver<()>,
+    )> {
+        self.worker_http_lanes.lease(worker)
     }
 
     async fn restore_workers_from_store(&self) -> Result<()> {

@@ -26,6 +26,7 @@ pub(super) struct WorkerManager {
     pub(super) stream_registrations: HashMap<String, StreamRegistration>,
     pub(super) response_byte_budget: Arc<tokio::sync::Semaphore>,
     pub(super) admission: Arc<RuntimeAdmission>,
+    pub(super) worker_http_lanes: crate::worker_http::WorkerHttpLanes,
     pub(super) revalidation_keys: HashSet<String>,
     pub(super) revalidation_requests: HashMap<String, String>,
     pub(super) websocket_sessions: HashMap<String, WorkerWebSocketSession>,
@@ -97,6 +98,7 @@ impl Drop for IsolateThreadGuard {
 #[derive(Clone)]
 pub(super) struct WorkerManagerInit {
     pub(super) admission: Arc<RuntimeAdmission>,
+    pub(super) worker_http_lanes: crate::worker_http::WorkerHttpLanes,
     pub(super) bootstrap_snapshot: &'static [u8],
     pub(super) console: crate::ops::WorkerConsoleSink,
     pub(super) inspector: Option<InspectorRegistry>,
@@ -654,6 +656,7 @@ pub(super) struct ServiceBindingFetchStart {
 
 pub(super) struct RuntimeThreadStart {
     pub(super) admission: Arc<RuntimeAdmission>,
+    pub(super) worker_http_lanes: crate::worker_http::WorkerHttpLanes,
     pub(super) routes: WorkerRoutes,
     pub(super) receiver: mpsc::Receiver<RuntimeCommand>,
     pub(super) cancel_receiver: mpsc::Receiver<RuntimeCommand>,
@@ -696,6 +699,7 @@ pub(super) struct IsolateThreadStart {
     pub(super) isolate_id: u64,
     pub(super) event_tx: RuntimeEventSender,
     pub(super) thread_tracker: IsolateThreadTracker,
+    pub(super) worker_http_lanes: crate::worker_http::WorkerHttpLanes,
     pub(super) activate: Option<oneshot::Receiver<()>>,
 }
 

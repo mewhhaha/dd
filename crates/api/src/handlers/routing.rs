@@ -26,7 +26,10 @@ pub(crate) enum PublicRequestStart {
         response_headers: HeaderMap,
         active_request: ActiveRequestGuard,
     },
-    Slow(Pin<Box<dyn std::future::Future<Output = Response<ResponseBody>> + Send>>),
+    Slow {
+        future: Pin<Box<dyn std::future::Future<Output = Response<ResponseBody>> + Send>>,
+        allow_affinity: bool,
+    },
 }
 
 pub(crate) fn start_public_request<B>(state: &AppState, request: Request<B>) -> PublicRequestStart
@@ -37,7 +40,10 @@ where
     let method = request.method();
     let path = request.uri().path();
     if request_may_run_while_draining(method, path) {
-        return PublicRequestStart::Slow(Box::pin(handle_public_request(state.clone(), request)));
+        return PublicRequestStart::Slow {
+            future: Box::pin(handle_public_request(state.clone(), request)),
+            allow_affinity: false,
+        };
     }
     let Some(active_request) = state.operations.try_begin_request() else {
         return PublicRequestStart::Ready(respond(Err(PlatformError::overloaded(
@@ -54,12 +60,15 @@ where
         || !request.body().is_end_stream()
     {
         let state = state.clone();
-        return PublicRequestStart::Slow(Box::pin(async move {
-            track_response(
-                respond(route_public_request(state, request).await),
-                active_request,
-            )
-        }));
+        return PublicRequestStart::Slow {
+            future: Box::pin(async move {
+                track_response(
+                    respond(route_public_request(state, request).await),
+                    active_request,
+                )
+            }),
+            allow_affinity: false,
+        };
     }
     // Extract and drop `Request<B>` synchronously before Hyper's `poll_read`
     // immediately calls `poll_read_keep_alive` -> `read_buf.reserve(8192)`, so
@@ -106,23 +115,37 @@ where
                         request_body_stream: None,
                         cache_deployment: None,
                     };
-                    PublicRequestStart::Slow(Box::pin(async move {
-                        track_response(
-                            respond(execute_prepared_invocation(state, fallback).await),
-                            active_request,
-                        )
-                    }))
+                    PublicRequestStart::Slow {
+                        future: Box::pin(async move {
+                            track_response(
+                                respond(execute_prepared_invocation(state, fallback).await),
+                                active_request,
+                            )
+                        }),
+                        allow_affinity: true,
+                    }
                 }
             }
         }
         Ok(prepared) => {
+            let allow_affinity = matches!(
+                &prepared,
+                invocation::PreparedInvocation::Run {
+                    cache_deployment: None,
+                    request_body_stream: None,
+                    ..
+                }
+            );
             let state = state.clone();
-            PublicRequestStart::Slow(Box::pin(async move {
-                track_response(
-                    respond(execute_prepared_invocation(state, prepared).await),
-                    active_request,
-                )
-            }))
+            PublicRequestStart::Slow {
+                future: Box::pin(async move {
+                    track_response(
+                        respond(execute_prepared_invocation(state, prepared).await),
+                        active_request,
+                    )
+                }),
+                allow_affinity,
+            }
         }
         Err(error) => {
             PublicRequestStart::Ready(track_response(respond(Err(error)), active_request))

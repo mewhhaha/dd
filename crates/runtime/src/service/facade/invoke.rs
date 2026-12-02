@@ -163,16 +163,11 @@ impl RuntimeService {
         if tracing::enabled!(Level::DEBUG) {
             return Err((route, request));
         }
-        let runtime_request_id = next_runtime_token_compact("req");
-        let (ready_tx, ready_rx) = super::super::local_execution::stream_reply_channel();
-        let cancel_route = route.clone();
-        match self.sender.try_dispatch_direct_public_stream(
-            route,
-            runtime_request_id.clone(),
-            request,
-            ready_tx,
-        ) {
-            Ok(()) => Ok(PendingDirectStream {
+        match self
+            .sender
+            .try_dispatch_direct_public_stream(route, request)
+        {
+            Ok((cancel_route, runtime_request_id, ready_rx)) => Ok(PendingDirectStream {
                 cancel_sender: self.cancel_sender.clone(),
                 route: Some(cancel_route),
                 runtime_request_id,

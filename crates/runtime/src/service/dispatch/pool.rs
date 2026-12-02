@@ -341,6 +341,7 @@ impl WorkerManager {
             isolate_id,
             event_tx,
             thread_tracker: self.isolate_thread_tracker.clone(),
+            worker_http_lanes: self.worker_http_lanes.clone(),
             activate,
         })
     }

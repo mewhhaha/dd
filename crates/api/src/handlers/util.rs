@@ -16,7 +16,7 @@ pub(super) fn private_route_requires_auth(path: &str) -> bool {
         || path.starts_with("/v1/invoke/")
 }
 
-pub(super) fn public_route_is_reserved(path: &str) -> bool {
+pub(crate) fn public_route_is_reserved(path: &str) -> bool {
     path_has_segment_prefix(path, "/v1/deploy")
         || path_has_segment_prefix(path, "/v1/admin")
         || path_has_segment_prefix(path, "/v1/invoke")

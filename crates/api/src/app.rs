@@ -236,6 +236,7 @@ async fn serve_listener(
         ));
     }
     let admission = Arc::new(Semaphore::new(max_connections));
+    let public_base_domain: Arc<str> = Arc::from(state.public_base_domain.as_str());
     loop {
         let permit = Arc::clone(&admission)
             .acquire_owned()
@@ -258,28 +259,22 @@ async fn serve_listener(
         let limits = limits.clone();
         match kind {
             ListenerKind::Public => {
-                let affinity = worker_connection::Affinity::configure(&state.public_base_domain);
+                let affinity = worker_connection::Affinity::new(Arc::clone(&public_base_domain));
                 let io = TokioIo::new(worker_connection::LaneTcpStream::new(
                     stream,
-                    affinity.as_ref(),
+                    Some(&affinity),
                 ));
                 let observation = affinity.clone();
+                let runtime = state.runtime.clone();
                 let connection = async move {
                     let _permit = permit;
                     let service = service_fn(move |request: Request<Incoming>| {
-                        let observation = if let Some(obs) = &observation {
-                            obs.observe(&request);
-                            obs.needs_response_notification().then(|| obs.clone())
-                        } else {
-                            None
-                        };
+                        observation.observe(&request);
+                        let notify = observation
+                            .needs_response_notification()
+                            .then(|| observation.clone());
                         match start_public_request(&state, request) {
                             PublicRequestStart::Ready(response) => {
-                                if let Some(obs) = observation
-                                    && response.status().is_success()
-                                {
-                                    obs.responded();
-                                }
                                 PublicServiceFuture::Ready(Some(response))
                             }
                             PublicRequestStart::DirectStream {
@@ -290,21 +285,20 @@ async fn serve_listener(
                                 stream,
                                 response_headers,
                                 active_request: Some(active_request),
-                                observation,
+                                observation: notify,
                             },
-                            PublicRequestStart::Slow(future) => PublicServiceFuture::Slow {
+                            PublicRequestStart::Slow {
                                 future,
-                                observation,
+                                allow_affinity,
+                            } => PublicServiceFuture::Slow {
+                                future,
+                                observation: allow_affinity.then_some(notify).flatten(),
                             },
                         }
                     });
                     serve_http_connection(io, service, &limits, remote_addr).await;
                 };
-                if let Some(affinity) = affinity {
-                    tokio::spawn(worker_connection::serve(affinity, connection));
-                } else {
-                    tokio::spawn(connection);
-                }
+                tokio::spawn(worker_connection::serve(runtime, affinity, connection));
             }
             ListenerKind::Private => {
                 let io = TokioIo::new(worker_connection::LaneTcpStream::new(stream, None));

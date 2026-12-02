@@ -86,6 +86,7 @@ pub struct RuntimeService {
     inspector: Option<InspectorRegistry>,
     cancel_sender: RuntimeCancellationSender,
     fast_sender: RuntimeCommandSender,
+    worker_http_lanes: crate::worker_http::WorkerHttpLanes,
     asset_catalog: AssetCatalog,
     state_store: Arc<::storage::state::StateStore>,
     pub(super) memory_store: MemoryStore,
