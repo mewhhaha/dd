@@ -1,6 +1,9 @@
 //! Worker module resolution and loading.
 
 use super::*;
+use common::server_modules::{
+    compiled_wasm_module_source, has_url_scheme, percent_decode, percent_encode_path_segment,
+};
 
 #[derive(Default)]
 pub(super) struct RuntimeModuleLoader {
@@ -99,7 +102,9 @@ pub(super) fn load_dd_module(
         ));
     }
     let code = match module.kind {
-        RuntimeModuleKind::Wasm => ModuleCode::String(compiled_wasm_module_source(&module.code)),
+        RuntimeModuleKind::Wasm => ModuleCode::String(compiled_wasm_module_source(
+            &base64::engine::general_purpose::STANDARD.encode(&module.code),
+        )),
         RuntimeModuleKind::JavaScript
         | RuntimeModuleKind::Json
         | RuntimeModuleKind::Text
@@ -115,21 +120,6 @@ pub(super) fn module_type(kind: RuntimeModuleKind) -> ModuleType {
         RuntimeModuleKind::Text => ModuleType::Text,
         RuntimeModuleKind::Bytes => ModuleType::Bytes,
     }
-}
-
-pub(super) fn compiled_wasm_module_source(bytes: &[u8]) -> String {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-    format!(
-        r#"
-const encoded = {encoded:?};
-const binary = atob(encoded);
-const bytes = new Uint8Array(binary.length);
-for (let index = 0; index < binary.length; index += 1) {{
-  bytes[index] = binary.charCodeAt(index);
-}}
-export default new WebAssembly.Module(bytes);
-"#
-    )
 }
 
 pub(super) fn dd_module_parts(specifier: &Url) -> std::result::Result<(String, String), String> {
@@ -160,41 +150,6 @@ pub(super) fn dd_module_parts(specifier: &Url) -> std::result::Result<(String, S
     normalize_module_path(&path).map(|path| (graph_id.to_string(), path))
 }
 
-pub(super) fn has_url_scheme(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_alphabetic() {
-        return false;
-    }
-    for ch in chars {
-        if ch == ':' {
-            return true;
-        }
-        if !(ch.is_ascii_alphanumeric() || ch == '+' || ch == '-' || ch == '.') {
-            return false;
-        }
-    }
-    false
-}
-
-pub(super) fn percent_encode_path_segment(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.as_bytes() {
-        match *byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(*byte as char)
-            }
-            other => {
-                use std::fmt::Write as _;
-                let _ = write!(&mut out, "%{other:02X}");
-            }
-        }
-    }
-    out
-}
-
 pub(super) fn worker_source_text<'a>(
     source: &'a WorkerSource,
     module_registry: &ModuleRegistry,
@@ -210,8 +165,8 @@ pub(super) fn worker_source_text<'a>(
                 "export {{ default }} from {specifier:?};\n"
             )))
         }
-        WorkerSource::Wasm(_) => Err(PlatformError::internal(
-            "pure-Wasm worker cannot be loaded through the JavaScript module loader",
+        WorkerSource::Wasm(_) | WorkerSource::PrecompiledWorker(_) => Err(PlatformError::internal(
+            "binary worker deployment has no raw JavaScript source",
         )),
     }
 }
@@ -242,40 +197,4 @@ pub(super) fn module_entrypoint_specifier(
         .collect::<Vec<_>>()
         .join("/");
     Ok(format!("dd-module://graph/{graph_id}/{encoded_path}"))
-}
-
-pub(super) fn percent_decode(value: &str) -> std::result::Result<Vec<u8>, String> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0;
-    while idx < bytes.len() {
-        match bytes[idx] {
-            b'%' => {
-                if idx + 2 >= bytes.len() {
-                    return Err("truncated percent-escape in module URL".to_string());
-                }
-                let hi = decode_hex_digit(bytes[idx + 1])?;
-                let lo = decode_hex_digit(bytes[idx + 2])?;
-                out.push((hi << 4) | lo);
-                idx += 3;
-            }
-            b => {
-                out.push(b);
-                idx += 1;
-            }
-        }
-    }
-    Ok(out)
-}
-
-pub(super) fn decode_hex_digit(value: u8) -> std::result::Result<u8, String> {
-    match value {
-        b'0'..=b'9' => Ok(value - b'0'),
-        b'a'..=b'f' => Ok(value - b'a' + 10),
-        b'A'..=b'F' => Ok(value - b'A' + 10),
-        _ => Err(format!(
-            "invalid hex digit in module URL escape: {}",
-            value as char
-        )),
-    }
 }

@@ -8,11 +8,19 @@ use crate::package::{
     resolve_config_file_path,
 };
 use crate::{parse_json_bytes, to_json_string};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use common::server_modules::{
+    compiled_wasm_module_source, graph_kind_tag, has_url_scheme, normalize_module_path,
+    percent_decode, percent_encode_path_segment, resolve_module_path,
+};
 use common::{
     DeployBinding, DeployCacheConfig, DeployConfig, DeployInternalConfig, DeployRequest,
     DeployResponse, DeployServerModule, DeployServerModuleKind, DeployTraceDestination,
 };
+use dd_v8::{ModuleCode, ModuleLoader, ModuleSource, ModuleType};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub async fn deploy(
     client: &reqwest::Client,
@@ -59,8 +67,8 @@ pub async fn deploy_config_file(
 async fn read_entrypoint(
     path: &Path,
     modules: &mut Vec<DeployServerModule>,
+    raw_source: bool,
 ) -> Result<String, String> {
-    use base64::Engine;
     let bytes = tokio::fs::read(path)
         .await
         .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
@@ -77,19 +85,180 @@ async fn read_entrypoint(
         modules.push(DeployServerModule {
             path: "worker.wasm".into(),
             kind: DeployServerModuleKind::CompiledWasm,
-            content_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            content_base64: STANDARD.encode(bytes),
         });
         Ok(String::new())
     } else {
-        String::from_utf8(bytes).map_err(|e| format!("failed to read {}: {e}", path.display()))
+        let source = String::from_utf8(bytes)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if raw_source || source.trim().is_empty() {
+            return Ok(source);
+        }
+        let bundle = compile_worker(&source, modules)?;
+        *modules = vec![DeployServerModule {
+            path: "worker.ddpw".into(),
+            kind: DeployServerModuleKind::PrecompiledWorker,
+            content_base64: STANDARD.encode(bundle),
+        }];
+        Ok(String::new())
     }
+}
+
+// Use the runtime's packaged module URL layout and path rules.
+const NODE_ASYNC_HOOKS: &str = "node:async_hooks";
+const NODE_ASYNC_HOOKS_SOURCE: &str =
+    include_str!("../../../packages/dd-vite/src/shims/node_async_hooks.js");
+
+fn graph_specifier(graph_prefix: &str, path: &str) -> String {
+    let encoded = path
+        .split('/')
+        .map(percent_encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    format!("{graph_prefix}{encoded}")
+}
+
+struct DeployModuleLoader {
+    graph_prefix: String,
+    modules: HashMap<String, (ModuleType, Arc<[u8]>)>,
+}
+
+impl ModuleLoader for DeployModuleLoader {
+    fn resolve(&self, specifier: &str, referrer: &str) -> Result<String, String> {
+        if specifier.starts_with("//")
+            || has_url_scheme(specifier)
+            || !referrer.starts_with(&self.graph_prefix)
+        {
+            return match reqwest::Url::parse(specifier) {
+                Ok(url) => Ok(url.into()),
+                Err(_)
+                    if specifier.starts_with('/')
+                        || specifier.starts_with("./")
+                        || specifier.starts_with("../") =>
+                {
+                    reqwest::Url::parse(referrer)
+                        .and_then(|base| base.join(specifier))
+                        .map(String::from)
+                        .map_err(|error| error.to_string())
+                }
+                Err(error) => Err(format!(
+                    "invalid import {specifier:?} from {referrer}: {error}"
+                )),
+            };
+        }
+        let encoded = referrer
+            .strip_prefix(&self.graph_prefix)
+            .expect("checked graph URL prefix");
+        let referrer_path =
+            String::from_utf8(percent_decode(encoded)?).map_err(|error| error.to_string())?;
+        resolve_module_path(&referrer_path, specifier)
+            .map(|path| graph_specifier(&self.graph_prefix, &path))
+    }
+
+    fn load(&self, name: &str, requested_type: ModuleType) -> Result<ModuleSource, String> {
+        if name == NODE_ASYNC_HOOKS {
+            return Ok(ModuleSource::new(
+                ModuleType::JavaScript,
+                ModuleCode::String(NODE_ASYNC_HOOKS_SOURCE.to_string()),
+            ));
+        }
+        let not_found = || format!("deployment does not contain module: {name}");
+        let url = reqwest::Url::parse(name).map_err(|error| error.to_string())?;
+        let path = url
+            .path()
+            .splitn(3, '/')
+            .nth(2)
+            .filter(|_| name.starts_with(&self.graph_prefix))
+            .ok_or_else(not_found)?;
+        let decoded =
+            String::from_utf8(percent_decode(path)?).map_err(|error| error.to_string())?;
+        let normalized = normalize_module_path(&decoded)?;
+        let (kind, bytes) = self.modules.get(&normalized).ok_or_else(not_found)?;
+        if *kind != requested_type {
+            return Err(format!(
+                "requested module type {requested_type} does not match {kind} module: {name}"
+            ));
+        }
+        Ok(ModuleSource::new(
+            *kind,
+            ModuleCode::Bytes(Arc::clone(bytes)),
+        ))
+    }
+}
+
+fn compile_worker(source: &str, modules: &[DeployServerModule]) -> Result<Vec<u8>, String> {
+    if modules.len() >= 512 {
+        return Err("server module graph exceeds 512 modules".into());
+    }
+    let mut decoded = HashMap::new();
+    let mut total_bytes = source.len() + "worker.js".len();
+    for module in modules {
+        let path = normalize_module_path(&module.path)?;
+        let tag = graph_kind_tag(module.kind)
+            .ok_or("a precompiled worker bundle cannot be imported as a server module")?;
+        let bytes = STANDARD
+            .decode(&module.content_base64)
+            .map_err(|error| format!("invalid server module base64 for {path}: {error}"))?;
+        total_bytes += bytes.len() + path.len();
+        if total_bytes > 16 * 1024 * 1024 {
+            return Err("server module graph exceeds 16777216 bytes".into());
+        }
+        if path == "worker.js" || decoded.insert(path.clone(), (module, tag, bytes)).is_some() {
+            return Err(format!(
+                "server module graph contains duplicate normalized path: {path}"
+            ));
+        }
+    }
+    let id = dd_v8::server_module_graph_id(
+        decoded
+            .iter()
+            .map(|(path, (_, tag, bytes))| (path.as_str(), *tag, bytes.as_slice()))
+            .chain([("worker.js", 0, source.as_bytes())]),
+    );
+    let graph_prefix = format!("dd-module://graph/{id}/");
+    let entrypoint = if decoded.is_empty() {
+        "file:///dd/worker.js".to_string()
+    } else {
+        graph_specifier(&graph_prefix, "worker.js")
+    };
+
+    let mut packaged: Vec<_> = decoded.into_iter().collect();
+    packaged.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+    let mut extra = vec![(NODE_ASYNC_HOOKS.to_string(), ModuleType::JavaScript)];
+    let mut packaged_modules = HashMap::new();
+    for (path, (module, _, mut bytes)) in packaged {
+        let kind = match module.kind {
+            DeployServerModuleKind::EsModule => ModuleType::JavaScript,
+            DeployServerModuleKind::Json => ModuleType::Json,
+            DeployServerModuleKind::Text => ModuleType::Text,
+            DeployServerModuleKind::Data => ModuleType::Bytes,
+            DeployServerModuleKind::CompiledWasm => {
+                bytes = compiled_wasm_module_source(&module.content_base64).into_bytes();
+                ModuleType::JavaScript
+            }
+            DeployServerModuleKind::PrecompiledWorker => unreachable!("checked module kind"),
+        };
+        extra.push((graph_specifier(&graph_prefix, &path), kind));
+        packaged_modules.insert(path, (kind, Arc::from(bytes)));
+    }
+    let loader = DeployModuleLoader {
+        graph_prefix,
+        modules: packaged_modules,
+    };
+    dd_v8::precompile_worker_bundle(&entrypoint, source, &loader, &extra)
+        .map_err(|error| format!("precompile worker: {error}"))
 }
 
 pub async fn build_deploy_request(command: DeployCmd) -> Result<DeployRequest, String> {
     let (assets, asset_headers) = package_assets_dir(command.assets_dir.as_deref())?;
     let mut server_modules =
         package_server_module_specs(&command.server_modules, Path::new("."), true)?;
-    let source = read_entrypoint(Path::new(&command.file), &mut server_modules).await?;
+    let source = read_entrypoint(
+        Path::new(&command.file),
+        &mut server_modules,
+        command.raw_source,
+    )
+    .await?;
     let mut bindings: Vec<DeployBinding> = command
         .kv_bindings
         .into_iter()
@@ -199,7 +368,7 @@ pub async fn build_deploy_request_from_config_file(
         deploy_file.server_modules,
         command.allow_outside_config_root,
     )?;
-    let source = read_entrypoint(&entry_path, &mut server_modules).await?;
+    let source = read_entrypoint(&entry_path, &mut server_modules, command.raw_source).await?;
     let mut config = deploy_file.config.unwrap_or_default();
     if let Some(hosts) = deploy_file.egress_allow_hosts {
         config.egress_allow_hosts = hosts;
@@ -279,6 +448,45 @@ mod tests {
     use std::fs;
 
     #[tokio::test]
+    async fn deploy_packages_js_by_default_and_accepts_raw_source_opt_out() {
+        use crate::args::{Cli, Command};
+        use clap::Parser;
+
+        let root = temp_dir("precompiled-deploy");
+        fs::create_dir_all(&root).expect("create worker directory");
+        let entrypoint = root.join("worker.js");
+        let source = "export default { fetch(request) { return new Response(request.url); } };";
+        fs::write(&entrypoint, source).expect("write worker");
+        let mut args = vec!["dd", "deploy", "worker", entrypoint.to_str().unwrap()];
+        let Command::Deploy(command) = Cli::parse_from(&args).command else {
+            panic!("expected deploy command");
+        };
+        let request = super::build_deploy_request(command)
+            .await
+            .expect("package worker");
+        assert!(request.source.is_empty());
+        assert_eq!(request.server_modules.len(), 1);
+        let module = &request.server_modules[0];
+        assert_eq!(module.kind, DeployServerModuleKind::PrecompiledWorker);
+        assert_eq!(module.path, "worker.ddpw");
+        let bytes = super::STANDARD
+            .decode(&module.content_base64)
+            .expect("decode worker");
+        assert!(bytes.starts_with(dd_v8::PRECOMPILED_WORKER_MAGIC));
+
+        args.push("--raw-source");
+        let Command::Deploy(command) = Cli::parse_from(&args).command else {
+            panic!("expected deploy command");
+        };
+        let request = super::build_deploy_request(command)
+            .await
+            .expect("package raw worker");
+        assert_eq!(request.source, source);
+        assert!(request.server_modules.is_empty());
+        fs::remove_dir_all(root).expect("remove worker directory");
+    }
+
+    #[tokio::test]
     async fn deployment_config_file_matches_shared_runtime_contract() {
         let root = temp_dir("runtime-contract");
         fs::create_dir_all(&root).expect("create config root");
@@ -306,6 +514,7 @@ mod tests {
             )
             .expect("write deployment config");
             let result = build_deploy_request_from_config_file(DeployConfigFileCmd {
+                raw_source: true,
                 config_file: root.join("dd.deploy.json").display().to_string(),
                 temporary: false,
                 allow_outside_config_root: false,
@@ -358,6 +567,7 @@ mod tests {
         .expect("write deploy config");
 
         let request = build_deploy_request_from_config_file(DeployConfigFileCmd {
+            raw_source: true,
             config_file: root.join("dd.deploy.json").display().to_string(),
             temporary: false,
             allow_outside_config_root: false,
@@ -385,6 +595,21 @@ mod tests {
             .expect("server module should decode");
         assert_eq!(decoded, br#"{"answer":42}"#);
 
+        let precompiled = build_deploy_request_from_config_file(DeployConfigFileCmd {
+            config_file: root.join("dd.deploy.json").display().to_string(),
+            raw_source: false,
+            temporary: false,
+            allow_outside_config_root: false,
+        })
+        .await
+        .expect("precompile worker from deploy config");
+        assert!(precompiled.source.is_empty());
+        assert_eq!(precompiled.server_modules.len(), 1);
+        assert_eq!(
+            precompiled.server_modules[0].kind,
+            DeployServerModuleKind::PrecompiledWorker
+        );
+
         let _ = fs::remove_dir_all(root);
     }
 
@@ -406,6 +631,7 @@ mod tests {
         .expect("write deploy config");
 
         let error = build_deploy_request_from_config_file(DeployConfigFileCmd {
+            raw_source: true,
             config_file: app.join("dd.deploy.json").display().to_string(),
             temporary: false,
             allow_outside_config_root: false,
@@ -442,6 +668,7 @@ mod tests {
         .expect("write deploy config");
 
         let error = build_deploy_request_from_config_file(DeployConfigFileCmd {
+            raw_source: true,
             config_file: app.join("dd.deploy.json").display().to_string(),
             temporary: false,
             allow_outside_config_root: false,
@@ -478,6 +705,7 @@ mod tests {
         .expect("write deploy config");
 
         let request = build_deploy_request_from_config_file(DeployConfigFileCmd {
+            raw_source: true,
             config_file: app.join("dd.deploy.json").display().to_string(),
             temporary: false,
             allow_outside_config_root: true,

@@ -4,11 +4,12 @@
 use crate::error::Error;
 use crate::inspector::{InspectorCore, InspectorHandle, PauseStep, PendingEvalRequest};
 use crate::instrument;
-use crate::modules::{
-    self, CompiledPayload, ModuleCode, ModuleId, ModuleLoader, ModuleMap, ModuleType, NoModules,
-};
+#[cfg(feature = "js-compiler")]
+use crate::modules::{self, ModuleCode};
+use crate::modules::{CompiledPayload, ModuleId, ModuleLoader, ModuleMap, ModuleType, NoModules};
 use crate::ops::{InlineResponse, InlineResponseHeaders, OpDecl, OpError, OpKind, RawBuffer};
 use crate::platform;
+use crate::precompiled_worker::CompiledPrecompiledWorker;
 use crate::serde_v8::{
     self, WireValue, decode_json_args, decode_wire_args, encode_err_envelope, encode_ok_envelope,
     encode_pending_envelope, encode_str_err, encode_str_pending, encode_wire, str_to_utf16,
@@ -18,11 +19,13 @@ use crate::state::OpState;
 use crate::wasm_api::WasmHostState;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use futures_util::task::AtomicWaker;
+#[cfg(feature = "js-compiler")]
+use scriptw_engine::{CompileOptions, Engine as ScriptwCompiler};
 use scriptw_engine::{
-    CompileOptions, EmbeddedEvaluation, EmbeddedInstance, EmbeddedRuntime, EmbeddedSnapshot,
-    Engine as ScriptwCompiler, ForeignValue, HostArgument, HttpRequestArguments, HttpRequestEntry,
-    JsCompletion, JsPromiseState, JsValue as ScriptwJsValue, NativeCompilationPolicy, RealmBuilder,
-    WasmStoreState, configure_wasm_runtime,
+    EmbeddedEvaluation, EmbeddedInstance, EmbeddedRuntime, EmbeddedSnapshot, ForeignValue,
+    HostArgument, HttpRequestArguments, HttpRequestEntry, JsCompletion, JsPromiseState,
+    JsValue as ScriptwJsValue, NativeCompilationPolicy, RealmBuilder, WasmStoreState,
+    configure_wasm_runtime,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -227,7 +230,7 @@ struct CompiledSnapshot {
     heap_snapshot: OnceLock<(usize, Arc<EmbeddedSnapshot>)>,
 }
 
-fn shared_engine() -> Result<&'static wasmtime::Engine, Error> {
+pub(crate) fn shared_engine() -> Result<&'static wasmtime::Engine, Error> {
     platform::init();
     SHARED_ENGINE
         .get_or_init(|| {
@@ -330,7 +333,7 @@ fn verify_open_file_sha256(
 }
 
 /// Registers a build-time precompiled native program image for a snapshot bundle
-/// produced by [`precompile_snapshot_bundle`].
+/// produced by `precompile_snapshot_bundle`.
 pub fn register_precompiled_bundle(source_sha256: [u8; 32], serialized_program: &'static [u8]) {
     if serialized_program.is_empty() {
         return;
@@ -373,6 +376,7 @@ pub fn has_precompiled_bundle(source_sha256: [u8; 32]) -> bool {
 
 /// Compiles a snapshot bundle source string into serialized native `wtime-aot`
 /// program bytes (for use in `build.rs`) and returns `(source_sha256, bytes)`.
+#[cfg(feature = "js-compiler")]
 pub fn precompile_snapshot_bundle(source: &str) -> Result<([u8; 32], Vec<u8>), Error> {
     let engine = shared_engine()?;
     let declarations =
@@ -394,6 +398,11 @@ pub fn precompile_snapshot_bundle(source: &str) -> Result<([u8; 32], Vec<u8>), E
             ))
         })?;
     Ok((bundle_source_sha256(source), bytes))
+}
+
+#[cfg(not(feature = "js-compiler"))]
+fn js_compiler_disabled() -> Error {
+    Error::new("JavaScript compilation is disabled in this runtime-only build")
 }
 
 fn compile_embedded_module(source: &str) -> Result<Arc<CompiledProgram>, Error> {
@@ -451,23 +460,32 @@ fn compile_embedded_module(source: &str) -> Result<Arc<CompiledProgram>, Error> 
             }
         }
     }
-    let compiler = ScriptwCompiler::new(RealmBuilder::new().build());
-    let artifact = compiler
-        .compile_and_emit_module_native_host_cached(
-            source,
-            CompileOptions {
-                foreign_modules: declarations,
-                ..CompileOptions::default()
-            },
-        )
-        .map_err(|e| {
-            Error::new(format!(
-                "scriptw compile_and_emit_module_native_host_cached failed: {e}"
-            ))
-        })?;
-    let embedded = EmbeddedRuntime::compile_native_host(engine, &artifact)
-        .map_err(|e| Error::new(format!("wtime-aot compile_native_host failed: {e}")))?;
-    Ok(Arc::new(CompiledProgram::new(embedded)))
+    #[cfg(not(feature = "js-compiler"))]
+    {
+        Err(Error::new(format!(
+            "no usable precompiled JavaScript program for source digest {digest:02x?}; JavaScript compilation is disabled in this runtime-only build"
+        )))
+    }
+    #[cfg(feature = "js-compiler")]
+    {
+        let compiler = ScriptwCompiler::new(RealmBuilder::new().build());
+        let artifact = compiler
+            .compile_and_emit_module_native_host_cached(
+                source,
+                CompileOptions {
+                    foreign_modules: declarations,
+                    ..CompileOptions::default()
+                },
+            )
+            .map_err(|e| {
+                Error::new(format!(
+                    "scriptw compile_and_emit_module_native_host_cached failed: {e}"
+                ))
+            })?;
+        let embedded = EmbeddedRuntime::compile_native_host(engine, &artifact)
+            .map_err(|e| Error::new(format!("wtime-aot compile_native_host failed: {e}")))?;
+        Ok(Arc::new(CompiledProgram::new(embedded)))
+    }
 }
 
 fn base_kernel_runtime() -> Result<Arc<CompiledProgram>, Error> {
@@ -647,6 +665,7 @@ struct RuntimeState {
     waker: Arc<AtomicWaker>,
     loader: Rc<dyn ModuleLoader>,
     modules: RefCell<ModuleMap>,
+    precompiled_worker: RefCell<Option<Arc<CompiledPrecompiledWorker>>>,
     wasm: RefCell<WasmHostState>,
     terminated: Arc<AtomicBool>,
     active_guest_interrupt: Arc<Mutex<Option<wasmtime::InterruptHandle>>>,
@@ -1007,6 +1026,7 @@ impl JsRuntime {
             waker,
             loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
             modules: RefCell::new(ModuleMap::default()),
+            precompiled_worker: RefCell::new(None),
             wasm: RefCell::new(WasmHostState::new(max_heap_bytes)),
             terminated: Arc::clone(&terminated),
             active_guest_interrupt,
@@ -1016,6 +1036,9 @@ impl JsRuntime {
         });
 
         if will_snapshot {
+            #[cfg(not(feature = "js-compiler"))]
+            let (vm, interrupt) = (None, None);
+            #[cfg(feature = "js-compiler")]
             let (vm, interrupt) = if ext_scripts.is_empty() {
                 let embedded = base_kernel_runtime()?;
                 let (mut vm, interrupt) =
@@ -1135,8 +1158,10 @@ impl JsRuntime {
         }
     }
 
-    /// Controls whether user code may invoke `eval` or `new Function`.
+    /// Controls whether user code may invoke `eval` or `new Function` in
+    /// compiler-enabled builds. Runtime-only builds always reject those calls.
     pub fn set_allow_code_generation(&mut self, allow: bool) {
+        let allow = allow && cfg!(feature = "js-compiler");
         if let Some(ref mut vm) = self.vm {
             let arg = vm.instance.value(
                 &mut vm.store,
@@ -1152,6 +1177,13 @@ impl JsRuntime {
 
     /// Runs a classic script and returns its completion value.
     pub fn execute_script(&mut self, name: &str, source: &str) -> Result<JsValue, Error> {
+        #[cfg(not(feature = "js-compiler"))]
+        let live = if self.vm.is_some() {
+            return Err(js_compiler_disabled());
+        } else {
+            None
+        };
+        #[cfg(feature = "js-compiler")]
         let live = if let Some(vm) = self.vm.as_mut() {
             if self.terminated.load(Ordering::Acquire) {
                 return Err(Error::terminated());
@@ -1201,6 +1233,13 @@ impl JsRuntime {
 
     /// Runs `source` as the body of a function whose one parameter is `ops`.
     pub fn execute_with_ops(&mut self, name: &str, source: &str) -> Result<JsValue, Error> {
+        #[cfg(not(feature = "js-compiler"))]
+        let live = if self.vm.is_some() {
+            return Err(js_compiler_disabled());
+        } else {
+            None
+        };
+        #[cfg(feature = "js-compiler")]
         let live = if let Some(vm) = self.vm.as_mut() {
             if self.terminated.load(Ordering::Acquire) {
                 return Err(Error::terminated());
@@ -1238,6 +1277,13 @@ impl JsRuntime {
         params: &[&str],
         args: &[JsValue],
     ) -> Result<JsValue, Error> {
+        #[cfg(not(feature = "js-compiler"))]
+        let live = if self.vm.is_some() {
+            return Err(js_compiler_disabled());
+        } else {
+            None
+        };
+        #[cfg(feature = "js-compiler")]
         let live = if let Some(vm) = self.vm.as_mut() {
             if self.terminated.load(Ordering::Acquire) {
                 return Err(Error::terminated());
@@ -1531,21 +1577,98 @@ impl JsRuntime {
         main: bool,
     ) -> Result<ModuleId, Error> {
         self.check_terminated()?;
-        let (root_id, newly_added) = {
-            let mut mods = self.state.modules.borrow_mut();
-            let insp = self.inspector_handle.get().map(|h| h.core().as_ref());
-            modules::load_graph(
-                &mut mods,
-                self.state.loader.as_ref(),
-                name,
-                ModuleType::JavaScript,
-                code.map(ModuleCode::String),
-                main,
-                insp,
-            )?
-        };
-        self.sync_registered_modules(&newly_added)?;
-        Ok(root_id)
+        if self.state.precompiled_worker.borrow().is_some() {
+            return Err(Error::new("a precompiled worker is already installed"));
+        }
+        #[cfg(not(feature = "js-compiler"))]
+        {
+            let _ = (name, code, main);
+            Err(js_compiler_disabled())
+        }
+        #[cfg(feature = "js-compiler")]
+        {
+            let (root_id, newly_added) = {
+                let mut mods = self.state.modules.borrow_mut();
+                let insp = self.inspector_handle.get().map(|h| h.core().as_ref());
+                modules::load_graph(
+                    &mut mods,
+                    self.state.loader.as_ref(),
+                    name,
+                    ModuleType::JavaScript,
+                    code.map(ModuleCode::String),
+                    main,
+                    insp,
+                )?
+            };
+            self.sync_registered_modules(&newly_added)?;
+            Ok(root_id)
+        }
+    }
+
+    /// Reinstalls the deployment's native templates and dynamic import lookup,
+    /// including when module records have already been restored from hibernation.
+    pub fn install_precompiled_worker(
+        &mut self,
+        worker: &Arc<CompiledPrecompiledWorker>,
+    ) -> Result<(), Error> {
+        self.check_terminated()?;
+        let mut installed = self.state.precompiled_worker.borrow_mut();
+        if let Some(previous) = installed.as_ref() {
+            return if Arc::ptr_eq(previous, worker) {
+                Ok(())
+            } else {
+                Err(Error::new(
+                    "a different precompiled worker is already installed",
+                ))
+            };
+        }
+        let vm = self
+            .vm
+            .as_mut()
+            .ok_or_else(|| Error::new("no live JavaScript isolate"))?;
+        let mut modules = self.state.modules.borrow_mut();
+        if !modules.is_empty()
+            && (modules.ids != worker.modules.ids
+                || modules
+                    .modules
+                    .iter()
+                    .zip(&worker.modules.modules)
+                    .any(|(actual, expected)| {
+                        actual.payload != expected.payload || actual.dep_ids != expected.dep_ids
+                    }))
+        {
+            return Err(Error::new(
+                "isolate module records do not match the precompiled worker",
+            ));
+        }
+        for function in &worker.functions {
+            vm.instance
+                .install_precompiled_dynamic_function(&mut vm.store, function.clone())
+                .map_err(|error| {
+                    Error::new(format!("install precompiled worker template: {error}"))
+                })?;
+        }
+        if modules.is_empty() {
+            *modules = worker.modules.clone();
+        }
+        *installed = Some(Arc::clone(worker));
+        Ok(())
+    }
+
+    /// Installs a precompiled graph and registers the entrypoint and its static
+    /// dependencies. Dynamic imports register their own dependencies on demand.
+    pub fn load_precompiled_worker_module(
+        &mut self,
+        worker: &Arc<CompiledPrecompiledWorker>,
+    ) -> Result<ModuleId, Error> {
+        self.install_precompiled_worker(worker)?;
+        let ids = self
+            .state
+            .modules
+            .borrow()
+            .unregistered_graph(worker.entrypoint);
+        self.sync_registered_modules(&ids)?;
+        Ok(worker.entrypoint)
     }
 
     fn sync_registered_modules(&mut self, ids: &[ModuleId]) -> Result<(), Error> {
@@ -2363,6 +2486,7 @@ impl JsRuntime {
             waker,
             loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
             modules: RefCell::new(module_map),
+            precompiled_worker: RefCell::new(None),
             wasm: RefCell::new(wasm_host_state),
             terminated: Arc::clone(&terminated),
             active_guest_interrupt,
@@ -3615,17 +3739,34 @@ fn register_dd_foreigns(
                     .resolve(&specifier, &referrer)
                     .map_err(OpError::type_error)?;
                 let mut mods = state.modules.borrow_mut();
-                let insp = state.inspector.get().map(|h| h.core().as_ref());
-                let (root_id, newly_added) = modules::load_graph(
-                    &mut mods,
-                    state.loader.as_ref(),
-                    &resolved,
-                    req_type,
-                    None,
-                    false,
-                    insp,
-                )
-                .map_err(|e| OpError::new(e.message().to_string()))?;
+                let (root_id, newly_added) = if state.precompiled_worker.borrow().is_some() {
+                    let root_id =
+                        *mods.ids.get(&(resolved.clone(), req_type)).ok_or_else(|| {
+                            OpError::type_error(format!(
+                                "precompiled worker has no {req_type} module: {resolved}"
+                            ))
+                        })?;
+                    (root_id, mods.unregistered_graph(root_id))
+                } else {
+                    #[cfg(feature = "js-compiler")]
+                    {
+                        let insp = state.inspector.get().map(|h| h.core().as_ref());
+                        modules::load_graph(
+                            &mut mods,
+                            state.loader.as_ref(),
+                            &resolved,
+                            req_type,
+                            None,
+                            false,
+                            insp,
+                        )
+                        .map_err(|e| OpError::new(e.message().to_string()))?
+                    }
+                    #[cfg(not(feature = "js-compiler"))]
+                    return Err(OpError::type_error(
+                        js_compiler_disabled().message().to_string(),
+                    ));
+                };
                 let mut wire_records = Vec::with_capacity(newly_added.len());
                 for id in newly_added {
                     mods.modules[id].registered_in_js = true;

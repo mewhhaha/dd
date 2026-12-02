@@ -345,6 +345,53 @@ pub(in crate::service) fn deployed_worker_source(
             bytes.into_boxed_slice(),
         )));
     }
+    if let Some(module) = server_modules
+        .iter()
+        .find(|module| module.kind == common::DeployServerModuleKind::PrecompiledWorker)
+    {
+        use base64::Engine as _;
+        use dd_v8::{MAX_PRECOMPILED_WORKER_BYTES, PRECOMPILED_WORKER_MAGIC};
+        if !source.trim().is_empty() || server_modules.len() != 1 {
+            return Err(PlatformError::bad_request(
+                "a precompiled worker bundle must be the sole server module with no JavaScript source",
+            ));
+        }
+        let size_error = || {
+            PlatformError::bad_request(format!(
+                "precompiled worker exceeds {MAX_PRECOMPILED_WORKER_BYTES} bytes"
+            ))
+        };
+        if module.content_base64.len() > MAX_PRECOMPILED_WORKER_BYTES.div_ceil(3) * 4 {
+            return Err(size_error());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&module.content_base64)
+            .map_err(|error| {
+                PlatformError::bad_request(format!(
+                    "invalid precompiled worker base64 for {}: {error}",
+                    module.path,
+                ))
+            })?;
+        if bytes.len() > MAX_PRECOMPILED_WORKER_BYTES {
+            return Err(size_error());
+        }
+        if !bytes.starts_with(PRECOMPILED_WORKER_MAGIC) {
+            return Err(PlatformError::bad_request(
+                "expected DDPW0001 precompiled worker bundle",
+            ));
+        }
+        dd_v8::prepare_precompiled_worker(&bytes)
+            .map_err(|error| PlatformError::bad_request(error.to_string()))?;
+        return Ok(crate::ops::WorkerSource::PrecompiledWorker(Arc::from(
+            bytes,
+        )));
+    }
+
+    if !cfg!(feature = "js-compiler") {
+        return Err(PlatformError::bad_request(
+            "raw JavaScript source deploys require a server built with js-compiler; deploy a precompiled worker bundle with `dd deploy`",
+        ));
+    }
     if server_modules.is_empty() {
         return Ok(crate::ops::WorkerSource::inline(source.to_string()));
     }

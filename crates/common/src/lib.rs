@@ -180,6 +180,13 @@ pub struct DeployServerModule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DeployServerModuleKind {
     #[serde(
+        rename = "PrecompiledWorker",
+        alias = "precompiled_worker",
+        alias = "precompiledworker",
+        alias = "precompiled"
+    )]
+    PrecompiledWorker,
+    #[serde(
         rename = "ESModule",
         alias = "esmodule",
         alias = "esm",
@@ -503,5 +510,158 @@ mod tests {
         let storage_body = ErrorBody::from_error(&storage);
         assert_eq!(storage_body.code, "storage_unavailable");
         assert!(storage_body.retryable);
+    }
+}
+
+/// Path and source conventions shared by deploy packagers and worker loaders.
+pub mod server_modules {
+    /// Kind tags used when deriving the module graph identity.
+    pub fn graph_kind_tag(kind: super::DeployServerModuleKind) -> Option<u8> {
+        use super::DeployServerModuleKind::*;
+        match kind {
+            EsModule => Some(0),
+            CompiledWasm => Some(1),
+            Json => Some(2),
+            Text => Some(3),
+            Data => Some(4),
+            PrecompiledWorker => None,
+        }
+    }
+
+    pub fn normalize_module_path(value: &str) -> std::result::Result<String, String> {
+        normalize_module_parts(value.replace('\\', "/").split('/').map(ToOwned::to_owned))
+    }
+
+    pub fn resolve_module_path(
+        referrer_path: &str,
+        specifier: &str,
+    ) -> std::result::Result<String, String> {
+        let specifier = specifier.trim();
+        if specifier.is_empty() {
+            return Err("module specifier must not be empty".to_string());
+        }
+        if specifier.starts_with('/') {
+            return normalize_module_path(specifier.trim_start_matches('/'));
+        }
+        if has_url_scheme(specifier) {
+            return Err(format!("module URL imports are unsupported: {specifier}"));
+        }
+        if !specifier.starts_with("./") && !specifier.starts_with("../") {
+            return Err(format!("module bare imports are unsupported: {specifier}"));
+        }
+        let mut base = referrer_path
+            .split('/')
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>();
+        let _ = base.pop();
+        base.extend(specifier.split('/').map(ToOwned::to_owned));
+        normalize_module_parts(base)
+    }
+
+    fn normalize_module_parts(
+        parts: impl IntoIterator<Item = String>,
+    ) -> std::result::Result<String, String> {
+        let mut out = Vec::new();
+        for part in parts {
+            let part = part.trim();
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                if out.pop().is_none() {
+                    return Err("module path must not escape graph root".to_string());
+                }
+                continue;
+            }
+            out.push(part.to_string());
+        }
+        if out.is_empty() {
+            return Err("module path must not be empty".to_string());
+        }
+        Ok(out.join("/"))
+    }
+
+    pub fn has_url_scheme(value: &str) -> bool {
+        let mut chars = value.chars();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !first.is_ascii_alphabetic() {
+            return false;
+        }
+        for ch in chars {
+            if ch == ':' {
+                return true;
+            }
+            if !(ch.is_ascii_alphanumeric() || ch == '+' || ch == '-' || ch == '.') {
+                return false;
+            }
+        }
+        false
+    }
+
+    pub fn percent_encode_path_segment(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        for byte in value.as_bytes() {
+            match *byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(*byte as char)
+                }
+                other => {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut out, "%{other:02X}");
+                }
+            }
+        }
+        out
+    }
+
+    pub fn percent_decode(value: &str) -> std::result::Result<Vec<u8>, String> {
+        let bytes = value.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut idx = 0;
+        while idx < bytes.len() {
+            match bytes[idx] {
+                b'%' => {
+                    if idx + 2 >= bytes.len() {
+                        return Err("truncated percent-escape in module URL".to_string());
+                    }
+                    let hi = decode_hex_digit(bytes[idx + 1])?;
+                    let lo = decode_hex_digit(bytes[idx + 2])?;
+                    out.push((hi << 4) | lo);
+                    idx += 3;
+                }
+                b => {
+                    out.push(b);
+                    idx += 1;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn decode_hex_digit(value: u8) -> std::result::Result<u8, String> {
+        match value {
+            b'0'..=b'9' => Ok(value - b'0'),
+            b'a'..=b'f' => Ok(value - b'a' + 10),
+            b'A'..=b'F' => Ok(value - b'A' + 10),
+            _ => Err(format!(
+                "invalid hex digit in module URL escape: {}",
+                value as char
+            )),
+        }
+    }
+    pub fn compiled_wasm_module_source(encoded: &str) -> String {
+        format!(
+            r#"
+const encoded = {encoded:?};
+const binary = atob(encoded);
+const bytes = new Uint8Array(binary.length);
+for (let index = 0; index < binary.length; index += 1) {{
+  bytes[index] = binary.charCodeAt(index);
+}}
+export default new WebAssembly.Module(bytes);
+"#
+        )
     }
 }

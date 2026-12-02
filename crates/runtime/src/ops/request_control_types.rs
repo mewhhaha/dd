@@ -7,6 +7,8 @@ pub enum WorkerSource {
         graph_id: String,
         entrypoint: String,
     },
+    /// Portable precompiled JavaScript worker bundle.
+    PrecompiledWorker(Arc<[u8]>),
     /// First-class pure-Wasm worker (no JavaScript / Scriptw runtime).
     Wasm(Arc<[u8]>),
 }

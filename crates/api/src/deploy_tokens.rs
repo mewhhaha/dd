@@ -322,10 +322,18 @@ fn enforce_capabilities(
             "token is not allowed to configure internal tracing",
         ));
     }
-    if let Some(max_source_bytes) = capabilities.max_source_bytes
-        && request.source.len() as u64 > max_source_bytes
-    {
-        return Err(PlatformError::forbidden("token source byte limit exceeded"));
+    if let Some(max_source_bytes) = capabilities.max_source_bytes {
+        let mut source_bytes = request.source.len() as u64;
+        for module in request
+            .server_modules
+            .iter()
+            .filter(|module| module.kind == common::DeployServerModuleKind::PrecompiledWorker)
+        {
+            source_bytes = source_bytes.saturating_add(decoded_module_bytes(module)?);
+        }
+        if source_bytes > max_source_bytes {
+            return Err(PlatformError::forbidden("token source byte limit exceeded"));
+        }
     }
     if let Some(max_assets) = capabilities.max_assets {
         let asset_count = request
@@ -374,19 +382,23 @@ fn total_upload_asset_bytes(request: &DeployRequest) -> Result<u64> {
             .ok_or_else(|| PlatformError::bad_request("asset payload is too large"))?;
     }
     for module in &request.server_modules {
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(module.content_base64.as_bytes())
-            .map_err(|error| {
-                PlatformError::bad_request(format!(
-                    "server module {} has invalid base64 content: {error}",
-                    module.path
-                ))
-            })?;
         total = total
-            .checked_add(decoded.len() as u64)
+            .checked_add(decoded_module_bytes(module)?)
             .ok_or_else(|| PlatformError::bad_request("asset payload is too large"))?;
     }
     Ok(total)
+}
+
+fn decoded_module_bytes(module: &common::DeployServerModule) -> Result<u64> {
+    base64::engine::general_purpose::STANDARD
+        .decode(&module.content_base64)
+        .map(|bytes| bytes.len() as u64)
+        .map_err(|error| {
+            PlatformError::bad_request(format!(
+                "server module {} has invalid base64 content: {error}",
+                module.path
+            ))
+        })
 }
 
 fn normalized_workers(capabilities: &DeployTokenCapabilities) -> Vec<String> {
@@ -532,6 +544,32 @@ mod tests {
         request.server_modules[0].content_base64 =
             base64::engine::general_purpose::STANDARD.encode([0u8; 17]);
         let error = enforce_capabilities(&caps, &request).expect_err("asset bytes should fail");
+        assert_eq!(error.kind(), common::ErrorKind::Forbidden);
+    }
+
+    #[test]
+    fn capabilities_apply_source_limit_to_precompiled_worker() {
+        let request = DeployRequest {
+            name: "chat".into(),
+            source: String::new(),
+            config: DeployConfig {
+                public: true,
+                ..DeployConfig::default()
+            },
+            assets: Vec::new(),
+            server_modules: vec![DeployServerModule {
+                path: "worker.ddpw".into(),
+                kind: DeployServerModuleKind::PrecompiledWorker,
+                content_base64: "RERQVzAwMDE=".into(),
+            }],
+            asset_headers: None,
+            temporary: false,
+        };
+        let mut caps = caps_for_worker("chat");
+        caps.max_source_bytes = Some(8);
+        enforce_capabilities(&caps, &request).expect("eight decoded bytes fit");
+        caps.max_source_bytes = Some(7);
+        let error = enforce_capabilities(&caps, &request).expect_err("source limit");
         assert_eq!(error.kind(), common::ErrorKind::Forbidden);
     }
 

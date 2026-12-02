@@ -67,6 +67,10 @@ pub struct DeployCmd {
 
     pub file: String,
 
+    /// Upload JavaScript source for compilation by the server.
+    #[arg(long, default_value_t = false)]
+    pub raw_source: bool,
+
     #[arg(long)]
     pub public: bool,
 
@@ -101,6 +105,10 @@ pub struct DeployCmd {
 #[derive(Args)]
 pub struct DeployConfigFileCmd {
     pub config_file: String,
+
+    /// Upload JavaScript source for compilation by the server.
+    #[arg(long, default_value_t = false)]
+    pub raw_source: bool,
 
     #[arg(long)]
     pub temporary: bool,

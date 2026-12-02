@@ -1,6 +1,8 @@
 use base64::Engine;
+pub(crate) use common::server_modules::normalize_module_path;
+#[cfg(test)]
+use common::server_modules::resolve_module_path;
 use common::{DeployServerModule, DeployServerModuleKind, PlatformError, Result};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -154,7 +156,7 @@ impl ModuleRegistry {
                 .insert(
                     path.clone(),
                     RuntimeModule {
-                        kind: server_module_kind(module.kind),
+                        kind: server_module_kind(module.kind)?,
                         code: Arc::from(bytes.into_boxed_slice()),
                     },
                 )
@@ -256,103 +258,29 @@ impl ModuleRegistry {
     }
 }
 
-fn server_module_kind(kind: DeployServerModuleKind) -> RuntimeModuleKind {
-    match kind {
+fn server_module_kind(kind: DeployServerModuleKind) -> Result<RuntimeModuleKind> {
+    Ok(match kind {
         DeployServerModuleKind::EsModule => RuntimeModuleKind::JavaScript,
         DeployServerModuleKind::CompiledWasm => RuntimeModuleKind::Wasm,
         DeployServerModuleKind::Text => RuntimeModuleKind::Text,
         DeployServerModuleKind::Data => RuntimeModuleKind::Bytes,
         DeployServerModuleKind::Json => RuntimeModuleKind::Json,
-    }
-}
-
-pub(crate) fn normalize_module_path(value: &str) -> std::result::Result<String, String> {
-    normalize_module_parts(value.replace('\\', "/").split('/').map(ToOwned::to_owned))
-}
-
-pub(crate) fn resolve_module_path(
-    referrer_path: &str,
-    specifier: &str,
-) -> std::result::Result<String, String> {
-    let specifier = specifier.trim();
-    if specifier.is_empty() {
-        return Err("module specifier must not be empty".to_string());
-    }
-    if specifier.starts_with('/') {
-        return normalize_module_path(specifier.trim_start_matches('/'));
-    }
-    if has_url_scheme(specifier) {
-        return Err(format!("module URL imports are unsupported: {specifier}"));
-    }
-    if !specifier.starts_with("./") && !specifier.starts_with("../") {
-        return Err(format!("module bare imports are unsupported: {specifier}"));
-    }
-    let mut base = referrer_path
-        .split('/')
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>();
-    let _ = base.pop();
-    base.extend(specifier.split('/').map(ToOwned::to_owned));
-    normalize_module_parts(base)
-}
-
-fn normalize_module_parts(
-    parts: impl IntoIterator<Item = String>,
-) -> std::result::Result<String, String> {
-    let mut out = Vec::new();
-    for part in parts {
-        let part = part.trim();
-        if part.is_empty() || part == "." {
-            continue;
+        DeployServerModuleKind::PrecompiledWorker => {
+            return Err(PlatformError::bad_request(
+                "a precompiled worker bundle must be the sole server module with no JavaScript source",
+            ));
         }
-        if part == ".." {
-            if out.pop().is_none() {
-                return Err("module path must not escape graph root".to_string());
-            }
-            continue;
-        }
-        out.push(part.to_string());
-    }
-    if out.is_empty() {
-        return Err("module path must not be empty".to_string());
-    }
-    Ok(out.join("/"))
-}
-
-fn has_url_scheme(value: &str) -> bool {
-    let mut chars = value.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    if !first.is_ascii_alphabetic() {
-        return false;
-    }
-    for ch in chars {
-        if ch == ':' {
-            return true;
-        }
-        if !(ch.is_ascii_alphanumeric() || ch == '+' || ch == '-' || ch == '.') {
-            return false;
-        }
-    }
-    false
+    })
 }
 
 fn module_graph_id(modules: &HashMap<String, RuntimeModule>) -> String {
-    let mut hasher = Sha256::new();
-    let mut keys = modules.keys().collect::<Vec<_>>();
-    keys.sort();
-    for key in keys {
-        hasher.update((key.len() as u64).to_le_bytes());
-        hasher.update(key.as_bytes());
-        hasher.update([0]);
-        let module = modules.get(key).expect("key came from modules map");
-        hasher.update([module_kind_tag(module.kind)]);
-        hasher.update((module.code.len() as u64).to_le_bytes());
-        hasher.update(module.code.as_ref());
-        hasher.update([0xff]);
-    }
-    hex_encode(&hasher.finalize())
+    dd_v8::server_module_graph_id(modules.iter().map(|(path, module)| {
+        (
+            path.as_str(),
+            module_kind_tag(module.kind),
+            module.code.as_ref(),
+        )
+    }))
 }
 
 fn module_kind_tag(kind: RuntimeModuleKind) -> u8 {
@@ -363,16 +291,6 @@ fn module_kind_tag(kind: RuntimeModuleKind) -> u8 {
         RuntimeModuleKind::Text => 3,
         RuntimeModuleKind::Bytes => 4,
     }
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
 }
 
 #[cfg(test)]

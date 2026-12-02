@@ -9,15 +9,14 @@ use crate::assets::{
     BOOTSTRAP_JS, BOOTSTRAP_SPECIFIER, EXECUTE_WORKER_JS, EXECUTE_WORKER_SPECIFIER,
     WORKER_SPECIFIER,
 };
-use crate::module_registry::{
-    ModuleRegistry, RuntimeModuleKind, normalize_module_path, resolve_module_path,
-};
+use crate::module_registry::{ModuleRegistry, RuntimeModuleKind, normalize_module_path};
 use crate::ops::{
     WorkerDeploymentPayload, WorkerRequestPayload, WorkerSource, clear_request_invocation,
     clear_worker_deployment_config, register_request_invocation, register_worker_deployment_config,
 };
 use crate::service::MemoryExecutionCall;
 use base64::Engine;
+use common::server_modules::resolve_module_path;
 use common::{PlatformError, Result, WorkerInvocation};
 use dd_v8::{
     HttpRequestArguments, HttpRequestEntry, JsRuntime, JsValue, ModuleCode, ModuleId, ModuleLoader,
@@ -152,7 +151,7 @@ pub fn ensure_v8_flags(flags: &[String]) -> Result<()> {
     dd_v8::set_flags(flags).map_err(PlatformError::internal)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "js-compiler"))]
 async fn validate_worker(
     bootstrap_snapshot: &'static [u8],
     source: &str,
@@ -166,7 +165,7 @@ async fn validate_worker(
     load_worker(&mut runtime, source).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "js-compiler"))]
 fn new_runtime_from_snapshot(
     startup_snapshot: &'static [u8],
     allow_code_generation: bool,
@@ -247,6 +246,10 @@ pub fn wake_runtime_from_hibernation_with_op_state(
     bytes: &[u8],
     op_state: Rc<std::cell::RefCell<dd_v8::OpState>>,
 ) -> Result<dd_v8::WokenRuntime> {
+    let worker = op_state
+        .borrow()
+        .try_borrow::<std::sync::Arc<dd_v8::CompiledPrecompiledWorker>>()
+        .cloned();
     let mut woken = JsRuntime::wake_with_op_state(
         RuntimeOptions {
             ops: runtime_ops(),
@@ -260,6 +263,12 @@ pub fn wake_runtime_from_hibernation_with_op_state(
         op_state,
     )
     .map_err(runtime_error)?;
+    if let Some(worker) = worker {
+        woken
+            .runtime
+            .install_precompiled_worker(&worker)
+            .map_err(runtime_error)?;
+    }
     woken
         .runtime
         .set_allow_code_generation(policy.allow_code_generation);
@@ -310,7 +319,14 @@ pub fn transfer_hibernated_host_state(
 }
 
 async fn load_worker(runtime: &mut JsRuntime, source: &str) -> Result<()> {
-    let module_id = evaluate_module(runtime, WORKER_SPECIFIER, source).await?;
+    let module_id = runtime
+        .load_side_module(WORKER_SPECIFIER, Some(source.to_string()))
+        .map_err(runtime_error)?;
+    evaluate_and_install_worker(runtime, module_id).await
+}
+
+async fn evaluate_and_install_worker(runtime: &mut JsRuntime, module_id: ModuleId) -> Result<()> {
+    evaluate_module(runtime, module_id).await?;
     let namespace = runtime.module_namespace(module_id).map_err(runtime_error)?;
     let install = cached_entrypoint(runtime, |entrypoints| entrypoints.install_worker.clone());
     let proof = runtime.take_module_fetch_projection_source(module_id);
@@ -326,6 +342,15 @@ async fn load_worker(runtime: &mut JsRuntime, source: &str) -> Result<()> {
 }
 
 pub async fn load_worker_source(runtime: &mut JsRuntime, source: &WorkerSource) -> Result<()> {
+    if let WorkerSource::PrecompiledWorker(bytes) = source {
+        let worker = dd_v8::prepare_precompiled_worker(bytes).map_err(runtime_error)?;
+        let id = runtime
+            .load_precompiled_worker_module(&worker)
+            .map_err(runtime_error)?;
+        evaluate_and_install_worker(runtime, id).await?;
+        runtime.op_state().borrow_mut().put(worker);
+        return Ok(());
+    }
     let module_registry = runtime
         .op_state()
         .borrow()
@@ -868,14 +893,7 @@ fn internal_function(runtime: &mut JsRuntime, dd: &JsValue, name: &str) -> Resul
     Ok(value)
 }
 
-async fn evaluate_module(
-    runtime: &mut JsRuntime,
-    specifier: &str,
-    source: &str,
-) -> Result<ModuleId> {
-    let module_id = runtime
-        .load_side_module(specifier, Some(source.to_string()))
-        .map_err(runtime_error)?;
+async fn evaluate_module(runtime: &mut JsRuntime, module_id: ModuleId) -> Result<()> {
     runtime
         .evaluate_module(module_id)
         .await
@@ -886,14 +904,14 @@ async fn evaluate_module(
     })
     .await
     .map_err(runtime_error)?;
-    Ok(module_id)
+    Ok(())
 }
 
 fn runtime_error(error: impl std::fmt::Display) -> PlatformError {
     PlatformError::runtime(error.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "js-compiler"))]
 mod tests;
 
 #[cfg(test)]

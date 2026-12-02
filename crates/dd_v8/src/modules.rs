@@ -3,26 +3,40 @@
 //! `import.meta`, live getter-backed exports, and dynamic `import()`.
 
 use crate::error::Error;
+#[cfg(feature = "js-compiler")]
 use crate::inspector::InspectorCore;
+#[cfg(feature = "js-compiler")]
 use crate::instrument;
 use crate::serde_v8::WireValue;
+#[cfg(feature = "js-compiler")]
 use boa_ast::declaration::{ExportDeclaration, ImportKind, ModuleRequest, ReExportKind};
+#[cfg(feature = "js-compiler")]
 use boa_ast::operations::bound_names;
+#[cfg(feature = "js-compiler")]
 use boa_ast::scope::Scope;
+#[cfg(feature = "js-compiler")]
 use boa_ast::{ModuleItem, ModuleItemSourceSyntax};
+#[cfg(feature = "js-compiler")]
 use boa_interner::Interner;
+#[cfg(feature = "js-compiler")]
 use boa_parser::{Parser, Source};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(feature = "js-compiler")]
+use std::collections::VecDeque;
 use std::fmt;
+#[cfg(feature = "js-compiler")]
 use std::hash::{BuildHasher, RandomState};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "js-compiler")]
+use std::sync::{LazyLock, Mutex};
 
+#[cfg(feature = "js-compiler")]
 mod worker_projection;
 
 pub type ModuleId = usize;
 
 /// What a module evaluates to, chosen by the import's `type` attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ModuleType {
     JavaScript,
     /// `with { type: "json" }`: the parsed JSON as the default export.
@@ -118,7 +132,7 @@ impl ModuleLoader for NoModules {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum CompiledPayload {
     String(Arc<str>),
     Bytes(Vec<u8>),
@@ -169,7 +183,7 @@ impl ModuleRecord {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ModuleMap {
     pub(crate) modules: Vec<ModuleRecord>,
     pub(crate) ids: HashMap<(String, ModuleType), ModuleId>,
@@ -183,6 +197,21 @@ impl ModuleMap {
 
     pub(crate) fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    pub(crate) fn unregistered_graph(&self, root: ModuleId) -> Vec<ModuleId> {
+        let mut pending = vec![root];
+        let mut seen = vec![false; self.modules.len()];
+        let mut unregistered = Vec::new();
+        while let Some(id) = pending.pop() {
+            let record = &self.modules[id];
+            if record.registered_in_js || std::mem::replace(&mut seen[id], true) {
+                continue;
+            }
+            unregistered.push(id);
+            pending.extend(record.dep_ids.iter().rev().copied());
+        }
+        unregistered
     }
 
     pub(crate) fn encode_bytes(&self, out: &mut Vec<u8>) {
@@ -341,17 +370,22 @@ impl ModuleMap {
     }
 }
 
-struct ParsedJsModule {
-    requests: Vec<(String, ModuleType)>,
+#[cfg(feature = "js-compiler")]
+pub(crate) struct ParsedJsModule {
+    pub(crate) requests: Vec<(String, ModuleType)>,
     transformed_body: Arc<str>,
-    fetch_projection_source: Option<Arc<str>>,
+    pub(crate) fetch_projection_source: Option<Arc<str>>,
 }
 
+#[cfg(feature = "js-compiler")]
 const MAX_TRANSFORM_ENTRIES: usize = 128;
+#[cfg(feature = "js-compiler")]
 const MAX_TRANSFORM_CACHE_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(feature = "js-compiler")]
 const MAX_TRANSFORM_ENTRY_BYTES: usize = 2 * 1024 * 1024;
-const MAX_FETCH_PROJECTION_SOURCE_BYTES: usize = 8 * 1024;
+pub(crate) const MAX_FETCH_PROJECTION_SOURCE_BYTES: usize = 8 * 1024;
 
+#[cfg(feature = "js-compiler")]
 struct CachedTransform {
     name: Box<str>,
     source: Box<str>,
@@ -359,6 +393,7 @@ struct CachedTransform {
     bytes: usize,
 }
 
+#[cfg(feature = "js-compiler")]
 #[derive(Default)]
 struct TransformCache {
     entries: HashMap<u64, CachedTransform>,
@@ -366,12 +401,15 @@ struct TransformCache {
     bytes: usize,
 }
 
+#[cfg(feature = "js-compiler")]
 static TRANSFORM_KEYS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+#[cfg(feature = "js-compiler")]
 static TRANSFORMS: LazyLock<Mutex<TransformCache>> = LazyLock::new(Mutex::default);
 
 /// Reuse immutable factory source and unresolved imports across Stores. Each
 /// Store still resolves dependencies with its own loader and evaluates the
 /// module independently. Inspector transforms register Store-local scripts.
+#[cfg(feature = "js-compiler")]
 fn cached_js_transform(
     name: &str,
     source: &str,
@@ -445,6 +483,7 @@ fn cached_js_transform(
     Ok(parsed)
 }
 
+#[cfg(feature = "js-compiler")]
 fn code_utf8<'a>(name: &str, code: &'a ModuleCode) -> Result<&'a str, Error> {
     match code {
         ModuleCode::String(s) => Ok(s),
@@ -453,6 +492,7 @@ fn code_utf8<'a>(name: &str, code: &'a ModuleCode) -> Result<&'a str, Error> {
     }
 }
 
+#[cfg(feature = "js-compiler")]
 fn extract_request_type(
     req: &ModuleRequest,
     interner: &Interner,
@@ -469,6 +509,7 @@ fn extract_request_type(
     Ok(ModuleType::JavaScript)
 }
 
+#[cfg(feature = "js-compiler")]
 fn js_str_lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -489,6 +530,7 @@ fn js_str_lit(s: &str) -> String {
 
 /// Parses an ES module with `boa_parser` and transforms it into a strict async
 /// module factory body accepting `(__dd_imp, __dd_exp, __dd_exp_star, __dd_meta, __dd_dyn_import)`.
+#[cfg(feature = "js-compiler")]
 fn transform_js_module(
     name: &str,
     source: &str,
@@ -811,6 +853,7 @@ fn transform_js_module(
 
 /// Rewrites `import.meta` -> `__dd_meta` and `import(` -> `__dd_dyn_import(`
 /// while skipping string literals, template text, and JS comments.
+#[cfg(feature = "js-compiler")]
 fn rewrite_import_meta_and_dynamic_import(src: &str) -> String {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -974,6 +1017,7 @@ fn rewrite_import_meta_and_dynamic_import(src: &str) -> String {
 
 /// Rewrites dynamic `import(` calls inside a classic script to `__dd_dyn_import(`.
 /// Returns `None` when the script contains no dynamic `import(` calls.
+#[cfg(feature = "js-compiler")]
 pub(crate) fn rewrite_script_dynamic_import(src: &str) -> Option<String> {
     if !src.contains("import") {
         return None;
@@ -1055,6 +1099,7 @@ pub(crate) fn rewrite_script_dynamic_import(src: &str) -> Option<String> {
 
 /// Loads `name` and every static dependency recursively into `modules`,
 /// returning `(root_id, newly_added_module_ids)`.
+#[cfg(feature = "js-compiler")]
 pub(crate) fn load_graph(
     modules: &mut ModuleMap,
     loader: &dyn ModuleLoader,
@@ -1078,6 +1123,7 @@ pub(crate) fn load_graph(
     Ok((root, newly_added))
 }
 
+#[cfg(feature = "js-compiler")]
 #[allow(clippy::too_many_arguments)]
 fn load_recursive(
     modules: &mut ModuleMap,
@@ -1102,41 +1148,7 @@ fn load_recursive(
         return Ok(id);
     }
 
-    let code = match code {
-        Some(c) => c,
-        None => {
-            let source = loader.load(name, module_type).map_err(Error::new)?;
-            if source.module_type != module_type {
-                return Err(Error::new(format!(
-                    "requested module type {module_type} does not match {} module: {name}",
-                    source.module_type
-                )));
-            }
-            source.code
-        }
-    };
-
-    let (payload, parsed) = match module_type {
-        ModuleType::JavaScript => {
-            let text = code_utf8(name, &code)?;
-            let parsed = cached_js_transform(name, text, inspector)?;
-            (
-                CompiledPayload::String(Arc::clone(&parsed.transformed_body)),
-                Some(parsed),
-            )
-        }
-        ModuleType::Json | ModuleType::Text => {
-            let text = code_utf8(name, &code)?;
-            (CompiledPayload::String(text.into()), None)
-        }
-        ModuleType::Bytes => {
-            let bytes = match code {
-                ModuleCode::String(s) => s.into_bytes(),
-                ModuleCode::Bytes(b) => b.to_vec(),
-            };
-            (CompiledPayload::Bytes(bytes), None)
-        }
-    };
+    let (payload, parsed) = load_module_payload(loader, name, module_type, code, inspector)?;
 
     let id = modules.modules.len();
     if main {
@@ -1182,4 +1194,49 @@ fn load_recursive(
     }
     modules.modules[id].dep_ids = dep_ids;
     Ok(id)
+}
+
+#[cfg(feature = "js-compiler")]
+pub(crate) fn load_module_payload(
+    loader: &dyn ModuleLoader,
+    name: &str,
+    module_type: ModuleType,
+    code: Option<ModuleCode>,
+    inspector: Option<&InspectorCore>,
+) -> Result<(CompiledPayload, Option<Arc<ParsedJsModule>>), Error> {
+    let code = match code {
+        Some(c) => c,
+        None => {
+            let source = loader.load(name, module_type).map_err(Error::new)?;
+            if source.module_type != module_type {
+                return Err(Error::new(format!(
+                    "requested module type {module_type} does not match {} module: {name}",
+                    source.module_type
+                )));
+            }
+            source.code
+        }
+    };
+
+    Ok(match module_type {
+        ModuleType::JavaScript => {
+            let text = code_utf8(name, &code)?;
+            let parsed = cached_js_transform(name, text, inspector)?;
+            (
+                CompiledPayload::String(Arc::clone(&parsed.transformed_body)),
+                Some(parsed),
+            )
+        }
+        ModuleType::Json | ModuleType::Text => {
+            let text = code_utf8(name, &code)?;
+            (CompiledPayload::String(text.into()), None)
+        }
+        ModuleType::Bytes => {
+            let bytes = match code {
+                ModuleCode::String(s) => s.into_bytes(),
+                ModuleCode::Bytes(b) => b.to_vec(),
+            };
+            (CompiledPayload::Bytes(bytes), None)
+        }
+    })
 }

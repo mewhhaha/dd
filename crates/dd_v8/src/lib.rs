@@ -14,6 +14,7 @@ mod instrument;
 mod modules;
 mod ops;
 mod platform;
+mod precompiled_worker;
 mod runtime;
 pub mod serde_v8;
 mod state;
@@ -30,8 +31,8 @@ pub use platform::{init, set_flags};
 pub use runtime::{
     DetachedPendingOp, HibernatedRuntime, HibernationCompression, JsRuntime, JsValue,
     PendingIoTicket, RuntimeHandle, RuntimeOptions, WokenRuntime, bundle_source_sha256,
-    has_precompiled_bundle, precompile_snapshot_bundle, reclaim_process_allocator_pages,
-    register_precompiled_bundle, register_precompiled_bundle_file,
+    has_precompiled_bundle, reclaim_process_allocator_pages, register_precompiled_bundle,
+    register_precompiled_bundle_file,
 };
 #[cfg(feature = "external-assets")]
 pub use scriptw_engine::configure_external_native_path;
@@ -45,3 +46,12 @@ pub use wasm_api::{
     PureWasmCancellation, PureWasmEntrypoint, PureWasmInstance, PureWasmLogFn, PureWasmModule,
     PureWasmRequest, PureWasmResponse, precompile_wasm_module,
 };
+
+#[cfg(feature = "js-compiler")]
+pub use precompiled_worker::precompile_worker_bundle;
+pub use precompiled_worker::{
+    CompiledPrecompiledWorker, MAX_PRECOMPILED_WORKER_BYTES, PRECOMPILED_WORKER_MAGIC,
+    prepare_precompiled_worker, server_module_graph_id,
+};
+#[cfg(feature = "js-compiler")]
+pub use runtime::precompile_snapshot_bundle;
