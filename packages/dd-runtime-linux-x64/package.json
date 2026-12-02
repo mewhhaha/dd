@@ -1,6 +1,6 @@
 {
   "name": "@mewhhaha/dd-linux-x64",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Linux x64 dd dev runtime binary",
   "os": ["linux"],
   "cpu": ["x64"],

@@ -16,7 +16,7 @@ resolver = "2"
 edition = "2024"
 license = "MIT"
 rust-version = "1.99"
-version = "0.1.1"
+version = "0.1.2"
 
 [workspace.dependencies]
 arc-swap = "1.9.2"
@@ -126,10 +126,10 @@ opt-level = 2
 opt-level = 2
 
 [patch.crates-io]
-boa_ast = { git = "https://github.com/mewhhaha/scriptw.git", rev = "ed39e66170d33d9eae28372d10c76cb04c32a969" }
-boa_parser = { git = "https://github.com/mewhhaha/scriptw.git", rev = "ed39e66170d33d9eae28372d10c76cb04c32a969" }
-regress = { git = "https://github.com/mewhhaha/scriptw.git", rev = "ed39e66170d33d9eae28372d10c76cb04c32a969" }
-timezone_provider = { git = "https://github.com/mewhhaha/scriptw.git", rev = "ed39e66170d33d9eae28372d10c76cb04c32a969" }
+boa_ast = { git = "https://github.com/mewhhaha/scriptw.git", rev = "e01256e6c90bbfb59ceddc3d665f6b42c82f6e01" }
+boa_parser = { git = "https://github.com/mewhhaha/scriptw.git", rev = "e01256e6c90bbfb59ceddc3d665f6b42c82f6e01" }
+regress = { git = "https://github.com/mewhhaha/scriptw.git", rev = "e01256e6c90bbfb59ceddc3d665f6b42c82f6e01" }
+timezone_provider = { git = "https://github.com/mewhhaha/scriptw.git", rev = "e01256e6c90bbfb59ceddc3d665f6b42c82f6e01" }
 
 [profile.dev-runtime]
 inherits = "release"
