@@ -32,12 +32,8 @@ enum PublicServiceFuture {
         stream: runtime::PendingDirectStream,
         response_headers: HeaderMap,
         active_request: Option<ActiveRequestGuard>,
-        observation: Option<Arc<worker_connection::Affinity>>,
     },
-    Slow {
-        future: Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send>>,
-        observation: Option<Arc<worker_connection::Affinity>>,
-    },
+    Slow(Pin<Box<dyn Future<Output = Response<ResponseBody>> + Send>>),
 }
 
 impl Future for PublicServiceFuture {
@@ -52,7 +48,6 @@ impl Future for PublicServiceFuture {
                 stream,
                 response_headers,
                 active_request,
-                observation,
             } => match Pin::new(stream).poll(cx) {
                 Poll::Pending => Poll::Pending,
                 Poll::Ready(result) => {
@@ -68,27 +63,12 @@ impl Future for PublicServiceFuture {
                         )),
                         Err(error) => track_response(respond(Err(error.into())), active_request),
                     };
-                    if let Some(obs) = observation.take()
-                        && response.status().is_success()
-                    {
-                        obs.responded();
-                    }
                     Poll::Ready(Ok(response))
                 }
             },
-            Self::Slow {
-                future,
-                observation,
-            } => match future.as_mut().poll(cx) {
+            Self::Slow(future) => match future.as_mut().poll(cx) {
                 Poll::Pending => Poll::Pending,
-                Poll::Ready(response) => {
-                    if let Some(obs) = observation.take()
-                        && response.status().is_success()
-                    {
-                        obs.responded();
-                    }
-                    Poll::Ready(Ok(response))
-                }
+                Poll::Ready(response) => Poll::Ready(Ok(response)),
             },
         }
     }
@@ -238,7 +218,6 @@ async fn serve_listener(
         ));
     }
     let admission = Arc::new(Semaphore::new(max_connections));
-    let public_base_domain: Arc<str> = Arc::from(state.public_base_domain.as_str());
     loop {
         let permit = Arc::clone(&admission)
             .acquire_owned()
@@ -261,7 +240,7 @@ async fn serve_listener(
         let limits = limits.clone();
         match kind {
             ListenerKind::Public => {
-                let affinity = worker_connection::Affinity::new(Arc::clone(&public_base_domain));
+                let affinity = worker_connection::Affinity::new();
                 let lane_stream = worker_connection::LaneTcpStream::new(stream, Some(&affinity));
                 let runtime = state.runtime.clone();
                 let connection_affinity = affinity.clone();
@@ -316,16 +295,16 @@ async fn serve_listener(
 async fn serve_public_hyper_fallback(
     stream: fast_http1::PrefixedLaneStream,
     state: AppState,
-    observation: Arc<worker_connection::Affinity>,
-    limits: ServerLimits,
+    mut limits: ServerLimits,
+    remaining_header_timeout: std::time::Duration,
     remote_addr: SocketAddr,
 ) {
+    // Carry the remaining header budget from the fast lane into Hyper so a
+    // slow header cannot double its timeout across the handoff.
+    limits.header_read_timeout = limits.header_read_timeout.min(remaining_header_timeout);
     let io = TokioIo::new(stream);
     let service = service_fn(move |request: Request<Incoming>| {
-        observation.observe(&request);
-        let notify = observation
-            .needs_response_notification()
-            .then(|| observation.clone());
+        // Fallback is terminal for worker-lane affinity; never re-acquire after handoff.
         match start_public_request(&state, request) {
             PublicRequestStart::Ready(response) => PublicServiceFuture::Ready(Some(response)),
             PublicRequestStart::DirectStream {
@@ -336,15 +315,8 @@ async fn serve_public_hyper_fallback(
                 stream,
                 response_headers,
                 active_request: Some(active_request),
-                observation: notify,
             },
-            PublicRequestStart::Slow {
-                future,
-                allow_affinity,
-            } => PublicServiceFuture::Slow {
-                future,
-                observation: allow_affinity.then_some(notify).flatten(),
-            },
+            PublicRequestStart::Slow(future) => PublicServiceFuture::Slow(future),
         }
     });
     serve_http_connection(io, service, &limits, remote_addr).await;

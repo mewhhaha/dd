@@ -982,16 +982,59 @@ pub(crate) fn build_public_request_url(
     Ok(build_public_request_target(headers, uri)?.value)
 }
 
+/// Enforces RFC 9112 §3.2 on HTTP/1.1 public requests: exactly one syntactically
+/// valid `Host` header field (without userinfo), plus matching authority validation.
+pub(crate) fn validate_public_http11_host(
+    version: http::Version,
+    headers: &HeaderMap,
+    uri: &http::Uri,
+) -> Result<(), PlatformError> {
+    if version != http::Version::HTTP_11 {
+        return Ok(());
+    }
+    let mut hosts = headers.get_all(HOST).iter();
+    let Some(host_value) = hosts.next() else {
+        return Err(PlatformError::bad_request(
+            "HTTP/1.1 request is missing a Host header",
+        ));
+    };
+    if hosts.next().is_some() {
+        return Err(PlatformError::bad_request(
+            "HTTP/1.1 request contains duplicate Host headers",
+        ));
+    }
+    let raw = host_value
+        .to_str()
+        .map_err(|_| PlatformError::bad_request("invalid Host header"))?
+        .trim();
+    if raw.is_empty() || raw.contains('@') || raw.parse::<http::uri::Authority>().is_err() {
+        return Err(PlatformError::bad_request("invalid Host header"));
+    }
+    if let Some(authority) = uri.authority()
+        && authority.as_str().contains('@')
+    {
+        return Err(PlatformError::bad_request(
+            "invalid request-target authority",
+        ));
+    }
+    Ok(())
+}
+
 fn build_public_request_target(
     headers: &HeaderMap,
     uri: &http::Uri,
 ) -> Result<WorkerRequestUrl, PlatformError> {
-    let host = headers
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .or_else(|| uri.authority().map(|authority| authority.as_str()))
+    // RFC 9112 §3.2.2: absolute-form request-target authority takes precedence over Host.
+    let host = uri
+        .authority()
+        .map(http::uri::Authority::as_str)
+        .or_else(|| {
+            headers
+                .get(HOST)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
         .ok_or_else(|| PlatformError::bad_request("public request is missing a host"))?;
     Ok(public_request_target_for_host(host, uri))
 }
@@ -1090,10 +1133,10 @@ impl WorkerRequestUrl {
 }
 
 fn request_host_for_matching<'a>(headers: &'a HeaderMap, uri: &'a http::Uri) -> Option<&'a str> {
-    headers
-        .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .or_else(|| uri.authority().map(http::uri::Authority::as_str))
+    // RFC 9112 §3.2.2: absolute-form request-target authority takes precedence over Host.
+    uri.authority()
+        .map(http::uri::Authority::as_str)
+        .or_else(|| headers.get(HOST).and_then(|value| value.to_str().ok()))
 }
 
 pub(super) fn parse_worker_from_host(

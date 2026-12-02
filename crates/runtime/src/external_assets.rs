@@ -34,7 +34,10 @@ static ASSETS_CONFIG_LOCK: Mutex<()> = Mutex::new(());
 /// Selects the process-wide companion asset directory before runtime startup.
 /// Repeating the call with the same path succeeds.
 pub fn configure_external_assets_dir(dir: impl AsRef<Path>) -> Result<()> {
-    let dir = dir.as_ref();
+    configure_external_assets_dir_inner(dir.as_ref(), true)
+}
+
+fn configure_external_assets_dir_inner(dir: &Path, require_bootstrap: bool) -> Result<()> {
     // Scriptw's Intl path can only be set once. Serialize validation and
     // configuration, and publish the directory after both paths are set.
     let _guard = ASSETS_CONFIG_LOCK
@@ -52,7 +55,11 @@ pub fn configure_external_assets_dir(dir: impl AsRef<Path>) -> Result<()> {
     }
 
     #[cfg(not(feature = "embed-bootstrap"))]
-    require_asset_file(dir.join(BOOTSTRAP_ASSET_FILENAME))?;
+    if require_bootstrap {
+        require_asset_file(dir.join(BOOTSTRAP_ASSET_FILENAME))?;
+    }
+    #[cfg(feature = "embed-bootstrap")]
+    let _ = require_bootstrap;
     #[cfg(feature = "external-assets")]
     {
         let native_path = require_asset_file(dir.join(RUNTIME_NATIVE_ASSET_FILENAME))?;
@@ -102,6 +109,10 @@ pub(crate) fn register_bootstrap_bundle() -> Result<()> {
     }
 
     #[cfg(not(feature = "embed-bootstrap"))]
+    let explicit_bootstrap_override =
+        ASSETS_DIR.get().is_none() && std::env::var_os("DD_BOOTSTRAP_PATH").is_some();
+
+    #[cfg(not(feature = "embed-bootstrap"))]
     // Resolve the bootstrap override before auto-discovery selects a directory.
     let bootstrap_path = ASSETS_DIR
         .get()
@@ -125,7 +136,11 @@ pub(crate) fn register_bootstrap_bundle() -> Result<()> {
             .map(PathBuf::from)
             .or_else(|| exe_assets_dir().filter(|dir| dir.is_dir()))
     {
-        configure_external_assets_dir(dir)?;
+        #[cfg(not(feature = "embed-bootstrap"))]
+        let require_bootstrap = !explicit_bootstrap_override;
+        #[cfg(feature = "embed-bootstrap")]
+        let require_bootstrap = false;
+        configure_external_assets_dir_inner(&dir, require_bootstrap)?;
     }
 
     #[cfg(feature = "embed-bootstrap")]
@@ -134,18 +149,27 @@ pub(crate) fn register_bootstrap_bundle() -> Result<()> {
             PRECOMPILED_BOOTSTRAP_BYTES.is_empty(),
             PRECOMPILED_BOOTSTRAP_FILE_SHA256 == &[0; 32],
         );
-        dd_v8::register_precompiled_bundle(
-            *PRECOMPILED_BOOTSTRAP_SHA256,
-            PRECOMPILED_BOOTSTRAP_BYTES,
-        );
+        // SAFETY: `PRECOMPILED_BOOTSTRAP_BYTES` is embedded from `build.rs`'s
+        // `precompile_snapshot_bundle` output for this exact build.
+        unsafe {
+            dd_v8::register_precompiled_bundle(
+                *PRECOMPILED_BOOTSTRAP_SHA256,
+                PRECOMPILED_BOOTSTRAP_BYTES,
+            );
+        }
     }
     #[cfg(not(feature = "embed-bootstrap"))]
     {
-        dd_v8::register_precompiled_bundle_file(
-            *PRECOMPILED_BOOTSTRAP_SHA256,
-            require_asset_file(bootstrap_path)?,
-            *PRECOMPILED_BOOTSTRAP_FILE_SHA256,
-        );
+        // SAFETY: `bootstrap_path` is verified against the build-embedded
+        // `PRECOMPILED_BOOTSTRAP_FILE_SHA256` digest on the opened file before
+        // mapping, and companion deployment assets are read-only while running.
+        unsafe {
+            dd_v8::register_precompiled_bundle_file(
+                *PRECOMPILED_BOOTSTRAP_SHA256,
+                require_asset_file(bootstrap_path)?,
+                *PRECOMPILED_BOOTSTRAP_FILE_SHA256,
+            );
+        }
     }
     Ok(())
 }

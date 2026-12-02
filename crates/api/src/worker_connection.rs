@@ -2,8 +2,6 @@
 //! matching worker response the connection may borrow the owning Store thread.
 //! The pinned connection future stays owned by the independent task, including
 //! when the worker spins, retires, or its entire Tokio executor shuts down.
-use crate::handlers::invocation::parse_worker_from_host_cow;
-use crate::handlers::util::public_route_is_reserved;
 use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
 use std::pin::Pin;
@@ -25,7 +23,6 @@ const WORKER_PROBE_TIMEOUT: Duration = Duration::from_millis(4);
 const SMALL_WRITE_CAPACITY: usize = 256;
 
 pub(super) struct Affinity {
-    base_domain: Arc<str>,
     target: OnceLock<(String, String)>,
     phase: AtomicU8,
     changed: tokio::sync::Notify,
@@ -33,65 +30,13 @@ pub(super) struct Affinity {
 }
 
 impl Affinity {
-    pub(super) fn new(base_domain: Arc<str>) -> Arc<Self> {
+    pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
-            base_domain,
             target: OnceLock::new(),
             phase: AtomicU8::new(HOME),
             changed: Default::default(),
             worker_reactor: Mutex::new(None),
         })
-    }
-
-    pub(super) fn observe<T>(&self, request: &http::Request<T>) {
-        let phase = self.phase.load(Ordering::Acquire);
-        if phase == RECLAIMED {
-            return;
-        }
-        let path = request.uri().path();
-        if matches!(path, "/healthz" | "/readyz" | "/v1/deploy") || public_route_is_reserved(path) {
-            if phase != HOME {
-                self.reclaim();
-            }
-            return;
-        }
-        let Some(host) = request
-            .headers()
-            .get(http::header::HOST)
-            .and_then(|v| v.to_str().ok())
-        else {
-            self.reclaim();
-            return;
-        };
-        if request.version() != http::Version::HTTP_11
-            || !matches!(*request.method(), http::Method::GET | http::Method::HEAD)
-            || (request.headers().len() > 1
-                && (request.headers().contains_key(http::header::UPGRADE)
-                    || request
-                        .headers()
-                        .contains_key(http::header::TRANSFER_ENCODING)
-                    || request
-                        .headers()
-                        .get(http::header::CONTENT_LENGTH)
-                        .is_some_and(|v| v.as_bytes() != b"0")))
-        {
-            self.reclaim();
-            return;
-        }
-        if let Some((bound_host, _)) = self.target.get() {
-            if !host.eq_ignore_ascii_case(bound_host) {
-                self.reclaim();
-            }
-            return;
-        }
-        match parse_worker_from_host_cow(host, &self.base_domain) {
-            Ok(worker) => {
-                let _ = self.target.set((host.to_string(), worker.into_owned()));
-            }
-            Err(_) => {
-                self.reclaim();
-            }
-        }
     }
 
     pub(super) fn observe_fast(&self, host: &str, worker: &str) {
@@ -115,14 +60,16 @@ impl Affinity {
         }
     }
 
-    pub(super) fn reclaim_if_local(&self) {
-        if self.phase.load(Ordering::Acquire) == LOCAL {
-            self.reclaim();
+    pub(super) fn reclaim_terminal(&self) -> bool {
+        let prev = self.phase.swap(RECLAIMED, Ordering::AcqRel);
+        if prev != RECLAIMED {
+            self.worker_reactor
+                .lock()
+                .expect("worker reactor mutex poisoned")
+                .take();
+            self.changed.notify_one();
         }
-    }
-
-    pub(super) fn needs_response_notification(&self) -> bool {
-        self.phase.load(Ordering::Acquire) == HOME && self.target.get().is_some()
+        prev == LOCAL
     }
 
     pub(super) fn responded(&self) {

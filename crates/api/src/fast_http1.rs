@@ -15,21 +15,26 @@ use common::{ErrorBody, ErrorKind, PlatformError, WorkerInvocation};
 use http::StatusCode;
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const INITIAL_READ_BUF_BYTES: usize = 2048;
 const INITIAL_WRITE_BUF_BYTES: usize = 1024;
 const MAX_RETAINED_BUF_BYTES: usize = 4096;
 const MAX_FAST_HEADER_BYTES: usize = 16 * 1024;
 const MAX_FAST_HEADER_NAME_BYTES: usize = 128;
+const MAX_RESPONSE_HEADERS: usize = 256;
+const MAX_RESPONSE_HEADER_TOTAL_BYTES: usize = 64 * 1024;
 const INLINE_BODY_WRITE_LIMIT: usize = 8 * 1024;
 const MAX_STACK_HEADERS: usize = 16;
+const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const WRITE_PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Replays already-read bytes before delegating to the underlying `LaneTcpStream`.
 pub(super) struct PrefixedLaneStream {
@@ -181,6 +186,7 @@ pub(super) async fn serve_public_connection(
 ) {
     let mut read_buf: Vec<u8> = Vec::new();
     let mut write_buf: Vec<u8> = Vec::new();
+    let mut handled_requests: u64 = 0;
 
     loop {
         read_buf.clear();
@@ -190,33 +196,61 @@ pub(super) async fn serve_public_connection(
             read_buf.reserve(INITIAL_READ_BUF_BYTES);
         }
 
-        let n = match stream.read_buf(&mut read_buf).await {
-            Ok(0) => return,
-            Ok(n) => n,
+        // First request must arrive within `header_read_timeout` so idle sockets
+        // cannot hold admission permits indefinitely; subsequent keep-alive
+        // requests are bounded by `KEEP_ALIVE_IDLE_TIMEOUT`.
+        let first_byte_timeout = if handled_requests == 0 {
+            limits.header_read_timeout
+        } else {
+            KEEP_ALIVE_IDLE_TIMEOUT
+        };
+        let n = match read_capped_with_timeout(
+            &mut stream,
+            &mut read_buf,
+            MAX_FAST_HEADER_BYTES + 1,
+            first_byte_timeout,
+        )
+        .await
+        {
+            Ok(Some(0)) | Ok(None) => return,
+            Ok(Some(n)) => n,
             Err(error) => {
                 log_io_error(remote_addr, error);
                 return;
             }
         };
         debug_assert!(n > 0);
+        let header_deadline = tokio::time::Instant::now() + limits.header_read_timeout;
+
+        if read_buf.len() > MAX_FAST_HEADER_BYTES {
+            return handoff_to_hyper(
+                stream,
+                read_buf,
+                state,
+                affinity,
+                limits,
+                header_deadline,
+                remote_addr,
+            )
+            .await;
+        }
 
         let header_end = match find_header_end(&read_buf, 0) {
             Some(end) => end,
             None => {
-                if !starts_like_fast_method(&read_buf) || read_buf.len() > MAX_FAST_HEADER_BYTES {
+                if !starts_like_fast_method(&read_buf) {
                     return handoff_to_hyper(
                         stream,
                         read_buf,
                         state,
                         affinity,
                         limits,
+                        header_deadline,
                         remote_addr,
                     )
                     .await;
                 }
-                match read_remaining_headers(&mut stream, &mut read_buf, limits.header_read_timeout)
-                    .await
-                {
+                match read_remaining_headers(&mut stream, &mut read_buf, header_deadline).await {
                     HeaderRead::Complete(end) => end,
                     HeaderRead::Fallback => {
                         return handoff_to_hyper(
@@ -225,6 +259,7 @@ pub(super) async fn serve_public_connection(
                             state,
                             affinity,
                             limits,
+                            header_deadline,
                             remote_addr,
                         )
                         .await;
@@ -240,12 +275,30 @@ pub(super) async fn serve_public_connection(
 
         // Any pipelined trailing bytes after the header block defer to Hyper.
         if header_end != read_buf.len() {
-            return handoff_to_hyper(stream, read_buf, state, affinity, limits, remote_addr).await;
+            return handoff_to_hyper(
+                stream,
+                read_buf,
+                state,
+                affinity,
+                limits,
+                header_deadline,
+                remote_addr,
+            )
+            .await;
         }
 
         let head = &read_buf[..header_end - 4];
         let Some(parsed) = parse_fast_request(head, limits.max_headers) else {
-            return handoff_to_hyper(stream, read_buf, state, affinity, limits, remote_addr).await;
+            return handoff_to_hyper(
+                stream,
+                read_buf,
+                state,
+                affinity,
+                limits,
+                header_deadline,
+                remote_addr,
+            )
+            .await;
         };
 
         if parsed.method == FastMethod::Get && parsed.path == "/healthz" {
@@ -257,6 +310,7 @@ pub(super) async fn serve_public_connection(
                 log_io_error(remote_addr, error);
                 return;
             }
+            handled_requests = handled_requests.saturating_add(1);
             if close_after {
                 return;
             }
@@ -267,27 +321,72 @@ pub(super) async fn serve_public_connection(
             || public_route_is_reserved(parsed.path)
             || !invoke_span_is_disabled()
         {
-            return handoff_to_hyper(stream, read_buf, state, affinity, limits, remote_addr).await;
+            return handoff_to_hyper(
+                stream,
+                read_buf,
+                state,
+                affinity,
+                limits,
+                header_deadline,
+                remote_addr,
+            )
+            .await;
         }
 
         let Some(mut active_request) = state.operations.try_begin_request() else {
-            return handoff_to_hyper(stream, read_buf, state, affinity, limits, remote_addr).await;
+            return handoff_to_hyper(
+                stream,
+                read_buf,
+                state,
+                affinity,
+                limits,
+                header_deadline,
+                remote_addr,
+            )
+            .await;
         };
 
         let Ok(worker_name) = parse_worker_from_host_cow(parsed.host, &state.public_base_domain)
         else {
             drop(active_request);
-            return handoff_to_hyper(stream, read_buf, state, affinity, limits, remote_addr).await;
+            return handoff_to_hyper(
+                stream,
+                read_buf,
+                state,
+                affinity,
+                limits,
+                header_deadline,
+                remote_addr,
+            )
+            .await;
         };
 
         let Some(route) = state.runtime.public_worker_route(worker_name.as_ref()) else {
             drop(active_request);
-            return handoff_to_hyper(stream, read_buf, state, affinity, limits, remote_addr).await;
+            return handoff_to_hyper(
+                stream,
+                read_buf,
+                state,
+                affinity,
+                limits,
+                header_deadline,
+                remote_addr,
+            )
+            .await;
         };
 
         if route.front_cache_deployment().is_some() {
             drop(active_request);
-            return handoff_to_hyper(stream, read_buf, state, affinity, limits, remote_addr).await;
+            return handoff_to_hyper(
+                stream,
+                read_buf,
+                state,
+                affinity,
+                limits,
+                header_deadline,
+                remote_addr,
+            )
+            .await;
         }
 
         let headers = runtime::worker_http::collect_request_headers_lowercase(
@@ -304,7 +403,16 @@ pub(super) async fn serve_public_connection(
             .is_some()
         {
             drop(active_request);
-            return handoff_to_hyper(stream, read_buf, state, affinity, limits, remote_addr).await;
+            return handoff_to_hyper(
+                stream,
+                read_buf,
+                state,
+                affinity,
+                limits,
+                header_deadline,
+                remote_addr,
+            )
+            .await;
         }
 
         affinity.observe_fast(parsed.host, worker_name.as_ref());
@@ -347,20 +455,18 @@ pub(super) async fn serve_public_connection(
         let should_close = match result {
             Ok(output) => {
                 let is_success = (200..300).contains(&output.status);
-                let force_close = (100..200).contains(&output.status);
-                let close_now = close_after || force_close;
                 let write_res =
-                    write_worker_response(&mut stream, &mut write_buf, method, output, close_now)
+                    write_worker_response(&mut stream, &mut write_buf, method, output, close_after)
                         .await;
                 active_request.finish();
                 if let Err(error) = write_res {
                     log_io_error(remote_addr, error);
                     return;
                 }
-                if !close_now && is_success {
+                if !close_after && is_success {
                     affinity.responded();
                 }
-                close_now
+                close_after
             }
             Err(error) => {
                 let write_res =
@@ -375,6 +481,7 @@ pub(super) async fn serve_public_connection(
             }
         };
 
+        handled_requests = handled_requests.saturating_add(1);
         if write_buf.capacity() > MAX_RETAINED_BUF_BYTES {
             write_buf = Vec::with_capacity(INITIAL_WRITE_BUF_BYTES);
         }
@@ -390,43 +497,132 @@ async fn handoff_to_hyper(
     state: AppState,
     affinity: Arc<Affinity>,
     limits: ServerLimits,
+    header_deadline: tokio::time::Instant,
     remote_addr: SocketAddr,
 ) {
-    // If we are currently borrowing a worker executor thread, release it before
-    // handing off to Hyper so non-fast or slow requests never stall the worker.
-    affinity.reclaim_if_local();
+    let remaining = header_deadline.saturating_duration_since(tokio::time::Instant::now());
+    // Fallback is always terminal for worker-lane affinity; if currently running
+    // on the worker thread, yield back to the independent home executor before
+    // Hyper's first poll.
+    if affinity.reclaim_terminal() {
+        tokio::task::yield_now().await;
+    }
+    if remaining.is_zero() {
+        return;
+    }
     let prefixed = PrefixedLaneStream::new(read_buf, stream);
-    serve_public_hyper_fallback(prefixed, state, affinity, limits, remote_addr).await;
+    serve_public_hyper_fallback(prefixed, state, limits, remaining, remote_addr).await;
 }
 
 async fn read_remaining_headers(
     stream: &mut LaneTcpStream,
     read_buf: &mut Vec<u8>,
-    header_timeout: Duration,
+    header_deadline: tokio::time::Instant,
 ) -> HeaderRead {
     let read_fut = async {
         loop {
             let prev_len = read_buf.len();
-            if read_buf.capacity() == read_buf.len() {
-                read_buf.reserve(INITIAL_READ_BUF_BYTES);
+            if prev_len > MAX_FAST_HEADER_BYTES {
+                return HeaderRead::Fallback;
             }
-            match stream.read_buf(read_buf).await {
+            let remaining_cap = (MAX_FAST_HEADER_BYTES + 1) - prev_len;
+            match read_capped(stream, read_buf, remaining_cap).await {
                 Ok(0) => return HeaderRead::Close,
                 Ok(_) => {}
                 Err(error) => return HeaderRead::Error(error),
             }
+            if read_buf.len() > MAX_FAST_HEADER_BYTES {
+                return HeaderRead::Fallback;
+            }
             if let Some(end) = find_header_end(read_buf, prev_len.saturating_sub(3)) {
                 return HeaderRead::Complete(end);
             }
-            if !starts_like_fast_method(read_buf) || read_buf.len() > MAX_FAST_HEADER_BYTES {
+            if !starts_like_fast_method(read_buf) {
                 return HeaderRead::Fallback;
             }
         }
     };
-    match tokio::time::timeout(header_timeout, read_fut).await {
+    match tokio::time::timeout_at(header_deadline, read_fut).await {
         Ok(res) => res,
         Err(_) => HeaderRead::Close,
     }
+}
+
+async fn read_capped(
+    stream: &mut LaneTcpStream,
+    read_buf: &mut Vec<u8>,
+    max_additional: usize,
+) -> io::Result<usize> {
+    if max_additional == 0 {
+        return Ok(0);
+    }
+    let start_len = read_buf.len();
+    let want = max_additional.min(INITIAL_READ_BUF_BYTES);
+    if read_buf.capacity() - start_len < want {
+        read_buf.reserve(want);
+    }
+    poll_fn(|cx| {
+        let spare = read_buf.spare_capacity_mut();
+        let cap = spare.len().min(max_additional);
+        let mut rbuf = ReadBuf::uninit(&mut spare[..cap]);
+        match Pin::new(&mut *stream).poll_read(cx, &mut rbuf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => {
+                let n = rbuf.filled().len();
+                // SAFETY: `poll_read` initialized `n` bytes in `spare[..n]`.
+                unsafe {
+                    read_buf.set_len(start_len + n);
+                }
+                Poll::Ready(Ok(n))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+        }
+    })
+    .await
+}
+
+/// Reads up to `max_additional` bytes with a deadline, avoiding arming a Tokio
+/// timer when data is already ready on the first poll.
+async fn read_capped_with_timeout(
+    stream: &mut LaneTcpStream,
+    read_buf: &mut Vec<u8>,
+    max_additional: usize,
+    timeout: Duration,
+) -> io::Result<Option<usize>> {
+    if max_additional == 0 {
+        return Ok(Some(0));
+    }
+    let start_len = read_buf.len();
+    let want = max_additional.min(INITIAL_READ_BUF_BYTES);
+    if read_buf.capacity() - start_len < want {
+        read_buf.reserve(want);
+    }
+    let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    poll_fn(|cx| {
+        let spare = read_buf.spare_capacity_mut();
+        let cap = spare.len().min(max_additional);
+        let mut rbuf = ReadBuf::uninit(&mut spare[..cap]);
+        match Pin::new(&mut *stream).poll_read(cx, &mut rbuf) {
+            Poll::Ready(Ok(())) => {
+                let n = rbuf.filled().len();
+                // SAFETY: `poll_read` initialized `n` bytes in `spare[..n]`.
+                unsafe {
+                    read_buf.set_len(start_len + n);
+                }
+                Poll::Ready(Ok(Some(n)))
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => {
+                let timer = sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                if timer.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Ok(None))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+    })
+    .await
 }
 
 #[inline]
@@ -477,12 +673,7 @@ fn parse_fast_request(head: &[u8], max_headers: usize) -> Option<ParsedRequest<'
     if target_bytes.is_empty()
         || target_bytes[0] != b'/'
         || target_bytes.len() >= usize::from(u16::MAX)
-    {
-        return None;
-    }
-    if !target_bytes
-        .iter()
-        .all(|&b| (0x21..=0x7e).contains(&b) && b != b'#')
+        || !is_valid_origin_form_target(target_bytes)
     {
         return None;
     }
@@ -495,6 +686,7 @@ fn parse_fast_request(head: &[u8], max_headers: usize) -> Option<ParsedRequest<'
     let mut headers = ParsedHeaders::new();
     let mut header_count = 0usize;
     let mut host: Option<&str> = None;
+    let mut saw_content_length = false;
     let mut close_after = false;
 
     while !rest.is_empty() {
@@ -551,9 +743,10 @@ fn parse_fast_request(head: &[u8], max_headers: usize) -> Option<ParsedRequest<'
                 return None;
             }
         } else if name.eq_ignore_ascii_case("content-length") {
-            if value != "0" {
+            if saw_content_length || value != "0" {
                 return None;
             }
+            saw_content_length = true;
         } else if name.eq_ignore_ascii_case("transfer-encoding")
             || name.eq_ignore_ascii_case("upgrade")
             || name.eq_ignore_ascii_case("expect")
@@ -609,7 +802,7 @@ async fn write_healthz_response(
         write_buf.extend_from_slice(b"connection: close\r\n");
     }
     write_buf.extend_from_slice(b"\r\n{\"ok\":true}");
-    stream.write_all(write_buf).await
+    write_all_with_timeout(stream, write_buf).await
 }
 
 async fn write_worker_response(
@@ -619,9 +812,11 @@ async fn write_worker_response(
     mut output: runtime::WorkerStreamOutput,
     close_after: bool,
 ) -> io::Result<()> {
+    // Reject non-final 1xx and out-of-range status codes instead of emitting
+    // an orphan informational response on a non-upgrade GET/HEAD connection.
     let status = match StatusCode::from_u16(output.status) {
-        Ok(status) => status,
-        Err(_) => {
+        Ok(status) if (200..=599).contains(&status.as_u16()) => status,
+        _ => {
             return write_error_response(
                 stream,
                 write_buf,
@@ -651,15 +846,11 @@ async fn write_worker_response(
     };
 
     let code = status.as_u16();
-    let body_forbidden =
-        method == FastMethod::Head || code == 204 || code == 304 || (100..200).contains(&code);
-    let cl_forbidden = code == 204 || (100..200).contains(&code);
+    let body_forbidden = method == FastMethod::Head || code == 204 || code == 304;
+    let cl_forbidden = code == 204 || code == 304;
 
     if let Some((bytes, _permit)) = output.body.take_completed_admitted() {
-        if !cl_forbidden
-            && !(method == FastMethod::Head && bytes.is_empty())
-            && (code != 304 || !bytes.is_empty())
-        {
+        if !cl_forbidden && !(method == FastMethod::Head && bytes.is_empty()) {
             write_buf.extend_from_slice(b"content-length: ");
             push_usize_ascii(write_buf, bytes.len());
             write_buf.extend_from_slice(b"\r\n");
@@ -675,12 +866,12 @@ async fn write_worker_response(
         write_buf.extend_from_slice(b"\r\n");
 
         if body_forbidden || bytes.is_empty() {
-            stream.write_all(write_buf).await
+            write_all_with_timeout(stream, write_buf).await
         } else if bytes.len() <= INLINE_BODY_WRITE_LIMIT {
             write_buf.extend_from_slice(&bytes);
-            stream.write_all(write_buf).await
+            write_all_with_timeout(stream, write_buf).await
         } else {
-            write_two_slices(stream, write_buf, &bytes).await
+            write_two_slices_with_timeout(stream, write_buf, &bytes).await
         }
     } else {
         if !body_forbidden {
@@ -695,7 +886,7 @@ async fn write_worker_response(
             write_buf.extend_from_slice(b"connection: close\r\n");
         }
         write_buf.extend_from_slice(b"\r\n");
-        stream.write_all(write_buf).await?;
+        write_all_with_timeout(stream, write_buf).await?;
 
         if !body_forbidden {
             while let Some(chunk) = output.body.recv().await {
@@ -709,13 +900,13 @@ async fn write_worker_response(
                 if chunk.len() <= INLINE_BODY_WRITE_LIMIT {
                     write_buf.extend_from_slice(&chunk);
                     write_buf.extend_from_slice(b"\r\n");
-                    stream.write_all(write_buf).await?;
+                    write_all_with_timeout(stream, write_buf).await?;
                 } else {
-                    write_two_slices(stream, write_buf, &chunk).await?;
-                    stream.write_all(b"\r\n").await?;
+                    write_two_slices_with_timeout(stream, write_buf, &chunk).await?;
+                    write_all_with_timeout(stream, b"\r\n").await?;
                 }
             }
-            stream.write_all(b"0\r\n\r\n").await?;
+            write_all_with_timeout(stream, b"0\r\n\r\n").await?;
         }
         Ok(())
     }
@@ -767,7 +958,7 @@ async fn write_error_response(
     if method != FastMethod::Head {
         write_buf.extend_from_slice(&body);
     }
-    stream.write_all(write_buf).await
+    write_all_with_timeout(stream, write_buf).await
 }
 
 fn write_safe_worker_headers(out: &mut Vec<u8>, source: &[(String, String)]) -> bool {
@@ -786,7 +977,12 @@ fn write_safe_worker_headers(out: &mut Vec<u8>, source: &[(String, String)]) -> 
     });
 
     let mut saw_date = false;
+    let mut emitted_count = 0usize;
+    let mut emitted_bytes = 0usize;
     for (name, value) in source {
+        if emitted_count >= MAX_RESPONSE_HEADERS {
+            break;
+        }
         let trimmed = name.trim();
         let normalized: std::borrow::Cow<'_, str> =
             if trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -813,9 +1009,17 @@ fn write_safe_worker_headers(out: &mut Vec<u8>, source: &[(String, String)]) -> 
         {
             continue;
         }
-        // Match `HeaderName::from_bytes(name.as_bytes())` and `HeaderValue::try_from(value)`.
-        if !is_valid_token(name.as_bytes()) || !is_valid_response_header_value(value.as_bytes()) {
+        // Match `HeaderName::from_bytes(name.as_bytes())` and `HeaderValue::try_from(value)`,
+        // with bounded name length and aggregate response header budget.
+        if name.len() > MAX_FAST_HEADER_NAME_BYTES
+            || !is_valid_token(name.as_bytes())
+            || !is_valid_response_header_value(value.as_bytes())
+        {
             continue;
+        }
+        let line_len = normalized.len() + 2 + value.len() + 2;
+        if emitted_bytes.saturating_add(line_len) > MAX_RESPONSE_HEADER_TOTAL_BYTES {
+            break;
         }
         if normalized == "date" {
             saw_date = true;
@@ -824,6 +1028,8 @@ fn write_safe_worker_headers(out: &mut Vec<u8>, source: &[(String, String)]) -> 
         out.extend_from_slice(b": ");
         out.extend_from_slice(value.as_bytes());
         out.extend_from_slice(b"\r\n");
+        emitted_count += 1;
+        emitted_bytes += line_len;
     }
     saw_date
 }
@@ -843,14 +1049,65 @@ fn write_status_line(out: &mut Vec<u8>, status: StatusCode) {
     out.extend_from_slice(b"\r\n");
 }
 
-async fn write_two_slices(
+/// Writes all bytes in `buf` while enforcing `WRITE_PROGRESS_TIMEOUT` per
+/// stalled write without arming a timer when the socket accepts immediately.
+async fn write_all_with_timeout(stream: &mut LaneTcpStream, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        let written = poll_fn(|cx| match Pin::new(&mut *stream).poll_write(cx, buf) {
+            Poll::Ready(res) => Poll::Ready(res),
+            Poll::Pending => {
+                let timer = sleep
+                    .get_or_insert_with(|| Box::pin(tokio::time::sleep(WRITE_PROGRESS_TIMEOUT)));
+                if timer.as_mut().poll(cx).is_ready() {
+                    Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "response write timed out",
+                    )))
+                } else {
+                    Poll::Pending
+                }
+            }
+        })
+        .await?;
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "failed to write response to socket",
+            ));
+        }
+        buf = &buf[written..];
+    }
+    Ok(())
+}
+
+async fn write_two_slices_with_timeout(
     stream: &mut LaneTcpStream,
     mut first: &[u8],
     mut second: &[u8],
 ) -> io::Result<()> {
     while !first.is_empty() {
-        let slices = [IoSlice::new(first), IoSlice::new(second)];
-        let written = stream.write_vectored(&slices).await?;
+        let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+        let written = poll_fn(|cx| {
+            let slices = [IoSlice::new(first), IoSlice::new(second)];
+            match Pin::new(&mut *stream).poll_write_vectored(cx, &slices) {
+                Poll::Ready(res) => Poll::Ready(res),
+                Poll::Pending => {
+                    let timer = sleep.get_or_insert_with(|| {
+                        Box::pin(tokio::time::sleep(WRITE_PROGRESS_TIMEOUT))
+                    });
+                    if timer.as_mut().poll(cx).is_ready() {
+                        Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "response write timed out",
+                        )))
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            }
+        })
+        .await?;
         if written == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
@@ -866,9 +1123,56 @@ async fn write_two_slices(
         }
     }
     if !second.is_empty() {
-        stream.write_all(second).await?;
+        write_all_with_timeout(stream, second).await?;
     }
     Ok(())
+}
+
+/// Validates RFC 9112 / RFC 3986 origin-form (`absolute-path [ "?" query ]`)
+/// including well-formed `%XX` percent escapes.
+#[inline]
+fn is_valid_origin_form_target(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len()
+                || !bytes[i + 1].is_ascii_hexdigit()
+                || !bytes[i + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        let valid = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+                    | b'?'
+            );
+        if !valid {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 #[inline]
@@ -1045,6 +1349,7 @@ fn log_io_error(remote_addr: SocketAddr, error: io::Error) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn format_http_date_matches_rfc7231_vectors() {
@@ -1088,12 +1393,15 @@ mod tests {
             b"GET /text HTTP/1.1\r\nX-No-Host: 1",
             b"GET /text HTTP/1.1\r\nHost: a.example.com\r\nHost: b.example.com",
             b"GET /text HTTP/1.1\r\nHost: hello.example.com\r\nContent-Length: 5",
+            b"GET /text HTTP/1.1\r\nHost: hello.example.com\r\nContent-Length: 0\r\nContent-Length: 0",
             b"GET /text HTTP/1.1\r\nHost: hello.example.com\r\nTransfer-Encoding: chunked",
             b"GET /text HTTP/1.1\r\nHost: hello.example.com\r\nUpgrade: websocket",
             b"GET /text HTTP/1.1\r\nHost: hello.example.com\r\nTraceparent: 00-abc-def-01",
             b"GET /text HTTP/1.1\r\nHost : hello.example.com",
             b"GET /text HTTP/1.1\r\nHost: hello.example.com\r\n folded: value",
             b"GET http://hello.example.com/text HTTP/1.1\r\nHost: hello.example.com",
+            b"GET /bad%ZZescape HTTP/1.1\r\nHost: hello.example.com",
+            b"GET /bad\\slash HTTP/1.1\r\nHost: hello.example.com",
         ];
         for case in cases {
             assert!(
@@ -1336,6 +1644,128 @@ export default {
         let close_str = std::str::from_utf8(&close_out).unwrap();
         assert!(close_str.contains("connection: close\r\n"), "{close_str}");
         assert!(close_str.ends_with("\r\n\r\nhello-fast"), "{close_str}");
+
+        // 7. Missing or duplicate Host header on HTTP/1.1 returns 400 Bad Request
+        for bad_req in [
+            b"GET /text HTTP/1.1\r\nConnection: close\r\n\r\n".as_slice(),
+            b"GET /text HTTP/1.1\r\nHost: fast.example.com\r\nHost: fast.example.com\r\nConnection: close\r\n\r\n".as_slice(),
+        ] {
+            let mut bad_stream = TcpStream::connect(public_addr).await.unwrap();
+            bad_stream.write_all(bad_req).await.unwrap();
+            let mut bad_out = Vec::new();
+            timeout(Duration::from_secs(5), bad_stream.read_to_end(&mut bad_out))
+                .await
+                .unwrap()
+                .unwrap();
+            let bad_str = std::str::from_utf8(&bad_out).unwrap();
+            assert!(
+                bad_str.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "expected 400, got: {bad_str}"
+            );
+        }
+
+        // 8. Public GET /metrics does not bypass drain accounting
+        state.operations.begin_drain();
+        let mut drain_stream = TcpStream::connect(public_addr).await.unwrap();
+        drain_stream
+            .write_all(
+                b"GET /metrics HTTP/1.1\r\nHost: fast.example.com\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut drain_out = Vec::new();
+        timeout(
+            Duration::from_secs(5),
+            drain_stream.read_to_end(&mut drain_out),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let drain_str = std::str::from_utf8(&drain_out).unwrap();
+        assert!(
+            drain_str.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "expected 503 on public /metrics during drain, got: {drain_str}"
+        );
+        assert!(state.operations.resume());
+
+        let _ = shutdown_tx.send(());
+        let _ = timeout(Duration::from_secs(5), server_task).await;
+        state.runtime.shutdown().await.expect("shutdown");
+        let _ = tokio::fs::remove_dir_all(store_dir).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn fast_http1_closes_idle_first_byte_connection_on_header_timeout() {
+        use crate::deploy_tokens::DeployTokenStore;
+        use runtime::{RuntimeConfig, RuntimeService, RuntimeServiceConfig, RuntimeStorageConfig};
+        use std::path::PathBuf;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
+        use uuid::Uuid;
+
+        let store_dir = PathBuf::from(format!("./target/test-store-idle-{}", Uuid::new_v4()));
+        let rt = RuntimeService::start(RuntimeServiceConfig {
+            runtime: RuntimeConfig::default(),
+            storage: RuntimeStorageConfig {
+                store_dir: store_dir.clone(),
+                worker_store_enabled: false,
+                ..RuntimeStorageConfig::default()
+            },
+        })
+        .await
+        .expect("runtime start");
+        let deploy_tokens = DeployTokenStore::from_control_store(rt.control_store());
+        let state = AppState::new(
+            rt,
+            deploy_tokens,
+            1024 * 1024,
+            "example.com".to_string(),
+            Some("test-token".to_string()),
+        );
+        let public_addr = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let private_addr = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_state = state.clone();
+        let limits = ServerLimits {
+            header_read_timeout: Duration::from_millis(120),
+            ..ServerLimits::default()
+        };
+        let server_task = tokio::spawn(async move {
+            let _ = crate::serve_until(
+                public_addr,
+                private_addr,
+                server_state,
+                limits,
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await;
+        });
+
+        let mut stream = loop {
+            if let Ok(s) = TcpStream::connect(public_addr).await {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        // Send zero bytes and verify the server closes the connection shortly after 120ms.
+        let mut buf = [0u8; 64];
+        let n = timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("idle connection should time out instead of hanging")
+            .expect("read eof");
+        assert_eq!(n, 0, "expected clean EOF on first-byte timeout");
 
         let _ = shutdown_tx.send(());
         let _ = timeout(Duration::from_secs(5), server_task).await;

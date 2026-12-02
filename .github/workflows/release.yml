@@ -5,10 +5,7 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
@@ -17,8 +14,12 @@ concurrency:
 jobs:
   validate-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -32,37 +33,37 @@ jobs:
   runtime-binaries:
     needs: validate-release
     name: Runtime ${{ matrix.package }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
+        # wtime v0.1.x currently targets x86_64-unknown-linux-gnu.
         include:
           - runner: ubuntu-latest
             package: dd-runtime-linux-x64
             binary: dd_dev_runtime
-          - runner: ubuntu-24.04-arm
-            package: dd-runtime-linux-arm64
-            binary: dd_dev_runtime
-          - runner: macos-15-intel
-            package: dd-runtime-darwin-x64
-            binary: dd_dev_runtime
-          - runner: macos-15
-            package: dd-runtime-darwin-arm64
-            binary: dd_dev_runtime
-          - runner: windows-2025
-            package: dd-runtime-win32-x64
-            binary: dd_dev_runtime.exe
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.99.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked --profile dist -p dd_server --no-default-features --features websocket --bin dd_dev_runtime
+      - run: >-
+          cargo build --locked --profile dist
+          -p dd_server
+          --no-default-features
+          --features websocket,js-compiler,embed-bootstrap
+          --bin dd_dev_runtime
       - name: Smoke binary
         shell: bash
         run: target/dist/${{ matrix.binary }} --help
-      - name: Stage npm package
+      - name: Stage runtime package
         shell: bash
         run: |
           mkdir -p packages/${{ matrix.package }}/bin
@@ -75,19 +76,28 @@ jobs:
       - uses: actions/attest-build-provenance@v4
         with:
           create-storage-record: false
-          subject-path: target/dist/${{ matrix.binary }}
+          subject-path: |
+            packages/${{ matrix.package }}/bin/${{ matrix.binary }}
+            packages/${{ matrix.package }}/package.json
+            packages/${{ matrix.package }}/README.md
 
   linux-platform:
     needs: validate-release
     name: Linux platform binaries and SBOM
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.99.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked --profile dist -p dd_server -p cli --no-default-features --features dd_server/websocket,dd_server/otel
+      - run: cargo build --locked --profile dist -p dd_server --bin dd_server -p cli --bin cli
       - run: target/dist/dd_server --help
       - run: target/dist/cli --help
       - uses: anchore/sbom-action@v0
@@ -102,68 +112,153 @@ jobs:
             target/dist/dd_server
             target/dist/cli
             dd-linux-x64.spdx.json
+          if-no-files-found: error
       - uses: actions/attest-build-provenance@v4
         with:
           create-storage-record: false
           subject-path: |
             target/dist/dd_server
             target/dist/cli
+            dd-linux-x64.spdx.json
 
-  github-release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [runtime-binaries, linux-platform]
+  linux-runtime-only:
+    needs: validate-release
+    name: Linux runtime-only server (dist-small)
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Build runtime-only dd_server and companion assets
+        run: |
+          mkdir -p dist-runtime-only/assets
+          SCRIPTW_EXPORT_ASSETS_DIR="$PWD/dist-runtime-only/assets" \
+          SCRIPTW_INTL_DATA_PATH="$PWD/dist-runtime-only/assets/intl-data.pack" \
+          SCRIPTW_RUNTIME_NATIVE_PATH="$PWD/dist-runtime-only/assets/scriptw-runtime.so" \
+          DD_EXPORT_ASSETS_DIR="$PWD/dist-runtime-only/assets" \
+          cargo build --locked --profile dist-small \
+            -p dd_server --bin dd_server \
+            --no-default-features \
+            --features dd_server/websocket,dd_server/otel,dd_server/external-assets
+          cp target/dist-small/dd_server dist-runtime-only/dd_server
+      - run: dist-runtime-only/dd_server --help
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dd-linux-runtime-only
+          path: dist-runtime-only
+          if-no-files-found: error
+      - uses: actions/attest-build-provenance@v4
+        with:
+          create-storage-record: false
+          subject-path: |
+            dist-runtime-only/dd_server
+            dist-runtime-only/assets/bootstrap.wtmn
+            dist-runtime-only/assets/scriptw-runtime.so
+            dist-runtime-only/assets/intl-data.pack
+
+  package-and-verify:
+    needs: [runtime-binaries, linux-platform, linux-runtime-only]
+    name: Package and verify Linux release assets
+    permissions:
+      contents: read
+      attestations: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
-      - name: Archive release assets
+      - name: Verify build provenance attestations before execution
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_DIGEST: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for artifact in \
+            artifacts/dd-runtime-linux-x64/bin/dd_dev_runtime \
+            artifacts/dd-runtime-linux-x64/package.json \
+            artifacts/dd-runtime-linux-x64/README.md \
+            artifacts/dd-linux-platform/target/dist/dd_server \
+            artifacts/dd-linux-platform/target/dist/cli \
+            artifacts/dd-linux-platform/dd-linux-x64.spdx.json \
+            artifacts/dd-linux-runtime-only/dd_server \
+            artifacts/dd-linux-runtime-only/assets/bootstrap.wtmn \
+            artifacts/dd-linux-runtime-only/assets/scriptw-runtime.so \
+            artifacts/dd-linux-runtime-only/assets/intl-data.pack
+          do
+            verified=0
+            for attempt in 1 2 3; do
+              if gh attestation verify "$artifact" \
+                --repo "$GH_REPO" \
+                --signer-workflow "${GH_REPO}/.github/workflows/release.yml" \
+                --source-digest "$SOURCE_DIGEST" \
+                --deny-self-hosted-runners; then
+                verified=1
+                break
+              fi
+              echo "Retry ${attempt}/3 verifying attestation for ${artifact}..." >&2
+              sleep 2
+            done
+            if [ "$verified" -ne 1 ]; then
+              echo "Attestation verification failed for ${artifact}" >&2
+              exit 1
+            fi
+          done
+      - name: Archive and verify release assets
         run: python3 scripts/package-release-artifacts.py --verify-linux
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dd-verified-release
+          path: release
+          if-no-files-found: error
+
+  github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package-and-verify]
+    name: Publish GitHub release
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dd-verified-release
+          path: release
+      - name: Verify packaged checksums before publish
+        run: |
+          set -euo pipefail
+          cd release
+          sha256sum -c SHA256SUMS
+          expected=$'SHA256SUMS\ndd-cli-linux-x64\ndd-linux-x64.spdx.json\ndd-runtime-linux-x64.tar.gz\ndd-server-linux-x64\ndd-server-runtime-only-linux-x64.tar.gz'
+          actual="$(LC_ALL=C ls -1A)"
+          if [ "$actual" != "$expected" ]; then
+            echo "Unexpected release directory contents:" >&2
+            printf '%s\n' "$actual" >&2
+            exit 1
+          fi
       - name: Create or verify the GitHub release
         run: |
-          if ! gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          if ! gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --generate-notes
           fi
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-      - run: gh release upload "${GITHUB_REF_NAME}" release/* --clobber
+          RELEASE_TAG: ${{ github.ref_name }}
+      - name: Upload release assets
+        run: gh release upload "$RELEASE_TAG" release/* --clobber
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
-
-  npm-publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [runtime-binaries, github-release]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
-      - uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-      - name: Restore platform binaries
-        run: |
-          for directory in artifacts/dd-runtime-*; do
-            package="$(basename "$directory")"
-            rm -rf "packages/${package}"
-            cp -R "$directory" "packages/${package}"
-            chmod 755 "packages/${package}/bin/"*
-          done
-      - name: Publish platform and selector packages
-        run: |
-          for package in packages/dd-runtime-{darwin-arm64,darwin-x64,linux-arm64,linux-x64,win32-x64}; do
-            pnpm publish "$package" --provenance --access public --no-git-checks
-          done
-          pnpm publish packages/dd-runtime --provenance --access public --no-git-checks
-          pnpm publish packages/dd-vite --provenance --access public --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}

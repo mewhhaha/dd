@@ -132,15 +132,38 @@ impl WorkerHttpLanes {
         &self,
         worker: &str,
     ) -> Option<(Handle, OwnedSemaphorePermit, watch::Receiver<()>)> {
-        let mut map = self.inner.lock().ok()?;
-        let entry = map.get_mut(worker)?;
-        entry.lanes.retain(|existing| existing.strong_count() > 0);
-        let [single] = entry.lanes.as_slice() else {
-            return None;
+        // Release the registry lock before `lane` can drop (either on failed
+        // permit acquisition or function return), because `WorkerLane::drop`
+        // reacquires `self.inner` if the worker concurrently dropped its owner Arc.
+        let (lane, changes) = {
+            let mut map = self.inner.lock().ok()?;
+            let entry = map.get_mut(worker)?;
+            entry.lanes.retain(|existing| existing.strong_count() > 0);
+            let [single] = entry.lanes.as_slice() else {
+                return None;
+            };
+            (single.upgrade()?, entry.changes.subscribe())
         };
-        let lane = single.upgrade()?;
         let permit = lane.slot.clone().try_acquire_owned().ok()?;
-        let changes = entry.changes.subscribe();
         Some((lane.handle.clone(), permit, changes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lease_release_race_does_not_deadlock_registry() {
+        let lanes = WorkerHttpLanes::default();
+        for _ in 0..200 {
+            let lane = lanes.ready("race-worker");
+            let lease_lanes = lanes.clone();
+            let dropper = tokio::spawn(async move {
+                drop(lane);
+            });
+            let _ = lease_lanes.lease("race-worker");
+            dropper.await.expect("dropper task");
+        }
     }
 }

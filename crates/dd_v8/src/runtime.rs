@@ -249,11 +249,11 @@ impl CompressedHeapSnapshot {
     }
 
     fn load(&self, engine: &wasmtime::Engine) -> Result<Arc<EmbeddedSnapshot>, Error> {
-        {
-            let guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = guard.upgrade() {
-                return Ok(existing);
-            }
+        // Serialize cold decompress+decode under `self.live` so concurrent Weak
+        // misses share a single decoded snapshot instead of duplicating peak RAM.
+        let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.upgrade() {
+            return Ok(existing);
         }
         let raw = zstd::bulk::decompress(&self.compressed, self.uncompressed_len)
             .map_err(|e| Error::new(format!("bootstrap heap snapshot decompress failed: {e}")))?;
@@ -263,10 +263,6 @@ impl CompressedHeapSnapshot {
             .map_err(|e| Error::new(format!("bootstrap heap snapshot decode failed: {e}")))?;
         drop(raw);
         let arc = Arc::new(decoded);
-        let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.upgrade() {
-            return Ok(existing);
-        }
         *guard = Arc::downgrade(&arc);
         Ok(arc)
     }
@@ -335,6 +331,63 @@ pub fn bundle_source_sha256(source: &str) -> [u8; 32] {
     sha256_bytes(source.as_bytes())
 }
 
+static HIBERNATION_AUTH_KEY: LazyLock<[u8; 32]> = LazyLock::new(|| {
+    let mut key = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut urandom) = std::fs::File::open("/dev/urandom")
+            && urandom.read_exact(&mut key).is_ok()
+        {
+            return key;
+        }
+    }
+    // Fallback entropy mix on platforms without /dev/urandom.
+    use sha2::Digest as _;
+    use std::hash::{BuildHasher as _, Hasher as _};
+    let mut hasher = sha2::Sha256::new();
+    for _ in 0..4 {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u32(std::process::id());
+        hasher.update(h.finish().to_le_bytes());
+    }
+    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.update(dur.as_nanos().to_le_bytes());
+    }
+    hasher.finalize().into()
+});
+
+fn hmac_sha256_hibernation(data: &[u8]) -> [u8; 32] {
+    use sha2::Digest as _;
+    let key = *HIBERNATION_AUTH_KEY;
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = sha2::Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = sha2::Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    outer.finalize().into()
+}
+
+fn ct_eq_32(a: &[u8; 32], b: &[u8]) -> bool {
+    if b.len() != 32 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
 pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     use sha2::Digest as _;
     sha2::Sha256::digest(bytes).into()
@@ -348,6 +401,18 @@ fn verify_open_file_sha256(
     use sha2::Digest as _;
     use std::io::{Read as _, Seek as _, SeekFrom};
 
+    let metadata = file.metadata().map_err(|error| {
+        Error::new(format!(
+            "failed to stat precompiled bundle {}: {error}",
+            path.display()
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(Error::new(format!(
+            "precompiled bundle {} is not a regular file",
+            path.display()
+        )));
+    }
     file.seek(SeekFrom::Start(0)).map_err(|error| {
         Error::new(format!(
             "failed to rewind precompiled bundle {}: {error}",
@@ -386,7 +451,15 @@ fn verify_open_file_sha256(
 
 /// Registers a build-time precompiled native program image for a snapshot bundle
 /// produced by `precompile_snapshot_bundle`.
-pub fn register_precompiled_bundle(source_sha256: [u8; 32], serialized_program: &'static [u8]) {
+///
+/// # Safety
+/// `serialized_program` must be unmodified native code produced by
+/// `precompile_snapshot_bundle` for this exact compiler, target, and engine
+/// configuration.
+pub unsafe fn register_precompiled_bundle(
+    source_sha256: [u8; 32],
+    serialized_program: &'static [u8],
+) {
     if serialized_program.is_empty() {
         return;
     }
@@ -401,7 +474,12 @@ pub fn register_precompiled_bundle(source_sha256: [u8; 32], serialized_program: 
 
 /// Registers an on-disk build-time precompiled native program image verified
 /// against `expected_file_sha256` and mapped zero-copy when loaded.
-pub fn register_precompiled_bundle_file(
+///
+/// # Safety
+/// The file matching `expected_file_sha256` must be unmodified native code
+/// produced by `precompile_snapshot_bundle` for this exact build, and must
+/// remain immutable on disk while mapped for the lifetime of the process.
+pub unsafe fn register_precompiled_bundle_file(
     source_sha256: [u8; 32],
     path: impl Into<std::path::PathBuf>,
     expected_file_sha256: [u8; 32],
@@ -2263,9 +2341,11 @@ impl JsRuntime {
         drop(guest_wasm_bytes);
         drop(meta_prefix);
 
-        // Trailing SHA-256 integrity digest over header + payload.
-        let digest = sha256_bytes(&out);
-        out.extend_from_slice(&digest);
+        // Trailing per-process HMAC-SHA256 authentication tag over header + payload
+        // so only hibernation images produced by this live process can reach
+        // native snapshot deserialization in `wake`.
+        let mac = hmac_sha256_hibernation(&out);
+        out.extend_from_slice(&mac);
         out.shrink_to_fit();
 
         let op_state = Rc::clone(&self.state.op_state);
@@ -2311,10 +2391,10 @@ impl JsRuntime {
             return Err(Error::new("invalid dd_v8 hibernation snapshot header"));
         }
         let body_end = bytes.len() - 32;
-        let expected_digest = sha256_bytes(&bytes[..body_end]);
-        if expected_digest != bytes[body_end..] {
+        let expected_mac = hmac_sha256_hibernation(&bytes[..body_end]);
+        if !ct_eq_32(&expected_mac, &bytes[body_end..]) {
             return Err(Error::new(
-                "dd_v8 hibernation snapshot SHA-256 integrity check failed",
+                "dd_v8 hibernation snapshot authentication check failed",
             ));
         }
 
@@ -4075,33 +4155,33 @@ fn reclaim_clean_file_backed_vmas(host_text_only: bool) {
         };
         let self_fn_addr = reclaim_clean_file_backed_vmas as *const () as usize;
 
-        let mut ranges: Vec<(usize, usize)> = Vec::new();
-        let mut cur_range: Option<(usize, usize)> = None;
+        let mut ranges: Vec<(usize, usize, String, bool)> = Vec::new();
+        let mut host_exe_path: Option<String> = None;
+        let mut cur_range: Option<(usize, usize, String, bool)> = None;
         let mut cur_eligible = false;
         let mut cur_pss_kib: usize = 0;
-        let mut cur_private_dirty_kib: usize = 0;
-        let mut cur_swap_kib: usize = 0;
+        let mut cur_private_dirty_kib: Option<usize> = None;
+        let mut cur_swap_kib: Option<usize> = None;
 
-        let flush = |ranges: &mut Vec<(usize, usize)>,
-                     cur_range: &mut Option<(usize, usize)>,
+        let flush = |ranges: &mut Vec<(usize, usize, String, bool)>,
+                     cur_range: &mut Option<(usize, usize, String, bool)>,
                      cur_eligible: &mut bool,
                      cur_pss_kib: &mut usize,
-                     cur_private_dirty_kib: &mut usize,
-                     cur_swap_kib: &mut usize| {
-            if let Some((start, end)) = cur_range.take()
+                     cur_private_dirty_kib: &mut Option<usize>,
+                     cur_swap_kib: &mut Option<usize>| {
+            if let Some((start, end, path, is_self_text)) = cur_range.take()
                 && *cur_eligible
                 && *cur_pss_kib > 0
-                && *cur_private_dirty_kib == 0
-                && *cur_swap_kib == 0
+                && *cur_private_dirty_kib == Some(0)
+                && *cur_swap_kib == Some(0)
                 && end > start
-                && (!host_text_only || (start <= self_fn_addr && self_fn_addr < end))
             {
-                ranges.push((start, end - start));
+                ranges.push((start, end - start, path, is_self_text));
             }
             *cur_eligible = false;
             *cur_pss_kib = 0;
-            *cur_private_dirty_kib = 0;
-            *cur_swap_kib = 0;
+            *cur_private_dirty_kib = None;
+            *cur_swap_kib = None;
         };
 
         for line in smaps.lines() {
@@ -4139,7 +4219,12 @@ fn reclaim_clean_file_backed_vmas(host_text_only: bool) {
                         usize::from_str_radix(end_hex, 16),
                     )
                 {
-                    cur_range = Some((start, end));
+                    let is_self_text =
+                        perms == "r-xp" && start <= self_fn_addr && self_fn_addr < end;
+                    if is_self_text {
+                        host_exe_path = Some(path.clone());
+                    }
+                    cur_range = Some((start, end, path, is_self_text));
                     cur_eligible = true;
                 }
             } else if cur_eligible {
@@ -4150,17 +4235,10 @@ fn reclaim_clean_file_backed_vmas(host_text_only: bool) {
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0);
                 } else if let Some(val) = line.strip_prefix("Private_Dirty:") {
-                    cur_private_dirty_kib = val
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(1);
+                    cur_private_dirty_kib =
+                        val.split_whitespace().next().and_then(|s| s.parse().ok());
                 } else if let Some(val) = line.strip_prefix("Swap:") {
-                    cur_swap_kib = val
-                        .split_whitespace()
-                        .next()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(1);
+                    cur_swap_kib = val.split_whitespace().next().and_then(|s| s.parse().ok());
                 }
             }
         }
@@ -4173,14 +4251,29 @@ fn reclaim_clean_file_backed_vmas(host_text_only: bool) {
             &mut cur_swap_kib,
         );
 
-        for (start, len) in ranges {
-            // SAFETY: every `(start, len)` is an immutable, non-writable,
-            // clean (`Private_Dirty == 0`, `Swap == 0`) file-backed VMA owned
-            // by this process; on Linux `MADV_NOHUGEPAGE` prevents 2 MiB
-            // file-backed THP inflation, `MADV_RANDOM` disables 64 KiB
-            // speculative fault-around so subsequent accesses map only the
-            // exact 4 KiB pages touched, and `MADV_DONTNEED` safely drops PTEs
-            // and reloads unchanged bytes from page cache on demand.
+        let is_lifetime_pinned_asset = |path: &str| {
+            host_exe_path.as_deref() == Some(path)
+                || path.ends_with("/bootstrap.wtmn")
+                || path.ends_with("/scriptw-runtime.so")
+                || path.ends_with("/intl-data.pack")
+        };
+
+        for (start, len, path, is_self_text) in ranges {
+            let allowed = if host_text_only {
+                is_self_text
+            } else {
+                is_lifetime_pinned_asset(&path)
+            };
+            if !allowed {
+                continue;
+            }
+            // SAFETY: every `(start, len)` belongs to a lifetime-pinned,
+            // immutable, non-writable, clean (`Private_Dirty == 0`,
+            // `Swap == 0`) file-backed VMA (either the host executable or a
+            // permanently mapped companion asset); on Linux `MADV_NOHUGEPAGE`
+            // prevents 2 MiB file-backed THP inflation, `MADV_RANDOM` disables
+            // speculative readahead, and `MADV_DONTNEED` drops clean PTEs
+            // safely so unchanged bytes reload from page cache on demand.
             unsafe {
                 let _ = madvise(start as *mut std::ffi::c_void, len, MADV_NOHUGEPAGE);
                 let _ = madvise(start as *mut std::ffi::c_void, len, MADV_RANDOM);
