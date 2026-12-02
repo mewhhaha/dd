@@ -90,6 +90,7 @@ pub async fn build_bootstrap_snapshot() -> Result<&'static [u8]> {
                 .snapshot()
                 .map_err(runtime_error);
             dd_v8::reclaim_process_allocator_pages();
+            dd_v8::reclaim_cold_file_backed_pages();
             result
         })
         .as_deref()

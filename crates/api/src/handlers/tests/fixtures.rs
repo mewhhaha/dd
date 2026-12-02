@@ -13,6 +13,13 @@ pub(super) struct TestState {
 
 impl TestState {
     pub(super) async fn new(public_base_domain: &str) -> Self {
+        Self::with_runtime_config(public_base_domain, runtime::RuntimeConfig::default()).await
+    }
+
+    pub(super) async fn with_runtime_config(
+        public_base_domain: &str,
+        runtime_config: runtime::RuntimeConfig,
+    ) -> Self {
         let store_dir = PathBuf::from(format!("./target/test-store-api-{}", Uuid::new_v4()));
         let storage = RuntimeStorageConfig {
             store_dir: store_dir.clone(),
@@ -20,7 +27,7 @@ impl TestState {
             ..RuntimeStorageConfig::default()
         };
         let runtime = RuntimeService::start(RuntimeServiceConfig {
-            runtime: Default::default(),
+            runtime: runtime_config,
             storage,
         })
         .await

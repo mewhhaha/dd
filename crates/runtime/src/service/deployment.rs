@@ -55,6 +55,7 @@ impl DeploymentValidator {
                         .map_err(|error| PlatformError::bad_request(error.to_string()));
                     let _ = reply.send(result);
                     dd_v8::reclaim_process_allocator_pages();
+                    dd_v8::reclaim_cold_file_backed_pages();
                 })
                 .map_err(|error| {
                     PlatformError::internal(format!("starting wasm deployment validator: {error}"))
@@ -117,6 +118,7 @@ impl DeploymentValidator {
                 })();
                 let _ = reply.send(result);
                 dd_v8::reclaim_process_allocator_pages();
+                dd_v8::reclaim_cold_file_backed_pages();
             })
             .map_err(|error| {
                 PlatformError::internal(format!("starting deployment validator: {error}"))

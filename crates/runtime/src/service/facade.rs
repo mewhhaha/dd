@@ -99,6 +99,7 @@ pub struct RuntimeService {
     deployment_order: Arc<tokio::sync::Mutex<()>>,
     deployment_stopping: tokio::sync::watch::Sender<bool>,
     prewarm_workers: Arc<[String]>,
+    prewarm_on_deploy: bool,
     temporary_worker_ttl: Duration,
     pub(super) _module_registry: crate::module_registry::ModuleRegistry,
     storage: RuntimeStorageConfig,

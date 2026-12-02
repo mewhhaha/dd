@@ -107,7 +107,14 @@ async fn private_invoke_serves_asset_before_worker_code() {
 #[tokio::test]
 #[serial]
 async fn public_host_invoke_serves_assets_for_public_workers() {
-    let state = TestState::new("example.com").await;
+    let state = TestState::with_runtime_config(
+        "example.com",
+        runtime::RuntimeConfig {
+            prewarm_on_deploy: false,
+            ..runtime::RuntimeConfig::default()
+        },
+    )
+    .await;
     state
         .app()
         .runtime
@@ -212,7 +219,14 @@ async fn public_host_asset_miss_falls_back_to_worker() {
 #[tokio::test]
 #[serial]
 async fn public_host_asset_catalog_swaps_on_redeploy_without_isolate_work() {
-    let state = TestState::new("example.com").await;
+    let state = TestState::with_runtime_config(
+        "example.com",
+        runtime::RuntimeConfig {
+            prewarm_on_deploy: false,
+            ..runtime::RuntimeConfig::default()
+        },
+    )
+    .await;
     state
         .app()
         .runtime

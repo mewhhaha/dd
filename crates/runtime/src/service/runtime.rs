@@ -688,8 +688,8 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                         if inspector.as_ref().is_some_and(InspectorRegistry::wait_for_debugger) {
                             js_runtime.wait_for_debugger();
                         }
-                        if !snapshot_preloaded
-                            && let Err(error) =
+                        if !snapshot_preloaded {
+                            if let Err(error) =
                                 crate::engine::load_worker_source(&mut js_runtime, &source).await
                             {
                                 let _ = event_tx.send(RuntimeEvent::IsolateFailed {
@@ -700,6 +700,11 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                 }).await;
                                 return;
                             }
+                            if activate.is_some() {
+                                dd_v8::reclaim_process_allocator_pages();
+                                dd_v8::reclaim_cold_file_backed_pages();
+                            }
+                        }
                         if let Err(error) =
                             install_worker_deployment_config(&mut js_runtime, (*deployment_config).clone())
                         {

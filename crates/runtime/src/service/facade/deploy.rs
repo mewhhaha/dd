@@ -296,7 +296,12 @@ impl RuntimeService {
                     .map_err(|_| PlatformError::internal("deployment check channel closed"))??;
             }
             let deployment_id = deployment_id.unwrap_or_else(|| Uuid::new_v4().to_string());
-            let mut staged = if service.prewarm_workers.contains(&prepared.worker_name) {
+            let should_stage = if service.prewarm_workers.is_empty() {
+                service.prewarm_on_deploy
+            } else {
+                service.prewarm_workers.contains(&prepared.worker_name)
+            };
+            let mut staged = if should_stage {
                 service
                     .stage_deployment(Arc::clone(&prepared), &deployment_id)
                     .await?
@@ -352,6 +357,8 @@ impl RuntimeService {
                     .activate_deployment(&prepared.worker_name, &deployment_id)
                     .await?;
             }
+            dd_v8::reclaim_process_allocator_pages();
+            dd_v8::reclaim_cold_host_text_pages();
             let (reply, receive) = oneshot::channel();
             service
                 .sender
@@ -381,6 +388,10 @@ impl RuntimeService {
         prepared: Arc<PreparedWorkerDeployment>,
         deployment_id: &str,
     ) -> Result<Option<StagedDeploymentGuard>> {
+        let _validation_slot = Arc::clone(&self.deployment_validator.slots)
+            .acquire_owned()
+            .await
+            .map_err(|_| PlatformError::internal("deployment validator is closed"))?;
         let attempt = Uuid::new_v4();
         let mut guard = StagedDeploymentGuard {
             sender: self.cancel_sender.clone(),

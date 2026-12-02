@@ -311,6 +311,7 @@ impl RuntimeService {
         });
         let temporary_worker_ttl = runtime.temporary_worker_ttl;
         let prewarm_workers = std::mem::take(&mut runtime.prewarm_workers).into();
+        let prewarm_on_deploy = runtime.prewarm_on_deploy;
         let request_body_budget = Arc::new(tokio::sync::Semaphore::new(
             runtime.max_buffered_request_bytes,
         ));
@@ -367,6 +368,7 @@ impl RuntimeService {
             deployment_stopping: tokio::sync::watch::channel(false).0,
             temporary_worker_ttl,
             prewarm_workers,
+            prewarm_on_deploy,
             _module_registry: module_registry,
             storage,
             shutdown,

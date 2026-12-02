@@ -115,6 +115,10 @@ struct Cli {
     #[arg(long, env = "DD_RUNTIME_PREWARM_WORKERS", value_delimiter = ',')]
     runtime_prewarm_workers: Vec<String>,
 
+    /// Stage and keep the first validated isolate during deployment when capacity is available.
+    #[arg(long, env = "DD_RUNTIME_PREWARM_ON_DEPLOY")]
+    runtime_prewarm_on_deploy: Option<bool>,
+
     #[arg(
         long = "memory-outbox-max-concurrent-shards",
         env = "DD_MEMORY_OUTBOX_MAX_CONCURRENT_SHARDS"
@@ -149,8 +153,16 @@ struct Cli {
     runtime_io_hibernate_storage: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    runtime::configure_process_allocator();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| PlatformError::internal(format!("tokio runtime init failed: {error}")))?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<()> {
     let cli = Cli::parse();
     if let Some(dir) = cli.assets_dir {
         runtime::configure_external_assets_dir(&dir)?;
@@ -218,6 +230,9 @@ async fn main() -> Result<()> {
         .map(|worker| worker.trim().to_owned())
         .filter(|worker| !worker.is_empty())
         .collect();
+    if let Some(value) = cli.runtime_prewarm_on_deploy {
+        server_config.runtime.runtime.prewarm_on_deploy = value;
+    }
     if let Some(value) = cli.memory_outbox_max_concurrent_shards {
         server_config
             .runtime

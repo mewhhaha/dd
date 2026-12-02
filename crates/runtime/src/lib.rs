@@ -13,6 +13,7 @@ mod web;
 pub mod worker_http;
 
 pub use cache::{CacheLookup, CacheRequest, CacheResponse};
+pub use dd_v8::configure_process_allocator;
 pub use external_assets::{
     BOOTSTRAP_ASSET_FILENAME, INTL_DATA_ASSET_FILENAME, RUNTIME_NATIVE_ASSET_FILENAME,
     configure_external_assets_dir,

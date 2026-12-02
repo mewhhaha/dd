@@ -246,7 +246,7 @@ pub(crate) fn shared_engine() -> Result<&'static wasmtime::Engine, Error> {
             config.cranelift_opt_level(wasmtime::OptLevel::Speed);
             // Keep per-isolate semi-space footprint tight (grows automatically on demand
             // up to the 8 GiB virtual reservation and shrinks back after transient bursts).
-            config.gc_heap_initial_size(8 << 20);
+            config.gc_heap_initial_size(4 << 20);
             // Allow unbounded runtimes (e.g. >2 GiB typed-array views plus wire copies)
             // to use the full 8 GiB virtual semi-space reserved by wtime-aot-host.
             config.gc_heap_reservation(8u64 << 30);
@@ -3963,6 +3963,172 @@ fn register_dd_foreigns(
     Ok(())
 }
 
+/// Releases resident page-table entries for clean, read-only, file-backed code
+/// and `.rodata` mappings on Linux (`madvise(MADV_DONTNEED)`) after one-time
+/// startup phases such as bootstrap snapshot capture or worker compilation.
+///
+/// Pages stay warm in the kernel page cache (so hot serving paths soft-fault
+/// back from RAM without disk I/O), while one-time setup/compiler pages drop
+/// out of process PSS. Writable VMAs and any mapping with `Private_Dirty > 0`
+/// (such as `.data.rel.ro`) or swap pages are strictly skipped.
+pub fn reclaim_cold_file_backed_pages() {
+    reclaim_clean_file_backed_vmas(false);
+}
+
+/// Releases resident page-table entries only for the host executable's own
+/// `.text` VMA (containing this function) after one-time host operations such
+/// as ControlStore/Turso deployment writes, leaving warm guest/runtime
+/// `dd_bootstrap.wtmn` and `scriptw-runtime` VMAs resident.
+pub fn reclaim_cold_host_text_pages() {
+    reclaim_clean_file_backed_vmas(true);
+}
+
+fn reclaim_clean_file_backed_vmas(host_text_only: bool) {
+    #[cfg(not(target_os = "linux"))]
+    let _ = host_text_only;
+    #[cfg(target_os = "linux")]
+    {
+        const MADV_DONTNEED: std::ffi::c_int = 4;
+
+        unsafe extern "C" {
+            fn madvise(
+                addr: *mut std::ffi::c_void,
+                length: usize,
+                advice: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+
+        static RECLAIM_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+        if RECLAIM_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        struct ResetGuard;
+        impl Drop for ResetGuard {
+            fn drop(&mut self) {
+                RECLAIM_IN_PROGRESS.store(false, Ordering::Release);
+            }
+        }
+        let _guard = ResetGuard;
+
+        let Ok(smaps) = std::fs::read_to_string("/proc/self/smaps") else {
+            return;
+        };
+        let self_fn_addr = reclaim_clean_file_backed_vmas as *const () as usize;
+
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut cur_range: Option<(usize, usize)> = None;
+        let mut cur_eligible = false;
+        let mut cur_pss_kib: usize = 0;
+        let mut cur_private_dirty_kib: usize = 0;
+        let mut cur_swap_kib: usize = 0;
+
+        let flush = |ranges: &mut Vec<(usize, usize)>,
+                     cur_range: &mut Option<(usize, usize)>,
+                     cur_eligible: &mut bool,
+                     cur_pss_kib: &mut usize,
+                     cur_private_dirty_kib: &mut usize,
+                     cur_swap_kib: &mut usize| {
+            if let Some((start, end)) = cur_range.take()
+                && *cur_eligible
+                && *cur_pss_kib > 0
+                && *cur_private_dirty_kib == 0
+                && *cur_swap_kib == 0
+                && end > start
+                && (!host_text_only || (start <= self_fn_addr && self_fn_addr < end))
+            {
+                ranges.push((start, end - start));
+            }
+            *cur_eligible = false;
+            *cur_pss_kib = 0;
+            *cur_private_dirty_kib = 0;
+            *cur_swap_kib = 0;
+        };
+
+        for line in smaps.lines() {
+            if let Some((addr_part, rest)) = line.split_once(' ')
+                && let Some((start_hex, end_hex)) = addr_part.split_once('-')
+                && !start_hex.is_empty()
+                && start_hex.bytes().all(|b| b.is_ascii_hexdigit())
+                && end_hex.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                flush(
+                    &mut ranges,
+                    &mut cur_range,
+                    &mut cur_eligible,
+                    &mut cur_pss_kib,
+                    &mut cur_private_dirty_kib,
+                    &mut cur_swap_kib,
+                );
+                let mut cols = rest.split_whitespace();
+                let perms = cols.next().unwrap_or("");
+                let _offset = cols.next();
+                let _dev = cols.next();
+                let inode = cols.next().unwrap_or("0");
+                let path = cols.collect::<Vec<_>>().join(" ");
+                let is_clean_ro_private = if host_text_only {
+                    perms == "r-xp"
+                } else {
+                    perms == "r-xp" || perms == "r--p"
+                };
+                let is_real_file =
+                    inode != "0" && path.starts_with('/') && !path.ends_with(" (deleted)");
+                if is_clean_ro_private
+                    && is_real_file
+                    && let (Ok(start), Ok(end)) = (
+                        usize::from_str_radix(start_hex, 16),
+                        usize::from_str_radix(end_hex, 16),
+                    )
+                {
+                    cur_range = Some((start, end));
+                    cur_eligible = true;
+                }
+            } else if cur_eligible {
+                if let Some(val) = line.strip_prefix("Pss:") {
+                    cur_pss_kib = val
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0);
+                } else if let Some(val) = line.strip_prefix("Private_Dirty:") {
+                    cur_private_dirty_kib = val
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1);
+                } else if let Some(val) = line.strip_prefix("Swap:") {
+                    cur_swap_kib = val
+                        .split_whitespace()
+                        .next()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1);
+                }
+            }
+        }
+        flush(
+            &mut ranges,
+            &mut cur_range,
+            &mut cur_eligible,
+            &mut cur_pss_kib,
+            &mut cur_private_dirty_kib,
+            &mut cur_swap_kib,
+        );
+
+        for (start, len) in ranges {
+            // SAFETY: every `(start, len)` is an immutable, non-writable,
+            // clean (`Private_Dirty == 0`, `Swap == 0`) file-backed VMA owned
+            // by this process; on Linux `MADV_DONTNEED` on clean file-backed
+            // mappings safely drops PTEs and reloads unchanged bytes from page
+            // cache on subsequent access.
+            unsafe {
+                let _ = madvise(start as *mut std::ffi::c_void, len, MADV_DONTNEED);
+            }
+        }
+    }
+}
+
 /// Hints the glibc allocator on Linux to return freed heap pages (`MADV_DONTNEED`)
 /// to the kernel after dropping a hibernated isolate's Wasm/GC/snapshot buffers.
 /// Concurrent callers coalesce lock-free so only one thread trims at a time and
@@ -4150,5 +4316,21 @@ fn map_engine_err(terminated: &AtomicBool, err: scriptw_engine::EngineError) -> 
         Error::terminated()
     } else {
         Error::new(msg)
+    }
+}
+
+#[cfg(test)]
+mod memory_reclaim_tests {
+    use super::*;
+
+    #[test]
+    fn reclaim_cold_file_backed_pages_and_allocator_config_are_safe() {
+        crate::platform::configure_process_allocator();
+        let sentinel = vec![42u8; 256 * 1024];
+        reclaim_cold_file_backed_pages();
+        reclaim_cold_host_text_pages();
+        reclaim_process_allocator_pages();
+        assert_eq!(sentinel.len(), 256 * 1024);
+        assert!(sentinel.iter().all(|&b| b == 42));
     }
 }

@@ -17,7 +17,12 @@ pub enum IoHibernationStorage {
 pub struct RuntimeConfig {
     pub min_isolates: usize,
     /// Workers whose deployments should start a serving isolate when capacity is available.
+    /// When empty, [`Self::prewarm_on_deploy`] controls whether newly deployed workers stage a
+    /// serving isolate during deployment.
     pub prewarm_workers: Vec<String>,
+    /// Stage and keep the first validated serving isolate during deployment when
+    /// [`Self::prewarm_workers`] is empty and global isolate capacity allows.
+    pub prewarm_on_deploy: bool,
     pub max_global_isolates: usize,
     pub max_isolates_per_worker: usize,
     pub max_inflight_per_isolate: usize,
@@ -73,6 +78,7 @@ impl Default for RuntimeConfig {
         Self {
             min_isolates: 0,
             prewarm_workers: Vec::new(),
+            prewarm_on_deploy: true,
             max_global_isolates: default_global_isolate_budget(),
             max_isolates_per_worker: default_global_isolate_budget(),
             max_inflight_per_isolate: 4,

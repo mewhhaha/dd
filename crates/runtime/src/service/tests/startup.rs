@@ -181,6 +181,7 @@ export default {
 async fn isolate_startup_does_not_block_manager_commands() {
     let service = test_service(RuntimeConfig {
         min_isolates: 0,
+        prewarm_on_deploy: false,
         max_isolates_per_worker: 4,
         max_inflight_per_isolate: 1,
         idle_ttl: Duration::from_secs(5),
