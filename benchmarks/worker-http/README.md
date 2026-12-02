@@ -6,18 +6,18 @@ Build dd with the `dist` profile (matching the Linux release workflow). Put the 
 
 ```sh
 cargo build --locked --profile dist -p dd_server --bin dd_server -p cli --bin cli \
-  --no-default-features --features dd_server/websocket,dd_server/otel
+  --no-default-features --features dd_server/websocket,dd_server/otel,dd_server/js-compiler,dd_server/embed-bootstrap
 taskset -c 4-7 python3 -B benchmarks/worker-http/run.py \
   --dd target/dist/dd_server --cli target/dist/cli \
   --workerd workerd --celld celld --rounds 8 --warmup 100 --requests 1000 \
   --thread-cpu --output /tmp/worker-http.json
 ```
 
-The December 2, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `7e92729` (Scriptw `52610c56`, wtime `2c02abad`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
+The December 2, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `3c9985e` (Scriptw `ed39e661`, wtime `2c02abad`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
 
 Each round starts fresh processes and rotates runtime order. Each route gets 100 warmups followed by 1,000 sequential requests on one persistent HTTP/1.1 connection. Timing includes the client, loopback, routing and worker response. The chart reports the median across rounds for each percentile. The p95 is the time within which 95% of requests completed in that round. Celld runs through `celld dev --no-watch`; its deployed service can have different costs. Startup, saturation throughput and hibernation require separate measurements.
 
-The first request is timed after deployment and TCP readiness, using a fresh connection. dd uses its default lazy startup in the chart. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. The paired runs below estimate changes between earlier dd revisions under shared conditions. The eight chart rounds are recorded in [results.json](results.json) and rendered in [comparison.svg](comparison.svg). Use Matplotlib to plot a new run.
+The first request is timed after deployment and TCP readiness, using a fresh connection. dd stages and keeps the validated serving isolate on deploy by default when global capacity allows. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. The paired runs below estimate changes between earlier dd revisions under shared conditions. The eight chart rounds are recorded in [results.json](results.json) and rendered in [comparison.svg](comparison.svg). Use Matplotlib to plot a new run.
 
 ```sh
 python3 -B benchmarks/worker-http/plot.py /tmp/worker-http.json /tmp/worker-http.svg
