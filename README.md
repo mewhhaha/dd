@@ -31,9 +31,9 @@ See the [worker examples](examples/), [architecture](docs/architecture.md), [Vit
 
 Eight runs of the same JavaScript worker on a Ryzen 7 7800X3D, with one local HTTP request in flight. Lower is better. The first request starts after the server is ready. Idle memory covers the server and its children.
 
-![Worker HTTP benchmark. Median text and JSON latency in microseconds for dd is 45 and 63, for workerd 59 and 69, and for celld 63 and 81. First request is 0.67, 0.55 and 0.64 ms, and idle memory is 32, 45 and 125 MiB.](benchmarks/worker-http/comparison.svg)
+![Worker HTTP benchmark. Median text and JSON latency in microseconds for dd is 41 and 56, for workerd 51 and 66, and for celld 60 and 81. First request is 0.66, 0.55 and 0.67 ms, and idle memory is 26.5, 38.6 and 116.5 MiB.](benchmarks/worker-http/comparison.svg)
 
-The chart uses the December 2, 2026 run of dd `3c9985e` (`dist` profile, default settings), workerd 2026-11-23 and celld v0.6.3 (`dev --no-watch`). Separate paired runs also measured multi-client concurrency, typed HTTP transfers, and runtime-only deployments. [Method and measurements](benchmarks/worker-http/)
+The chart uses the December 2, 2026 run of dd `9e76e93` (`dist` profile, default settings; Scriptw `ed39e661`, wtime `2c02abad`), workerd 2026-11-23 and celld v0.6.3 (`dev --no-watch`). Separate runs also measured the runtime-only `dist-small` profile (24 MiB `dd_server` binary + 63 MiB companion assets; 0.54 ms first request, 29.9 MiB idle PSS), multi-client concurrency, and typed HTTP transfers. [Method and measurements](benchmarks/worker-http/)
 
 ## Prior art
 

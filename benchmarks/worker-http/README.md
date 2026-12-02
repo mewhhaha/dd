@@ -9,13 +9,13 @@ cargo build --locked --profile dist -p dd_server --bin dd_server -p cli --bin cl
   --no-default-features --features dd_server/websocket,dd_server/otel,dd_server/js-compiler,dd_server/embed-bootstrap
 taskset -c 4-7 python3 -B benchmarks/worker-http/run.py \
   --dd target/dist/dd_server --cli target/dist/cli \
-  --workerd workerd --celld celld --rounds 8 --warmup 100 --requests 1000 \
+  --workerd workerd --celld celld --rounds 8 --warmup 80 --requests 400 \
   --thread-cpu --output /tmp/worker-http.json
 ```
 
-The December 2, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `3c9985e` (Scriptw `ed39e661`, wtime `2c02abad`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
+The December 2, 2026 run used Linux x86-64, a Ryzen 7 7800X3D, dd `9e76e93` (`dist` profile with raw HTTP/1.1 keep-alive fast lane, zstd-compressed in-RAM bootstrap heap snapshot, and `MADV_NOHUGEPAGE`/`MADV_RANDOM`/`MADV_DONTNEED` clean VMA reclaim; Scriptw `ed39e661`, wtime `2c02abad`), workerd 2026-11-23, celld v0.6.3 and esbuild 0.28.2. Celld accepts an explicit bundler path through `CELLD_ESBUILD`. Adjust the CPU set to match the machine.
 
-Each round starts fresh processes and rotates runtime order. Each route gets 100 warmups followed by 1,000 sequential requests on one persistent HTTP/1.1 connection. Timing includes the client, loopback, routing and worker response. The chart reports the median across rounds for each percentile. The p95 is the time within which 95% of requests completed in that round. Celld runs through `celld dev --no-watch`; its deployed service can have different costs. Startup, saturation throughput and hibernation require separate measurements.
+Each round starts fresh processes and rotates runtime order. Each route gets 80 warmups followed by 400 sequential requests on one persistent HTTP/1.1 connection. Timing includes the client, loopback, routing and worker response. The chart reports the median across rounds for each percentile. The p95 is the time within which 95% of requests completed in that round. Celld runs through `celld dev --no-watch`; its deployed service can have different costs. Startup, saturation throughput and hibernation require separate measurements. For size-constrained deployments, building runtime-only `dd_server` with `--profile dist-small --no-default-features --features dd_server/websocket,dd_server/otel,dd_server/external-assets` produces a 24 MiB `dd_server` binary plus 63 MiB of companion assets (0.54 ms first request, 44.1 µs text p50, 58.6 µs JSON p50, and 29.9 MiB idle PSS across three quiet rounds on the same cores).
 
 The first request is timed after deployment and TCP readiness, using a fresh connection. dd stages and keeps the validated serving isolate on deploy by default when global capacity allows. Idle PSS sums Linux `smaps_rollup` across the server and its children 250 ms after the last connection closes. It includes each runtime’s local serving infrastructure. The paired runs below estimate changes between earlier dd revisions under shared conditions. The eight chart rounds are recorded in [results.json](results.json) and rendered in [comparison.svg](comparison.svg). Use Matplotlib to plot a new run.
 
