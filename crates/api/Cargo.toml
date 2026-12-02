@@ -33,8 +33,11 @@ uuid.workspace = true
 url.workspace = true
 
 [features]
-default = ["websocket", "otel"]
+default = ["websocket", "otel", "js-compiler", "embed-bootstrap"]
 websocket = ["dep:tokio-tungstenite"]
+js-compiler = ["runtime/js-compiler"]
+embed-bootstrap = ["runtime/embed-bootstrap"]
+external-assets = ["runtime/external-assets"]
 otel = [
     "runtime/otel",
     "dep:tracing-opentelemetry",
@@ -49,4 +52,9 @@ serial_test.workspace = true
 [[bin]]
 name = "bench_http_server"
 path = "src/bin/bench_http_server.rs"
-required-features = ["otel"]
+required-features = ["otel", "js-compiler"]
+
+[[bin]]
+name = "dd_dev_runtime"
+path = "src/bin/dd_dev_runtime.rs"
+required-features = ["js-compiler"]

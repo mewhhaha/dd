@@ -59,11 +59,15 @@ thiserror.workspace = true
 x25519-dalek = "3.0.0"
 
 [features]
-default = []
+default = ["js-compiler", "embed-bootstrap"]
+js-compiler = ["dd_v8/js-compiler"]
+embed-bootstrap = []
+external-assets = ["dd_v8/external-assets"]
 otel = ["dep:tracing-opentelemetry", "dep:opentelemetry"]
 
 [build-dependencies]
-dd_v8 = { path = "../dd_v8", default-features = false }
+dd_v8 = { path = "../dd_v8", default-features = false, features = ["js-compiler"] }
+sha2 = "0.10.9"
 
 [dev-dependencies]
 serial_test.workspace = true

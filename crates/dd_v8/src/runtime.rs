@@ -253,12 +253,24 @@ fn shared_engine() -> Result<&'static wasmtime::Engine, Error> {
         .map_err(|e| Error::new(e.clone()))
 }
 
-static PRECOMPILED_BUNDLES: LazyLock<Mutex<HashMap<[u8; 32], &'static [u8]>>> =
+#[derive(Clone)]
+enum PrecompiledBundleSource {
+    Static(&'static [u8]),
+    File {
+        path: std::path::PathBuf,
+        expected_file_sha256: [u8; 32],
+    },
+}
+
+static PRECOMPILED_BUNDLES: LazyLock<Mutex<HashMap<[u8; 32], PrecompiledBundleSource>>> =
     LazyLock::new(|| {
         let mut map = HashMap::new();
         let kernel_bytes: &'static [u8] = &PRECOMPILED_KERNEL_STORAGE.0;
         if !kernel_bytes.is_empty() {
-            map.insert(bundle_source_sha256(KERNEL_MJS), kernel_bytes);
+            map.insert(
+                bundle_source_sha256(KERNEL_MJS),
+                PrecompiledBundleSource::Static(kernel_bytes),
+            );
         }
         Mutex::new(map)
     });
@@ -273,6 +285,50 @@ pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     sha2::Sha256::digest(bytes).into()
 }
 
+fn verify_open_file_sha256(
+    file: &mut std::fs::File,
+    path: &std::path::Path,
+    expected_sha256: [u8; 32],
+) -> Result<(), Error> {
+    use sha2::Digest as _;
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    file.seek(SeekFrom::Start(0)).map_err(|error| {
+        Error::new(format!(
+            "failed to rewind precompiled bundle {}: {error}",
+            path.display()
+        ))
+    })?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf).map_err(|error| {
+            Error::new(format!(
+                "failed to read precompiled bundle {}: {error}",
+                path.display()
+            ))
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let actual: [u8; 32] = hasher.finalize().into();
+    if actual != expected_sha256 {
+        return Err(Error::new(format!(
+            "precompiled bundle {} failed SHA-256 verification",
+            path.display()
+        )));
+    }
+    file.seek(SeekFrom::Start(0)).map_err(|error| {
+        Error::new(format!(
+            "failed to rewind precompiled bundle {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
 /// Registers a build-time precompiled native program image for a snapshot bundle
 /// produced by [`precompile_snapshot_bundle`].
 pub fn register_precompiled_bundle(source_sha256: [u8; 32], serialized_program: &'static [u8]) {
@@ -282,7 +338,29 @@ pub fn register_precompiled_bundle(source_sha256: [u8; 32], serialized_program: 
     PRECOMPILED_BUNDLES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(source_sha256, serialized_program);
+        .insert(
+            source_sha256,
+            PrecompiledBundleSource::Static(serialized_program),
+        );
+}
+
+/// Registers an on-disk build-time precompiled native program image verified
+/// against `expected_file_sha256` and mapped zero-copy when loaded.
+pub fn register_precompiled_bundle_file(
+    source_sha256: [u8; 32],
+    path: impl Into<std::path::PathBuf>,
+    expected_file_sha256: [u8; 32],
+) {
+    PRECOMPILED_BUNDLES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            source_sha256,
+            PrecompiledBundleSource::File {
+                path: path.into(),
+                expected_file_sha256,
+            },
+        );
 }
 
 /// Returns whether a non-empty build-time precompiled bundle is registered for `source_sha256`.
@@ -327,18 +405,50 @@ fn compile_embedded_module(source: &str) -> Result<Arc<CompiledProgram>, Error> 
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&digest)
-        .copied();
-    if let Some(bytes) = precompiled {
-        // SAFETY: `bytes` were produced by `precompile_snapshot_bundle` / `dd_v8/build.rs`
-        // for this exact compiler/target build and matched by SHA-256 of `source`.
-        if let Ok(embedded) = unsafe {
-            EmbeddedRuntime::from_precompiled_native_host_program(
-                engine,
-                bytes,
-                declarations.clone(),
-            )
-        } {
-            return Ok(Arc::new(CompiledProgram::new(embedded)));
+        .cloned();
+    if let Some(bundle) = precompiled {
+        match bundle {
+            PrecompiledBundleSource::Static(bytes) => {
+                // SAFETY: `bytes` were produced by `precompile_snapshot_bundle` / `dd_v8/build.rs`
+                // for this exact compiler/target build and matched by SHA-256 of `source`.
+                if let Ok(embedded) = unsafe {
+                    EmbeddedRuntime::from_precompiled_native_host_program(
+                        engine,
+                        bytes,
+                        declarations.clone(),
+                    )
+                } {
+                    return Ok(Arc::new(CompiledProgram::new(embedded)));
+                }
+            }
+            PrecompiledBundleSource::File {
+                path,
+                expected_file_sha256,
+            } => {
+                let mut file = std::fs::File::open(&path).map_err(|error| {
+                    Error::new(format!(
+                        "failed to open precompiled bundle {}: {error}",
+                        path.display()
+                    ))
+                })?;
+                verify_open_file_sha256(&mut file, &path, expected_file_sha256)?;
+                // SAFETY: `file` passed exact SHA-256 verification against the
+                // compiled-in digest of this build's `precompile_snapshot_bundle` output.
+                let embedded = unsafe {
+                    EmbeddedRuntime::from_precompiled_native_host_program_file(
+                        engine,
+                        file,
+                        declarations.clone(),
+                    )
+                }
+                .map_err(|error| {
+                    Error::new(format!(
+                        "failed to load precompiled bundle {}: {error}",
+                        path.display()
+                    ))
+                })?;
+                return Ok(Arc::new(CompiledProgram::new(embedded)));
+            }
         }
     }
     let compiler = ScriptwCompiler::new(RealmBuilder::new().build());

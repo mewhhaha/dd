@@ -31,9 +31,14 @@ pub use runtime::{
     DetachedPendingOp, HibernatedRuntime, HibernationCompression, JsRuntime, JsValue,
     PendingIoTicket, RuntimeHandle, RuntimeOptions, WokenRuntime, bundle_source_sha256,
     has_precompiled_bundle, precompile_snapshot_bundle, reclaim_process_allocator_pages,
-    register_precompiled_bundle,
+    register_precompiled_bundle, register_precompiled_bundle_file,
 };
-pub use scriptw_engine::{HostArgument, HttpRequestArguments, HttpRequestEntry};
+#[cfg(feature = "external-assets")]
+pub use scriptw_engine::configure_external_native_path;
+pub use scriptw_engine::{
+    HostArgument, HttpRequestArguments, HttpRequestEntry, INTL_DATA_PACK_SHA256,
+    configure_external_intl_data_path, intl_data_pack_sha256,
+};
 pub use serde_v8::{ToJsBuffer, WireValue};
 pub use state::OpState;
 pub use wasm_api::{

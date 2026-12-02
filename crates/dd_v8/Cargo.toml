@@ -7,17 +7,28 @@ version.workspace = true
 build = "build.rs"
 
 [features]
-default = []
-embed-kernel = []
+default = ["js-compiler"]
+js-compiler = [
+  "dep:boa_ast",
+  "dep:boa_interner",
+  "dep:boa_parser",
+  "scriptw-engine/compiler",
+  "scriptw-engine/native-source-compiler",
+]
+external-assets = [
+  "scriptw-engine/external-native-image",
+  "scriptw-engine/external-intl-data",
+]
+embed-kernel = ["js-compiler"]
 
 [dependencies]
-boa_ast = { version = "0.21.1", features = ["annex-b"] }
-boa_interner = "0.21.1"
-boa_parser = { version = "0.21.1", features = ["annex-b"] }
+boa_ast = { version = "0.21.1", features = ["annex-b"], optional = true }
+boa_interner = { version = "0.21.1", optional = true }
+boa_parser = { version = "0.21.1", features = ["annex-b"], optional = true }
 bytes.workspace = true
 futures-util.workspace = true
-scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "52610c56522a24b1e34b648524130cf1c4bedf36", features = ["native-host-only"] }
-scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "52610c56522a24b1e34b648524130cf1c4bedf36" }
+scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "ed39e66170d33d9eae28372d10c76cb04c32a969", default-features = false, features = ["native-host-only"] }
+scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "ed39e66170d33d9eae28372d10c76cb04c32a969", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10.9"
@@ -26,8 +37,8 @@ wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtim
 zstd.workspace = true
 
 [build-dependencies]
-scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "52610c56522a24b1e34b648524130cf1c4bedf36", features = ["native-host-only"] }
-scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "52610c56522a24b1e34b648524130cf1c4bedf36" }
+scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "ed39e66170d33d9eae28372d10c76cb04c32a969", features = ["native-host-only"] }
+scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "ed39e66170d33d9eae28372d10c76cb04c32a969" }
 wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtime.git", rev = "2c02abad4712a5047abc83582bb98e32dc46f53e" }
 
 [dev-dependencies]
