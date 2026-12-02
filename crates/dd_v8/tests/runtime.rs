@@ -825,15 +825,28 @@ fn coded_inline_response_preserves_header_and_fallback_behavior() {
             &mut runtime,
             r#"
             (() => {
-              const { tryFlatText } = ops.op_try_response_complete_stream_inline;
+              const { tryFlatText, tryKnownDone } = ops.op_try_response_complete_stream_inline;
               const header = "content-type\0text/plain;charset=UTF-8";
               const wouldCoerce = { [Symbol.toPrimitive]() { throw "coercion"; } };
               const invalid = [-0, -1, 0.5, 0x80000000, NaN, Infinity, "1", wouldCoerce];
-              return invalid.every(value =>
+              const flatInvalidOk = invalid.every(value =>
                 tryFlatText(value, 2, 3, 201, header, "body", true) === null &&
                 tryFlatText(1, value, 3, 201, header, "body", true) === null &&
                 tryFlatText(1, 2, value, 201, header, "body", true) === null &&
                 tryFlatText(1, 2, 3, value, header, "body", true) === null);
+              const doneInvalidOk = invalid.every(value =>
+                tryKnownDone(value, 2, 3, 201, 0, "body") === false &&
+                tryKnownDone(1, value, 3, 201, 0, "body") === false &&
+                tryKnownDone(1, 2, value, 201, 0, "body") === false &&
+                tryKnownDone(1, 2, 3, value, 0, "body") === false) &&
+                tryKnownDone(1, 2, 3, 201, 2, "body") === false &&
+                tryKnownDone(1, 2, 3, 201, 0, "decline") === false &&
+                tryKnownDone(1, 2, 3, 201, 0, "x".repeat(45)) === false &&
+                tryKnownDone(1, 2, 3, 201, 0, "\uD800") === false;
+              const doneValidOk =
+                tryKnownDone(1, 2, 3, 201, 0, "ok-text") === true &&
+                tryKnownDone(1, 2, 3, 201, 1, '{"ok":true}') === true;
+              return flatInvalidOk && doneInvalidOk && doneValidOk;
             })()
             "#,
         ),
@@ -842,8 +855,8 @@ fn coded_inline_response_preserves_header_and_fallback_behavior() {
     let state = runtime.op_state();
     let state = state.borrow();
     let responses = state.borrow::<Vec<InlineResponse>>();
-    assert_eq!(responses.len(), 8);
-    for [regular, coded] in responses.as_chunks::<2>().0 {
+    assert_eq!(responses.len(), 11);
+    for [regular, coded] in responses[..8].as_chunks::<2>().0 {
         assert_eq!(regular.headers, coded.headers);
         assert_eq!(regular.body, coded.body);
         assert_eq!(coded.status, 201);
@@ -857,4 +870,17 @@ fn coded_inline_response_preserves_header_and_fallback_behavior() {
         );
         assert!(coded.finish_wait_until);
     }
+    assert_eq!(responses[8].body, b"decline");
+    assert_eq!(
+        responses[9].headers,
+        dd_v8::InlineResponseHeaders::KnownContentType("text/plain;charset=UTF-8")
+    );
+    assert_eq!(responses[9].body, b"ok-text");
+    assert!(responses[9].finish_wait_until);
+    assert_eq!(
+        responses[10].headers,
+        dd_v8::InlineResponseHeaders::KnownContentType("application/json")
+    );
+    assert_eq!(responses[10].body, br#"{"ok":true}"#);
+    assert!(responses[10].finish_wait_until);
 }

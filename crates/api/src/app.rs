@@ -20,6 +20,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
@@ -218,6 +219,8 @@ async fn serve_listener(
         ));
     }
     let admission = Arc::new(Semaphore::new(max_connections));
+    let active_connections = Arc::new(AtomicUsize::new(0));
+    let reclaimed_catalog_version = Arc::new(AtomicU64::new(0));
     loop {
         let permit = Arc::clone(&admission)
             .acquire_owned()
@@ -240,20 +243,58 @@ async fn serve_listener(
         let limits = limits.clone();
         match kind {
             ListenerKind::Public => {
+                struct ActiveConnectionGuard(Option<Arc<AtomicUsize>>);
+                impl ActiveConnectionGuard {
+                    fn new(counter: Arc<AtomicUsize>) -> Self {
+                        counter.fetch_add(1, Ordering::AcqRel);
+                        Self(Some(counter))
+                    }
+                    fn finish(mut self) -> usize {
+                        self.0
+                            .take()
+                            .expect("active connection guard finished once")
+                            .fetch_sub(1, Ordering::AcqRel)
+                            - 1
+                    }
+                }
+                impl Drop for ActiveConnectionGuard {
+                    fn drop(&mut self) {
+                        if let Some(counter) = self.0.take() {
+                            counter.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                }
+
                 let affinity = worker_connection::Affinity::new();
                 let lane_stream = worker_connection::LaneTcpStream::new(stream, Some(&affinity));
                 let runtime = state.runtime.clone();
                 let connection_affinity = affinity.clone();
+                let active_guard = ActiveConnectionGuard::new(Arc::clone(&active_connections));
+                let reclaimed_version = Arc::clone(&reclaimed_catalog_version);
                 let connection = async move {
-                    let _permit = permit;
                     fast_http1::serve_public_connection(
                         lane_stream,
-                        state,
+                        state.clone(),
                         connection_affinity,
                         limits,
                         remote_addr,
                     )
                     .await;
+                    drop(permit);
+                    // Once all public connections drain after a deploy, reclaim cold
+                    // Hyper/control-plane `.text` once so idle PSS stays minimal without
+                    // faulting hot serving `.text` on the first post-deploy request.
+                    let remaining = active_guard.finish();
+                    let catalog_version = state.runtime.route_catalog_version();
+                    if remaining == 0
+                        && catalog_version > 0
+                        && state.operations.active_requests() == 0
+                        && reclaimed_version.swap(catalog_version, Ordering::AcqRel)
+                            != catalog_version
+                    {
+                        runtime::reclaim_process_allocator_pages();
+                        runtime::reclaim_cold_host_text_pages();
+                    }
                 };
                 tokio::spawn(worker_connection::serve(runtime, affinity, connection));
             }
@@ -266,10 +307,9 @@ async fn serve_listener(
                         async move { Ok::<_, Infallible>(handle_private_request(state, request).await) }
                     });
                     serve_http_connection(io, service, &limits, remote_addr).await;
-                    // Reclaim cold Hyper/deploy/admin host `.text` and allocator pages
-                    // after the control-plane connection closes, keeping guest VMAs warm.
+                    // Reclaim cold allocator pages after the control-plane connection closes
+                    // without unmapping serving `.text` that deploy prewarming just faulted in.
                     runtime::reclaim_process_allocator_pages();
-                    runtime::reclaim_cold_host_text_pages();
                 });
             }
             ListenerKind::Worker(name) => {

@@ -3548,6 +3548,7 @@ fn register_dd_foreigns(
         Text,
         Bytes,
         KnownText,
+        KnownTextDone,
     }
 
     for (name, mode) in [
@@ -3557,10 +3558,21 @@ fn register_dd_foreigns(
             "call_sync_resp_inline_known_text",
             InlineResponseMode::KnownText,
         ),
+        (
+            "call_sync_resp_inline_known_text_done",
+            InlineResponseMode::KnownTextDone,
+        ),
     ] {
         embedded
             .register_foreign_borrowed(linker, "dd", name, move |caller, args| {
-                let fallback = || ForeignValue::NumberPair([-1.0, 0.0]);
+                let done_only = matches!(mode, InlineResponseMode::KnownTextDone);
+                let fallback = || {
+                    if done_only {
+                        ForeignValue::Number(-1.0)
+                    } else {
+                        ForeignValue::NumberPair([-1.0, 0.0])
+                    }
+                };
                 let state_ptr = caller
                     .data()
                     .user_data::<StatePtr>()
@@ -3572,7 +3584,10 @@ fn register_dd_foreigns(
                 let Some(complete) = state.ops.get(op_id).and_then(|op| op.inline_response) else {
                     return Ok(fallback());
                 };
-                let known_text = matches!(mode, InlineResponseMode::KnownText);
+                let known_text = matches!(
+                    mode,
+                    InlineResponseMode::KnownText | InlineResponseMode::KnownTextDone
+                );
                 let to_u32 = |index| -> wasmtime::Result<Option<u32>> {
                     let value = args.number(index)?;
                     let integer = value as u32;
@@ -3684,10 +3699,18 @@ fn register_dd_foreigns(
                     status,
                     headers,
                     body,
-                    finish_wait_until: args.number(7)? != 0.0,
+                    finish_wait_until: done_only || args.number(7)? != 0.0,
                 };
                 // Negative wall-clock sentinels carry the two existing handoffs.
-                let clocks = match complete(&mut state.op_state.borrow_mut(), response) {
+                let completed = complete(&mut state.op_state.borrow_mut(), response);
+                if done_only {
+                    return Ok(ForeignValue::Number(if completed.is_some() {
+                        1.0
+                    } else {
+                        -2.0
+                    }));
+                }
+                let clocks = match completed {
                     Some((wall, monotonic)) => [wall as f64, monotonic],
                     None => [-2.0, 0.0],
                 };

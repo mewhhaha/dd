@@ -360,13 +360,39 @@ struct RuntimeEntrypoints {
 
 type CachedRequestHeaders = (Vec<(String, String)>, Option<JsValue>);
 
+const REQUEST_METADATA_URL_SLOTS: usize = 4;
+
 /// Only immutable string values are shared. Every dispatch constructs its own
 /// branded Request and mutable Headers. Both roots belong to these entrypoints
 /// and are dropped before the Store can hibernate.
 #[derive(Default)]
 struct RequestMetadata {
-    url: Option<(String, Option<JsValue>)>,
+    urls: Vec<(String, Option<JsValue>)>,
     headers: Option<CachedRequestHeaders>,
+}
+
+impl RequestMetadata {
+    fn find_url(&self, url: &str) -> Option<&Option<JsValue>> {
+        self.urls
+            .iter()
+            .find(|(key, _)| key == url)
+            .map(|(_, value)| value)
+    }
+
+    fn record_url(&mut self, url: String, guest: Option<JsValue>) {
+        if let Some(pos) = self.urls.iter().position(|(key, _)| key == &url) {
+            self.urls[pos].1 = guest;
+            if pos != 0 {
+                let entry = self.urls.remove(pos);
+                self.urls.insert(0, entry);
+            }
+            return;
+        }
+        if self.urls.len() >= REQUEST_METADATA_URL_SLOTS {
+            self.urls.pop();
+        }
+        self.urls.insert(0, (url, guest));
+    }
 }
 
 fn reusable_headers(headers: &Vec<(String, String)>) -> bool {
@@ -524,7 +550,7 @@ pub fn dispatch_worker_request(
     if cache_enabled {
         let state = op_state.borrow();
         let cache = &state.borrow::<RuntimeEntrypoints>().request_metadata;
-        if let Some((_, value)) = cache.url.as_ref().filter(|(key, _)| key == &request.url) {
+        if let Some(value) = cache.find_url(&request.url) {
             seen_url = true;
             guest_url = value.clone();
         }
@@ -618,8 +644,8 @@ pub fn dispatch_worker_request(
             Some(value) => value.as_host_argument().map_err(runtime_error)?,
             None => headers.as_deref().map_or(Null, Text),
         };
-        let input_request_id =
-            (request.request_id != request_id).then_some(request.request_id.as_str());
+        let input_request_id = (!request.request_id.is_empty() && request.request_id != request_id)
+            .then_some(request.request_id.as_str());
         let used_packed = match (
             packed.as_ref(),
             method_code,
@@ -687,7 +713,7 @@ pub fn dispatch_worker_request(
             let mut state = op_state.borrow_mut();
             let cache = &mut state.borrow_mut::<RuntimeEntrypoints>().request_metadata;
             if promote_url || remember_url {
-                cache.url = Some((mem::take(&mut request.url), guest_url));
+                cache.record_url(mem::take(&mut request.url), guest_url);
                 recycle_url = false;
             }
             if promote_headers || remember_headers {

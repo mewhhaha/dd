@@ -39,6 +39,16 @@ impl PublicWorkerRoute {
         )
     }
 
+    #[inline]
+    pub fn has_assets(&self) -> bool {
+        !self.0.assets.is_empty()
+    }
+
+    #[inline]
+    pub fn is_cache_enabled(&self) -> bool {
+        self.0.cache_enabled
+    }
+
     pub fn front_cache_deployment(&self) -> Option<FrontCacheDeployment> {
         self.0
             .cache_enabled

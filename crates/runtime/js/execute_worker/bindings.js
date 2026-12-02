@@ -611,20 +611,28 @@ const completeStreamOrAsyncResponse = async (
 };
 
 const tryCompleteFlatText = op_try_response_complete_stream_inline.tryFlatText;
+const tryCompleteKnownDone = op_try_response_complete_stream_inline.tryKnownDone;
 
 // Completes a settled worker response, using the zero-stream inline path for
 // buffered static responses and falling back to the async reader otherwise.
-// The private compiled continuation may supply a proved default text instead.
-const completeSettledResponse = (requestContext, response, provenDefaultText) => {
+// The private compiled continuation may supply a proved default text/json body.
+const completeSettledResponse = (requestContext, response, provenDefaultText, provenKind = 0) => {
   try {
     let staticBody = provenDefaultText;
-    let headers = defaultTextResponseHeader;
+    let headers = provenKind === 1 ? defaultJsonResponseHeader : defaultTextResponseHeader;
     let status = 200;
     let isWebSocketAcceptResponse = false;
     if (provenDefaultText === undefined) {
-      if (requestContext.streamResponse) staticBody = tryTakeDefaultResponseText(response);
+      if (requestContext.streamResponse) {
+        staticBody = tryTakeDefaultResponseText(response);
+        if (staticBody !== undefined && getLastDefaultResponseKind() === 1) {
+          headers = defaultJsonResponseHeader;
+        }
+      }
     } else if (!requestContext.streamResponse) {
-      headers = getDefaultTextResponseHeaderPairs();
+      headers = provenKind === 1
+        ? getDefaultJsonResponseHeaderPairs()
+        : getDefaultTextResponseHeaderPairs();
     }
     if (staticBody === undefined) {
       const parent = response !== null && (typeof response === "object" || typeof response === "function")
@@ -661,6 +669,24 @@ const completeSettledResponse = (requestContext, response, provenDefaultText) =>
       const length = text ? body.length : byteLength(body);
       if (length <= 64 * 1024 && (!length || !isRequestAborted(requestContext))) {
         const finish = requestContext.rootContext.waitUntilPromises === null;
+        if (
+          finish
+          && text
+          && (headers === defaultTextResponseHeader || headers === defaultJsonResponseHeader)
+          && tryCompleteKnownDone(
+            requestContext.completionHandle,
+            requestContext.requestContextHandle,
+            requestContext.memoryRequestScopeHandle,
+            status,
+            headers === defaultTextResponseHeader ? 0 : 1,
+            body,
+          )
+        ) {
+          cleanupRequestResources(requestContext);
+          requestContext.memoryRequestScopeHandle = 0;
+          requestContext.requestContextHandle = 0;
+          return;
+        }
         const complete = text && typeof headers === "string"
           ? tryCompleteFlatText : op_try_response_complete_stream_inline;
         const time = complete(
@@ -748,7 +774,7 @@ const completeSettledResponse = (requestContext, response, provenDefaultText) =>
     if (typeof headers === "string") {
       headers = provenDefaultText === undefined
         ? getResponseHeaderPairs(response)
-        : getDefaultTextResponseHeaderPairs();
+        : (provenKind === 1 ? getDefaultJsonResponseHeaderPairs() : getDefaultTextResponseHeaderPairs());
     }
     if (!requestContext.streamResponse) syncFrozenTimeNow();
     trackInflightRequest(requestContext);
@@ -836,7 +862,27 @@ const executeWorker = (
     if (proveDefaultText && requestContext.streamResponse) {
       const text = tryTakeDefaultResponseText(outcome, true);
       if (text !== undefined) {
-        completeSettledResponse(requestContext, undefined, text);
+        const kind = getLastDefaultResponseKind();
+        if (
+          requestContext.rootContext.waitUntilPromises === null
+          && requestContext.requestBodyStreamHandle === 0
+          && !requestContext.inflight
+          && requestContext.method !== "HEAD"
+          && text.length <= 64 * 1024
+          && (!text.length || !isRequestAborted(requestContext))
+          && tryCompleteKnownDone(
+            requestContext.completionHandle,
+            requestContext.requestContextHandle,
+            0,
+            200,
+            kind,
+            text,
+          )
+        ) {
+          requestContext.requestContextHandle = 0;
+          return;
+        }
+        completeSettledResponse(requestContext, undefined, text, kind);
         return;
       }
     }

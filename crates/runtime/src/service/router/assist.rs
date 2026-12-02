@@ -186,34 +186,42 @@ impl SchedulerState {
         isolate_idx: usize,
         invoke: AdmittedStream,
     ) -> std::result::Result<(), AdmittedStream> {
-        let (generation, use_local_reply, local) = {
+        let local_reply_present = self.local_reply.is_some();
+        let needs_restore = {
             let entry = self.manager.workers.get(worker).expect("validated worker");
-            let generation = entry.current_generation;
-            let pool = entry.pools.get(&generation).expect("validated pool");
+            let pool = entry
+                .pools
+                .get(&entry.current_generation)
+                .expect("validated pool");
             let isolate = &pool.isolates[isolate_idx];
             if isolate.sender.capacity() == 0 {
                 return Err(invoke);
             }
-            let use_local_reply = self.local_reply.is_none()
+            let use_local_reply = !local_reply_present
                 && pool.isolates.len() == 1
                 && isolate.inflight_count == 0
                 && isolate.pending_replies.is_empty();
-            // The manager owns the isolate producers. Checking an empty mailbox
-            // under the parked manager lock lets a local isolate take the command
-            // directly without reserving and immediately dropping a channel permit.
-            let local = (use_local_reply
-                && isolate.sender.capacity() == isolate.sender.max_capacity())
-            .then(|| super::super::local_execution::available(worker, generation, isolate.id))
-            .flatten();
-            (generation, use_local_reply, local)
+            !use_local_reply && local_reply_present
         };
-        if !use_local_reply && self.local_reply.is_some() {
+        if needs_restore {
             self.restore_direct_reply();
         }
+        let has_local_reply = self.local_reply.is_some();
         let manager = &mut self.manager;
         let entry = manager.workers.get_mut(worker).expect("validated worker");
+        let generation = entry.current_generation;
         let pool = entry.pools.get_mut(&generation).expect("validated pool");
+        let use_local_reply = !has_local_reply
+            && pool.isolates.len() == 1
+            && pool.isolates[isolate_idx].inflight_count == 0
+            && pool.isolates[isolate_idx].pending_replies.is_empty();
         let isolate = &mut pool.isolates[isolate_idx];
+        // The manager owns the isolate producers. Checking an empty mailbox
+        // under the parked manager lock lets a local isolate take the command
+        // directly without reserving and immediately dropping a channel permit.
+        let local = (use_local_reply && isolate.sender.capacity() == isolate.sender.max_capacity())
+            .then(|| super::super::local_execution::available(worker, generation, isolate.id))
+            .flatten();
         let permit = if local.is_none() {
             let Ok(permit) = isolate.sender.try_reserve() else {
                 return Err(invoke);
@@ -581,7 +589,7 @@ impl IdleScheduler {
         else {
             return Err(event);
         };
-        let isolate = &pool.isolates[isolate_idx];
+        let isolate = &mut pool.isolates[isolate_idx];
         if isolate.inflight_count == 0 || !isolate.pending_wait_until.is_empty() {
             return Err(event);
         }
@@ -599,81 +607,93 @@ impl IdleScheduler {
             {
                 return Err(event);
             }
-        } else {
-            let Some(pending) = isolate.pending_replies.get(request_id.as_str()) else {
-                return Err(event);
-            };
-            let Some(stream) = state.manager.stream_registrations.get(request_id.as_str()) else {
-                return Err(event);
-            };
-            if finished_at.saturating_duration_since(pending.dispatched_at)
-                >= state.manager.config.request_wall_timeout
-                || pending.canceled
-                || pending.internal_origin
-                || !matches!(pending.kind, PendingReplyKind::Stream)
-                || &pending.completion_token != completion_token
-                || pending.active_memory_lease.is_some()
-                || pending.memory_outbox_shard.is_some()
-                || stream.worker_name.as_str() != worker_name.as_ref()
-                || stream.completion_token.as_deref() != Some(completion_token.as_str())
-                || stream.ready.is_none()
-                || stream.pending_send.is_some()
-                || stream.body_sender.is_some()
-                || stream.completion.is_some()
-            {
-                return Err(event);
+            isolate.inflight_count -= 1;
+            if isolate.inflight_count == 0 {
+                isolate.last_used_at = *finished_at;
             }
-        }
-        let RuntimeEvent::RequestFinished {
-            worker_name,
-            generation,
-            isolate_id: _,
-            request_id,
-            completion_token,
-            finished_at,
-            wait_until_count: _,
-            completed_stream_body,
-            body_permit,
-            known_content_type,
-            result,
-        } = event
-        else {
-            unreachable!()
-        };
-        let pool = state
-            .manager
-            .workers
-            .get_mut(worker_name.as_ref())
-            .and_then(|entry| entry.pools.get_mut(&generation))
-            .expect("validated pool");
-        let isolate = &mut pool.isolates[isolate_idx];
-        isolate.inflight_count -= 1;
-        if isolate.inflight_count == 0 {
-            isolate.last_used_at = finished_at;
-        }
-        if !matches_local {
-            isolate.pending_replies.remove(request_id.as_str());
-        }
-        pool.log_stats("complete");
-        let delivery = if matches_local {
+            pool.log_stats("complete");
+            let RuntimeEvent::RequestFinished {
+                worker_name,
+                request_id,
+                finished_at,
+                completed_stream_body,
+                body_permit,
+                known_content_type,
+                result,
+                ..
+            } = event
+            else {
+                unreachable!()
+            };
             let reply = state.local_reply.take().expect("checked local reply");
-            Some(reply.complete(
+            let delivery = reply.complete(
                 result.expect("checked successful direct reply"),
                 completed_stream_body.expect("checked completed direct reply body"),
                 body_permit,
                 known_content_type,
-            ))
-        } else {
-            state.manager.complete_stream_registration(
-                &worker_name,
-                &request_id,
-                &completion_token,
-                result,
-                completed_stream_body,
-                body_permit,
-                known_content_type,
-            )
+            );
+            state.manager.clear_revalidation_for_request(&request_id);
+            state.publish_idle();
+            self.hints.store(state.compute_hints(), Ordering::Release);
+            drop(slot);
+            tracing::trace!(target: "dd_direct_admission", worker_name = %worker_name, "completed without dispatching a pool");
+            if delivery.deliver_local_sync() {
+                super::super::local_execution::mark_delivered(finished_at);
+            }
+            return Ok(());
+        }
+        let Some(pending) = isolate.pending_replies.get(request_id.as_str()) else {
+            return Err(event);
         };
+        let Some(stream) = state.manager.stream_registrations.get(request_id.as_str()) else {
+            return Err(event);
+        };
+        if finished_at.saturating_duration_since(pending.dispatched_at)
+            >= state.manager.config.request_wall_timeout
+            || pending.canceled
+            || pending.internal_origin
+            || !matches!(pending.kind, PendingReplyKind::Stream)
+            || &pending.completion_token != completion_token
+            || pending.active_memory_lease.is_some()
+            || pending.memory_outbox_shard.is_some()
+            || stream.worker_name.as_str() != worker_name.as_ref()
+            || stream.completion_token.as_deref() != Some(completion_token.as_str())
+            || stream.ready.is_none()
+            || stream.pending_send.is_some()
+            || stream.body_sender.is_some()
+            || stream.completion.is_some()
+        {
+            return Err(event);
+        }
+        isolate.inflight_count -= 1;
+        if isolate.inflight_count == 0 {
+            isolate.last_used_at = *finished_at;
+        }
+        isolate.pending_replies.remove(request_id.as_str());
+        pool.log_stats("complete");
+        let RuntimeEvent::RequestFinished {
+            worker_name,
+            request_id,
+            completion_token,
+            finished_at,
+            completed_stream_body,
+            body_permit,
+            known_content_type,
+            result,
+            ..
+        } = event
+        else {
+            unreachable!()
+        };
+        let delivery = state.manager.complete_stream_registration(
+            &worker_name,
+            &request_id,
+            &completion_token,
+            result,
+            completed_stream_body,
+            body_permit,
+            known_content_type,
+        );
         state.manager.clear_revalidation_for_request(&request_id);
         state.publish_idle();
         self.hints.store(state.compute_hints(), Ordering::Release);

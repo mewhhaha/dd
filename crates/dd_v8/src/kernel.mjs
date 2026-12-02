@@ -9,6 +9,7 @@ import {
   call_sync_resp_inline,
   call_sync_resp_inline_bytes,
   call_sync_resp_inline_known_text,
+  call_sync_resp_inline_known_text_done,
   utf8_encode,
   utf8_encode_into,
   utf8_decode,
@@ -2547,27 +2548,36 @@ function _makeSyncOp(opId, name) {
       _ObjectDefineProperty(fn, "tryFlatText", {
         __proto__: null,
         value(comp, reqCtx, memScope, status, flat, body, finish) {
-          const knownText = flat === "content-type\0text/plain;charset=UTF-8";
-          if (knownText && typeof body === "string") {
+          const known = flat === "content-type\0text/plain;charset=UTF-8" ? 0
+            : flat === "content-type\0application/json" ? 1 : -1;
+          if (known >= 0 && typeof body === "string") {
             // The typed import needs Numbers. The host decoder checks their
             // signed range and charges the same argument budget it will consume.
             if (typeof comp !== "number" || typeof reqCtx !== "number"
                 || typeof memScope !== "number" || typeof status !== "number") {
               return null;
             }
-            const result = call_sync_resp_inline_known_text(opId, comp, reqCtx, memScope, status, 0, body, finish ? 1 : 0);
+            const result = call_sync_resp_inline_known_text(opId, comp, reqCtx, memScope, status, known, body, finish ? 1 : 0);
             return result[0] >= 0 ? result : null;
           }
           if (!_isI32(comp) || !_isI32(reqCtx) || !_isI32(memScope) || !_isI32(status)
               || (flat.length + body.length) * 2 > _maxOpArgBytes) {
             return null;
           }
-          const known = knownText ? 0
-            : flat === "content-type\0application/json" ? 1 : -1;
-          const result = known < 0
-            ? call_sync_resp_inline(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0)
-            : call_sync_resp_inline_known_text(opId, comp, reqCtx, memScope, status, known, body, finish ? 1 : 0);
+          const result = call_sync_resp_inline(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0);
           return result[0] >= 0 ? result : null;
+        },
+      });
+      _ObjectDefineProperty(fn, "tryKnownDone", {
+        __proto__: null,
+        value(comp, reqCtx, memScope, status, known, body) {
+          if (typeof body !== "string"
+              || typeof comp !== "number" || typeof reqCtx !== "number"
+              || typeof memScope !== "number" || typeof status !== "number"
+              || typeof known !== "number") {
+            return false;
+          }
+          return call_sync_resp_inline_known_text_done(opId, comp, reqCtx, memScope, status, known, body) >= 0;
         },
       });
     }

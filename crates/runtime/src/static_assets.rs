@@ -11,6 +11,13 @@ pub struct AssetBundle {
     header_rules: Vec<HeaderRule>,
 }
 
+impl AssetBundle {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.assets.is_empty()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct StaticAsset {
     body: Bytes,

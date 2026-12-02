@@ -96,17 +96,24 @@ pub use self::inspector::{InspectorMode, InspectorSession, InspectorTarget};
 #[derive(Clone)]
 struct AssetCatalog {
     snapshot: AssetCatalogSnapshot,
+    version: Arc<AtomicU64>,
 }
 
 impl Default for AssetCatalog {
     fn default() -> Self {
         Self {
             snapshot: Arc::new(ArcSwap::from_pointee(HashMap::new())),
+            version: Arc::new(AtomicU64::new(0)),
         }
     }
 }
 
 impl AssetCatalog {
+    #[inline]
+    fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
     fn get(&self, worker_name: &str) -> Option<Arc<AssetCatalogEntry>> {
         self.snapshot.load().get(worker_name).cloned()
     }
@@ -117,17 +124,24 @@ impl AssetCatalog {
             next.insert(worker_name.clone(), Arc::clone(&entry));
             next
         });
+        self.version.fetch_add(1, Ordering::Release);
     }
 
     fn remove(&self, worker_name: &str) {
+        let mut removed = false;
         self.snapshot.rcu(|snapshot| {
             if !snapshot.contains_key(worker_name) {
+                removed = false;
                 return Arc::clone(snapshot);
             }
+            removed = true;
             let mut next = (**snapshot).clone();
             next.remove(worker_name);
             Arc::new(next)
         });
+        if removed {
+            self.version.fetch_add(1, Ordering::Release);
+        }
     }
 
     fn worker_names(&self) -> Vec<String> {

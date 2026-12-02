@@ -187,6 +187,7 @@ pub(super) async fn serve_public_connection(
     let mut read_buf: Vec<u8> = Vec::new();
     let mut write_buf: Vec<u8> = Vec::new();
     let mut handled_requests: u64 = 0;
+    let mut cached_route: Option<(String, u64, runtime::PublicWorkerRoute)> = None;
 
     loop {
         read_buf.clear();
@@ -220,7 +221,11 @@ pub(super) async fn serve_public_connection(
             }
         };
         debug_assert!(n > 0);
-        let header_deadline = tokio::time::Instant::now() + limits.header_read_timeout;
+        let header_read_timeout = limits.header_read_timeout;
+        let mut header_deadline: Option<tokio::time::Instant> = None;
+        let deadline_for = |slot: &mut Option<tokio::time::Instant>| {
+            *slot.get_or_insert_with(|| tokio::time::Instant::now() + header_read_timeout)
+        };
 
         if read_buf.len() > MAX_FAST_HEADER_BYTES {
             return handoff_to_hyper(
@@ -229,7 +234,7 @@ pub(super) async fn serve_public_connection(
                 state,
                 affinity,
                 limits,
-                header_deadline,
+                deadline_for(&mut header_deadline),
                 remote_addr,
             )
             .await;
@@ -245,12 +250,13 @@ pub(super) async fn serve_public_connection(
                         state,
                         affinity,
                         limits,
-                        header_deadline,
+                        deadline_for(&mut header_deadline),
                         remote_addr,
                     )
                     .await;
                 }
-                match read_remaining_headers(&mut stream, &mut read_buf, header_deadline).await {
+                let deadline = deadline_for(&mut header_deadline);
+                match read_remaining_headers(&mut stream, &mut read_buf, deadline).await {
                     HeaderRead::Complete(end) => end,
                     HeaderRead::Fallback => {
                         return handoff_to_hyper(
@@ -259,7 +265,7 @@ pub(super) async fn serve_public_connection(
                             state,
                             affinity,
                             limits,
-                            header_deadline,
+                            deadline,
                             remote_addr,
                         )
                         .await;
@@ -281,7 +287,7 @@ pub(super) async fn serve_public_connection(
                 state,
                 affinity,
                 limits,
-                header_deadline,
+                deadline_for(&mut header_deadline),
                 remote_addr,
             )
             .await;
@@ -295,7 +301,7 @@ pub(super) async fn serve_public_connection(
                 state,
                 affinity,
                 limits,
-                header_deadline,
+                deadline_for(&mut header_deadline),
                 remote_addr,
             )
             .await;
@@ -327,7 +333,7 @@ pub(super) async fn serve_public_connection(
                 state,
                 affinity,
                 limits,
-                header_deadline,
+                deadline_for(&mut header_deadline),
                 remote_addr,
             )
             .await;
@@ -340,14 +346,52 @@ pub(super) async fn serve_public_connection(
                 state,
                 affinity,
                 limits,
-                header_deadline,
+                deadline_for(&mut header_deadline),
                 remote_addr,
             )
             .await;
         };
 
-        let Ok(worker_name) = parse_worker_from_host_cow(parsed.host, &state.public_base_domain)
-        else {
+        let catalog_version = state.runtime.route_catalog_version();
+        let route = if let Some((cached_host, cached_version, cached)) = &cached_route
+            && *cached_version == catalog_version
+            && cached_host == parsed.host
+        {
+            cached.clone()
+        } else {
+            let Ok(worker_name) =
+                parse_worker_from_host_cow(parsed.host, &state.public_base_domain)
+            else {
+                drop(active_request);
+                return handoff_to_hyper(
+                    stream,
+                    read_buf,
+                    state,
+                    affinity,
+                    limits,
+                    deadline_for(&mut header_deadline),
+                    remote_addr,
+                )
+                .await;
+            };
+            let Some(route) = state.runtime.public_worker_route(worker_name.as_ref()) else {
+                drop(active_request);
+                return handoff_to_hyper(
+                    stream,
+                    read_buf,
+                    state,
+                    affinity,
+                    limits,
+                    deadline_for(&mut header_deadline),
+                    remote_addr,
+                )
+                .await;
+            };
+            cached_route = Some((parsed.host.to_owned(), catalog_version, route.clone()));
+            route
+        };
+
+        if route.is_cache_enabled() {
             drop(active_request);
             return handoff_to_hyper(
                 stream,
@@ -355,35 +399,7 @@ pub(super) async fn serve_public_connection(
                 state,
                 affinity,
                 limits,
-                header_deadline,
-                remote_addr,
-            )
-            .await;
-        };
-
-        let Some(route) = state.runtime.public_worker_route(worker_name.as_ref()) else {
-            drop(active_request);
-            return handoff_to_hyper(
-                stream,
-                read_buf,
-                state,
-                affinity,
-                limits,
-                header_deadline,
-                remote_addr,
-            )
-            .await;
-        };
-
-        if route.front_cache_deployment().is_some() {
-            drop(active_request);
-            return handoff_to_hyper(
-                stream,
-                read_buf,
-                state,
-                affinity,
-                limits,
-                header_deadline,
+                deadline_for(&mut header_deadline),
                 remote_addr,
             )
             .await;
@@ -393,14 +409,15 @@ pub(super) async fn serve_public_connection(
             parsed.headers.as_slice().iter().copied(),
         );
 
-        if route
-            .resolve_asset(
-                parsed.method.as_str(),
-                Some(parsed.host),
-                parsed.path,
-                &headers,
-            )
-            .is_some()
+        if route.has_assets()
+            && route
+                .resolve_asset(
+                    parsed.method.as_str(),
+                    Some(parsed.host),
+                    parsed.path,
+                    &headers,
+                )
+                .is_some()
         {
             drop(active_request);
             return handoff_to_hyper(
@@ -409,13 +426,13 @@ pub(super) async fn serve_public_connection(
                 state,
                 affinity,
                 limits,
-                header_deadline,
+                deadline_for(&mut header_deadline),
                 remote_addr,
             )
             .await;
         }
 
-        affinity.observe_fast(parsed.host, worker_name.as_ref());
+        affinity.observe_fast(parsed.host, route.worker_name());
 
         let method = parsed.method;
         let close_after = parsed.close_after;
@@ -424,7 +441,7 @@ pub(super) async fn serve_public_connection(
         method_buf.clear();
         method_buf.push_str(method.as_str());
         build_https_url_into(parsed.host, parsed.target, &mut url_buf);
-        next_request_id_into(&mut request_id_buf);
+        request_id_buf.clear();
 
         let invocation = WorkerInvocation {
             method: method_buf,
@@ -440,7 +457,8 @@ pub(super) async fn serve_public_connection(
             .try_start_direct_public_stream(route, invocation)
         {
             Ok(pending) => pending.await,
-            Err((route, invocation)) => {
+            Err((route, mut invocation)) => {
+                next_request_id_into(&mut invocation.request_id);
                 state
                     .runtime
                     .invoke_stream_target(

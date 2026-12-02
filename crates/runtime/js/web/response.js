@@ -12,6 +12,7 @@ return (() => {
   const mime = p.Symbol("response MIME");
   const slot = p.Symbol("response state");
   const consumedText = p.Symbol("consumed response text");
+  const jsonBody = p.Symbol("json response body");
   const empty = new p.Uint8Array();
   const defaults = { __proto__: null, status: 200, statusText: "" };
   const textType = "text/plain;charset=UTF-8";
@@ -105,10 +106,15 @@ return (() => {
   }
   class Response {
     constructor(value = null, init = undefined) {
-      if (typeof value === "string" && init == null) {
+      if (typeof value === "string" && (init == null || init === jsonBody)) {
         this[brand] = brand;
         this[slot] = {
-          __proto__: null, inner: null, guard: "response", headers: null, text: value, contentType: textType,
+          __proto__: null,
+          inner: null,
+          guard: "response",
+          headers: null,
+          text: value,
+          contentType: init === jsonBody ? jsonType : textType,
         };
       } else {
         initialize(this, c["BodyInit_DOMString?"](value), init, null);
@@ -133,9 +139,8 @@ return (() => {
     static json(data, init = undefined) {
       const text = p.JSONStringify(data);
       if (text === undefined) throw new p.TypeError("Value is not JSON serializable");
-      const response = idl.createBranded(Response);
-      if (init == null) return wrap(response, null, "response", text, jsonType);
-      return initialize(response, text, init, jsonType);
+      if (init == null) return new Response(text, jsonBody);
+      return initialize(idl.createBranded(Response), text, init, jsonType);
     }
     get [mime]() {
       const s = this[slot];
@@ -215,6 +220,10 @@ return (() => {
   const borrowResponseState = core.ops.__asyncContextAccessor;
   const textStateWitness = typeof borrowResponseState === "function"
     ? new Response("")[slot] : undefined;
+  let lastDefaultResponseKind = 0;
+  function getLastDefaultResponseKind() {
+    return lastDefaultResponseKind;
+  }
   function tryTakeDefaultResponseText(response, requirePlainOutcome = false) {
     if (textStateWitness === undefined) return undefined;
     // The native probe does not run hooks. The witness proves the slot and
@@ -222,10 +231,16 @@ return (() => {
     const s = borrowResponseState(
       requirePlainOutcome ? 6 : 4, response, responsePrototype, brand, slot, textStateWitness,
     );
-    if (s === undefined || s.inner !== null || s.contentType !== textType) return undefined;
+    if (s === undefined || s.inner !== null) return undefined;
+    const ct = s.contentType;
+    let kind;
+    if (ct === textType) kind = 0;
+    else if (ct === jsonType) kind = 1;
+    else return undefined;
     const text = s.text;
     if (typeof text !== "string") return undefined;
     s.text = consumedText;
+    lastDefaultResponseKind = kind;
     return text;
   }
   function getResponseHeaderPairs(response, inline = false) {
@@ -241,6 +256,9 @@ return (() => {
   function getDefaultTextResponseHeaderPairs() {
     // The usual array operations preserve prototype and species effects.
     return p.ArrayPrototypeSlice(headerList({ __proto__: null, inner: null, contentType: textType }));
+  }
+  function getDefaultJsonResponseHeaderPairs() {
+    return p.ArrayPrototypeSlice(headerList({ __proto__: null, inner: null, contentType: jsonType }));
   }
   // Dispatch uses the same brand check as the captured public getter.
   function getResponseStatus(response) {
@@ -261,9 +279,12 @@ return (() => {
   return {
     Response,
     defaultTextResponseHeader: textHeader,
+    defaultJsonResponseHeader: jsonHeader,
     newInnerResponse,
     fromInnerResponse,
     getDefaultTextResponseHeaderPairs,
+    getDefaultJsonResponseHeaderPairs,
+    getLastDefaultResponseKind,
     getResponseHeaderPairs,
     getResponseStatus,
     tryTakeDefaultResponseText,

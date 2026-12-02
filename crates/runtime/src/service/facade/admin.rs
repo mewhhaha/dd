@@ -199,6 +199,11 @@ impl RuntimeService {
             .is_some_and(|entry| entry.worker_name == worker_name && entry.public)
     }
 
+    #[inline]
+    pub fn route_catalog_version(&self) -> u64 {
+        self.asset_catalog.version()
+    }
+
     pub fn public_worker_route(&self, worker_name: &str) -> Option<PublicWorkerRoute> {
         let entry = self.asset_catalog.get(worker_name)?;
         (entry.worker_name == worker_name && entry.public).then_some(PublicWorkerRoute(entry))

@@ -90,9 +90,12 @@ const { Headers, iterableHeaders } = core.loadExtScript("ext:web/headers.js");
 const { FormData } = core.loadExtScript("ext:web/form_data.js");
 const { fromHostRequest, peekRequestProjection, requestBlob, Request, takeStaticRequest } = core.loadExtScript("ext:web/request.js");
 const {
+  defaultJsonResponseHeader,
   defaultTextResponseHeader,
   fromInnerResponse,
+  getDefaultJsonResponseHeaderPairs,
   getDefaultTextResponseHeaderPairs,
+  getLastDefaultResponseKind,
   getResponseHeaderPairs,
   getResponseStatus,
   newInnerResponse,
@@ -515,7 +518,10 @@ dd.takeStaticRequest = takeStaticRequest;
 dd.fromHostRequest = fromHostRequest;
 dd.peekRequestProjection = peekRequestProjection;
 dd.defaultTextResponseHeader = defaultTextResponseHeader;
+dd.defaultJsonResponseHeader = defaultJsonResponseHeader;
 dd.getDefaultTextResponseHeaderPairs = getDefaultTextResponseHeaderPairs;
+dd.getDefaultJsonResponseHeaderPairs = getDefaultJsonResponseHeaderPairs;
+dd.getLastDefaultResponseKind = getLastDefaultResponseKind;
 dd.getResponseHeaderPairs = getResponseHeaderPairs;
 dd.getResponseStatus = getResponseStatus;
 dd.tryTakeDefaultResponseText = tryTakeDefaultResponseText;
