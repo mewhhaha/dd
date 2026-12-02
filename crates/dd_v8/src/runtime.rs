@@ -221,13 +221,65 @@ impl CompiledProgram {
     }
 }
 
+struct CompressedHeapSnapshot {
+    captured_budget: usize,
+    uncompressed_len: usize,
+    compressed: Box<[u8]>,
+    /// Keeps the decoded snapshot alive only while concurrent restores are
+    /// actively referencing it; drops immediately when idle so the multi-MiB
+    /// raw heap buffer does not stay permanently resident in process PSS.
+    live: Mutex<std::sync::Weak<EmbeddedSnapshot>>,
+}
+
+const BOOTSTRAP_SNAPSHOT_ZSTD_LEVEL: i32 = 6;
+
+impl CompressedHeapSnapshot {
+    fn from_captured(captured_budget: usize, captured: EmbeddedSnapshot) -> Option<Self> {
+        let raw = captured.to_bytes().ok()?;
+        let uncompressed_len = raw.len();
+        let compressed = zstd::bulk::compress(&raw, BOOTSTRAP_SNAPSHOT_ZSTD_LEVEL).ok()?;
+        drop(raw);
+        drop(captured);
+        Some(Self {
+            captured_budget,
+            uncompressed_len,
+            compressed: compressed.into_boxed_slice(),
+            live: Mutex::new(std::sync::Weak::new()),
+        })
+    }
+
+    fn load(&self, engine: &wasmtime::Engine) -> Result<Arc<EmbeddedSnapshot>, Error> {
+        {
+            let guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.upgrade() {
+                return Ok(existing);
+            }
+        }
+        let raw = zstd::bulk::decompress(&self.compressed, self.uncompressed_len)
+            .map_err(|e| Error::new(format!("bootstrap heap snapshot decompress failed: {e}")))?;
+        // SAFETY: `raw` was serialized in-process by `EmbeddedSnapshot::to_bytes`
+        // against this exact `shared_engine()`.
+        let decoded = unsafe { EmbeddedSnapshot::from_bytes(engine, &raw) }
+            .map_err(|e| Error::new(format!("bootstrap heap snapshot decode failed: {e}")))?;
+        drop(raw);
+        let arc = Arc::new(decoded);
+        let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.upgrade() {
+            return Ok(existing);
+        }
+        *guard = Arc::downgrade(&arc);
+        Ok(arc)
+    }
+}
+
 struct CompiledSnapshot {
     runtime: Arc<CompiledProgram>,
     op_names: Vec<String>,
-    /// Pre-warmed binary GC heap snapshot plus the `max_op_argument_bytes` baked into it.
-    /// Restoring into a fresh Store takes ~0.5 ms via `memcpy` + pointer rebase instead of
-    /// replaying `dd_bootstrap.wtmn` JS (~15 ms).
-    heap_snapshot: OnceLock<(usize, Arc<EmbeddedSnapshot>)>,
+    /// Pre-warmed zstd-compressed binary GC heap snapshot plus the
+    /// `max_op_argument_bytes` baked into it. Decompressing and restoring into a
+    /// fresh Store takes ~1.5–2 ms instead of replaying `dd_bootstrap.wtmn` JS
+    /// (~15 ms), while keeping idle dirty RAM at ~0.5 MiB instead of ~3.1 MiB.
+    heap_snapshot: OnceLock<CompressedHeapSnapshot>,
 }
 
 pub(crate) fn shared_engine() -> Result<&'static wasmtime::Engine, Error> {
@@ -2870,13 +2922,14 @@ fn instantiate_vm(
         .map_err(|e| Error::new(format!("scriptw instantiate failed: {e}")))?;
 
     // Fast path: restore compacted post-bootstrap GC heap + globals/tables/memories directly
-    // via `StoreSnapshot` (~0.5 ms) instead of re-executing `initialize()` + `__dd_run_snapshot`.
+    // via `StoreSnapshot` (~1.5 ms) instead of re-executing `initialize()` + `__dd_run_snapshot`.
     if run_snapshot_export
         && let Some(snap_holder) = compiled_snap
-        && let Some((captured_budget, heap_snap)) = snap_holder.heap_snapshot.get()
+        && let Some(compressed_snap) = snap_holder.heap_snapshot.get()
     {
+        let heap_snap = compressed_snap.load(engine)?;
         let restored = instance
-            .restore_snapshot(&mut store, heap_snap)
+            .restore_snapshot(&mut store, &heap_snap)
             .map_err(|e| {
                 let msg = e.to_string();
                 if msg.contains("GC heap out of memory") || msg.contains("allocation too large") {
@@ -2885,13 +2938,14 @@ fn instantiate_vm(
                     Error::new(format!("scriptw restore_snapshot failed: {msg}"))
                 }
             })?;
+        drop(heap_snap);
         let exports = KernelExports::from_vec(restored)?;
         let mut vm = LiveVm {
             store,
             instance,
             exports,
         };
-        if state.max_op_argument_bytes != *captured_budget {
+        if state.max_op_argument_bytes != compressed_snap.captured_budget {
             let budget_v = vm
                 .instance
                 .value(
@@ -2998,10 +3052,11 @@ fn instantiate_vm(
     if run_snapshot_export {
         if let Some(snap_holder) = compiled_snap {
             let export_refs = vm.exports.as_refs();
-            if let Ok(captured) = vm.instance.capture_snapshot(&mut vm.store, &export_refs) {
-                let _ = snap_holder
-                    .heap_snapshot
-                    .set((state.max_op_argument_bytes, Arc::new(captured)));
+            if let Ok(captured) = vm.instance.capture_snapshot(&mut vm.store, &export_refs)
+                && let Some(compressed) =
+                    CompressedHeapSnapshot::from_captured(state.max_op_argument_bytes, captured)
+            {
+                let _ = snap_holder.heap_snapshot.set(compressed);
             } else {
                 let _ = vm.store.gc(None);
             }
@@ -3988,7 +4043,9 @@ fn reclaim_clean_file_backed_vmas(host_text_only: bool) {
     let _ = host_text_only;
     #[cfg(target_os = "linux")]
     {
+        const MADV_RANDOM: std::ffi::c_int = 1;
         const MADV_DONTNEED: std::ffi::c_int = 4;
+        const MADV_NOHUGEPAGE: std::ffi::c_int = 15;
 
         unsafe extern "C" {
             fn madvise(
@@ -4119,10 +4176,14 @@ fn reclaim_clean_file_backed_vmas(host_text_only: bool) {
         for (start, len) in ranges {
             // SAFETY: every `(start, len)` is an immutable, non-writable,
             // clean (`Private_Dirty == 0`, `Swap == 0`) file-backed VMA owned
-            // by this process; on Linux `MADV_DONTNEED` on clean file-backed
-            // mappings safely drops PTEs and reloads unchanged bytes from page
-            // cache on subsequent access.
+            // by this process; on Linux `MADV_NOHUGEPAGE` prevents 2 MiB
+            // file-backed THP inflation, `MADV_RANDOM` disables 64 KiB
+            // speculative fault-around so subsequent accesses map only the
+            // exact 4 KiB pages touched, and `MADV_DONTNEED` safely drops PTEs
+            // and reloads unchanged bytes from page cache on demand.
             unsafe {
+                let _ = madvise(start as *mut std::ffi::c_void, len, MADV_NOHUGEPAGE);
+                let _ = madvise(start as *mut std::ffi::c_void, len, MADV_RANDOM);
                 let _ = madvise(start as *mut std::ffi::c_void, len, MADV_DONTNEED);
             }
         }

@@ -609,12 +609,17 @@ fn chacha20_block(key: &[u32; 8], counter: u32, nonce: &[u32; 3]) -> [u8; 64] {
     out
 }
 
-fn next_request_id_into(out: &mut String) {
+pub(crate) fn next_request_id_into(out: &mut String) {
     thread_local! {
         static RNG: std::cell::RefCell<ThreadRequestIdRng> =
             std::cell::RefCell::new(ThreadRequestIdRng::from_os_entropy());
     }
     RNG.with_borrow_mut(|rng| rng.write_uuid_into(out));
+}
+
+#[inline]
+pub(crate) fn invoke_span_is_disabled() -> bool {
+    tracing::info_span!("http.invoke").is_disabled()
 }
 
 #[cfg(test)]

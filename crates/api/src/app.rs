@@ -1,3 +1,5 @@
+#[path = "fast_http1.rs"]
+mod fast_http1;
 #[path = "worker_connection.rs"]
 mod worker_connection;
 use crate::handlers::invocation::handle_dev_worker_request;
@@ -260,43 +262,19 @@ async fn serve_listener(
         match kind {
             ListenerKind::Public => {
                 let affinity = worker_connection::Affinity::new(Arc::clone(&public_base_domain));
-                let io = TokioIo::new(worker_connection::LaneTcpStream::new(
-                    stream,
-                    Some(&affinity),
-                ));
-                let observation = affinity.clone();
+                let lane_stream = worker_connection::LaneTcpStream::new(stream, Some(&affinity));
                 let runtime = state.runtime.clone();
+                let connection_affinity = affinity.clone();
                 let connection = async move {
                     let _permit = permit;
-                    let service = service_fn(move |request: Request<Incoming>| {
-                        observation.observe(&request);
-                        let notify = observation
-                            .needs_response_notification()
-                            .then(|| observation.clone());
-                        match start_public_request(&state, request) {
-                            PublicRequestStart::Ready(response) => {
-                                PublicServiceFuture::Ready(Some(response))
-                            }
-                            PublicRequestStart::DirectStream {
-                                stream,
-                                response_headers,
-                                active_request,
-                            } => PublicServiceFuture::DirectStream {
-                                stream,
-                                response_headers,
-                                active_request: Some(active_request),
-                                observation: notify,
-                            },
-                            PublicRequestStart::Slow {
-                                future,
-                                allow_affinity,
-                            } => PublicServiceFuture::Slow {
-                                future,
-                                observation: allow_affinity.then_some(notify).flatten(),
-                            },
-                        }
-                    });
-                    serve_http_connection(io, service, &limits, remote_addr).await;
+                    fast_http1::serve_public_connection(
+                        lane_stream,
+                        state,
+                        connection_affinity,
+                        limits,
+                        remote_addr,
+                    )
+                    .await;
                 };
                 tokio::spawn(worker_connection::serve(runtime, affinity, connection));
             }
@@ -309,6 +287,10 @@ async fn serve_listener(
                         async move { Ok::<_, Infallible>(handle_private_request(state, request).await) }
                     });
                     serve_http_connection(io, service, &limits, remote_addr).await;
+                    // Reclaim cold Hyper/deploy/admin host `.text` and allocator pages
+                    // after the control-plane connection closes, keeping guest VMAs warm.
+                    runtime::reclaim_process_allocator_pages();
+                    runtime::reclaim_cold_host_text_pages();
                 });
             }
             ListenerKind::Worker(name) => {
@@ -331,12 +313,50 @@ async fn serve_listener(
     }
 }
 
-async fn serve_http_connection<S>(
-    io: TokioIo<worker_connection::LaneTcpStream>,
+async fn serve_public_hyper_fallback(
+    stream: fast_http1::PrefixedLaneStream,
+    state: AppState,
+    observation: Arc<worker_connection::Affinity>,
+    limits: ServerLimits,
+    remote_addr: SocketAddr,
+) {
+    let io = TokioIo::new(stream);
+    let service = service_fn(move |request: Request<Incoming>| {
+        observation.observe(&request);
+        let notify = observation
+            .needs_response_notification()
+            .then(|| observation.clone());
+        match start_public_request(&state, request) {
+            PublicRequestStart::Ready(response) => PublicServiceFuture::Ready(Some(response)),
+            PublicRequestStart::DirectStream {
+                stream,
+                response_headers,
+                active_request,
+            } => PublicServiceFuture::DirectStream {
+                stream,
+                response_headers,
+                active_request: Some(active_request),
+                observation: notify,
+            },
+            PublicRequestStart::Slow {
+                future,
+                allow_affinity,
+            } => PublicServiceFuture::Slow {
+                future,
+                observation: allow_affinity.then_some(notify).flatten(),
+            },
+        }
+    });
+    serve_http_connection(io, service, &limits, remote_addr).await;
+}
+
+async fn serve_http_connection<I, S>(
+    io: TokioIo<I>,
     service: S,
     limits: &ServerLimits,
     remote_addr: SocketAddr,
 ) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     S: hyper::service::Service<
             Request<Incoming>,
             Response = http::Response<crate::handlers::ResponseBody>,

@@ -94,6 +94,33 @@ impl Affinity {
         }
     }
 
+    pub(super) fn observe_fast(&self, host: &str, worker: &str) {
+        let phase = self.phase.load(Ordering::Acquire);
+        if phase == RECLAIMED {
+            return;
+        }
+        if let Some((bound_host, _)) = self.target.get() {
+            if !host.eq_ignore_ascii_case(bound_host) {
+                self.reclaim();
+            }
+            return;
+        }
+        let _ = self.target.set((host.to_string(), worker.to_string()));
+    }
+
+    pub(super) fn observe_non_worker_route(&self) {
+        let phase = self.phase.load(Ordering::Acquire);
+        if phase != HOME && phase != RECLAIMED {
+            self.reclaim();
+        }
+    }
+
+    pub(super) fn reclaim_if_local(&self) {
+        if self.phase.load(Ordering::Acquire) == LOCAL {
+            self.reclaim();
+        }
+    }
+
     pub(super) fn needs_response_notification(&self) -> bool {
         self.phase.load(Ordering::Acquire) == HOME && self.target.get().is_some()
     }

@@ -31,6 +31,28 @@ pub fn collect_request_headers<'a, E>(
     Ok(result)
 }
 
+/// Collects current request headers, lowercasing ASCII header names in place
+/// while reusing a parked worker's string buffers when available.
+pub fn collect_request_headers_lowercase<'a>(
+    headers: impl Iterator<Item = (&'a str, &'a str)>,
+) -> Vec<(String, String)> {
+    let mut result = crate::service::local_execution::take_request_header_buffer()
+        .unwrap_or_else(|| Vec::with_capacity(headers.size_hint().0));
+    let mut used = 0;
+    for (name, value) in headers {
+        if let Some((name_buffer, value_buffer)) = result.get_mut(used) {
+            name_buffer.push_str(name);
+            name_buffer.make_ascii_lowercase();
+            value_buffer.push_str(value);
+        } else {
+            result.push((name.to_ascii_lowercase(), value.to_owned()));
+        }
+        used += 1;
+    }
+    result.truncate(used);
+    result
+}
+
 pub struct WorkerRetirement(Pin<Box<dyn Future<Output = ()> + Send>>);
 
 impl WorkerRetirement {
