@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="980" height="682" viewBox="0 0 980 682" role="img" aria-labelledby="title desc">
+  <title id="title">dd v0.1.0 vs workerd Benchmark Comparison</title>
+  <desc id="desc">Comparison of dd v0.1.0 against workerd 2026-11-23 across warm latency, server CPU, throughput, idle PSS, first request latency, and release footprint.</desc>
+  <style>
+    text { font-family: 'DejaVu Sans', system-ui, -apple-system, sans-serif; }
+  </style>
+  <rect x="0.5" y="0.5" width="979" height="681" rx="14" fill="#ffffff" stroke="#e2e8f0"/>
+
+  <text x="32" y="38" font-size="22" font-weight="700" fill="#0f172a">dd v0.1.0 vs workerd</text>
+  <text x="32" y="58" font-size="11.5" fill="#64748b">Linux x86-64 · Ryzen 7 7800X3D · 8 rotated rounds · 400 HTTP/1.1 req/route · quiet host (v0.1.0 parity verified)</text>
+  <rect x="556" y="21" width="12" height="12" rx="3" fill="#0f766e"/>
+  <text x="574" y="31" font-size="11.5" font-weight="600" fill="#0f172a">dd v0.1.0 (Scriptw + wtime)</text>
+  <rect x="786" y="21" width="12" height="12" rx="3" fill="#64748b"/>
+  <text x="804" y="31" font-size="11.5" font-weight="600" fill="#475569">workerd 2026-11-23</text>
+  <line x1="32" y1="74" x2="948" y2="74" stroke="#e2e8f0" stroke-width="1"/>
+  <rect x="32.0" y="88" width="218.5" height="66" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="46.0" y="108" font-size="10" font-weight="700" letter-spacing="0.5" fill="#64748b">WARM /TEXT MEDIAN</text>
+  <text x="46.0" y="133" font-size="21" font-weight="700" fill="#0f172a">40.8 µs</text>
+  <rect x="147.7" y="114" width="90.8" height="20" rx="10" fill="#ccfbf1"/>
+  <text x="193.1" y="127.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">1.25× faster</text>
+  <text x="46.0" y="147" font-size="10.5" fill="#64748b">vs 51.0 µs</text>
+  <rect x="264.5" y="88" width="218.5" height="66" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="278.5" y="108" font-size="10" font-weight="700" letter-spacing="0.5" fill="#64748b">SERVER CPU · /TEXT</text>
+  <text x="278.5" y="133" font-size="21" font-weight="700" fill="#0f172a">13.3 µs</text>
+  <rect x="405.8" y="114" width="65.2" height="20" rx="10" fill="#ccfbf1"/>
+  <text x="438.4" y="127.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">-48% CPU</text>
+  <text x="278.5" y="147" font-size="10.5" fill="#64748b">vs 25.8 µs</text>
+  <rect x="497.0" y="88" width="218.5" height="66" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="511.0" y="108" font-size="10" font-weight="700" letter-spacing="0.5" fill="#64748b">WARM /JSON THROUGHPUT</text>
+  <text x="511.0" y="133" font-size="21" font-weight="700" fill="#0f172a">15.9k /s</text>
+  <rect x="625.5" y="114" width="78.0" height="20" rx="10" fill="#ccfbf1"/>
+  <text x="664.5" y="127.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">+30% req/s</text>
+  <text x="511.0" y="147" font-size="10.5" fill="#64748b">vs 12.3k /s</text>
+  <rect x="729.5" y="88" width="218.5" height="66" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="743.5" y="108" font-size="10" font-weight="700" letter-spacing="0.5" fill="#64748b">IDLE MEMORY (PSS)</text>
+  <text x="743.5" y="133" font-size="21" font-weight="700" fill="#0f172a">26.5 MiB</text>
+  <rect x="870.8" y="114" width="65.2" height="20" rx="10" fill="#ccfbf1"/>
+  <text x="903.4" y="127.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">-31% RAM</text>
+  <text x="743.5" y="147" font-size="10.5" fill="#64748b">vs 38.6 MiB</text>
+  <rect x="32" y="170" width="451" height="142" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="48" y="194" font-size="13" font-weight="700" fill="#0f172a">Warm /text latency (µs)</text>
+  <text x="467" y="193" text-anchor="end" font-size="10.5" fill="#64748b">lower is better</text>
+  <line x1="48" y1="203" x2="467" y2="203" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="120" y1="210" x2="120" y2="300" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="110" y="234" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">p50</text>
+  <rect x="120" y="214" width="55.6" height="14" rx="3" fill="#0f766e"/>
+  <text x="183.6" y="225" font-size="11.5" font-weight="700" fill="#0f172a">40.8 µs</text>
+  <rect x="429.0" y="212" width="40.0" height="18" rx="9" fill="#ccfbf1"/>
+  <text x="449.0" y="224.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-20%</text>
+  <rect x="120" y="232" width="69.5" height="14" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="197.5" y="243" font-size="11" fill="#475569">51.0 µs</text>
+  <text x="110" y="284" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">p95</text>
+  <line x1="48" y1="256" x2="467" y2="256" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
+  <rect x="120" y="264" width="82.7" height="14" rx="3" fill="#0f766e"/>
+  <text x="210.7" y="275" font-size="11.5" font-weight="700" fill="#0f172a">60.7 µs</text>
+  <rect x="429.0" y="262" width="40.0" height="18" rx="9" fill="#ccfbf1"/>
+  <text x="449.0" y="274.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-23%</text>
+  <rect x="120" y="282" width="106.9" height="14" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="234.9" y="293" font-size="11" fill="#475569">78.4 µs</text>
+  <rect x="497" y="170" width="451" height="142" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="513" y="194" font-size="13" font-weight="700" fill="#0f172a">Warm /json latency (µs)</text>
+  <text x="932" y="193" text-anchor="end" font-size="10.5" fill="#64748b">lower is better</text>
+  <line x1="513" y1="203" x2="932" y2="203" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="585" y1="210" x2="585" y2="300" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="575" y="234" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">p50</text>
+  <rect x="585" y="214" width="76.1" height="14" rx="3" fill="#0f766e"/>
+  <text x="669.1" y="225" font-size="11.5" font-weight="700" fill="#0f172a">55.8 µs</text>
+  <rect x="894.0" y="212" width="40.0" height="18" rx="9" fill="#ccfbf1"/>
+  <text x="914.0" y="224.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-16%</text>
+  <rect x="585" y="232" width="90.5" height="14" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="683.5" y="243" font-size="11" fill="#475569">66.4 µs</text>
+  <text x="575" y="284" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">p95</text>
+  <line x1="513" y1="256" x2="932" y2="256" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
+  <rect x="585" y="264" width="135.3" height="14" rx="3" fill="#0f766e"/>
+  <text x="728.3" y="275" font-size="11.5" font-weight="700" fill="#0f172a">99.3 µs</text>
+  <rect x="894.0" y="262" width="40.0" height="18" rx="9" fill="#ccfbf1"/>
+  <text x="914.0" y="274.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-22%</text>
+  <rect x="585" y="282" width="173.8" height="14" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="766.8" y="293" font-size="11" fill="#475569">127.5 µs</text>
+  <rect x="32" y="326" width="451" height="142" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="48" y="350" font-size="13" font-weight="700" fill="#0f172a">Server CPU per request (µs)</text>
+  <text x="467" y="349" text-anchor="end" font-size="10.5" fill="#64748b">lower is better</text>
+  <line x1="48" y1="359" x2="467" y2="359" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="120" y1="366" x2="120" y2="456" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="110" y="390" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">/text</text>
+  <rect x="120" y="370" width="51.0" height="14" rx="3" fill="#0f766e"/>
+  <text x="179.0" y="381" font-size="11.5" font-weight="700" fill="#0f172a">13.3 µs</text>
+  <rect x="429.0" y="368" width="40.0" height="18" rx="9" fill="#ccfbf1"/>
+  <text x="449.0" y="380.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-48%</text>
+  <rect x="120" y="388" width="98.9" height="14" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="226.9" y="399" font-size="11" fill="#475569">25.8 µs</text>
+  <text x="110" y="440" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">/json</text>
+  <line x1="48" y1="412" x2="467" y2="412" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
+  <rect x="120" y="420" width="111.2" height="14" rx="3" fill="#0f766e"/>
+  <text x="239.2" y="431" font-size="11.5" font-weight="700" fill="#0f172a">29.0 µs</text>
+  <rect x="429.0" y="418" width="40.0" height="18" rx="9" fill="#ccfbf1"/>
+  <text x="449.0" y="430.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-35%</text>
+  <rect x="120" y="438" width="170.2" height="14" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="298.2" y="449" font-size="11" fill="#475569">44.4 µs</text>
+  <rect x="497" y="326" width="451" height="142" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="513" y="350" font-size="13" font-weight="700" fill="#0f172a">Sequential throughput (req/s)</text>
+  <text x="932" y="349" text-anchor="end" font-size="10.5" fill="#64748b">higher is better</text>
+  <line x1="513" y1="359" x2="932" y2="359" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="585" y1="366" x2="585" y2="456" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="575" y="390" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">/text</text>
+  <rect x="585" y="370" width="169.4" height="14" rx="3" fill="#0f766e"/>
+  <text x="762.4" y="381" font-size="11.5" font-weight="700" fill="#0f172a">22,100</text>
+  <rect x="894.0" y="368" width="40.0" height="18" rx="9" fill="#ccfbf1"/>
+  <text x="914.0" y="380.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">+25%</text>
+  <rect x="585" y="388" width="136.0" height="14" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="729.0" y="399" font-size="11" fill="#475569">17,742</text>
+  <text x="575" y="440" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">/json</text>
+  <line x1="513" y1="412" x2="932" y2="412" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
+  <rect x="585" y="420" width="122.1" height="14" rx="3" fill="#0f766e"/>
+  <text x="715.1" y="431" font-size="11.5" font-weight="700" fill="#0f172a">15,921</text>
+  <rect x="894.0" y="418" width="40.0" height="18" rx="9" fill="#ccfbf1"/>
+  <text x="914.0" y="430.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">+30%</text>
+  <rect x="585" y="438" width="94.1" height="14" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="687.1" y="449" font-size="11" fill="#475569">12,279</text>
+  <rect x="32" y="482" width="451" height="142" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="48" y="506" font-size="13" font-weight="700" fill="#0f172a">Idle memory &amp; first request</text>
+  <text x="467" y="505" text-anchor="end" font-size="10.5" fill="#64748b">lower is better</text>
+  <line x1="48" y1="515" x2="467" y2="515" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="120" y1="522" x2="120" y2="612" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="110" y="546" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">Idle PSS</text>
+  <rect x="120" y="526" width="116.1" height="14" rx="3" fill="#0f766e"/>
+  <text x="244.1" y="537" font-size="11.5" font-weight="700" fill="#0f172a">26.5 MiB</text>
+  <rect x="429.0" y="524" width="40.0" height="18" rx="9" fill="#ccfbf1"/>
+  <text x="449.0" y="536.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-31%</text>
+  <rect x="120" y="544" width="169.1" height="14" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="297.1" y="555" font-size="11" fill="#475569">38.6 MiB</text>
+  <text x="110" y="596" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">First req</text>
+  <line x1="48" y1="568" x2="467" y2="568" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
+  <rect x="120" y="576" width="161.9" height="14" rx="3" fill="#0f766e"/>
+  <text x="289.9" y="587" font-size="11.5" font-weight="700" fill="#0f172a">0.66 ms</text>
+  <rect x="387.0" y="574" width="82.0" height="18" rx="9" fill="#fef3c7"/>
+  <text x="428.0" y="586.5" text-anchor="middle" font-size="10" font-weight="700" fill="#92400e">ro: 0.54 ms</text>
+  <rect x="120" y="594" width="134.9" height="14" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="262.9" y="605" font-size="11" fill="#475569">0.55 ms</text>
+  <rect x="497" y="482" width="451" height="142" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="513" y="506" font-size="13" font-weight="700" fill="#0f172a">Release footprint · runtime-only</text>
+  <text x="932" y="505" text-anchor="end" font-size="10.5" fill="#64748b">lower is better</text>
+  <line x1="513" y1="515" x2="932" y2="515" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="585" y1="522" x2="585" y2="612" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="575" y="546" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">Binary</text>
+  <rect x="585" y="526" width="26.7" height="14" rx="3" fill="#0f766e"/>
+  <text x="619.7" y="537" font-size="11.5" font-weight="700" fill="#0f172a">23.2 MiB</text>
+  <rect x="894.0" y="524" width="40.0" height="18" rx="9" fill="#ccfbf1"/>
+  <text x="914.0" y="536.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-84%</text>
+  <rect x="585" y="544" width="171.0" height="14" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="764.0" y="555" font-size="11" fill="#475569">148.7 MiB</text>
+  <text x="575" y="596" text-anchor="end" font-size="11.5" font-weight="600" fill="#475569">.tar.gz</text>
+  <line x1="513" y1="568" x2="932" y2="568" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
+  <rect x="585" y="576" width="33.0" height="14" rx="3" fill="#0f766e"/>
+  <text x="626.0" y="587" font-size="11.5" font-weight="700" fill="#0f172a">28.7 MiB</text>
+  <rect x="894.0" y="574" width="40.0" height="18" rx="9" fill="#ccfbf1"/>
+  <text x="914.0" y="586.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-40%</text>
+  <rect x="585" y="594" width="55.4" height="14" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="648.4" y="605" font-size="11" fill="#475569">48.2 MiB</text>
+  <text x="32" y="646" font-size="10.5" fill="#64748b">Release footprint compares dd v0.1.0 runtime-only (dist-small: 23.2 MiB binary + 63 MiB assets = 28.7 MiB .tar.gz) vs workerd (148.7 MiB / 48.2 MiB .tgz).</text>
+  <text x="32" y="663" font-size="10.5" fill="#64748b">All-in-one dd-server-linux-x64 is 153.2 MiB (bundled JS compiler + bootstrap). Security-hardened v0.1.0 (408b479) verified 26.6 MiB PSS &amp; parity CPU.</text>
+</svg>
