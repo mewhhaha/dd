@@ -2,6 +2,7 @@
 //! clones encode material. Normal operations resolve the handle and its policy.
 use super::*;
 use crate::ops::HandleTable;
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dd_v8::serde_v8::{from_wire, to_wire};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_bytes::ByteBuf;
@@ -114,7 +115,9 @@ fn allowed(name: &str, kind: Kind) -> &'static [&'static str] {
         ("RSA-OAEP", Private) => &["decrypt", "unwrapKey"],
         ("RSA-OAEP", Public) => &["encrypt", "wrapKey"],
         ("ECDSA" | "RSA-PSS" | "RSASSA-PKCS1-v1_5" | "Ed25519", Private) => &["sign"],
-        ("ECDSA" | "RSA-PSS" | "RSASSA-PKCS1-v1_5" | "Ed25519", Public) => &["verify"],
+        ("ECDSA" | "RSA-PSS" | "RSASSA-PKCS1-v1_5" | "Ed25519" | "ML-DSA-44", Public) => {
+            &["verify"]
+        }
         _ => &[],
     }
 }
@@ -177,6 +180,51 @@ struct CurveRequest<'a> {
     private: bool,
 }
 
+fn import_ml_dsa_public(request: &KeyRequest, raw: Option<JsBuffer>) -> Result<Vec<u8>, OpError> {
+    let invalid = || data_error("Invalid ML-DSA-44 public key");
+    let bytes = match request.format.as_str() {
+        "raw-public" => raw.ok_or_else(invalid)?.to_vec(),
+        "jwk" => {
+            let jwk = request
+                .jwk
+                .as_ref()
+                .and_then(Value::as_object)
+                .ok_or_else(invalid)?;
+            if jwk.get("kty").and_then(Value::as_str) != Some("AKP")
+                || jwk
+                    .get("alg")
+                    .is_some_and(|alg| alg.as_str() != Some("ML-DSA-44"))
+                || jwk.contains_key("priv")
+                || jwk.contains_key("d")
+                || (request.extractable && jwk.get("ext").and_then(Value::as_bool) == Some(false))
+                || (!request.usages.is_empty()
+                    && jwk
+                        .get("use")
+                        .is_some_and(|value| value.as_str() != Some("sig")))
+            {
+                return Err(invalid());
+            }
+            if let Some(ops) = jwk.get("key_ops") {
+                let ops = ops.as_array().ok_or_else(invalid)?;
+                if ops.len() > 1
+                    || ops.iter().any(|op| op.as_str() != Some("verify"))
+                    || (!request.usages.is_empty() && ops.is_empty())
+                {
+                    return Err(invalid());
+                }
+            }
+            URL_SAFE_NO_PAD
+                .decode(jwk.get("pub").and_then(Value::as_str).ok_or_else(invalid)?)
+                .map_err(|_| invalid())?
+        }
+        _ => return Err(not_supported()),
+    };
+    if bytes.len() != 1312 {
+        return Err(invalid());
+    }
+    Ok(bytes)
+}
+
 fn import(
     state: &mut OpState,
     table: &CryptoKeys,
@@ -184,6 +232,10 @@ fn import(
     raw: Option<JsBuffer>,
 ) -> Result<Descriptor, OpError> {
     let name = &request.algorithm.name;
+    if name == "ML-DSA-44" {
+        let bytes = import_ml_dsa_public(&request, raw)?;
+        return save(table, request.policy(Kind::Public), bytes);
+    }
     let (kind, bytes) = if octet_pair(name) {
         let opts = convert(&CurveRequest {
             request: &request,
@@ -361,6 +413,19 @@ fn export(state: &mut OpState, key: &StoredKey, format: String) -> Result<Export
         jwk: None,
     };
     let name = &request.algorithm.name;
+    if name == "ML-DSA-44" {
+        return match request.format.as_str() {
+            "raw-public" => Ok(Exported::Bytes(key.bytes.clone().into())),
+            "jwk" => Ok(Exported::Jwk(serde_json::json!({
+                "kty": "AKP",
+                "alg": "ML-DSA-44",
+                "pub": URL_SAFE_NO_PAD.encode(&key.bytes),
+                "ext": true,
+                "key_ops": key.policy.usages,
+            }))),
+            _ => Err(not_supported()),
+        };
+    }
     let private = key.policy.key_type == Kind::Private;
     if octet_pair(name) {
         let out = op_crypto_export_okp(
@@ -560,6 +625,16 @@ async fn run(
     };
     let name = meta.name.as_str();
     let result = match usage {
+        "verify" if name == "ML-DSA-44" => {
+            let signature = params.signature.as_deref().ok_or_else(denied)?;
+            let valid = aws_lc_rs::signature::UnparsedPublicKey::new(
+                &aws_lc_rs::signature::ML_DSA_44,
+                &key.bytes,
+            )
+            .verify(&data, signature)
+            .is_ok();
+            return Ok(Output::Verified(valid));
+        }
         "verify" if name == "Ed25519" => {
             return Ok(Output::Verified(op_crypto_verify_ed25519(
                 &mut state.borrow_mut(),

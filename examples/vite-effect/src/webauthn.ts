@@ -11,10 +11,13 @@ import {
   type VerifiedRegistrationResponse,
   type WebAuthnCredential,
 } from "@simplewebauthn/server";
+import { COSEALG } from "@simplewebauthn/server/helpers";
 import { Context, Effect, Layer } from "effect";
 import { internalError, unauthorized, type AppError } from "./errors";
 import { RequestContext } from "./runtime";
 import type { PasskeyCredential, User } from "./types";
+
+const passkeyAlgorithms = [COSEALG.ML_DSA_44, COSEALG.EdDSA, COSEALG.ES256, COSEALG.RS256];
 
 type PasskeysService = {
   readonly registrationOptions: (user: User) => Effect.Effect<PublicKeyCredentialCreationOptionsJSON, AppError>;
@@ -54,6 +57,7 @@ export const PasskeysLive = Layer.effect(Passkeys, Effect.gen(function* () {
         userName: user.username,
         userDisplayName: user.displayName,
         attestationType: "none",
+        supportedAlgorithmIDs: passkeyAlgorithms,
         excludeCredentials: user.credentials.map((credential) => ({
           id: credential.id,
           transports: credential.transports,
@@ -81,6 +85,7 @@ export const PasskeysLive = Layer.effect(Passkeys, Effect.gen(function* () {
   ): Effect.Effect<VerifiedRegistrationResponse & { verified: true }, AppError> {
     return Effect.tryPromise({
       try: () => verifyRegistrationResponse({
+        supportedAlgorithmIDs: passkeyAlgorithms,
         response,
         expectedChallenge,
         expectedOrigin: origin,
