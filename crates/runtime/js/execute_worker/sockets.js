@@ -173,6 +173,7 @@ class MemoryAtomicState {
     }
     const normalizedKey = memoryStorageKey(key);
     if (typeof value === "string") {
+      this.#txn.mutated = true;
       op_memory_batch_write_utf8(this.#txn.batchHandle, normalizedKey, value);
       return;
     }

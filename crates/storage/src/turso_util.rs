@@ -1,8 +1,11 @@
 use common::{PlatformError, Result};
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
-use turso::{Connection, IntoParams, Rows};
+use turso::{Connection, IntoParams, Row, Rows};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 /// Each attempt already waits up to `BUSY_TIMEOUT` inside Turso, so this bounds
@@ -10,7 +13,145 @@ const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
 /// unavailable.
 const MAX_BUSY_ATTEMPTS: u32 = 8;
 const BUSY_BACKOFF_STEP: Duration = Duration::from_millis(5);
+const MAX_INLINE_IO_STEPS: usize = 32;
 static STORAGE_RETRY_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Number of in-memory lock stripes for caches, entity leases, and counters,
+/// decoupled from on-disk SQLite shard count (`STATE_SHARDS`).
+pub(crate) const CACHE_SHARDS: usize = 32;
+
+/// Fast non-cryptographic FNV-1a hash for in-memory shard striping.
+#[inline]
+pub(crate) fn cache_shard_2(a: &str, b: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [a.as_bytes(), b.as_bytes()] {
+        for &byte in part {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((h ^ (h >> 32)) as usize) & (CACHE_SHARDS - 1)
+}
+
+#[inline]
+pub(crate) fn cache_shard_3(a: &str, b: &str, c: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in [a.as_bytes(), b.as_bytes(), c.as_bytes()] {
+        for &byte in part {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    ((h ^ (h >> 32)) as usize) & (CACHE_SHARDS - 1)
+}
+
+struct LocalWake {
+    woken: AtomicBool,
+    in_poll: AtomicBool,
+    parent: Mutex<Waker>,
+}
+
+impl Wake for LocalWake {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::SeqCst);
+        if !self.in_poll.load(Ordering::SeqCst) {
+            self.parent
+                .lock()
+                .expect("local wake parent lock poisoned")
+                .wake_by_ref();
+        }
+    }
+}
+
+struct DriveLocal<F> {
+    fut: F,
+    wake: Option<Arc<LocalWake>>,
+}
+
+impl<F: Future> Future for DriveLocal<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `fut` is structurally pinned, `wake` is Unpin.
+        let this = unsafe { self.get_unchecked_mut() };
+        let wake = this.wake.get_or_insert_with(|| {
+            Arc::new(LocalWake {
+                woken: AtomicBool::new(false),
+                in_poll: AtomicBool::new(false),
+                parent: Mutex::new(cx.waker().clone()),
+            })
+        });
+        {
+            let mut parent = wake.parent.lock().expect("local wake parent lock poisoned");
+            if !parent.will_wake(cx.waker()) {
+                *parent = cx.waker().clone();
+            }
+        }
+        let sub_waker = Waker::from(Arc::clone(wake));
+        let mut sub_cx = Context::from_waker(&sub_waker);
+        let mut fut = unsafe { Pin::new_unchecked(&mut this.fut) };
+
+        for _ in 0..MAX_INLINE_IO_STEPS {
+            wake.woken.store(false, Ordering::SeqCst);
+            wake.in_poll.store(true, Ordering::SeqCst);
+            let poll = fut.as_mut().poll(&mut sub_cx);
+            wake.in_poll.store(false, Ordering::SeqCst);
+            match poll {
+                Poll::Ready(output) => return Poll::Ready(output),
+                Poll::Pending => {
+                    if !wake.woken.swap(false, Ordering::SeqCst) {
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+/// Drive a local Turso future inline across synchronous `UnixIO` `Poll::Pending`
+/// yields (up to `MAX_INLINE_IO_STEPS` steps per outer poll), avoiding repeated
+/// Tokio / `dd_v8` event-loop bounces for page-cached local SQLite operations.
+pub(crate) fn drive_local<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    DriveLocal { fut, wake: None }
+}
+
+/// Wrapper around [`turso::Rows`] whose [`next`](Self::next) drives synchronous
+/// local I/O steps inline instead of bouncing `Poll::Pending` per B-tree page.
+pub(crate) struct FastRows {
+    rows: Rows,
+    wake: Option<Arc<LocalWake>>,
+}
+
+impl FastRows {
+    pub(crate) fn new(rows: Rows) -> Self {
+        Self { rows, wake: None }
+    }
+
+    pub(crate) async fn next(&mut self) -> turso::Result<Option<Row>> {
+        let wake = self.wake.take();
+        let mut driver = DriveLocal {
+            fut: self.rows.next(),
+            wake,
+        };
+        let out = std::future::poll_fn(|cx| {
+            // SAFETY: `driver` is stack-local and never moved after pinning.
+            unsafe { Pin::new_unchecked(&mut driver) }.poll(cx)
+        })
+        .await;
+        self.wake = driver.wake;
+        out
+    }
+}
 
 pub(crate) fn configure_turso_connection(
     conn: &Connection,
@@ -28,9 +169,10 @@ pub(crate) async fn query_cached(
     conn: &Connection,
     sql: &'static str,
     params: impl IntoParams,
-) -> turso::Result<Rows> {
-    let mut statement = conn.prepare_cached(sql).await?;
-    statement.query(params).await
+) -> turso::Result<FastRows> {
+    let mut statement = drive_local(conn.prepare_cached(sql)).await?;
+    let rows = drive_local(statement.query(params)).await?;
+    Ok(FastRows::new(rows))
 }
 
 /// Execute using Turso's per-connection prepared-statement cache.
@@ -41,8 +183,8 @@ pub(crate) async fn execute_cached(
     sql: &'static str,
     params: impl IntoParams,
 ) -> turso::Result<u64> {
-    let mut statement = conn.prepare_cached(sql).await?;
-    statement.execute(params).await
+    let mut statement = drive_local(conn.prepare_cached(sql)).await?;
+    drive_local(statement.execute(params)).await
 }
 
 pub(crate) async fn ensure_storage_migration_table(conn: &Connection) -> turso::Result<()> {
@@ -220,5 +362,41 @@ mod tests {
         .await;
         assert!(matches!(rejected, Err(turso::Error::Constraint(_))));
         assert_eq!(attempts.get(), 1);
+    }
+
+    #[test]
+    fn drive_local_completes_self_waking_steps_in_one_outer_poll() {
+        struct SelfWaking {
+            remaining: usize,
+        }
+        impl Future for SelfWaking {
+            type Output = usize;
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<usize> {
+                if self.remaining == 0 {
+                    return Poll::Ready(42);
+                }
+                self.remaining -= 1;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+        let mut fut = std::pin::pin!(drive_local(SelfWaking { remaining: 8 }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(42));
+    }
+
+    #[test]
+    fn drive_local_yields_when_step_budget_is_exceeded() {
+        struct AlwaysSelfWaking;
+        impl Future for AlwaysSelfWaking {
+            type Output = ();
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+        let mut fut = std::pin::pin!(drive_local(AlwaysSelfWaking));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
     }
 }

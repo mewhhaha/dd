@@ -117,6 +117,7 @@ pub(crate) trait OwnedHandle {
 /// a limit's worth at once, and a finished request's values go together.
 pub(crate) struct OwnedHandleTable<T> {
     handles: HandleTable<T>,
+    usage_slot: Option<(u32, usize)>,
     usage: HashMap<u32, usize>,
 }
 
@@ -124,6 +125,7 @@ impl<T> Default for OwnedHandleTable<T> {
     fn default() -> Self {
         Self {
             handles: HandleTable::default(),
+            usage_slot: None,
             usage: HashMap::new(),
         }
     }
@@ -142,6 +144,22 @@ impl<T: OwnedHandle> OwnedHandleTable<T> {
             )));
         }
         let handle = self.handles.insert(value);
+        if self.usage.is_empty() {
+            match self.usage_slot {
+                None => {
+                    self.usage_slot = Some((owner, usage));
+                    return Ok(handle);
+                }
+                Some((slot_owner, _)) if slot_owner == owner => {
+                    self.usage_slot = Some((owner, usage));
+                    return Ok(handle);
+                }
+                Some((slot_owner, slot_usage)) => {
+                    self.usage_slot = None;
+                    self.usage.insert(slot_owner, slot_usage);
+                }
+            }
+        }
         self.usage.insert(owner, usage);
         Ok(handle)
     }
@@ -159,10 +177,23 @@ impl<T: OwnedHandle> OwnedHandleTable<T> {
     pub(crate) fn remove(&mut self, handle: u32) -> Option<T> {
         let value = self.handles.remove(handle)?;
         let owner = value.owner();
+        let cost = value.cost();
+        if let Some((slot_owner, slot_usage)) = &mut self.usage_slot {
+            if *slot_owner == owner {
+                *slot_usage = slot_usage.saturating_sub(cost);
+                if *slot_usage == 0 {
+                    self.usage_slot = None;
+                }
+            }
+            return Some(value);
+        }
         if let Some(usage) = self.usage.get_mut(&owner) {
-            *usage = usage.saturating_sub(value.cost());
+            *usage = usage.saturating_sub(cost);
             if *usage == 0 {
                 self.usage.remove(&owner);
+                if self.usage.len() == 1 {
+                    self.usage_slot = self.usage.drain().next();
+                }
             }
         }
         Some(value)
@@ -170,22 +201,35 @@ impl<T: OwnedHandle> OwnedHandleTable<T> {
 
     /// Drops every value `owner` holds.
     pub(crate) fn clear_owner(&mut self, owner: u32) {
+        if let Some((slot_owner, _)) = self.usage_slot {
+            if slot_owner == owner {
+                self.usage_slot = None;
+                self.handles.retain(|value| value.owner() != owner);
+            }
+            return;
+        }
         if self.usage.is_empty() {
             return;
         }
         if self.usage.remove(&owner).is_some() {
             self.handles.retain(|value| value.owner() != owner);
+            if self.usage.len() == 1 {
+                self.usage_slot = self.usage.drain().next();
+            }
         }
     }
 
     /// What `owner`'s values count against its limit.
     pub(crate) fn usage(&self, owner: u32) -> usize {
+        if let Some((slot_owner, slot_usage)) = self.usage_slot {
+            return if slot_owner == owner { slot_usage } else { 0 };
+        }
         self.usage.get(&owner).copied().unwrap_or(0)
     }
 
     /// Returns `true` when no request currently holds a handle in this table.
     pub(crate) fn is_empty(&self) -> bool {
-        self.usage.is_empty()
+        self.usage_slot.is_none() && self.usage.is_empty()
     }
 }
 

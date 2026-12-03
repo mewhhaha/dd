@@ -103,6 +103,7 @@ const {
   ResponsePrototypeGetStatus,
 } = dd.webPrimordials;
 const {
+  cachedPreparedResponse,
   claimNativeStream,
   headerPairs,
   preparedBodyResponse,
@@ -610,39 +611,17 @@ async function cachedResponseParts(response) {
   return new CachedResponseParts(op_http_body_store(bytes), headers, status);
 }
 
-function decodeFlatCacheHeaders(flat) {
-  if (flat.length === 0) return [];
-  const pairs = [];
-  let pos = 0;
-  let idx = 0;
-  const len = flat.length;
-  while (pos <= len) {
-    const sep1 = StringPrototypeIndexOf(flat, "\0", pos);
-    if (sep1 < 0) break;
-    const name = StringPrototypeSlice(flat, pos, sep1);
-    const sep2 = StringPrototypeIndexOf(flat, "\0", sep1 + 1);
-    if (sep2 < 0) {
-      pairs[idx++] = [name, StringPrototypeSlice(flat, sep1 + 1)];
-      break;
-    }
-    pairs[idx++] = [name, StringPrototypeSlice(flat, sep1 + 1, sep2)];
-    pos = sep2 + 1;
-  }
-  return pairs;
-}
-
 function buildHotCacheResponse(encoded, cacheName, method, url, requestHeaders) {
   const colon = StringPrototypeIndexOf(encoded, ":", 1);
-  const meta = StringPrototypeSlice(encoded, 1, colon);
-  const c1 = StringPrototypeIndexOf(meta, ",", 0);
-  const c2 = StringPrototypeIndexOf(meta, ",", c1 + 1);
-  const c3 = StringPrototypeIndexOf(meta, ",", c2 + 1);
-  const c4 = StringPrototypeIndexOf(meta, ",", c3 + 1);
-  const status = Number(StringPrototypeSlice(meta, 0, c1));
-  const bodyHandle = Number(StringPrototypeSlice(meta, c1 + 1, c2));
-  const shouldRevalidate = StringPrototypeSlice(meta, c2 + 1, c3) === "1";
-  const nowMs = Number(StringPrototypeSlice(meta, c3 + 1, c4));
-  const perfMs = Number(StringPrototypeSlice(meta, c4 + 1));
+  const c1 = StringPrototypeIndexOf(encoded, ",", 1);
+  const c2 = StringPrototypeIndexOf(encoded, ",", c1 + 1);
+  const c3 = StringPrototypeIndexOf(encoded, ",", c2 + 1);
+  const c4 = StringPrototypeIndexOf(encoded, ",", c3 + 1);
+  const status = Number(StringPrototypeSlice(encoded, 1, c1));
+  const bodyHandle = Number(StringPrototypeSlice(encoded, c1 + 1, c2));
+  const shouldRevalidate = StringPrototypeSlice(encoded, c2 + 1, c3) === "1";
+  const nowMs = Number(StringPrototypeSlice(encoded, c3 + 1, c4));
+  const perfMs = Number(StringPrototypeSlice(encoded, c4 + 1, colon));
   setFrozenTime(nowMs, perfMs);
   if (shouldRevalidate) {
     let handle = 0;
@@ -656,8 +635,8 @@ function buildHotCacheResponse(encoded, cacheName, method, url, requestHeaders) 
       throw error;
     }
   }
-  const headers = decodeFlatCacheHeaders(StringPrototypeSlice(encoded, colon + 1));
-  return preparedBodyResponse(status, headers, bodyHandle, method === "HEAD");
+  const flatHeaders = StringPrototypeSlice(encoded, colon + 1);
+  return cachedPreparedResponse(status, flatHeaders, bodyHandle, method === "HEAD");
 }
 
 class Cache {

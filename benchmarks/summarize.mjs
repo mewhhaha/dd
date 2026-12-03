@@ -150,7 +150,7 @@ function renderCoreTable(core, keys, title) {
     `## ${title}`,
     "",
     keys === "cross-shard"
-      ? "State storage uses 32 fixed shards."
+      ? "State storage uses 4 fixed shards."
       : "Adding isolates does not improve one hot shard. That is expected: ordering and transactional correctness deliberately serialize conflicting work.",
     "",
     "| Isolates | Atomic write only | Atomic read + write | Atomic write + effect |",

@@ -31,14 +31,15 @@ const runMemoryReadWithHandle = (namespace, memoryKey, readHandle, callback) => 
       );
     },
   };
+  const current = currentRequestContext();
+  const previousScope = current.memoryTxnScope;
   try {
     let value;
+    current.memoryTxnScope = new MemoryTxnScope(namespace, memoryKey, snapshot);
     try {
-      value = withMemoryTxnScope(
-        new MemoryTxnScope(namespace, memoryKey, snapshot),
-        () => callback(snapshot),
-      );
+      value = callback(snapshot);
     } finally {
+      current.memoryTxnScope = previousScope;
       active = false;
     }
     if (value != null && (typeof value === "object" || typeof value === "function") && typeof value.then === "function") {
@@ -201,12 +202,14 @@ class MemoryStub {
             throw new Error("stub.atomic callback must be synchronous");
           }
           const handle = txn.batchHandle;
-          const fin = op_memory_batch_finish_readonly_sync(handle, leaseHandle);
-          if (fin[0] === 1) {
-            txn.batchHandle = 0;
-            handedOff = true;
-            setTime(fin[1], fin[2]);
-            return PromiseResolve(value);
+          if (!txn.mutated) {
+            const fin = op_memory_batch_finish_readonly_sync(handle, leaseHandle);
+            if (fin[0] === 1) {
+              txn.batchHandle = 0;
+              handedOff = true;
+              setTime(fin[1], fin[2]);
+              return PromiseResolve(value);
+            }
           }
           txn.batchHandle = 0;
           handedOff = true;

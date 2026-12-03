@@ -170,6 +170,7 @@ const {
   getResponseStatus,
   headerPairs,
   hostFetchResponse,
+  consumeCachedPreparedResponse,
   preparedBodyResponse,
   claimNativeStream,
   tryTakePreparedNativeStream,
@@ -179,6 +180,7 @@ const {
   setTime,
   syncTimeBoundary: syncFrozenTime,
   syncTimeBoundaryNow: syncFrozenTimeNow,
+  tryPeekCachedPreparedResponse,
   tryTakeDefaultResponseText,
   tryTakeStaticResponseBody,
 } = dd;
@@ -382,6 +384,8 @@ const MemoryStorageState = record(function MemoryStorageState() {
 const MemoryTxn = record(function MemoryTxn(entry, batchHandle) {
   this.entry = entry;
   this.batchHandle = batchHandle;
+  this.callbackActive = false;
+  this.mutated = false;
 });
 const MemoryTxnScope = record(function MemoryTxnScope(binding, memoryKey, state) {
   this.binding = binding;

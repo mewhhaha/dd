@@ -14,7 +14,32 @@ return (() => {
   const consumedText = p.Symbol("consumed response text");
   const jsonBody = p.Symbol("json response body");
   const empty = new p.Uint8Array();
+  const RECORD = p.ObjectFreeze(p.ObjectCreate(null));
   const defaults = { __proto__: null, status: 200, statusText: "" };
+  function CachedPreparedPayload(status, flatHeaders, bodyHandle, nullBody, materialize) {
+    this.status = status;
+    this.flatHeaders = flatHeaders;
+    this.bodyHandle = bodyHandle;
+    this.nullBody = nullBody;
+    this.consumed = false;
+    this.materialize = materialize;
+  }
+  CachedPreparedPayload.prototype = RECORD;
+  function CachedPreparedState(status, flatHeaders, bodyHandle, nullBody, materialize) {
+    this.inner = null;
+    this.guard = "response";
+    this.headers = null;
+    this.text = null;
+    this.contentType = null;
+    this.cached = new CachedPreparedPayload(
+      status,
+      flatHeaders,
+      bodyHandle,
+      nullBody,
+      materialize,
+    );
+  }
+  CachedPreparedState.prototype = RECORD;
   const textType = "text/plain;charset=UTF-8";
   const jsonType = "application/json";
   const textHeader = "content-type\0text/plain;charset=UTF-8";
@@ -50,9 +75,22 @@ return (() => {
   function fromInnerResponse(inner, guard) {
     return wrap(idl.createBranded(Response), inner, guard, null, null);
   }
+  function createCachedPreparedResponse(status, flatHeaders, bodyHandle, nullBody, materialize) {
+    const self = idl.createBranded(Response);
+    self[slot] = new CachedPreparedState(status, flatHeaders, bodyHandle, nullBody, materialize);
+    return self;
+  }
+  function peekCachedPreparedPayload(response) {
+    return response[slot].cached;
+  }
   // Buffered default text only needs its string and inferred content type
   // until a caller asks for mutable headers or an actual body.
   function materializeInner(s) {
+    if (s.inner === null && s.cached !== undefined && s.cached !== null) {
+      const cached = s.cached;
+      s.cached = null;
+      s.inner = cached.materialize(cached);
+    }
     return (s.inner ??= newInnerResponse());
   }
   function content(s) {
@@ -164,10 +202,12 @@ return (() => {
       return (state(this).inner?.urlList.length ?? 0) > 1;
     }
     get status() {
-      return state(this).inner?.status ?? 200;
+      const s = state(this);
+      return s.inner !== null ? s.inner.status : s.cached ? s.cached.status : 200;
     }
     get ok() {
-      const n = state(this).inner?.status ?? 200;
+      const s = state(this);
+      const n = s.inner !== null ? s.inner.status : s.cached ? s.cached.status : 200;
       return n >= 200 && n < 300;
     }
     get statusText() {
@@ -179,7 +219,7 @@ return (() => {
     }
     clone() {
       const s = state(this);
-      const original = s.inner;
+      const original = s.cached ? materializeInner(s) : s.inner;
       if (s.text === consumedText || original?.body?.unusable()) throw new p.TypeError("Body is unusable");
       if (original === null) return wrap(idl.createBranded(Response), null, s.guard, s.text, s.contentType);
       const inner = newInnerResponse(original.status, original.statusMessage);
@@ -220,9 +260,23 @@ return (() => {
   const borrowResponseState = core.ops.__asyncContextAccessor;
   const textStateWitness = typeof borrowResponseState === "function"
     ? new Response("")[slot] : undefined;
+  const cachedStateWitness = typeof borrowResponseState === "function"
+    ? new CachedPreparedState(200, "", 0, false, null) : undefined;
   let lastDefaultResponseKind = 0;
   function getLastDefaultResponseKind() {
     return lastDefaultResponseKind;
+  }
+  function tryPeekCachedPreparedResponse(response) {
+    if (cachedStateWitness === undefined) return undefined;
+    const s = borrowResponseState(
+      4, response, responsePrototype, brand, slot, cachedStateWitness,
+    );
+    if (s === undefined || s.inner !== null) return undefined;
+    const cached = s.cached;
+    if (cached === null || cached.consumed || cached.nullBody || nullBodyStatus(cached.status)) {
+      return undefined;
+    }
+    return cached;
   }
   function tryTakeDefaultResponseText(response, requirePlainOutcome = false) {
     if (textStateWitness === undefined) return undefined;
@@ -248,6 +302,7 @@ return (() => {
     if (inline) {
       if (s.contentType === textType) return textHeader;
       if (s.contentType === jsonType) return jsonHeader;
+      if (s.cached) return s.cached.flatHeaders;
     }
     // Capture the list at response settlement. The native HTTP sink sorts and
     // combines it as part of the existing response call.
@@ -262,7 +317,8 @@ return (() => {
   }
   // Dispatch uses the same brand check as the captured public getter.
   function getResponseStatus(response) {
-    return state(response).inner?.status ?? 200;
+    const s = state(response);
+    return s.inner !== null ? s.inner.status : s.cached ? s.cached.status : 200;
   }
   function tryTakeStaticResponseBody(response) {
     const s = response[slot];
@@ -272,12 +328,17 @@ return (() => {
       s.text = consumedText;
       return text;
     }
+    if (s.cached) {
+      if (s.cached.nullBody || nullBodyStatus(s.cached.status)) return null;
+      return undefined;
+    }
     const inner = s.inner.body;
     if (inner === null) return null;
     return inner.takeStatic();
   }
   return {
     Response,
+    createCachedPreparedResponse,
     defaultTextResponseHeader: textHeader,
     defaultJsonResponseHeader: jsonHeader,
     newInnerResponse,
@@ -287,6 +348,8 @@ return (() => {
     getLastDefaultResponseKind,
     getResponseHeaderPairs,
     getResponseStatus,
+    peekCachedPreparedPayload,
+    tryPeekCachedPreparedResponse,
     tryTakeDefaultResponseText,
     tryTakeStaticResponseBody,
     nullBodyStatus,

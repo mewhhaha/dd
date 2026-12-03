@@ -42,15 +42,14 @@ pub(crate) fn op_cache_match_hot(
     };
     let hot = state
         .borrow::<CacheStore>()
-        .try_get_hot(&request)
+        .try_get_hot_fast(&request)
         .map_err(js_error)?;
     let Some(lookup) = hot else {
         return Ok(String::new());
     };
-    let (mut response, should_revalidate) = match lookup {
-        CacheLookup::Fresh(response) => (response, false),
-        CacheLookup::StaleWhileRevalidate(response) => (response, true),
-        CacheLookup::StaleIfError(_) | CacheLookup::Miss => {
+    let hit = match lookup {
+        storage::cache::HotCacheLookup::Hit(hit) => hit,
+        storage::cache::HotCacheLookup::Miss => {
             if headers_handle != 0 {
                 let _ = state
                     .borrow_mut::<HttpPreparedHeaders>()
@@ -63,14 +62,9 @@ pub(crate) fn op_cache_match_hot(
             return Ok(out);
         }
     };
-    crate::web::normalize_headers(&mut response.headers)?;
-    if response
-        .headers
-        .iter()
-        .any(|(k, v)| k.contains('\0') || v.contains('\0'))
-    {
+    let Some(flat_headers) = hit.flat_headers else {
         return Ok(String::new());
-    }
+    };
     if headers_handle != 0 {
         let _ = state
             .borrow_mut::<HttpPreparedHeaders>()
@@ -78,32 +72,20 @@ pub(crate) fn op_cache_match_hot(
     }
     let body_handle = state
         .borrow_mut::<HttpPreparedBodies>()
-        .try_insert(response.body)?;
+        .try_insert(hit.body)?;
     let time = current_time_boundary();
-    let header_bytes: usize = response
-        .headers
-        .iter()
-        .map(|(k, v)| k.len() + v.len() + 2)
-        .sum();
     use std::fmt::Write as _;
-    let mut out = String::with_capacity(64 + header_bytes);
+    let mut out = String::with_capacity(64 + flat_headers.len());
     let _ = write!(
         out,
-        "H{},{},{},{},{}:",
-        response.status,
+        "H{},{},{},{},{}:{}",
+        hit.status,
         body_handle,
-        u8::from(should_revalidate),
+        u8::from(hit.revalidate),
         time.now_ms,
         time.perf_ms,
+        flat_headers,
     );
-    for (i, (k, v)) in response.headers.iter().enumerate() {
-        if i > 0 {
-            out.push('\0');
-        }
-        out.push_str(k);
-        out.push('\0');
-        out.push_str(v);
-    }
     Ok(out)
 }
 

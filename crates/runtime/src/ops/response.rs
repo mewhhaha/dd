@@ -150,7 +150,11 @@ pub(crate) fn op_try_response_complete_prepared_inline(
     finish_wait_until: u32,
     flat_headers: String,
 ) -> Option<(u64, f64)> {
-    let body_len = state.borrow::<HttpPreparedBodies>().peek_len(body_handle)?;
+    let body_len = if body_handle == 0 {
+        0
+    } else {
+        state.borrow::<HttpPreparedBodies>().peek_len(body_handle)?
+    };
     let body_permit = if body_len == 0 {
         None
     } else {

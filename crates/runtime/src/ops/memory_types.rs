@@ -87,6 +87,8 @@ impl OwnedHandle for MemoryBatchHandle {
 pub(crate) struct MemoryBatchHandle {
     // An in-flight commit retains entity ownership after request cancellation.
     pub(crate) _lease: Option<Arc<crate::memory::MemoryLease>>,
+    pub(crate) callback_guard: Option<storage::memory::EntityCallbackGuard>,
+    pub(crate) limits_valid: bool,
     pub(crate) request_context_handle: u32,
     pub(crate) namespace: String,
     pub(crate) memory_key: String,

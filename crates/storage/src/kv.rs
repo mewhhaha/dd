@@ -1,5 +1,5 @@
-use crate::state::{STATE_SHARDS, StateStore, storage_error};
-use crate::turso_util::{execute_cached, query_cached};
+use crate::state::{KvWritePayload, STATE_SHARDS, StateStore, storage_error};
+use crate::turso_util::{CACHE_SHARDS, cache_shard_3, query_cached};
 use bytes::Bytes;
 use common::Result;
 use serde::Serialize;
@@ -91,7 +91,7 @@ impl Hash for dyn KvKeyLookup + '_ {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct KvWriteKey {
+pub(crate) struct KvWriteKey {
     worker_name: String,
     binding: String,
     key: String,
@@ -125,10 +125,16 @@ impl KvKeyLookup for KvKeyRef<'_> {
 
 struct CachedKvValue {
     value: Option<KvValue>,
-    shard_epoch: u64,
     bytes: usize,
     last_seen: AtomicU64,
     referenced: AtomicBool,
+}
+
+pub(crate) struct KvWriteCommit {
+    pub worker_name: String,
+    pub binding: String,
+    pub key: String,
+    pub value: Option<KvValue>,
 }
 
 #[derive(Default)]
@@ -193,8 +199,8 @@ impl ShardKvCache {
     }
 }
 
-struct ShardedKvCache {
-    shards: [RwLock<ShardKvCache>; STATE_SHARDS],
+pub(crate) struct ShardedKvCache {
+    shards: [RwLock<ShardKvCache>; CACHE_SHARDS],
     insert_epoch: AtomicU64,
     total_entries: AtomicUsize,
     total_bytes: AtomicUsize,
@@ -236,22 +242,18 @@ impl ShardedKvCache {
         self.insert_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn lookup(
+    pub(crate) fn lookup(
         &self,
-        shard: usize,
         worker_name: &str,
         binding: &str,
         key: &str,
-        shard_epoch: u64,
     ) -> Option<Option<KvValue>> {
+        let shard = cache_shard_3(worker_name, binding, key);
         let cache = self.shards[shard]
             .read()
             .expect("kv shard cache lock poisoned");
         let lookup: &(dyn KvKeyLookup + '_) = &KvKeyRef(worker_name, binding, key);
         let entry = cache.entries.get(lookup)?;
-        if entry.shard_epoch != shard_epoch {
-            return None;
-        }
         let cur = self.insert_epoch.load(Ordering::Relaxed);
         if entry.last_seen.load(Ordering::Relaxed) != cur {
             entry.last_seen.store(cur, Ordering::Relaxed);
@@ -260,6 +262,23 @@ impl ShardedKvCache {
             entry.referenced.store(true, Ordering::Relaxed);
         }
         Some(entry.value.clone())
+    }
+
+    pub(crate) fn remove_key(&self, worker_name: &str, binding: &str, key: &str) {
+        let shard = cache_shard_3(worker_name, binding, key);
+        let lookup = KvWriteKey {
+            worker_name: worker_name.to_owned(),
+            binding: binding.to_owned(),
+            key: key.to_owned(),
+        };
+        let mut cache = self.shards[shard]
+            .write()
+            .expect("kv shard cache lock poisoned");
+        let removed = cache.remove_key(&lookup);
+        if removed > 0 {
+            self.total_entries.fetch_sub(1, Ordering::Relaxed);
+            self.total_bytes.fetch_sub(removed, Ordering::Relaxed);
+        }
     }
 
     fn evict_one_global(&self, max_entries: usize) -> bool {
@@ -293,9 +312,9 @@ impl ShardedKvCache {
         }
 
         // O(1) amortized CLOCK eviction across shards for production budgets.
-        let start = self.evict_hand.fetch_add(1, Ordering::Relaxed) % STATE_SHARDS;
-        for offset in 0..STATE_SHARDS {
-            let idx = (start + offset) % STATE_SHARDS;
+        let start = self.evict_hand.fetch_add(1, Ordering::Relaxed) % CACHE_SHARDS;
+        for offset in 0..CACHE_SHARDS {
+            let idx = (start + offset) % CACHE_SHARDS;
             let mut cache = self.shards[idx]
                 .write()
                 .expect("kv shard cache lock poisoned");
@@ -308,7 +327,13 @@ impl ShardedKvCache {
         false
     }
 
-    fn insert(&self, shard: usize, key: KvWriteKey, value: Option<KvValue>, shard_epoch: u64) {
+    fn insert_inner(
+        &self,
+        key: KvWriteKey,
+        value: Option<KvValue>,
+        guard_epoch: Option<(&StateStore, usize, u64)>,
+    ) {
+        let shard = cache_shard_3(&key.worker_name, &key.binding, &key.key);
         let max_entries = self.max_entries.load(Ordering::Acquire);
         let max_bytes = self.max_bytes.load(Ordering::Acquire);
         let bytes = key.worker_name.len()
@@ -331,6 +356,11 @@ impl ShardedKvCache {
         if bytes > max_bytes || max_entries == 0 {
             return;
         }
+        if let Some((state, disk_shard, expected_epoch)) = guard_epoch
+            && state.kv_epoch(disk_shard) != expected_epoch
+        {
+            return;
+        }
         if self.total_entries.load(Ordering::Relaxed) >= max_entries
             || self.total_bytes.load(Ordering::Relaxed) + bytes > max_bytes
         {
@@ -346,7 +376,6 @@ impl ShardedKvCache {
         let epoch = self.insert_epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let entry = CachedKvValue {
             value,
-            shard_epoch,
             bytes,
             last_seen: AtomicU64::new(epoch),
             referenced: AtomicBool::new(false),
@@ -354,6 +383,11 @@ impl ShardedKvCache {
         let mut cache = self.shards[shard]
             .write()
             .expect("kv shard cache lock poisoned");
+        if let Some((state, disk_shard, expected_epoch)) = guard_epoch
+            && state.kv_epoch(disk_shard) != expected_epoch
+        {
+            return;
+        }
         let (removed_count, removed_bytes) = cache.insert_key(key, entry);
         if removed_count == 0 {
             self.total_entries.fetch_add(1, Ordering::Relaxed);
@@ -364,6 +398,28 @@ impl ShardedKvCache {
         } else {
             self.total_bytes
                 .fetch_sub(removed_bytes - bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn insert_if_current(
+        &self,
+        disk_shard: usize,
+        state: &StateStore,
+        expected_kv_epoch: u64,
+        key: KvWriteKey,
+        value: Option<KvValue>,
+    ) {
+        self.insert_inner(key, value, Some((state, disk_shard, expected_kv_epoch)));
+    }
+
+    pub(crate) fn publish_committed(&self, commits: Vec<KvWriteCommit>) {
+        for commit in commits {
+            let key = KvWriteKey {
+                worker_name: commit.worker_name,
+                binding: commit.binding,
+                key: commit.key,
+            };
+            self.insert_inner(key, commit.value, None);
         }
     }
 }
@@ -453,9 +509,9 @@ impl KvProfile {
 impl KvStore {
     pub fn from_state(state: Arc<StateStore>) -> Self {
         Self {
+            read_cache: Arc::clone(&state.kv_cache),
             state,
             profile: Arc::new(KvProfile::default()),
-            read_cache: Arc::new(ShardedKvCache::default()),
         }
     }
 
@@ -478,17 +534,14 @@ impl KvStore {
         self.profile.reset();
     }
 
-    /// Synchronous lock-free-on-hit read-cache probe (zero allocations on hit).
+    /// Synchronous read-cache probe (zero allocations, zero SHA-256 on hit).
     pub fn try_get_cached(
         &self,
         worker_name: &str,
         binding: &str,
         key: &str,
     ) -> Option<Option<KvValue>> {
-        let shard = StateStore::shard_index(worker_name, binding, key);
-        let epoch = self.state.epoch(shard);
-        self.read_cache
-            .lookup(shard, worker_name, binding, key, epoch)
+        self.read_cache.lookup(worker_name, binding, key)
     }
 
     pub async fn get(
@@ -497,16 +550,19 @@ impl KvStore {
         binding: &str,
         key: &str,
     ) -> Result<Option<KvValue>> {
-        let shard = StateStore::shard_index(worker_name, binding, key);
-        let epoch = self.state.epoch(shard);
-        if let Some(value) = self
-            .read_cache
-            .lookup(shard, worker_name, binding, key, epoch)
-        {
+        if let Some(value) = self.read_cache.lookup(worker_name, binding, key) {
             return Ok(value);
         }
-        let value = if let Some(conn) = self.state.read_if_present(shard).await? {
-            let mut rows = query_cached(&conn, "SELECT value, encoding FROM worker_kv WHERE worker = ?1 AND binding = ?2 AND key = ?3 AND deleted = 0", (worker_name, binding, key)).await.map_err(storage_error)?;
+        let disk_shard = StateStore::shard_index(worker_name, binding, key);
+        let epoch = self.state.kv_epoch(disk_shard);
+        let value = if let Some(conn) = self.state.read_if_present(disk_shard).await? {
+            let mut rows = query_cached(
+                &conn,
+                "SELECT value, encoding FROM worker_kv WHERE worker = ?1 AND binding = ?2 AND key = ?3 AND deleted = 0",
+                (worker_name, binding, key),
+            )
+            .await
+            .map_err(storage_error)?;
             rows.next()
                 .await
                 .map_err(storage_error)?
@@ -521,15 +577,13 @@ impl KvStore {
         } else {
             None
         };
-        if self.state.epoch(shard) == epoch {
-            let cache_key = KvWriteKey {
-                worker_name: worker_name.into(),
-                binding: binding.into(),
-                key: key.into(),
-            };
-            self.read_cache
-                .insert(shard, cache_key, value.clone(), epoch);
-        }
+        let cache_key = KvWriteKey {
+            worker_name: worker_name.into(),
+            binding: binding.into(),
+            key: key.into(),
+        };
+        self.read_cache
+            .insert_if_current(disk_shard, &self.state, epoch, cache_key, value.clone());
         Ok(value)
     }
     pub async fn put(
@@ -589,38 +643,17 @@ impl KvStore {
             + mutation.value.len()
             + mutation.encoding.len()
             + 128;
-        let worker = worker_name.to_owned();
-        let binding = binding.to_owned();
         self.state
-            .write(
+            .write_kv(
                 shard,
                 bytes,
-                crate::state::WriteOptions::default(),
-                move |conn, version| {
-                    let worker = worker.clone();
-                    let binding = binding.clone();
-                    let mutation = mutation.clone();
-                    Box::pin(async move {
-                        execute_cached(
-                        conn,
-                        "INSERT INTO worker_kv(worker,binding,key,value,encoding,deleted,version)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7)
-                     ON CONFLICT(worker,binding,key) DO UPDATE SET
-                     value=excluded.value,encoding=excluded.encoding,
-                     deleted=excluded.deleted,version=excluded.version",
-                        (
-                            worker,
-                            binding,
-                            mutation.key,
-                            mutation.value,
-                            mutation.encoding,
-                            i64::from(mutation.deleted),
-                            version,
-                        ),
-                    )
-                    .await?;
-                        Ok(version.into())
-                    })
+                KvWritePayload {
+                    worker: worker_name.to_owned(),
+                    binding: binding.to_owned(),
+                    key: mutation.key,
+                    value: Bytes::from(mutation.value),
+                    encoding: mutation.encoding,
+                    deleted: mutation.deleted,
                 },
             )
             .await
@@ -635,28 +668,59 @@ impl KvStore {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut keys = BTreeSet::new();
         let upper = prefix_upper_bound(prefix);
         let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        // Scan all on-disk shards concurrently.
+        let mut shard_futures = Vec::with_capacity(STATE_SHARDS);
         for shard in 0..STATE_SHARDS {
-            let Some(conn) = self.state.read_if_present(shard).await? else {
-                continue;
-            };
-            let mut rows = if let Some(upper) = &upper {
-                query_cached(&conn, "SELECT key FROM worker_kv WHERE worker = ?1 AND binding = ?2 AND deleted = 0 AND key >= ?3 AND key < ?4 ORDER BY key LIMIT ?5", (worker_name, binding, prefix, upper.as_str(), sql_limit)).await
-            } else {
-                query_cached(&conn, "SELECT key FROM worker_kv WHERE worker = ?1 AND binding = ?2 AND deleted = 0 AND key >= ?3 ORDER BY key LIMIT ?4", (worker_name, binding, prefix, sql_limit)).await
-            }.map_err(storage_error)?;
-            while let Some(row) = rows.next().await.map_err(storage_error)? {
-                keys.insert(row.get::<String>(0).map_err(storage_error)?);
+            let state = Arc::clone(&self.state);
+            let upper = upper.as_deref();
+            shard_futures.push(async move {
+                let mut shard_keys = Vec::new();
+                let Some(conn) = state.read_if_present(shard).await? else {
+                    return Ok::<_, common::PlatformError>(shard_keys);
+                };
+                let mut rows = if let Some(upper) = upper {
+                    query_cached(
+                        &conn,
+                        "SELECT key FROM worker_kv WHERE worker = ?1 AND binding = ?2 AND deleted = 0 AND key >= ?3 AND key < ?4 ORDER BY key LIMIT ?5",
+                        (worker_name, binding, prefix, upper, sql_limit),
+                    )
+                    .await
+                } else {
+                    query_cached(
+                        &conn,
+                        "SELECT key FROM worker_kv WHERE worker = ?1 AND binding = ?2 AND deleted = 0 AND key >= ?3 ORDER BY key LIMIT ?4",
+                        (worker_name, binding, prefix, sql_limit),
+                    )
+                    .await
+                }
+                .map_err(storage_error)?;
+                while let Some(row) = rows.next().await.map_err(storage_error)? {
+                    shard_keys.push(row.get::<String>(0).map_err(storage_error)?);
+                }
+                Ok(shard_keys)
+            });
+        }
+        let per_shard = join_all_results(shard_futures).await?;
+        let mut keys = BTreeSet::new();
+        for shard_keys in per_shard {
+            for key in shard_keys {
+                keys.insert(key);
                 if keys.len() > limit {
                     keys.pop_last();
                 }
             }
         }
-        let mut entries = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(value) = self.get(worker_name, binding, &key).await? {
+        let ordered_keys: Vec<String> = keys.into_iter().collect();
+        let value_futures = ordered_keys.iter().map(|key| async move {
+            let value = self.get(worker_name, binding, key).await?;
+            Ok::<_, common::PlatformError>(value)
+        });
+        let values = join_all_results(value_futures.collect()).await?;
+        let mut entries = Vec::with_capacity(ordered_keys.len());
+        for (key, value) in ordered_keys.into_iter().zip(values) {
+            if let Some(value) = value {
                 entries.push(KvEntry {
                     key,
                     value: value.value,
@@ -666,6 +730,42 @@ impl KvStore {
         }
         Ok(entries)
     }
+}
+
+async fn join_all_results<F, T, E>(mut futures: Vec<F>) -> std::result::Result<Vec<T>, E>
+where
+    F: std::future::Future<Output = std::result::Result<T, E>>,
+{
+    use std::pin::Pin;
+    use std::task::Poll;
+    let mut pinned: Vec<Pin<Box<F>>> = futures.drain(..).map(Box::pin).collect();
+    let mut results: Vec<Option<T>> = (0..pinned.len()).map(|_| None).collect();
+    let mut remaining = pinned.len();
+    std::future::poll_fn(|cx| {
+        for (idx, fut) in pinned.iter_mut().enumerate() {
+            if results[idx].is_some() {
+                continue;
+            }
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(val)) => {
+                    results[idx] = Some(val);
+                    remaining -= 1;
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => {}
+            }
+        }
+        if remaining == 0 {
+            let out = std::mem::take(&mut results)
+                .into_iter()
+                .map(|slot| slot.expect("completed future result"))
+                .collect();
+            Poll::Ready(Ok(out))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 fn prefix_upper_bound(prefix: &str) -> Option<String> {

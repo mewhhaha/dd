@@ -1,7 +1,8 @@
 use crate::turso_util::{
-    checkpoint_database, configure_turso_connection, ensure_storage_migration_table,
-    execute_cached, health_check_database, is_retryable_turso_error, query_cached,
-    record_storage_schema_version, retry_busy, storage_schema_version,
+    CACHE_SHARDS, cache_shard_3, checkpoint_database, configure_turso_connection, drive_local,
+    ensure_storage_migration_table, execute_cached, health_check_database,
+    is_retryable_turso_error, query_cached, record_storage_schema_version, retry_busy,
+    storage_schema_version,
 };
 use bytes::Bytes;
 use common::{PlatformError, Result};
@@ -9,10 +10,8 @@ use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-#[cfg(test)]
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
 #[cfg(test)]
@@ -21,6 +20,8 @@ use turso::Builder;
 use turso::transaction::{Transaction, TransactionBehavior};
 use turso::{Connection, Database};
 use uuid::Uuid;
+
+const CACHE_POOL_MAX_IDLE: usize = 8;
 
 const DEFAULT_TTL: Duration = Duration::from_secs(60);
 const MAX_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -83,21 +84,66 @@ pub enum CacheLookup {
     Miss,
 }
 
+#[derive(Clone, Debug)]
+pub struct HotCacheHit {
+    pub status: u16,
+    pub flat_headers: Option<Arc<str>>,
+    pub body: Bytes,
+    pub revalidate: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum HotCacheLookup {
+    Hit(HotCacheHit),
+    Miss,
+}
+
+struct PooledCacheDatabase {
+    database: Arc<Database>,
+    idle: Arc<Mutex<Vec<Connection>>>,
+}
+
+struct CacheConnection {
+    conn: Option<Connection>,
+    idle: Arc<Mutex<Vec<Connection>>>,
+}
+
+impl std::ops::Deref for CacheConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("checked out cache connection")
+    }
+}
+
+impl Drop for CacheConnection {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut idle = self
+                .idle
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if idle.len() < CACHE_POOL_MAX_IDLE {
+                idle.push(conn);
+            }
+        }
+    }
+}
+
 struct LazyCacheDatabase {
     path: PathBuf,
     exists_on_disk: AtomicBool,
     init_lock: AsyncMutex<()>,
-    database: OnceLock<Arc<Database>>,
+    database: OnceLock<PooledCacheDatabase>,
 }
 
 impl LazyCacheDatabase {
-    async fn ensure_database(&self) -> Result<&Arc<Database>> {
-        if let Some(database) = self.database.get() {
-            return Ok(database);
+    async fn ensure_database(&self) -> Result<&PooledCacheDatabase> {
+        if let Some(pooled) = self.database.get() {
+            return Ok(pooled);
         }
         let _guard = self.init_lock.lock().await;
-        if let Some(database) = self.database.get() {
-            return Ok(database);
+        if let Some(pooled) = self.database.get() {
+            return Ok(pooled);
         }
         let database = Arc::new(
             Builder::new_local(self.path.to_string_lossy().as_ref())
@@ -109,7 +155,10 @@ impl LazyCacheDatabase {
             initialize_cache_schema(&database).await?;
             self.exists_on_disk.store(true, Ordering::Release);
         }
-        let _ = self.database.set(database);
+        let _ = self.database.set(PooledCacheDatabase {
+            database,
+            idle: Arc::new(Mutex::new(Vec::new())),
+        });
         Ok(self.database.get().expect("cache database initialized"))
     }
 }
@@ -187,12 +236,50 @@ impl CacheBaseKey {
     }
 }
 
+fn is_normalized_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b)
+        })
+}
+
+fn is_normalized_header_value(value: &str) -> bool {
+    let trimmed = value.trim_matches([' ', '\t', '\n', '\r']);
+    trimmed.len() == value.len()
+        && !value.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0))
+        && (value.is_ascii() || value.chars().all(|ch| u32::from(ch) <= 255))
+}
+
+fn flatten_cache_headers(headers: &[(String, String)]) -> Option<Arc<str>> {
+    if headers.is_empty() {
+        return Some(Arc::from(""));
+    }
+    let mut cap = 0usize;
+    for (name, value) in headers {
+        if !is_normalized_header_name(name) || !is_normalized_header_value(value) {
+            return None;
+        }
+        cap += name.len() + value.len() + 2;
+    }
+    let mut out = String::with_capacity(cap);
+    for (idx, (name, value)) in headers.iter().enumerate() {
+        if idx > 0 {
+            out.push('\0');
+        }
+        out.push_str(name);
+        out.push('\0');
+        out.push_str(value);
+    }
+    Some(Arc::from(out))
+}
+
 struct HotCacheEntry {
     id: String,
     base_key: CacheBaseKey,
     vary_headers: Vec<String>,
     vary_values: Vec<String>,
     response: CacheResponse,
+    flat_headers: Option<Arc<str>>,
     expires_at_ms: i64,
     swr_until_ms: i64,
     sie_until_ms: i64,
@@ -221,12 +308,14 @@ impl HotCacheEntry {
         let sie_until_ms =
             stale_deadline_ms(expires_at_ms, response_control.stale_if_error.unwrap_or(0));
         let size_bytes = hot_entry_size(&id, &base_key, &vary_headers, &vary_values, &response);
+        let flat_headers = flatten_cache_headers(&response.headers);
         Self {
             id,
             base_key,
             vary_headers,
             vary_values,
             response,
+            flat_headers,
             expires_at_ms,
             swr_until_ms,
             sie_until_ms,
@@ -243,16 +332,17 @@ struct HotCache {
     max_entries: usize,
     max_bytes: usize,
     insert_epoch: AtomicU64,
-    state: RwLock<HotCacheState>,
+    total_entries: AtomicUsize,
+    total_bytes: AtomicUsize,
+    evict_lock: Mutex<()>,
+    shards: [RwLock<HotCacheShard>; CACHE_SHARDS],
+    recency: Mutex<HashMap<String, i64>>,
 }
 
 #[derive(Default)]
-struct HotCacheState {
+struct HotCacheShard {
     entries: HashMap<String, Arc<HotCacheEntry>>,
     base_index: HashMap<CacheBaseKey, Vec<String>>,
-    insert_seq: u64,
-    total_bytes: usize,
-    recency: HashMap<String, i64>,
 }
 
 #[cfg(test)]
@@ -338,8 +428,16 @@ impl HotCache {
             max_entries: config.max_entries.min(HOT_CACHE_MAX_ENTRIES),
             max_bytes: config.max_bytes.min(HOT_CACHE_MAX_BYTES),
             insert_epoch: AtomicU64::new(0),
-            state: RwLock::new(HotCacheState::default()),
+            total_entries: AtomicUsize::new(0),
+            total_bytes: AtomicUsize::new(0),
+            evict_lock: Mutex::new(()),
+            shards: std::array::from_fn(|_| RwLock::new(HotCacheShard::default())),
+            recency: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn shard_for(cache_name: &str, method: &str, url: &str) -> usize {
+        cache_shard_3(cache_name, method, url)
     }
 
     fn touch_entry_shared(&self, entry: &HotCacheEntry, access_seq_counter: &AtomicU64) {
@@ -361,7 +459,7 @@ impl HotCache {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lookup(
+    fn lookup_entry(
         &self,
         cache_name: &str,
         method: &str,
@@ -370,11 +468,12 @@ impl HotCache {
         now_ms: i64,
         bypass_stale: bool,
         access_seq_counter: &AtomicU64,
-    ) -> Option<CacheLookup> {
+    ) -> Option<(Arc<HotCacheEntry>, u8)> {
+        let shard_idx = Self::shard_for(cache_name, method, url);
         let empty_headers = HashMap::new();
         let mut expired_to_remove: Vec<Arc<HotCacheEntry>> = Vec::new();
         let found = {
-            let state = self.read_state();
+            let state = self.read_shard(shard_idx);
             let lookup: &(dyn CacheBaseKeyLookup + '_) = &CacheBaseKeyRef(cache_name, method, url);
             let ids = state.base_index.get(lookup)?;
             if ids.len() == 1 {
@@ -385,7 +484,7 @@ impl HotCache {
                 {
                     if now_ms <= entry.expires_at_ms {
                         self.touch_entry_shared(entry, access_seq_counter);
-                        return Some(CacheLookup::Fresh(entry.response.clone()));
+                        return Some((Arc::clone(entry), 0));
                     }
                     if now_ms > entry.swr_until_ms.max(entry.sie_until_ms) {
                         expired_to_remove.push(Arc::clone(entry));
@@ -396,12 +495,12 @@ impl HotCache {
                         && entry.swr_until_ms > entry.expires_at_ms
                     {
                         self.touch_entry_shared(entry, access_seq_counter);
-                        return Some(CacheLookup::StaleWhileRevalidate(entry.response.clone()));
+                        return Some((Arc::clone(entry), 1));
                     } else if now_ms <= entry.sie_until_ms
                         && entry.sie_until_ms > entry.expires_at_ms
                     {
                         self.touch_entry_shared(entry, access_seq_counter);
-                        return Some(CacheLookup::StaleIfError(entry.response.clone()));
+                        return Some((Arc::clone(entry), 2));
                     } else {
                         None
                     }
@@ -431,7 +530,7 @@ impl HotCache {
                     }
                     if now_ms <= entry.expires_at_ms {
                         self.touch_entry_shared(&entry, access_seq_counter);
-                        result = Some(CacheLookup::Fresh(entry.response.clone()));
+                        result = Some((entry, 0));
                         break;
                     }
                     if now_ms > entry.swr_until_ms.max(entry.sie_until_ms) {
@@ -443,12 +542,12 @@ impl HotCache {
                     }
                     if now_ms <= entry.swr_until_ms && entry.swr_until_ms > entry.expires_at_ms {
                         self.touch_entry_shared(&entry, access_seq_counter);
-                        result = Some(CacheLookup::StaleWhileRevalidate(entry.response.clone()));
+                        result = Some((entry, 1));
                         break;
                     }
                     if now_ms <= entry.sie_until_ms && entry.sie_until_ms > entry.expires_at_ms {
                         self.touch_entry_shared(&entry, access_seq_counter);
-                        result = Some(CacheLookup::StaleIfError(entry.response.clone()));
+                        result = Some((entry, 2));
                         break;
                     }
                 }
@@ -456,118 +555,315 @@ impl HotCache {
             }
         };
         for entry in expired_to_remove {
-            self.remove_if_current(&entry);
+            self.remove_if_current(shard_idx, &entry);
         }
         found
     }
 
-    fn insert(&self, entry: HotCacheEntry) {
-        let epoch = self.insert_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-        entry.last_seen.store(epoch, Ordering::Relaxed);
-        let mut state = self.write_state();
-        state.insert(entry, self.max_entries, self.max_bytes);
+    #[allow(clippy::too_many_arguments)]
+    fn lookup(
+        &self,
+        cache_name: &str,
+        method: &str,
+        url: &str,
+        request_headers: Option<&HashMap<String, String>>,
+        now_ms: i64,
+        bypass_stale: bool,
+        access_seq_counter: &AtomicU64,
+    ) -> Option<CacheLookup> {
+        let (entry, kind) = self.lookup_entry(
+            cache_name,
+            method,
+            url,
+            request_headers,
+            now_ms,
+            bypass_stale,
+            access_seq_counter,
+        )?;
+        let response = entry.response.clone();
+        Some(match kind {
+            0 => CacheLookup::Fresh(response),
+            1 => CacheLookup::StaleWhileRevalidate(response),
+            _ => CacheLookup::StaleIfError(response),
+        })
     }
 
-    fn remove_if_current(&self, entry: &Arc<HotCacheEntry>) {
-        let mut state = self.write_state();
-        if state
-            .entries
-            .get(&entry.id)
-            .is_some_and(|current| Arc::ptr_eq(current, entry))
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_fast(
+        &self,
+        cache_name: &str,
+        method: &str,
+        url: &str,
+        request_headers: Option<&HashMap<String, String>>,
+        now_ms: i64,
+        bypass_stale: bool,
+        access_seq_counter: &AtomicU64,
+    ) -> Option<HotCacheHit> {
+        let (entry, kind) = self.lookup_entry(
+            cache_name,
+            method,
+            url,
+            request_headers,
+            now_ms,
+            bypass_stale,
+            access_seq_counter,
+        )?;
+        Some(HotCacheHit {
+            status: entry.response.status,
+            flat_headers: entry.flat_headers.clone(),
+            body: entry.response.body.clone(),
+            revalidate: kind == 1,
+        })
+    }
+
+    fn record_evicted_recency(&self, id: String, seq: i64) {
+        if seq <= 0 || self.max_recency_entries == 0 {
+            return;
+        }
+        let mut recency = self
+            .recency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if recency.len() >= self.max_recency_entries
+            && !recency.contains_key(&id)
+            && let Some(oldest) = recency
+                .iter()
+                .min_by_key(|(_, sequence)| *sequence)
+                .map(|(k, _)| k.clone())
         {
-            state.remove_entry(&entry.id);
+            recency.remove(&oldest);
+        }
+        recency.insert(id, seq);
+    }
+
+    fn evict_one_global(&self) -> bool {
+        let mut victim: Option<(usize, (u64, bool), String)> = None;
+        for (idx, shard) in self.shards.iter().enumerate() {
+            let state = shard
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (id, entry) in &state.entries {
+                let score = (
+                    entry.last_seen.load(Ordering::Relaxed),
+                    entry.referenced.load(Ordering::Relaxed),
+                );
+                if victim.as_ref().is_none_or(|(_, best, _)| score < *best) {
+                    victim = Some((idx, score, id.clone()));
+                }
+            }
+        }
+        let Some((idx, _, id)) = victim else {
+            return false;
+        };
+        let removed = {
+            let mut state = self.write_shard(idx);
+            state.remove_entry(&id)
+        };
+        if let Some(entry) = removed {
+            self.total_entries.fetch_sub(1, Ordering::Relaxed);
+            self.total_bytes
+                .fetch_sub(entry.size_bytes, Ordering::Relaxed);
+            self.record_evicted_recency(entry.id.clone(), entry.access_seq.load(Ordering::Relaxed));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn insert(&self, entry: HotCacheEntry) {
+        let shard_idx = Self::shard_for(
+            &entry.base_key.cache_name,
+            &entry.base_key.method,
+            &entry.base_key.url,
+        );
+        {
+            let removed = self.write_shard(shard_idx).remove_entry(&entry.id);
+            if let Some(old) = removed {
+                self.total_entries.fetch_sub(1, Ordering::Relaxed);
+                self.total_bytes
+                    .fetch_sub(old.size_bytes, Ordering::Relaxed);
+                self.record_evicted_recency(old.id.clone(), old.access_seq.load(Ordering::Relaxed));
+            }
+        }
+        if self.max_entries == 0 || self.max_bytes == 0 || entry.size_bytes > self.max_bytes {
+            return;
+        }
+        if self.total_entries.load(Ordering::Relaxed) >= self.max_entries
+            || self
+                .total_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(entry.size_bytes)
+                > self.max_bytes
+        {
+            let _guard = self
+                .evict_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            while self.total_entries.load(Ordering::Relaxed) >= self.max_entries
+                || self
+                    .total_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_add(entry.size_bytes)
+                    > self.max_bytes
+            {
+                if !self.evict_one_global() {
+                    break;
+                }
+            }
+        }
+        let epoch = self.insert_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        entry.last_seen.store(epoch, Ordering::Relaxed);
+        let added_bytes = entry.size_bytes;
+        let removed = {
+            let mut state = self.write_shard(shard_idx);
+            state.insert(entry)
+        };
+        if let Some(old) = removed {
+            if added_bytes >= old.size_bytes {
+                self.total_bytes
+                    .fetch_add(added_bytes - old.size_bytes, Ordering::Relaxed);
+            } else {
+                self.total_bytes
+                    .fetch_sub(old.size_bytes - added_bytes, Ordering::Relaxed);
+            }
+        } else {
+            self.total_entries.fetch_add(1, Ordering::Relaxed);
+            self.total_bytes.fetch_add(added_bytes, Ordering::Relaxed);
+        }
+    }
+
+    fn remove_if_current(&self, shard_idx: usize, entry: &Arc<HotCacheEntry>) {
+        let removed = {
+            let mut state = self.write_shard(shard_idx);
+            if state
+                .entries
+                .get(&entry.id)
+                .is_some_and(|current| Arc::ptr_eq(current, entry))
+            {
+                state.remove_entry(&entry.id)
+            } else {
+                None
+            }
+        };
+        if let Some(old) = removed {
+            self.total_entries.fetch_sub(1, Ordering::Relaxed);
+            self.total_bytes
+                .fetch_sub(old.size_bytes, Ordering::Relaxed);
+            self.record_evicted_recency(old.id.clone(), old.access_seq.load(Ordering::Relaxed));
         }
     }
 
     fn invalidate_ids<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
-        let mut state = self.write_state();
-        for id in ids {
-            state.remove_entry(id);
-            state.recency.remove(id);
+        let id_list: Vec<&str> = ids.into_iter().collect();
+        if id_list.is_empty() {
+            return;
+        }
+        for shard in &self.shards {
+            let mut state = shard
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for id in &id_list {
+                if let Some(old) = state.remove_entry(id) {
+                    self.total_entries.fetch_sub(1, Ordering::Relaxed);
+                    self.total_bytes
+                        .fetch_sub(old.size_bytes, Ordering::Relaxed);
+                }
+            }
+        }
+        let mut recency = self
+            .recency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for id in id_list {
+            recency.remove(id);
         }
     }
 
     fn invalidate_base(&self, base_key: &CacheBaseKey) {
-        let mut state = self.write_state();
-        let ids = state.base_index.get(base_key).cloned().unwrap_or_default();
-        for id in ids {
-            state.remove_entry(&id);
-            state.recency.remove(&id);
+        let shard_idx = Self::shard_for(&base_key.cache_name, &base_key.method, &base_key.url);
+        let removed_ids = {
+            let mut state = self.write_shard(shard_idx);
+            let ids = state.base_index.get(base_key).cloned().unwrap_or_default();
+            for id in &ids {
+                if let Some(old) = state.remove_entry(id) {
+                    self.total_entries.fetch_sub(1, Ordering::Relaxed);
+                    self.total_bytes
+                        .fetch_sub(old.size_bytes, Ordering::Relaxed);
+                }
+            }
+            ids
+        };
+        if !removed_ids.is_empty() {
+            let mut recency = self
+                .recency
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for id in removed_ids {
+                recency.remove(&id);
+            }
         }
     }
 
     fn record_access(&self, id: String, sequence: i64) {
-        let mut state = self.write_state();
-        if let Some(entry) = state.entries.get(&id) {
-            entry.access_seq.store(sequence, Ordering::Relaxed);
-            return;
+        for shard in &self.shards {
+            let state = shard
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = state.entries.get(&id) {
+                entry.access_seq.store(sequence, Ordering::Relaxed);
+                return;
+            }
         }
-        if state.recency.len() >= self.max_recency_entries
-            && !state.recency.contains_key(&id)
-            && let Some(oldest) = state
-                .recency
-                .iter()
-                .min_by_key(|(_, sequence)| *sequence)
-                .map(|(id, _)| id.clone())
-        {
-            state.recency.remove(&oldest);
-        }
-        if self.max_recency_entries > 0 {
-            state.recency.insert(id, sequence);
-        }
+        self.record_evicted_recency(id, sequence);
     }
 
-    fn read_state(&self) -> RwLockReadGuard<'_, HotCacheState> {
-        self.state
+    fn live_recency_snapshot(&self) -> HashMap<String, i64> {
+        let mut out = self
+            .recency
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        for shard in &self.shards {
+            let state = shard
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (id, entry) in &state.entries {
+                let seq = entry.access_seq.load(Ordering::Relaxed);
+                if seq > 0 {
+                    out.insert(id.clone(), seq);
+                }
+            }
+        }
+        out
+    }
+
+    fn read_shard(&self, idx: usize) -> RwLockReadGuard<'_, HotCacheShard> {
+        self.shards[idx]
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn write_state(&self) -> RwLockWriteGuard<'_, HotCacheState> {
-        self.state
+    fn write_shard(&self, idx: usize) -> RwLockWriteGuard<'_, HotCacheShard> {
+        self.shards[idx]
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
-impl HotCacheState {
-    fn insert(&mut self, entry: HotCacheEntry, max_entries: usize, max_bytes: usize) {
-        self.remove_entry(&entry.id);
-        if max_entries == 0 || max_bytes == 0 || entry.size_bytes > max_bytes {
-            return;
-        }
-
-        while self.entries.len() >= max_entries
-            || self.total_bytes.saturating_add(entry.size_bytes) > max_bytes
-        {
-            let Some(victim_id) = self.oldest_live_entry() else {
-                break;
-            };
-            self.remove_entry(&victim_id);
-        }
-
-        self.insert_seq += 1;
-        if entry.last_seen.load(Ordering::Relaxed) == 0 {
-            entry.last_seen.store(self.insert_seq, Ordering::Relaxed);
-        }
+impl HotCacheShard {
+    fn insert(&mut self, entry: HotCacheEntry) -> Option<Arc<HotCacheEntry>> {
+        let prev = self.remove_entry(&entry.id);
         let entry = Arc::new(entry);
-        self.total_bytes = self.total_bytes.saturating_add(entry.size_bytes);
         self.base_index
             .entry(entry.base_key.clone())
             .or_default()
             .push(entry.id.clone());
         self.entries.insert(entry.id.clone(), Arc::clone(&entry));
+        prev
     }
 
-    fn remove_entry(&mut self, id: &str) {
-        let Some(entry) = self.entries.remove(id) else {
-            return;
-        };
-        self.total_bytes = self.total_bytes.saturating_sub(entry.size_bytes);
-        let seq = entry.access_seq.load(Ordering::Relaxed);
-        if seq > 0 {
-            self.recency.insert(entry.id.clone(), seq);
-        }
+    fn remove_entry(&mut self, id: &str) -> Option<Arc<HotCacheEntry>> {
+        let entry = self.entries.remove(id)?;
         let remove_base = if let Some(ids) = self.base_index.get_mut(&entry.base_key) {
             ids.retain(|candidate| candidate != id);
             ids.is_empty()
@@ -577,18 +873,7 @@ impl HotCacheState {
         if remove_base {
             self.base_index.remove(&entry.base_key);
         }
-    }
-
-    fn oldest_live_entry(&self) -> Option<String> {
-        self.entries
-            .iter()
-            .min_by_key(|(_, entry)| {
-                (
-                    entry.last_seen.load(Ordering::Relaxed),
-                    entry.referenced.load(Ordering::Relaxed),
-                )
-            })
-            .map(|(id, _)| id.clone())
+        Some(entry)
     }
 }
 
@@ -649,6 +934,41 @@ impl CacheStore {
 
     pub fn is_database_open(&self) -> bool {
         self.db.database.get().is_some()
+    }
+
+    /// Fast synchronous hot-cache lookup returning pre-flattened headers + shared
+    /// `Bytes` body (zero header formatting or `Vec<(String, String)>` cloning).
+    pub fn try_get_hot_fast(&self, request: &CacheRequest) -> Result<Option<HotCacheLookup>> {
+        let Some(method) = normalize_cache_method_ref(&request.method) else {
+            return Ok(Some(HotCacheLookup::Miss));
+        };
+        let request_headers = if request.headers.is_empty() {
+            None
+        } else {
+            let map = to_header_map(&request.headers);
+            let request_control = parse_cache_control(header_value(&map, "cache-control"));
+            if request_control.no_store || request_control.no_cache {
+                return Ok(Some(HotCacheLookup::Miss));
+            }
+            Some(map)
+        };
+        let cache_name = normalize_cache_name_ref(&request.cache_name);
+        let now_ms = epoch_ms_i64()?;
+        if let Some(hit) = self.hot_cache.lookup_fast(
+            cache_name,
+            method,
+            &request.url,
+            request_headers.as_ref(),
+            now_ms,
+            request.bypass_stale,
+            &self.access_seq,
+        ) {
+            return Ok(Some(HotCacheLookup::Hit(hit)));
+        }
+        if !self.db.exists_on_disk.load(Ordering::Acquire) {
+            return Ok(Some(HotCacheLookup::Miss));
+        }
+        Ok(None)
     }
 
     /// Synchronous hot-cache lookup returning `Some(CacheLookup)` when answered
@@ -985,11 +1305,11 @@ impl CacheStore {
                 let existing_variant = match written {
                     Ok(existing_variant) => existing_variant,
                     Err(error) => {
-                        let _ = tx.rollback().await;
+                        let _ = drive_local(tx.rollback()).await;
                         return Err(error);
                     }
                 };
-                if let Err(error) = tx.commit().await {
+                if let Err(error) = drive_local(tx.commit()).await {
                     // A commit error can be ambiguous. Invalidate conservatively
                     // so a prior decoded response cannot outlive a disk commit.
                     self.hot_cache.invalidate_base(&base_key);
@@ -1182,43 +1502,39 @@ impl CacheStore {
     }
 
     async fn evict_if_needed(&self, conn: &Connection) -> Result<()> {
-        loop {
-            let (count, total_bytes) = self.cache_usage(conn).await?;
+        let (mut count, mut total_bytes) = self.cache_usage(conn).await?;
+        if count <= self.config.max_entries && total_bytes <= self.config.max_bytes {
+            return Ok(());
+        }
+        let mut rows = query_cached(
+            conn,
+            "SELECT id, last_access_seq, body_size FROM worker_cache_entries",
+            (),
+        )
+        .await
+        .map_err(cache_error)?;
+        let recency = self.hot_cache.live_recency_snapshot();
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next().await.map_err(cache_error)? {
+            let id = row.get::<String>(0).map_err(cache_error)?;
+            let sequence = row.get::<i64>(1).map_err(cache_error)?;
+            let body_size = row.get::<i64>(2).map_err(cache_error)?.max(0) as usize;
+            let effective_seq = recency.get(&id).copied().unwrap_or(sequence);
+            candidates.push((effective_seq, id, body_size));
+        }
+        drop(rows);
+        candidates.sort_unstable_by_key(|(seq, _, _)| *seq);
+        let mut victims = Vec::new();
+        for (_, id, body_size) in candidates {
             if count <= self.config.max_entries && total_bytes <= self.config.max_bytes {
                 break;
             }
-            let mut rows = query_cached(
-                conn,
-                "SELECT id, last_access_seq FROM worker_cache_entries",
-                (),
-            )
-            .await
-            .map_err(cache_error)?;
-            let mut candidates = Vec::new();
-            while let Some(row) = rows.next().await.map_err(cache_error)? {
-                candidates.push((
-                    row.get::<String>(0).map_err(cache_error)?,
-                    row.get::<i64>(1).map_err(cache_error)?,
-                ));
-            }
-            drop(rows);
-            let victim = {
-                let state = self.hot_cache.read_state();
-                candidates.into_iter().min_by_key(|(id, sequence)| {
-                    state
-                        .entries
-                        .get(id)
-                        .map(|entry| entry.access_seq.load(Ordering::Relaxed))
-                        .filter(|&seq| seq > 0)
-                        .or_else(|| state.recency.get(id).copied())
-                        .unwrap_or(*sequence)
-                })
-            };
-            let Some((id, _)) = victim else {
-                break;
-            };
-            let victim = CacheDeleteCandidate { id };
-            self.remove_records(conn, &[victim]).await?;
+            count = count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(body_size);
+            victims.push(CacheDeleteCandidate { id });
+        }
+        if !victims.is_empty() {
+            self.remove_records(conn, &victims).await?;
         }
         Ok(())
     }
@@ -1266,11 +1582,25 @@ impl CacheStore {
         Ok(())
     }
 
-    async fn connect(&self) -> Result<Connection> {
-        let database = self.db.ensure_database().await?;
-        let conn = database.connect().map_err(cache_error)?;
-        configure_cache_connection(&conn).await?;
-        Ok(conn)
+    async fn connect(&self) -> Result<CacheConnection> {
+        let pooled = self.db.ensure_database().await?;
+        let conn = pooled
+            .idle
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop();
+        let conn = match conn {
+            Some(conn) => conn,
+            None => {
+                let conn = pooled.database.connect().map_err(cache_error)?;
+                configure_cache_connection(&conn).await?;
+                conn
+            }
+        };
+        Ok(CacheConnection {
+            conn: Some(conn),
+            idle: Arc::clone(&pooled.idle),
+        })
     }
 
     fn next_access_seq(&self) -> i64 {
@@ -1283,8 +1613,10 @@ impl CacheStore {
         if !self.db.exists_on_disk.load(Ordering::Acquire) {
             return Ok(());
         }
-        if let Some(database) = self.db.database.get() {
-            return checkpoint_database(database).await.map_err(cache_error);
+        if let Some(pooled) = self.db.database.get() {
+            return checkpoint_database(&pooled.database)
+                .await
+                .map_err(cache_error);
         }
         let database = Builder::new_local(self.db.path.to_string_lossy().as_ref())
             .build()
@@ -1297,8 +1629,8 @@ impl CacheStore {
         if !self.db.exists_on_disk.load(Ordering::Acquire) {
             return Ok(());
         }
-        if let Some(database) = self.db.database.get() {
-            return health_check_cache_database(database).await;
+        if let Some(pooled) = self.db.database.get() {
+            return health_check_cache_database(&pooled.database).await;
         }
         let database = Builder::new_local(self.db.path.to_string_lossy().as_ref())
             .build()
@@ -1655,7 +1987,7 @@ fn cache_error_after_retry(error: turso::Error) -> PlatformError {
 mod tests {
     use super::{
         CacheBaseKey, CacheConfig, CacheLookup, CacheRequest, CacheResponse, CacheStore,
-        HOT_CACHE_MAX_BYTES, HOT_CACHE_MAX_ENTRIES, HotCacheEntry, HotCacheState,
+        HOT_CACHE_MAX_BYTES, HOT_CACHE_MAX_ENTRIES, HotCache, HotCacheEntry,
     };
     use bytes::Bytes;
     use common::Result;
@@ -1742,20 +2074,46 @@ mod tests {
             )
         }
 
-        let mut state = HotCacheState::default();
+        let cache = HotCache::new(&CacheConfig {
+            max_entries: HOT_CACHE_MAX_ENTRIES,
+            max_bytes: HOT_CACHE_MAX_BYTES,
+            default_ttl: Duration::from_secs(60),
+        });
         for id in 0..=HOT_CACHE_MAX_ENTRIES {
-            state.insert(hot_entry(id), HOT_CACHE_MAX_ENTRIES, HOT_CACHE_MAX_BYTES);
+            cache.insert(hot_entry(id));
         }
-        assert_eq!(state.entries.len(), HOT_CACHE_MAX_ENTRIES);
-        assert!(!state.entries.contains_key("0"));
-        assert!(state.total_bytes <= HOT_CACHE_MAX_BYTES);
+        assert_eq!(
+            cache
+                .total_entries
+                .load(std::sync::atomic::Ordering::Relaxed),
+            HOT_CACHE_MAX_ENTRIES
+        );
+        assert!(
+            cache
+                .shards
+                .iter()
+                .all(|s| !s.read().unwrap().entries.contains_key("0"))
+        );
+        assert!(
+            cache.total_bytes.load(std::sync::atomic::Ordering::Relaxed) <= HOT_CACHE_MAX_BYTES
+        );
 
         let mut oversized = hot_entry(HOT_CACHE_MAX_ENTRIES + 1);
         oversized.size_bytes = HOT_CACHE_MAX_BYTES + 1;
         let oversized_id = oversized.id.clone();
-        state.insert(oversized, HOT_CACHE_MAX_ENTRIES, HOT_CACHE_MAX_BYTES);
-        assert!(!state.entries.contains_key(&oversized_id));
-        assert_eq!(state.entries.len(), HOT_CACHE_MAX_ENTRIES);
+        cache.insert(oversized);
+        assert!(
+            cache
+                .shards
+                .iter()
+                .all(|s| !s.read().unwrap().entries.contains_key(&oversized_id))
+        );
+        assert_eq!(
+            cache
+                .total_entries
+                .load(std::sync::atomic::Ordering::Relaxed),
+            HOT_CACHE_MAX_ENTRIES
+        );
     }
 
     #[tokio::test]

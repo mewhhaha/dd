@@ -230,23 +230,16 @@ pub(in crate::ops) fn op_memory_atomic_begin_cached(
         let worker = &state.borrow::<WorkerCacheNamespace>().0;
         crate::memory::worker_namespace(worker, &binding)
     };
-    let lease = {
-        let store = state.borrow::<MemoryStore>();
-        match store
-            .try_acquire_lease_sync(&namespace, &key)
-            .map_err(js_error)?
-        {
-            Some(lease) => lease,
-            None => return Ok((0, 0, 0, 0.0)),
-        }
-    };
     let profile = state.borrow::<MemoryStore>().profile_enabled();
     let started = profile.then(Instant::now);
-    let snapshot = {
+    let (callback_guard, snapshot, limits_valid) = {
         let store = state.borrow::<MemoryStore>();
-        match store.try_cached_snapshot(&namespace, &key) {
-            Ok(Some((snapshot, _))) => snapshot,
-            Ok(None) | Err(_) => return Ok((0, 0, 0, 0.0)),
+        match store
+            .try_begin_pipelined_sync(&namespace, &key)
+            .map_err(js_error)?
+        {
+            Some(hit) => hit,
+            None => return Ok((0, 0, 0, 0.0)),
         }
     };
     if let Some(started) = started {
@@ -255,7 +248,7 @@ pub(in crate::ops) fn op_memory_atomic_begin_cached(
         store.record_profile(MemoryProfileMetricKind::OpSnapshot, elapsed_us, 1);
         store.record_profile(MemoryProfileMetricKind::JsTxnBegin, elapsed_us, 1);
     }
-    let owner_epoch = lease.owner_epoch();
+    let owner_epoch = callback_guard.owner_epoch();
     let lease_handle = state
         .borrow_mut::<MemoryRequestScopes>()
         .insert(MemoryRequestScope {
@@ -263,14 +256,16 @@ pub(in crate::ops) fn op_memory_atomic_begin_cached(
             memory_key: key.clone(),
             owner_epoch,
             request_context_handle,
-            lease: Some(Arc::clone(&lease)),
+            lease: None,
         });
     let batch = MemoryBatchHandle {
         request_context_handle,
         namespace,
         memory_key: key,
         owner_epoch,
-        _lease: Some(lease),
+        _lease: None,
+        callback_guard: Some(callback_guard),
+        limits_valid,
         command_handle: 0,
         snapshot,
         staged_bytes: 0,
@@ -297,20 +292,24 @@ pub(in crate::ops) fn op_memory_atomic_begin_cached(
 }
 
 /// Synchronous read-only finish for `MemoryStub.atomic()`.
-/// If the batch has no mutations/effects/command_result/accept, closes both
-/// batch and lease synchronously and returns `(1, now_ms, perf_ms)`.
-/// Otherwise leaves handles untouched and returns `(0, 0, 0.0)` so JS runs
-/// async `op_memory_batch_apply_and_close`.
+/// If the batch has no mutations/effects/command_result/accept and observed no
+/// uncommitted speculative state, closes both batch and lease synchronously and
+/// returns `(1, now_ms, perf_ms)`. Otherwise leaves handles untouched and
+/// returns `(0, 0, 0.0)` so JS runs async `op_memory_batch_apply_and_close`.
 pub(in crate::ops) fn op_memory_batch_finish_readonly_sync(
     state: &mut OpState,
     batch_handle: u32,
     lease_handle: u32,
 ) -> std::result::Result<(u32, u64, f64), OpError> {
-    let requires_commit = {
+    let can_finish_sync = {
         let batch = memory_batch_handle(state, batch_handle)?;
-        memory_batch_requires_commit(batch)
+        !memory_batch_requires_commit(batch)
+            && batch
+                .callback_guard
+                .as_ref()
+                .is_none_or(|guard| guard.speculative_barrier().is_none())
     };
-    if requires_commit {
+    if !can_finish_sync {
         return Ok((0, 0, 0.0));
     }
     let _batch = state
@@ -373,47 +372,53 @@ pub(in crate::ops) async fn op_memory_atomic_begin(
             "memory lease request was canceled",
         )));
     }
-    let lease = tokio::select! {
+    #[cfg(test)]
+    {
+        let mut op_state = state.borrow_mut();
+        if let Some(failure) = op_state.try_take::<MemoryBatchBeginFailure>() {
+            let lease_handle =
+                op_state
+                    .borrow_mut::<MemoryRequestScopes>()
+                    .insert(MemoryRequestScope {
+                        namespace: binding,
+                        memory_key: key,
+                        owner_epoch: 0,
+                        request_context_handle,
+                        lease: None,
+                    });
+            let time = current_time_boundary();
+            return Ok(MemoryAtomicBeginResult::Failed(
+                lease_handle,
+                0,
+                time.now_ms,
+                time.perf_ms,
+                u8::from(failure.storage),
+                failure.message,
+            ));
+        }
+    }
+
+    let started = store.profile_enabled().then(Instant::now);
+    let begun = tokio::select! {
         biased;
         _ = &mut cancellation => {
             return Err(js_error(PlatformError::runtime("memory lease request was canceled")));
         }
-        result = store.acquire_lease(&namespace, &key) => result.map_err(js_error)?,
+        result = store.begin_pipelined(&namespace, &key) => result,
     };
-    if canceled.load(Ordering::SeqCst) {
-        return Err(js_error(PlatformError::runtime(
-            "memory lease request was canceled",
-        )));
-    }
-    let owner_epoch = lease.owner_epoch();
-    let lease_handle = state
-        .borrow_mut()
-        .borrow_mut::<MemoryRequestScopes>()
-        .insert(MemoryRequestScope {
-            namespace: binding,
-            memory_key: key.clone(),
-            owner_epoch,
-            request_context_handle,
-            lease: Some(Arc::clone(&lease)),
-        });
-
-    #[cfg(test)]
-    if let Some(failure) = state.borrow_mut().try_take::<MemoryBatchBeginFailure>() {
-        let time = current_time_boundary();
-        return Ok(MemoryAtomicBeginResult::Failed(
-            lease_handle,
-            0,
-            time.now_ms,
-            time.perf_ms,
-            u8::from(failure.storage),
-            failure.message,
-        ));
-    }
-
-    let started = store.profile_enabled().then(Instant::now);
-    let snapshot = match store.snapshot(&namespace, &key).await {
-        Ok(snapshot) => snapshot,
+    let (callback_guard, snapshot, limits_valid) = match begun {
+        Ok(begun) => begun,
         Err(error) => {
+            let lease_handle = state
+                .borrow_mut()
+                .borrow_mut::<MemoryRequestScopes>()
+                .insert(MemoryRequestScope {
+                    namespace: binding,
+                    memory_key: key,
+                    owner_epoch: 0,
+                    request_context_handle,
+                    lease: None,
+                });
             let time = current_time_boundary();
             return Ok(MemoryAtomicBeginResult::Failed(
                 lease_handle,
@@ -431,7 +436,20 @@ pub(in crate::ops) async fn op_memory_atomic_begin(
         store.record_profile(MemoryProfileMetricKind::JsTxnBegin, elapsed_us, 1);
     }
 
+    let owner_epoch = callback_guard.owner_epoch();
+    let lease_handle = state
+        .borrow_mut()
+        .borrow_mut::<MemoryRequestScopes>()
+        .insert(MemoryRequestScope {
+            namespace: binding,
+            memory_key: key.clone(),
+            owner_epoch,
+            request_context_handle,
+            lease: None,
+        });
+
     if canceled.load(Ordering::SeqCst) {
+        drop(callback_guard);
         let time = current_time_boundary();
         return Ok(MemoryAtomicBeginResult::Failed(
             lease_handle,
@@ -448,7 +466,9 @@ pub(in crate::ops) async fn op_memory_atomic_begin(
         namespace,
         memory_key: key,
         owner_epoch,
-        _lease: Some(lease),
+        _lease: None,
+        callback_guard: Some(callback_guard),
+        limits_valid,
         command_handle: 0,
         snapshot,
         staged_bytes: 0,
@@ -544,6 +564,8 @@ pub(in crate::ops) async fn op_memory_batch_begin(
         memory_key: scope.memory_key,
         owner_epoch: scope.owner_epoch,
         _lease: scope.lease,
+        callback_guard: None,
+        limits_valid: false,
         command_handle,
         snapshot,
         staged_bytes: 0,
@@ -828,6 +850,9 @@ pub(in crate::ops) async fn op_memory_batch_apply(
     let mutation_count = batch.mutations.len();
     let effect_count = batch.effects.len();
     if !memory_batch_requires_commit(&batch) {
+        if let Some(guard) = batch.callback_guard.take() {
+            guard.finish_readonly().await.map_err(js_error)?;
+        }
         if let Some(started) = started {
             state.borrow().borrow::<MemoryStore>().record_profile(
                 MemoryProfileMetricKind::JsReadOnlyCommit,
@@ -838,23 +863,63 @@ pub(in crate::ops) async fn op_memory_batch_apply(
         let time = current_time_boundary();
         return Ok((false, mutation_count, false, time.now_ms, time.perf_ms));
     }
-    let owner_epoch = memory_batch_commit_owner_epoch(&batch).map_err(js_error)?;
-    let command_result = memory_command_result_for_batch(&state, &batch).map_err(js_error)?;
     let store = state.borrow().borrow::<MemoryStore>().clone();
-    store
-        .apply_batch(
-            &batch.namespace,
-            &batch.memory_key,
-            storage::memory::MemoryCommit {
-                mutations: std::mem::take(&mut batch.mutations),
-                command_result,
-                outbox_effects: std::mem::take(&mut batch.effects),
-                owner_epoch: Some(owner_epoch),
-                lease: batch._lease.clone(),
-            },
-        )
-        .await
-        .map_err(js_error)?;
+    if let Some(guard) = batch.callback_guard.take() {
+        if batch.effects.is_empty()
+            && batch.command_result.is_none()
+            && !batch.accepted
+            && batch.limits_valid
+            && batch.command_handle == 0
+        {
+            let pending = store
+                .submit_pipelined(
+                    guard,
+                    &batch.namespace,
+                    &batch.memory_key,
+                    &batch.snapshot,
+                    std::mem::take(&mut batch.mutations),
+                )
+                .await
+                .map_err(js_error)?;
+            pending.wait().await.map_err(js_error)?;
+        } else {
+            let lease = guard.into_exclusive_lease().await;
+            let owner_epoch = memory_batch_commit_owner_epoch(&batch).map_err(js_error)?;
+            let command_result =
+                memory_command_result_for_batch(&state, &batch).map_err(js_error)?;
+            store
+                .apply_batch(
+                    &batch.namespace,
+                    &batch.memory_key,
+                    storage::memory::MemoryCommit {
+                        mutations: std::mem::take(&mut batch.mutations),
+                        command_result,
+                        outbox_effects: std::mem::take(&mut batch.effects),
+                        owner_epoch: Some(owner_epoch),
+                        lease: Some(lease),
+                    },
+                )
+                .await
+                .map_err(js_error)?;
+        }
+    } else {
+        let owner_epoch = memory_batch_commit_owner_epoch(&batch).map_err(js_error)?;
+        let command_result = memory_command_result_for_batch(&state, &batch).map_err(js_error)?;
+        store
+            .apply_batch(
+                &batch.namespace,
+                &batch.memory_key,
+                storage::memory::MemoryCommit {
+                    mutations: std::mem::take(&mut batch.mutations),
+                    command_result,
+                    outbox_effects: std::mem::take(&mut batch.effects),
+                    owner_epoch: Some(owner_epoch),
+                    lease: batch._lease.clone(),
+                },
+            )
+            .await
+            .map_err(js_error)?;
+    }
     close_memory_command_for_committed_batch(&state, &batch);
     if let Some(started) = started {
         let elapsed_us = started.elapsed().as_micros() as u64;

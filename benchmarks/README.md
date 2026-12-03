@@ -221,7 +221,7 @@ worktree before treating medians as release or main-branch evidence.
   comparable to the in-process `RuntimeService` result rows.
 - Saturated wide memory read also prestarts 16 isolates with 256 concurrency,
   but measures keyed-memory routing and hydration.
-- State storage has 32 fixed shards. Scaling configs compare transactions on
+- State storage has 4 fixed shards. Scaling configs compare transactions on
   keys in the same shard with keys spread across shards.
 - Storage-only write configs invoke `MemoryStore.apply_batch()` directly. They
   isolate storage behavior from JavaScript and runtime scheduling.

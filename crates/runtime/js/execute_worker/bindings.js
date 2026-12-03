@@ -653,6 +653,37 @@ const completeSettledResponse = (requestContext, response, provenDefaultText, pr
         staticBody = tryTakeDefaultResponseText(response);
         if (staticBody !== undefined && getLastDefaultResponseKind() === 1) {
           headers = defaultJsonResponseHeader;
+        } else if (
+          staticBody === undefined
+          && requestContext.requestBodyStreamHandle === 0
+          && requestContext.method !== "HEAD"
+          && !isRequestAborted(requestContext)
+        ) {
+          const cached = tryPeekCachedPreparedResponse(response);
+          if (cached !== undefined) {
+            const finish = requestContext.rootContext.waitUntilPromises === null;
+            const time = op_try_response_complete_prepared_inline(
+              requestContext.completionHandle,
+              requestContext.requestContextHandle,
+              requestContext.memoryRequestScopeHandle,
+              cached.status,
+              cached.bodyHandle,
+              finish ? 1 : 0,
+              cached.flatHeaders,
+            );
+            if (time !== null) {
+              consumeCachedPreparedResponse(cached);
+              cleanupRequestResources(requestContext);
+              setTime(time[0], time[1]);
+              if (finish) {
+                requestContext.memoryRequestScopeHandle = 0;
+                requestContext.requestContextHandle = 0;
+              } else {
+                finishWaitUntilWork(requestContext);
+              }
+              return;
+            }
+          }
         }
       }
     } else if (!requestContext.streamResponse) {

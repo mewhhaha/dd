@@ -214,6 +214,7 @@ const gateMemoryOutput = (entry, callback) => {
 };
 
 const stageMemoryTxnEffect = (txn, kind, payload) => {
+  txn.mutated = true;
   op_memory_batch_emit(txn.batchHandle, kind, toArrayBytes(payload));
 };
 
@@ -267,6 +268,7 @@ const markMemoryBatchAccepted = (txn) => {
   if (!txn) {
     return;
   }
+  txn.mutated = true;
   op_memory_batch_accept(txn.batchHandle);
 };
 
@@ -274,10 +276,12 @@ const setMemoryBatchCommandResult = (txn, value) => {
   if (!txn) {
     return;
   }
+  txn.mutated = true;
   op_memory_batch_command_result_set(txn.batchHandle, toArrayBytes(value));
 };
 
 const addMemoryBatchMutation = (txn, key, value, encoding, deleted) => {
+  txn.mutated = true;
   op_memory_batch_write(
     txn.batchHandle,
     key,

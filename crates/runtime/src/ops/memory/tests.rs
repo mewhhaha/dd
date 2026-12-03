@@ -5,6 +5,8 @@ use super::*;
 fn empty_batch(owner_epoch: i64) -> MemoryBatchHandle {
     MemoryBatchHandle {
         _lease: None,
+        callback_guard: None,
+        limits_valid: true,
         request_context_handle: 1,
         namespace: "ns".to_string(),
         memory_key: "entity".to_string(),

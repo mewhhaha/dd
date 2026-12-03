@@ -150,50 +150,169 @@ impl MemoryStore {
         StateStore::shard_index(worker, binding, memory_key)
     }
 
+    /// Synchronous speculative-pipeline callback entry for hot `Memory.atomic` calls.
+    /// Returns `(guard, snapshot, limits_valid)` when the callback lock is uncontended
+    /// and the latest snapshot (speculative or committed) is already in RAM.
+    pub fn try_begin_pipelined_sync(
+        &self,
+        namespace: &str,
+        memory_key: &str,
+    ) -> Result<Option<(EntityCallbackGuard, Arc<MemorySnapshot>, bool)>> {
+        namespace_owner(namespace)?;
+        let Some((guard, speculative)) =
+            self.state.try_begin_pipelined_atomic_sync(namespace, memory_key)?
+        else {
+            return Ok(None);
+        };
+        if let Some(snapshot) = speculative {
+            return Ok(Some((guard, snapshot, true)));
+        }
+        let cache_shard = cache_shard_2(namespace, memory_key);
+        let Some((snapshot, limits_valid)) = self.cached_snapshot(cache_shard, namespace, memory_key)
+        else {
+            return Ok(None);
+        };
+        Ok(Some((guard, snapshot, limits_valid)))
+    }
+
+    /// Async speculative-pipeline callback entry: waits only for the short (~5 us)
+    /// per-entity callback lock (not disk fsync!), returning the latest speculative
+    /// or committed snapshot.
+    pub async fn begin_pipelined(
+        &self,
+        namespace: &str,
+        memory_key: &str,
+    ) -> Result<(EntityCallbackGuard, Arc<MemorySnapshot>, bool)> {
+        namespace_owner(namespace)?;
+        let (guard, speculative) = self
+            .state
+            .begin_pipelined_atomic(namespace, memory_key)
+            .await?;
+        if let Some(snapshot) = speculative {
+            return Ok((guard, snapshot, true));
+        }
+        let cache_shard = cache_shard_2(namespace, memory_key);
+        if let Some((snapshot, limits_valid)) =
+            self.cached_snapshot(cache_shard, namespace, memory_key)
+        {
+            return Ok((guard, snapshot, limits_valid));
+        }
+        let snapshot = self.snapshot(namespace, memory_key).await?;
+        let limits_valid = snapshot.validate_limits().is_ok();
+        Ok((guard, snapshot, limits_valid))
+    }
+
+    /// Validates `mutations` in RAM against `base_snapshot`, advances the entity's
+    /// speculative snapshot, enqueues the durable WAL write in FIFO order, and
+    /// immediately releases the per-entity callback lock before disk fsync.
+    pub async fn submit_pipelined(
+        &self,
+        guard: EntityCallbackGuard,
+        namespace: &str,
+        memory_key: &str,
+        base_snapshot: &MemorySnapshot,
+        mut mutations: Vec<MemoryBatchMutation>,
+    ) -> Result<PendingPipelinedCommit> {
+        let (worker, binding) = namespace_owner(namespace)?;
+        if memory_key.is_empty() {
+            return Err(PlatformError::bad_request("memory entity key is empty"));
+        }
+        for mutation in &mut mutations {
+            if mutation.key.is_empty() {
+                return Err(PlatformError::bad_request("memory mutation key is empty"));
+            }
+            if mutation.deleted {
+                mutation.value = Bytes::new();
+                mutation.encoding = "utf8".into();
+            } else {
+                validate_value(&mutation.value, &mutation.encoding)?;
+            }
+        }
+        let next_snapshot = Arc::new(base_snapshot.apply_mutations_checked(
+            &mutations,
+            base_snapshot.max_version.saturating_add(1),
+        )?);
+        let bytes = namespace.len()
+            + memory_key.len()
+            + 256
+            + mutations
+                .iter()
+                .map(|mutation| {
+                    mutation.key.len() + mutation.value.len() + mutation.encoding.len() + 96
+                })
+                .sum::<usize>();
+        let disk_shard = StateStore::shard_index(worker, binding, memory_key);
+        let owner_epoch = guard.owner_epoch();
+        let now = epoch_ms()?;
+        let commit = Arc::new(MemoryCommit {
+            mutations,
+            command_result: None,
+            outbox_effects: Vec::new(),
+            owner_epoch: Some(owner_epoch),
+            lease: None,
+        });
+        let payload = MemoryWritePayload {
+            namespace: namespace.to_owned(),
+            worker: worker.to_owned(),
+            binding: binding.to_owned(),
+            entity: memory_key.to_owned(),
+            commit,
+            now_ms: now,
+            outbox_budget: None,
+            size_validated: true,
+            pipelined: None,
+        };
+        self.state
+            .submit_pipelined_memory(guard, disk_shard, bytes, payload, next_snapshot)
+            .await
+    }
+
     fn cached_snapshot(
         &self,
-        shard: usize,
+        cache_shard: usize,
         namespace: &str,
         memory_key: &str,
     ) -> Option<(Arc<MemorySnapshot>, bool)> {
-        let cached = self.snapshots.lookup(shard, namespace, memory_key)?;
-        self.profile.record_hit_for_shard(shard);
+        let cached = self.snapshots.lookup(cache_shard, namespace, memory_key)?;
+        self.profile.record_hit_for_shard(cache_shard);
         Some(cached)
     }
 
-    /// Synchronous shared-read cache lookup returning `(snapshot, limits_valid)` on RAM hit.
+    /// Synchronous shared-read cache lookup returning `(snapshot, limits_valid)` on RAM hit
+    /// (zero SHA-256, zero allocations).
     pub fn try_cached_snapshot(
         &self,
         namespace: &str,
         memory_key: &str,
     ) -> Result<Option<(Arc<MemorySnapshot>, bool)>> {
-        let (worker, binding) = namespace_owner(namespace)?;
-        let shard = StateStore::shard_index(worker, binding, memory_key);
-        Ok(self.cached_snapshot(shard, namespace, memory_key))
+        namespace_owner(namespace)?;
+        let cache_shard = cache_shard_2(namespace, memory_key);
+        Ok(self.cached_snapshot(cache_shard, namespace, memory_key))
     }
 
     pub async fn snapshot(&self, namespace: &str, memory_key: &str) -> Result<Arc<MemorySnapshot>> {
         let (worker, binding) = namespace_owner(namespace)?;
-        let shard = StateStore::shard_index(worker, binding, memory_key);
-        if let Some((snapshot, _)) = self.cached_snapshot(shard, namespace, memory_key) {
+        let cache_shard = cache_shard_2(namespace, memory_key);
+        if let Some((snapshot, _)) = self.cached_snapshot(cache_shard, namespace, memory_key) {
             return Ok(snapshot);
         }
+        let disk_shard = StateStore::shard_index(worker, binding, memory_key);
         let cache_key = (namespace.to_owned(), memory_key.to_owned());
-        let loading = self.snapshots.load_lock(shard, &cache_key);
+        let loading = self.snapshots.load_lock(cache_shard, &cache_key);
         // Cold fills must stay ordered even between SQL COMMIT and cache publication.
         // This lock is independent of the entity's write lease; warm readers bypass it.
         let _load = loading.lock().await;
-        if let Some((snapshot, _)) = self.cached_snapshot(shard, namespace, memory_key) {
+        if let Some((snapshot, _)) = self.cached_snapshot(cache_shard, namespace, memory_key) {
             return Ok(snapshot);
         }
-        let epoch = self.state.epoch(shard);
+        let epoch = self.state.epoch(disk_shard);
         self.profile
             .record(MemoryProfileMetricKind::StoreSnapshotCacheMiss, 0, 1);
         let mut snapshot = MemorySnapshot {
             entries: Vec::new(),
             max_version: -1,
         };
-        if let Some(conn) = self.state.read_if_present(shard).await? {
+        if let Some(conn) = self.state.read_if_present(disk_shard).await? {
             let mut rows = query_cached(&conn, "SELECT m.max_version, s.item_key, s.value, s.encoding, s.version, s.deleted
                  FROM memory_meta m LEFT JOIN memory_state s ON s.worker=m.worker AND s.binding=m.binding AND s.entity_key=m.entity_key AND s.deleted=0
                  WHERE m.worker=?1 AND m.binding=?2 AND m.entity_key=?3", (worker, binding, memory_key)).await.map_err(storage_error)?;
@@ -229,7 +348,8 @@ impl MemoryStore {
         let bytes = snapshot.cache_bytes(&cache_key);
         let snapshot = Arc::new(snapshot);
         self.snapshots.insert_if_current(
-            shard,
+            disk_shard,
+            cache_shard,
             &self.state,
             epoch,
             cache_key,
@@ -335,10 +455,8 @@ impl MemoryStore {
             mutations,
             command_result,
             outbox_effects,
-            owner_epoch,
             ..
         } = &commit;
-        let owner_epoch = *owner_epoch;
         let (worker, binding) = namespace_owner(namespace)?;
         if memory_key.is_empty() {
             return Err(PlatformError::bad_request("memory entity key is empty"));
@@ -413,120 +531,24 @@ impl MemoryStore {
                 .map(|effect| effect.kind.len() + effect.payload.len() + 96)
                 .sum::<usize>();
         let shard = StateStore::shard_index(worker, binding, memory_key);
-        let worker = worker.to_owned();
-        let binding = binding.to_owned();
-        let entity = memory_key.to_owned();
         let has_outbox_effects = !commit.outbox_effects.is_empty();
         if has_outbox_effects {
             self.state.mark_outbox_pending(shard);
         }
         let commit = Arc::new(commit);
         let now = epoch_ms()?;
-        let result = self.state
-            .write(shard, bytes, WriteOptions {
-                invalidate_memory: Some((namespace.to_owned(), memory_key.to_owned())),
-            }, move |conn, version| {
-                let worker = worker.clone();
-                let binding = binding.clone();
-                let entity = entity.clone();
-                let commit = Arc::clone(&commit);
-                let outbox_budget = outbox_budget.clone();
-                Box::pin(async move {
-                    // Configuration cannot replace the shared budget while an
-                    // accepted effect commit is still queued or executing.
-                    let _outbox_budget = outbox_budget;
-                    let mut rows = query_cached(
-                        conn,
-                        "SELECT max_version, owner_epoch FROM memory_meta
-                         WHERE worker=?1 AND binding=?2 AND entity_key=?3",
-                        (worker.as_str(), binding.as_str(), entity.as_str()),
-                    ).await?;
-                    let (current, previous_owner) = rows.next().await?
-                        .map(|row| Ok::<_, turso::Error>((row.get::<i64>(0)?, row.get::<i64>(1)?)))
-                        .transpose()?.unwrap_or((-1, 0));
-                    drop(rows);
-                    if let Some(owner) = owner_epoch
-                        && owner < previous_owner {
-                            return Err(PlatformError::runtime(format!(
-                                "stale memory owner epoch {owner}; current owner epoch {previous_owner} for {worker}/{binding}/{entity}"
-                            )).into());
-                        }
-                    let revision = if commit.mutations.is_empty() && commit.outbox_effects.is_empty() {
-                        current
-                    } else {
-                        version
-                    };
-                    let previous_size = if commit.mutations.is_empty() {
-                        None
-                    } else {
-                        Some(entity_size(conn, &worker, &binding, &entity).await?)
-                    };
-                    for mutation in &commit.mutations {
-                        if mutation.deleted {
-                            execute_cached(conn, "DELETE FROM memory_state WHERE worker=?1 AND binding=?2 AND entity_key=?3 AND item_key=?4",
-                                (worker.as_str(), binding.as_str(), entity.as_str(), mutation.key.as_str())).await?;
-                            continue;
-                        }
-                        execute_cached(
-                            conn,
-                            "INSERT INTO memory_state(worker,binding,entity_key,item_key,value,encoding,deleted,version)
-                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-                             ON CONFLICT(worker,binding,entity_key,item_key) DO UPDATE SET
-                             value=excluded.value,encoding=excluded.encoding,
-                             deleted=excluded.deleted,version=excluded.version",
-                            (worker.as_str(), binding.as_str(), entity.as_str(), mutation.key.as_str(),
-                             mutation.value.as_ref(), mutation.encoding.as_str(), i64::from(mutation.deleted), revision),
-                        ).await?;
-                    }
-                    if let Some(previous_size) = previous_size {
-                        entity_size(conn, &worker, &binding, &entity).await?.validate(Some(previous_size))?;
-                    }
-                    execute_cached(
-                        conn,
-                        "INSERT INTO memory_meta(worker,binding,entity_key,max_version,owner_epoch)
-                         VALUES (?1,?2,?3,?4,?5)
-                         ON CONFLICT(worker,binding,entity_key) DO UPDATE SET
-                         max_version=excluded.max_version,owner_epoch=excluded.owner_epoch",
-                        (worker.as_str(), binding.as_str(), entity.as_str(), revision,
-                         owner_epoch.unwrap_or(previous_owner)),
-                    ).await?;
-                    for (ordinal, effect) in commit.outbox_effects.iter().enumerate() {
-                        use sha2::{Digest, Sha256};
-                        let mut hash = Sha256::new();
-                        for component in [&worker, &binding, &entity] {
-                            hash.update((component.len() as u64).to_be_bytes());
-                            hash.update(component.as_bytes());
-                        }
-                        hash.update(version.to_be_bytes());
-                        hash.update((ordinal as u64).to_be_bytes());
-                        let digest = hash.finalize().iter()
-                            .map(|byte| format!("{byte:02x}")).collect::<String>();
-                        let effect_id = format!("memfx_{digest}");
-                        execute_cached(
-                            conn,
-                            "INSERT INTO memory_outbox(worker,binding,entity_key,effect_id,revision,ordinal,
-                             kind,payload_blob,status,attempt_count,next_attempt_at_ms)
-                             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'pending',0,?9)",
-                            (worker.as_str(), binding.as_str(), entity.as_str(), effect_id,
-                             revision, ordinal as i64, effect.kind.as_str(), effect.payload.as_slice(), now),
-                        ).await?;
-                    }
-                    if let Some(command) = &commit.command_result {
-                        execute_cached(
-                            conn,
-                            "INSERT INTO memory_commands(worker,binding,entity_key,idempotency_key,result_blob,revision)
-                             VALUES (?1,?2,?3,?4,?5,?6)",
-                            (worker, binding, entity, command.idempotency_key.as_str(), command.result.as_slice(), revision),
-                        ).await?;
-                    }
-                    Ok(WriteOutcome {
-                        value: MemoryBatchApplyResult { max_version: revision },
-                        snapshot: Some(MemorySnapshotChange {
-                            previous_version: current, version: revision, commit,
-                        }),
-                    })
-                })
-            }).await?;
+        let payload = MemoryWritePayload {
+            namespace: namespace.to_owned(),
+            worker: worker.to_owned(),
+            binding: binding.to_owned(),
+            entity: memory_key.to_owned(),
+            commit,
+            now_ms: now,
+            outbox_budget,
+            size_validated: false,
+            pipelined: None,
+        };
+        let result = self.state.write_memory(shard, bytes, payload).await?;
         if has_outbox_effects {
             self.state.mark_outbox_pending(shard);
         }
@@ -847,14 +869,14 @@ impl MemoryStore {
 }
 
 #[derive(Clone, Copy)]
-struct EntitySize {
+pub(crate) struct EntitySize {
     values: i64,
     metadata: i64,
     entries: i64,
 }
 
 impl EntitySize {
-    fn validate(self, previous: Option<Self>) -> Result<()> {
+    pub(crate) fn validate(self, previous: Option<Self>) -> Result<()> {
         let dimensions = [
             (
                 "values",
@@ -901,7 +923,7 @@ impl EntitySize {
     }
 }
 
-async fn entity_size(
+pub(crate) async fn entity_size(
     conn: &turso::Connection,
     worker: &str,
     binding: &str,

@@ -1,5 +1,5 @@
-use crate::state::{STATE_SHARDS, StateStore, WriteOptions, WriteOutcome, storage_error};
-use crate::turso_util::{execute_cached, query_cached};
+use crate::state::{MemoryWritePayload, STATE_SHARDS, StateStore, WriteOptions, storage_error};
+use crate::turso_util::{CACHE_SHARDS, cache_shard_2, execute_cached, query_cached};
 use bytes::Bytes;
 use common::{PlatformError, Result};
 use serde::Serialize;
@@ -148,7 +148,7 @@ struct SnapshotShard {
 }
 
 pub(crate) struct SnapshotCache {
-    shards: [SnapshotShard; STATE_SHARDS],
+    shards: [SnapshotShard; CACHE_SHARDS],
     insert_epoch: AtomicU64,
     total_entries: AtomicUsize,
     total_bytes: AtomicUsize,
@@ -231,16 +231,24 @@ impl SnapshotCache {
         Some((Arc::clone(&cached.snapshot), cached.limits_valid))
     }
 
+    pub(crate) fn lookup_key(
+        &self,
+        namespace: &str,
+        memory_key: &str,
+    ) -> Option<(Arc<MemorySnapshot>, bool)> {
+        self.lookup(cache_shard_2(namespace, memory_key), namespace, memory_key)
+    }
+
     pub(crate) fn load_lock(
         &self,
-        shard: usize,
+        cache_shard: usize,
         cache_key: &MemorySnapshotKey,
     ) -> Arc<tokio::sync::Mutex<()>> {
-        let mut loads = self.shards[shard]
+        let mut loads = self.shards[cache_shard]
             .loads
             .lock()
             .expect("memory snapshot loads lock poisoned");
-        if loads.len() >= DEFAULT_MEMORY_SNAPSHOT_CACHE_MAX_ENTRIES / STATE_SHARDS {
+        if loads.len() >= DEFAULT_MEMORY_SNAPSHOT_CACHE_MAX_ENTRIES / CACHE_SHARDS {
             loads.retain(|_, loading| loading.strong_count() > 0);
         }
         if let Some(loading) = loads.get(cache_key).and_then(Weak::upgrade) {
@@ -252,12 +260,16 @@ impl SnapshotCache {
         }
     }
 
+    pub(crate) fn remove(&self, key: &MemorySnapshotKey) -> Option<Arc<MemorySnapshot>> {
+        self.remove_in_shard(cache_shard_2(&key.0, &key.1), key)
+    }
+
     pub(crate) fn remove_in_shard(
         &self,
-        shard: usize,
+        cache_shard: usize,
         key: &MemorySnapshotKey,
     ) -> Option<Arc<MemorySnapshot>> {
-        let mut entries = self.shards[shard]
+        let mut entries = self.shards[cache_shard]
             .entries
             .write()
             .expect("memory snapshots shard lock poisoned");
@@ -290,9 +302,9 @@ impl SnapshotCache {
             }
             return None;
         }
-        let start = self.evict_hand.fetch_add(1, Ordering::Relaxed) % STATE_SHARDS;
-        for offset in 0..STATE_SHARDS {
-            let idx = (start + offset) % STATE_SHARDS;
+        let start = self.evict_hand.fetch_add(1, Ordering::Relaxed) % CACHE_SHARDS;
+        for offset in 0..CACHE_SHARDS {
+            let idx = (start + offset) % CACHE_SHARDS;
             let mut entries = self.shards[idx]
                 .entries
                 .write()
@@ -309,7 +321,8 @@ impl SnapshotCache {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert_if_current(
         &self,
-        shard: usize,
+        disk_shard: usize,
+        cache_shard: usize,
         state: &StateStore,
         expected_epoch: u64,
         cache_key: MemorySnapshotKey,
@@ -321,10 +334,10 @@ impl SnapshotCache {
         let max_entries = self.max_entries.load(Ordering::Acquire);
         let max_bytes = self.max_bytes.load(Ordering::Acquire);
         let mut evicted_snapshots = Vec::new();
-        if let Some(previous) = self.remove_in_shard(shard, &cache_key) {
+        if let Some(previous) = self.remove_in_shard(cache_shard, &cache_key) {
             evicted_snapshots.push(previous);
         }
-        if state.epoch(shard) == expected_epoch && bytes <= max_bytes && max_entries > 0 {
+        if state.epoch(disk_shard) == expected_epoch && bytes <= max_bytes && max_entries > 0 {
             if self.total_entries.load(Ordering::Relaxed) >= max_entries
                 || self.total_bytes.load(Ordering::Relaxed) + bytes > max_bytes
             {
@@ -343,11 +356,11 @@ impl SnapshotCache {
                 }
             }
             let epoch = self.insert_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-            let mut entries = self.shards[shard]
+            let mut entries = self.shards[cache_shard]
                 .entries
                 .write()
                 .expect("memory snapshots shard lock poisoned");
-            if state.epoch(shard) == expected_epoch {
+            if state.epoch(disk_shard) == expected_epoch {
                 let (prev, removed_bytes) = entries.insert_key(
                     cache_key,
                     CachedSnapshot {
@@ -377,16 +390,33 @@ impl SnapshotCache {
 
     pub(crate) fn publish_committed(
         &self,
-        shard: usize,
         changes: &[(&MemorySnapshotKey, Option<&MemorySnapshotChange>)],
     ) {
         if changes.is_empty() {
             return;
         }
-        let mut grouped = HashMap::<_, Vec<_>>::new();
+        let mut by_shard =
+            HashMap::<usize, HashMap<&MemorySnapshotKey, Vec<Option<&MemorySnapshotChange>>>>::new(
+            );
         for (key, change) in changes {
-            grouped.entry(*key).or_default().push(*change);
+            let shard = cache_shard_2(&key.0, &key.1);
+            by_shard
+                .entry(shard)
+                .or_default()
+                .entry(*key)
+                .or_default()
+                .push(*change);
         }
+        for (shard, grouped) in by_shard {
+            self.publish_committed_in_shard(shard, grouped);
+        }
+    }
+
+    fn publish_committed_in_shard(
+        &self,
+        shard: usize,
+        grouped: HashMap<&MemorySnapshotKey, Vec<Option<&MemorySnapshotChange>>>,
+    ) {
         let pending = {
             let entries = self.shards[shard]
                 .entries
@@ -583,7 +613,7 @@ struct PaddedAtomicU64(AtomicU64);
 
 pub struct MemoryProfile {
     enabled: AtomicBool,
-    snapshot_cache_hits_shards: [PaddedAtomicU64; STATE_SHARDS],
+    snapshot_cache_hits_shards: [PaddedAtomicU64; CACHE_SHARDS],
     snapshot_cache_misses_total: AtomicU64,
     snapshot_cache_evictions_total: AtomicU64,
     js_read_only_commit: MemoryProfileMetric,
@@ -660,12 +690,116 @@ impl MemorySnapshot {
     }
 
     pub fn validate_limits(&self) -> Result<()> {
-        EntitySize {
-            values: self.value_bytes() as i64,
-            metadata: self.metadata_bytes() as i64,
-            entries: self.entries.iter().filter(|entry| !entry.deleted).count() as i64,
+        self.entity_size().validate(None)
+    }
+
+    pub(crate) fn entity_size(&self) -> EntitySize {
+        let mut values = 0i64;
+        let mut metadata = 0i64;
+        let mut entries = 0i64;
+        for entry in &self.entries {
+            if !entry.deleted {
+                values += entry.value.len() as i64;
+                metadata += (entry.key.len() + entry.encoding.len() + 96) as i64;
+                entries += 1;
+            }
         }
-        .validate(None)
+        EntitySize {
+            values,
+            metadata,
+            entries,
+        }
+    }
+
+    /// Validates `mutations` against this snapshot's `EntitySize` in O(mutations)
+    /// and returns the resulting post-mutation snapshot without any SQL scans.
+    pub(crate) fn apply_mutations_checked(
+        &self,
+        mutations: &[MemoryBatchMutation],
+        next_version: i64,
+    ) -> Result<Self> {
+        let before = self.entity_size();
+        let mut after = before;
+        let mut next = self.clone();
+        for mutation in mutations {
+            if mutation.deleted {
+                if let Ok(index) = next
+                    .entries
+                    .binary_search_by(|entry| entry.key.cmp(&mutation.key))
+                {
+                    let old = next.entries.remove(index);
+                    if !old.deleted {
+                        after.values -= old.value.len() as i64;
+                        after.metadata -= (old.key.len() + old.encoding.len() + 96) as i64;
+                        after.entries -= 1;
+                    }
+                }
+                continue;
+            }
+            let entry = MemorySnapshotEntry {
+                key: mutation.key.clone(),
+                value: mutation.value.clone(),
+                encoding: mutation.encoding.clone(),
+                deleted: false,
+                version: next_version,
+            };
+            let new_val = entry.value.len() as i64;
+            let new_meta = (entry.key.len() + entry.encoding.len() + 96) as i64;
+            match next
+                .entries
+                .binary_search_by(|existing| existing.key.cmp(&mutation.key))
+            {
+                Ok(index) => {
+                    let old = &next.entries[index];
+                    if !old.deleted {
+                        after.values -= old.value.len() as i64;
+                        after.metadata -= (old.key.len() + old.encoding.len() + 96) as i64;
+                        after.entries -= 1;
+                    }
+                    next.entries[index] = entry;
+                }
+                Err(index) => {
+                    next.entries.insert(index, entry);
+                }
+            }
+            after.values += new_val;
+            after.metadata += new_meta;
+            after.entries += 1;
+        }
+        after.validate(Some(before))?;
+        next.max_version = next_version;
+        Ok(next)
+    }
+
+    /// Validates `mutations` against this snapshot's `EntitySize` in O(mutations)
+    /// without cloning the full entry vector (used inside the SQLite writer loop).
+    pub(crate) fn validate_mutations_size(&self, mutations: &[MemoryBatchMutation]) -> Result<()> {
+        let before = self.entity_size();
+        let mut after = before;
+        // Deduplicate mutations on the same key (last write wins, matching SQL).
+        let mut staged = HashMap::<&str, &MemoryBatchMutation>::with_capacity(mutations.len());
+        for mutation in mutations {
+            staged.insert(mutation.key.as_str(), mutation);
+        }
+        for (key, mutation) in staged {
+            let existing = self
+                .entries
+                .binary_search_by(|entry| entry.key.as_str().cmp(key))
+                .ok()
+                .map(|index| &self.entries[index])
+                .filter(|entry| !entry.deleted);
+            if let Some(old) = existing {
+                after.values -= old.value.len() as i64;
+                after.metadata -= (old.key.len() + old.encoding.len() + 96) as i64;
+                after.entries -= 1;
+            }
+            if !mutation.deleted {
+                after.values += mutation.value.len() as i64;
+                after.metadata += (mutation.key.len() + mutation.encoding.len() + 96) as i64;
+                after.entries += 1;
+            }
+        }
+        after.validate(Some(before))
     }
 
     fn cache_bytes(&self, key: &MemorySnapshotKey) -> usize {
@@ -785,7 +919,7 @@ pub struct MemoryOutboxDeliveryOutcome {
     pub action: MemoryOutboxDeliveryAction,
 }
 
-pub use crate::state::MemoryLease;
+pub use crate::state::{EntityCallbackGuard, MemoryLease, PendingPipelinedCommit};
 
 include!("memory/profiling.rs");
 include!("memory/store.rs");
