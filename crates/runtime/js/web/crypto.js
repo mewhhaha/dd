@@ -9,7 +9,7 @@ return (() => {
     throw new DOMException(reason, name);
   };
   const includes = p.ArrayPrototypeIncludes;
-  const keyFormat = idl.createEnumConverter("KeyFormat", ["raw", "pkcs8", "spki", "jwk"]);
+  const keyFormat = idl.createEnumConverter("KeyFormat", ["raw", "raw-public", "pkcs8", "spki", "jwk"]);
   const usages = idl.createSequenceConverter(
     idl.createEnumConverter("KeyUsage", [
       "decrypt",
@@ -112,6 +112,7 @@ return (() => {
   const aes = ["AES-KW", "AES-CTR", "AES-CBC", "AES-GCM", "AES-OCB"];
   const known = p.ObjectCreate(null);
   const names = p.ArrayPrototypeConcat(sha, rsa, ec, okp, aes, [
+    "ML-DSA-44",
     "PBKDF2",
     "HKDF",
     "HMAC",
@@ -125,6 +126,7 @@ return (() => {
     iv: copy,
     additionalData: copy,
     counter: copy,
+    context: copy,
     info: copy,
     salt: copy,
     label: copy,
@@ -162,6 +164,7 @@ return (() => {
   register("generateKey", ["HMAC"], ["hash", "?length"]);
   register("importKey", rsa, ["hash"]);
   register("importKey", ec, ["namedCurve"]);
+  register("importKey", ["ML-DSA-44"]);
   register("importKey", ["HMAC"], ["hash", "?length"]);
   register("importKey", p.ArrayPrototypeConcat(aes, okp, ["PBKDF2", "HKDF", "ChaCha20-Poly1305"]));
   register("deriveBits", ["PBKDF2"], ["hash", "salt", "iterations"]);
@@ -173,6 +176,7 @@ return (() => {
   register("cipher", ["RSA-OAEP"], ["?label"]);
   register("signature", ["RSA-PSS"], ["saltLength"]);
   register("signature", ["ECDSA"], ["hash"]);
+  register("signature", ["ML-DSA-44"], ["?context"]);
   register("signature", ["RSASSA-PKCS1-v1_5", "Ed25519", "HMAC"]);
   register("wrap", ["AES-KW"]);
   function algorithm(input, op) {
@@ -204,6 +208,8 @@ return (() => {
     "p",
     "q",
     "qi",
+    "priv",
+    "pub",
     "use",
     "x",
     "y",
@@ -325,7 +331,10 @@ return (() => {
       const k = slots(key),
         signature = copy(sig),
         bytes = copy(data);
-      const opt = params(algorithm(input, "signature"));
+      const a = algorithm(input, "signature");
+      if (a.name === "ML-DSA-44" && a.context?.byteLength)
+        fail("NotSupportedError", "ML-DSA-44 verification requires an empty context");
+      const opt = params(a);
       opt.signature = signature;
       return ops.op_key_run(k.ref.handle, "verify", opt, bytes);
     }

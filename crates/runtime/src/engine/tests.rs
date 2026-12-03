@@ -756,6 +756,57 @@ fn pbkdf2_work_is_bounded_before_it_starts() {
 
 #[test]
 #[serial]
+fn web_crypto_verifies_ml_dsa_passkey_signatures() {
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_44_SIGNING, PqdsaKeyPair};
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+    let key_pair = PqdsaKeyPair::generate(&ML_DSA_44_SIGNING).expect("generate ML-DSA-44 key");
+    let mut signature = vec![0; 2420];
+    let signature_len = key_pair
+        .sign(b"passkey assertion", &mut signature)
+        .expect("sign assertion");
+    let public = URL_SAFE_NO_PAD.encode(key_pair.public_key().as_ref());
+    let signature = URL_SAFE_NO_PAD.encode(&signature[..signature_len]);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime should build");
+    let snapshot = runtime
+        .block_on(build_bootstrap_snapshot())
+        .expect("build snapshot");
+    let mut js_runtime = new_runtime_from_snapshot(snapshot, false, ModuleRegistry::default())
+        .expect("start runtime from snapshot");
+    let source = format!(
+        r#"
+        (async () => {{
+            const algorithm = "ML-DSA-44";
+            const key = await crypto.subtle.importKey("jwk", {{
+                kty: "AKP", alg: algorithm, pub: "{public}", ext: false,
+            }}, algorithm, false, ["verify"]);
+            const signature = Uint8Array.fromBase64("{signature}", {{ alphabet: "base64url" }});
+            const data = new TextEncoder().encode("passkey assertion");
+            const valid = await crypto.subtle.verify(algorithm, key, signature, data);
+            const rawKey = Uint8Array.fromBase64("{public}", {{ alphabet: "base64url" }});
+            const imported = await crypto.subtle.importKey("raw-public", rawKey, algorithm, true, ["verify"]);
+            const exported = await crypto.subtle.exportKey("raw-public", imported);
+            const roundTrip = new Uint8Array(exported).toBase64({{ alphabet: "base64url", omitPadding: true }}) === "{public}";
+            data[0] ^= 1;
+            return String(valid && roundTrip && !await crypto.subtle.verify(algorithm, imported, signature, data));
+        }})()
+    "#
+    );
+    let result = js_runtime
+        .execute_script("<dd:test>", &source)
+        .expect("run ML-DSA verifier");
+    let value = runtime
+        .block_on(js_runtime.resolve(result))
+        .expect("verify ML-DSA assertion");
+    assert_eq!(string(&mut js_runtime, value), "true");
+}
+
+#[test]
+#[serial]
 fn web_crypto_covers_common_algorithms() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

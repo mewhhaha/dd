@@ -30,3 +30,7 @@ pnpm --filter dd-vite-effect-example typecheck
 The first registered passkey becomes the admin user. Later users are viewers. The app uses `dd()`
 with the default root mount, so page requests hit the worker while Vite module and HMR requests keep
 working normally. The smoke test checks server-side passkey challenge behavior and Vite module bypass.
+
+New passkey registration prefers ML-DSA-44 in the DD runtime. Existing
+passkeys continue to authenticate with their enrolled algorithm. DD implements
+public-key import and signature verification for ML-DSA-44.
