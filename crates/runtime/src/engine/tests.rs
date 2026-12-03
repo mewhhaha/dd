@@ -117,7 +117,7 @@ fn fetch_classes_work_from_bootstrap_snapshot() {
 
     let mut eval = |source: &str| {
         let value = js_runtime
-            .execute_script("<dd:test>", &source)
+            .execute_script("<dd:test>", source)
             .expect("script should execute");
         let value = runtime
             .block_on(js_runtime.resolve(value))
@@ -787,8 +787,12 @@ fn web_crypto_verifies_ml_dsa_passkey_signatures() {
             const signature = Uint8Array.fromBase64("{signature}", {{ alphabet: "base64url" }});
             const data = new TextEncoder().encode("passkey assertion");
             const valid = await crypto.subtle.verify(algorithm, key, signature, data);
+            const rawKey = Uint8Array.fromBase64("{public}", {{ alphabet: "base64url" }});
+            const imported = await crypto.subtle.importKey("raw-public", rawKey, algorithm, true, ["verify"]);
+            const exported = await crypto.subtle.exportKey("raw-public", imported);
+            const roundTrip = new Uint8Array(exported).toBase64({{ alphabet: "base64url", omitPadding: true }}) === "{public}";
             data[0] ^= 1;
-            return String(valid && !await crypto.subtle.verify(algorithm, key, signature, data));
+            return String(valid && roundTrip && !await crypto.subtle.verify(algorithm, imported, signature, data));
         }})()
     "#
     );
