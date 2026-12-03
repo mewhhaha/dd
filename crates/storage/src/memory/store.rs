@@ -76,6 +76,30 @@ impl MemoryStore {
         self.profile.set_enabled(enabled);
         self.state.set_profile_enabled(enabled);
     }
+    pub fn profile_enabled(&self) -> bool {
+        self.profile.enabled.load(Ordering::Relaxed)
+    }
+    pub fn try_acquire_lease_sync(
+        &self,
+        namespace: &str,
+        entity: &str,
+    ) -> Result<Option<Arc<crate::state::MemoryLease>>> {
+        namespace_owner(namespace)?;
+        let started = self
+            .profile
+            .enabled
+            .load(Ordering::Relaxed)
+            .then(std::time::Instant::now);
+        let result = self.state.try_acquire_lease_sync(namespace, entity)?;
+        if let (Some(started), Some(_)) = (started, &result) {
+            self.profile.record(
+                MemoryProfileMetricKind::StoreLease,
+                started.elapsed().as_micros() as u64,
+                1,
+            );
+        }
+        Ok(result)
+    }
     pub fn set_outbox_claim_byte_limit(&mut self, bytes: usize) -> Result<()> {
         if bytes == 0 || bytes > u32::MAX as usize {
             return Err(PlatformError::bad_request(
@@ -104,27 +128,7 @@ impl MemoryStore {
         budget.max_bytes - budget.permits.available_permits()
     }
     pub fn set_snapshot_cache_limits(&mut self, max_entries: usize, max_bytes: usize) {
-        let previous = {
-            let mut cache = self
-                .snapshots
-                .lock()
-                .expect("memory snapshots lock poisoned");
-            let loads = std::mem::take(&mut cache.loads);
-            #[cfg(test)]
-            let before_fill = cache.before_fill.take();
-            std::mem::replace(
-                &mut *cache,
-                SnapshotCache {
-                    max_entries,
-                    max_bytes,
-                    loads,
-                    #[cfg(test)]
-                    before_fill,
-                    ..Default::default()
-                },
-            )
-        };
-        drop(previous);
+        self.snapshots.set_limits(max_entries, max_bytes);
     }
     pub fn cache_performance_snapshot(&self) -> MemoryCachePerformanceSnapshot {
         self.profile.cache_performance_snapshot()
@@ -146,68 +150,42 @@ impl MemoryStore {
         StateStore::shard_index(worker, binding, memory_key)
     }
 
-    fn cached_snapshot(&self, cache_key: &MemorySnapshotKey) -> Option<Arc<MemorySnapshot>> {
-        let cached = {
-            let mut cache = self
-                .snapshots
-                .lock()
-                .expect("memory snapshots lock poisoned");
-            if let Some(cached) = cache.entries.get(cache_key) {
-                let snapshot = Arc::clone(&cached.snapshot);
-                let previous_ordinal = cached.ordinal;
-                let ordinal = cache.next_ordinal;
-                cache.next_ordinal += 1;
-                cache.order.remove(&previous_ordinal);
-                cache.order.insert(ordinal, cache_key.clone());
-                cache
-                    .entries
-                    .get_mut(cache_key)
-                    .expect("cached snapshot")
-                    .ordinal = ordinal;
-                Some(snapshot)
-            } else {
-                None
-            }
-        };
-        if let Some(snapshot) = cached {
-            self.profile
-                .record(MemoryProfileMetricKind::StoreSnapshotCacheHit, 0, 1);
-            return Some(snapshot);
-        }
-        None
+    fn cached_snapshot(
+        &self,
+        shard: usize,
+        namespace: &str,
+        memory_key: &str,
+    ) -> Option<(Arc<MemorySnapshot>, bool)> {
+        let cached = self.snapshots.lookup(shard, namespace, memory_key)?;
+        self.profile.record_hit_for_shard(shard);
+        Some(cached)
+    }
+
+    /// Synchronous shared-read cache lookup returning `(snapshot, limits_valid)` on RAM hit.
+    pub fn try_cached_snapshot(
+        &self,
+        namespace: &str,
+        memory_key: &str,
+    ) -> Result<Option<(Arc<MemorySnapshot>, bool)>> {
+        let (worker, binding) = namespace_owner(namespace)?;
+        let shard = StateStore::shard_index(worker, binding, memory_key);
+        Ok(self.cached_snapshot(shard, namespace, memory_key))
     }
 
     pub async fn snapshot(&self, namespace: &str, memory_key: &str) -> Result<Arc<MemorySnapshot>> {
         let (worker, binding) = namespace_owner(namespace)?;
-        let cache_key = (namespace.to_owned(), memory_key.to_owned());
-        if let Some(snapshot) = self.cached_snapshot(&cache_key) {
+        let shard = StateStore::shard_index(worker, binding, memory_key);
+        if let Some((snapshot, _)) = self.cached_snapshot(shard, namespace, memory_key) {
             return Ok(snapshot);
         }
-        let loading = {
-            let mut cache = self
-                .snapshots
-                .lock()
-                .expect("memory snapshots lock poisoned");
-            if cache.loads.len() >= DEFAULT_MEMORY_SNAPSHOT_CACHE_MAX_ENTRIES {
-                cache.loads.retain(|_, loading| loading.strong_count() > 0);
-            }
-            if let Some(loading) = cache.loads.get(&cache_key).and_then(Weak::upgrade) {
-                loading
-            } else {
-                let loading = Arc::new(tokio::sync::Mutex::new(()));
-                cache
-                    .loads
-                    .insert(cache_key.clone(), Arc::downgrade(&loading));
-                loading
-            }
-        };
+        let cache_key = (namespace.to_owned(), memory_key.to_owned());
+        let loading = self.snapshots.load_lock(shard, &cache_key);
         // Cold fills must stay ordered even between SQL COMMIT and cache publication.
         // This lock is independent of the entity's write lease; warm readers bypass it.
         let _load = loading.lock().await;
-        if let Some(snapshot) = self.cached_snapshot(&cache_key) {
+        if let Some((snapshot, _)) = self.cached_snapshot(shard, namespace, memory_key) {
             return Ok(snapshot);
         }
-        let shard = StateStore::shard_index(worker, binding, memory_key);
         let epoch = self.state.epoch(shard);
         self.profile
             .record(MemoryProfileMetricKind::StoreSnapshotCacheMiss, 0, 1);
@@ -218,7 +196,7 @@ impl MemoryStore {
         if let Some(conn) = self.state.read_if_present(shard).await? {
             let mut rows = query_cached(&conn, "SELECT m.max_version, s.item_key, s.value, s.encoding, s.version, s.deleted
                  FROM memory_meta m LEFT JOIN memory_state s ON s.worker=m.worker AND s.binding=m.binding AND s.entity_key=m.entity_key AND s.deleted=0
-                 WHERE m.worker=?1 AND m.binding=?2 AND m.entity_key=?3 ORDER BY s.item_key", (worker, binding, memory_key)).await.map_err(storage_error)?;
+                 WHERE m.worker=?1 AND m.binding=?2 AND m.entity_key=?3", (worker, binding, memory_key)).await.map_err(storage_error)?;
             while let Some(row) = rows.next().await.map_err(storage_error)? {
                 snapshot.max_version = row.get(0).map_err(storage_error)?;
                 if let Some(key) = row.get::<Option<String>>(1).map_err(storage_error)? {
@@ -233,51 +211,33 @@ impl MemoryStore {
             }
             drop(rows);
             drop(conn);
+            // `sqlite_autoindex_memory_state_1` already scans in ascending `item_key`
+            // order; verify in O(n) and only sort if a future plan reorders rows.
+            if !snapshot.entries.is_sorted_by(|a, b| a.key < b.key) {
+                snapshot.entries.sort_by(|a, b| a.key.cmp(&b.key));
+            }
         }
         #[cfg(test)]
         {
-            let pause = self.snapshots.lock().unwrap().before_fill.take();
+            let pause = self.snapshots.before_fill.lock().unwrap().take();
             if let Some(pause) = pause {
                 pause.loaded.notify_one();
                 pause.resume.notified().await;
             }
         }
+        let limits_valid = snapshot.validate_limits().is_ok();
         let bytes = snapshot.cache_bytes(&cache_key);
         let snapshot = Arc::new(snapshot);
-        let mut evicted_snapshots = Vec::new();
-        {
-            let mut cache = self
-                .snapshots
-                .lock()
-                .expect("memory snapshots lock poisoned");
-            if self.state.epoch(shard) == epoch && bytes <= cache.max_bytes && cache.max_entries > 0
-            {
-                if let Some(previous) = cache.remove(&cache_key) {
-                    evicted_snapshots.push(previous);
-                }
-                while cache.entries.len() >= cache.max_entries
-                    || cache.bytes + bytes > cache.max_bytes
-                {
-                    let (_, oldest) = cache.order.pop_first().expect("nonempty snapshot cache");
-                    evicted_snapshots.push(cache.remove(&oldest).expect("snapshot eviction key"));
-                    self.profile
-                        .record(MemoryProfileMetricKind::StoreSnapshotCacheEviction, 0, 1);
-                }
-                cache.bytes += bytes;
-                let ordinal = cache.next_ordinal;
-                cache.next_ordinal += 1;
-                cache.order.insert(ordinal, cache_key.clone());
-                cache.entries.insert(
-                    cache_key,
-                    CachedSnapshot {
-                        snapshot: Arc::clone(&snapshot),
-                        bytes,
-                        ordinal,
-                    },
-                );
-            }
-        }
-        drop(evicted_snapshots);
+        self.snapshots.insert_if_current(
+            shard,
+            &self.state,
+            epoch,
+            cache_key,
+            Arc::clone(&snapshot),
+            limits_valid,
+            bytes,
+            &self.profile,
+        );
         Ok(snapshot)
     }
 
@@ -1155,7 +1115,7 @@ mod tests {
             .unwrap();
         memory.set_profile_enabled(true);
         let pause = Arc::new(SnapshotLoadPause::default());
-        memory.snapshots.lock().unwrap().before_fill = Some(Arc::clone(&pause));
+        *memory.snapshots.before_fill.lock().unwrap() = Some(Arc::clone(&pause));
         let first_memory = memory.clone();
         let first_namespace = namespace.clone();
         let first = tokio::spawn(async move {
@@ -1201,7 +1161,7 @@ mod tests {
             b"after"
         );
         let canceled_pause = Arc::new(SnapshotLoadPause::default());
-        memory.snapshots.lock().unwrap().before_fill = Some(Arc::clone(&canceled_pause));
+        *memory.snapshots.before_fill.lock().unwrap() = Some(Arc::clone(&canceled_pause));
         let canceled_memory = memory.clone();
         let canceled_namespace = namespace.clone();
         let canceled = tokio::spawn(async move {

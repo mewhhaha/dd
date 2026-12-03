@@ -110,6 +110,7 @@ const {
   TypedArrayPrototypeGetSymbolToStringTag,
   TypedArrayPrototypeSet,
   Uint8Array,
+  globalThis,
 } = primordials;
 const { AbortController, Headers, ReadableStream, Request, Response, URL } = dd.web;
 const {
@@ -171,6 +172,7 @@ const {
   hostFetchResponse,
   preparedBodyResponse,
   claimNativeStream,
+  tryTakePreparedNativeStream,
   nativeStream,
   blobFetchResponse,
   record,
@@ -201,10 +203,12 @@ const {
   op_http_fetch_close,
   op_kv_delete,
   op_kv_get,
+  op_kv_get_cached,
   op_kv_list,
   op_kv_put,
   op_kv_put_bytes,
   op_memory_atomic_begin,
+  op_memory_atomic_begin_cached,
   op_memory_batch_accept,
   op_memory_batch_apply,
   op_memory_batch_apply_and_close,
@@ -212,7 +216,9 @@ const {
   op_memory_batch_close,
   op_memory_batch_command_result_set,
   op_memory_batch_emit,
+  op_memory_batch_finish_readonly_sync,
   op_memory_batch_get,
+  op_memory_batch_get_fast,
   op_memory_batch_list,
   op_memory_batch_write,
   op_memory_batch_write_utf8,
@@ -221,8 +227,10 @@ const {
   op_memory_command_close,
   op_memory_lease_acquire,
   op_memory_read_begin,
+  op_memory_read_begin_cached,
   op_memory_read_close,
   op_memory_read_get,
+  op_memory_read_get_fast,
   op_memory_read_list,
   op_memory_request_scope_close,
   op_memory_socket_close,
@@ -238,6 +246,7 @@ const {
   op_response_complete,
   op_response_complete_inline,
   op_try_response_complete_stream_inline,
+  op_try_response_complete_prepared_inline,
   op_response_complete_inline_bytes,
   op_response_fail,
   op_response_start,
@@ -540,20 +549,72 @@ const decodeStoredValue = (encoding, valueHandle, context) => {
 // succeeded or threw (the KV ops name the call and key in their errors). The
 // op starts before the `try`, so a call that throws before its op runs, on a
 // value that cannot be serialized, leaves the clock alone.
+const kvGetSlow = async (bindingName, normalizedKey) => {
+  const pending = op_kv_get(bindingName, normalizedKey);
+  let value;
+  try {
+    value = await pending;
+  } finally {
+    syncFrozenTimeNow();
+  }
+  return value === null
+    ? null
+    : value.text !== undefined
+      ? value.text
+      : decodeStoredValue(value.encoding, value.value_handle, "kv get");
+};
+
 const createKvBinding = (bindingName) => ObjectFreeze({
-  async get(key) {
-    const pending = op_kv_get(bindingName, String(key));
-    let value;
+  get(key) {
+    let normalizedKey;
     try {
-      value = await pending;
-    } finally {
-      syncFrozenTimeNow();
+      normalizedKey = String(key);
+    } catch (error) {
+      return PromiseReject(error);
     }
-    return value === null
-      ? null
-      : value.text !== undefined
-        ? value.text
-        : decodeStoredValue(value.encoding, value.value_handle, "kv get");
+    let cached;
+    try {
+      cached = op_kv_get_cached(bindingName, normalizedKey);
+    } catch (error) {
+      return PromiseReject(error);
+    }
+    if (cached.length > 0) {
+      const tag = cached[0];
+      if (tag === "T") {
+        const comma = StringPrototypeIndexOf(cached, ",", 1);
+        const colon = StringPrototypeIndexOf(cached, ":", comma + 1);
+        setTime(
+          Number(StringPrototypeSlice(cached, 1, comma)),
+          Number(StringPrototypeSlice(cached, comma + 1, colon)),
+        );
+        return PromiseResolve(StringPrototypeSlice(cached, colon + 1));
+      }
+      if (tag === "N") {
+        const comma = StringPrototypeIndexOf(cached, ",", 1);
+        setTime(
+          Number(StringPrototypeSlice(cached, 1, comma)),
+          Number(StringPrototypeSlice(cached, comma + 1)),
+        );
+        return PromiseResolve(null);
+      }
+      if (tag === "H") {
+        const comma = StringPrototypeIndexOf(cached, ",", 1);
+        const colon1 = StringPrototypeIndexOf(cached, ":", comma + 1);
+        const colon2 = StringPrototypeIndexOf(cached, ":", colon1 + 1);
+        setTime(
+          Number(StringPrototypeSlice(cached, 1, comma)),
+          Number(StringPrototypeSlice(cached, comma + 1, colon1)),
+        );
+        const valueHandle = Number(StringPrototypeSlice(cached, colon1 + 1, colon2));
+        const encoding = StringPrototypeSlice(cached, colon2 + 1);
+        try {
+          return PromiseResolve(decodeStoredValue(encoding, valueHandle, "kv get"));
+        } catch (error) {
+          return PromiseReject(error);
+        }
+      }
+    }
+    return kvGetSlow(bindingName, normalizedKey);
   },
   async put(key, value) {
     const normalizedKey = String(key);

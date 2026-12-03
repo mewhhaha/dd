@@ -3,15 +3,17 @@ use crate::turso_util::{execute_cached, query_cached};
 use bytes::Bytes;
 use common::Result;
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::borrow::Borrow;
+use std::collections::{BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 #[derive(Clone)]
 pub struct KvStore {
     state: Arc<StateStore>,
     profile: Arc<KvProfile>,
-    read_cache: Arc<Mutex<CommittedKvCache>>,
+    read_cache: Arc<ShardedKvCache>,
 }
 #[derive(Debug, Clone)]
 pub struct KvValue {
@@ -70,66 +72,245 @@ pub struct KvProfile {
     op_get_value: KvProfileMetric,
 }
 
-#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+trait KvKeyLookup {
+    fn parts(&self) -> (&str, &str, &str);
+}
+
+impl PartialEq for dyn KvKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn KvKeyLookup + '_ {}
+
+impl Hash for dyn KvKeyLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct KvWriteKey {
     worker_name: String,
     binding: String,
     key: String,
 }
 
+impl Hash for KvWriteKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl KvKeyLookup for KvWriteKey {
+    fn parts(&self) -> (&str, &str, &str) {
+        (&self.worker_name, &self.binding, &self.key)
+    }
+}
+
+impl<'a> Borrow<dyn KvKeyLookup + 'a> for KvWriteKey {
+    fn borrow(&self) -> &(dyn KvKeyLookup + 'a) {
+        self
+    }
+}
+
+struct KvKeyRef<'a>(&'a str, &'a str, &'a str);
+
+impl KvKeyLookup for KvKeyRef<'_> {
+    fn parts(&self) -> (&str, &str, &str) {
+        (self.0, self.1, self.2)
+    }
+}
+
 struct CachedKvValue {
     value: Option<KvValue>,
-    ordinal: u64,
     shard_epoch: u64,
     bytes: usize,
+    last_seen: AtomicU64,
+    referenced: AtomicBool,
 }
 
-struct CommittedKvCache {
+#[derive(Default)]
+struct ShardKvCache {
     entries: HashMap<KvWriteKey, CachedKvValue>,
-    order: BTreeMap<u64, KvWriteKey>,
-    epoch: u64,
-    next_ordinal: u64,
+    keys: Vec<KvWriteKey>,
+    clock_hand: usize,
     bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
 }
 
-impl Default for CommittedKvCache {
+impl ShardKvCache {
+    fn remove_key(&mut self, key: &KvWriteKey) -> usize {
+        let Some(entry) = self.entries.remove(key) else {
+            return 0;
+        };
+        self.bytes -= entry.bytes;
+        if let Some(pos) = self.keys.iter().position(|k| k == key) {
+            self.keys.swap_remove(pos);
+            if self.clock_hand >= self.keys.len() {
+                self.clock_hand = 0;
+            }
+        }
+        entry.bytes
+    }
+
+    fn insert_key(&mut self, key: KvWriteKey, entry: CachedKvValue) -> (usize, usize) {
+        let removed_bytes = self.remove_key(&key);
+        let removed_count = usize::from(removed_bytes > 0);
+        let added_bytes = entry.bytes;
+        self.keys.push(key.clone());
+        self.entries.insert(key, entry);
+        self.bytes += added_bytes;
+        (removed_count, removed_bytes)
+    }
+
+    fn evict_clock_one(&mut self) -> Option<usize> {
+        if self.keys.is_empty() {
+            return None;
+        }
+        let len = self.keys.len();
+        for _ in 0..=len {
+            let idx = self.clock_hand % self.keys.len();
+            let key = &self.keys[idx];
+            if let Some(entry) = self.entries.get(key)
+                && entry.referenced.swap(false, Ordering::Relaxed)
+            {
+                self.clock_hand = (idx + 1) % self.keys.len();
+                continue;
+            }
+            let victim = self.keys.swap_remove(idx);
+            if !self.keys.is_empty() {
+                self.clock_hand = idx % self.keys.len();
+            } else {
+                self.clock_hand = 0;
+            }
+            if let Some(entry) = self.entries.remove(&victim) {
+                self.bytes -= entry.bytes;
+                return Some(entry.bytes);
+            }
+        }
+        None
+    }
+}
+
+struct ShardedKvCache {
+    shards: [RwLock<ShardKvCache>; STATE_SHARDS],
+    insert_epoch: AtomicU64,
+    total_entries: AtomicUsize,
+    total_bytes: AtomicUsize,
+    max_entries: AtomicUsize,
+    max_bytes: AtomicUsize,
+    evict_hand: AtomicUsize,
+    evict_lock: Mutex<()>,
+}
+
+impl Default for ShardedKvCache {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
-            order: BTreeMap::new(),
-            epoch: 0,
-            next_ordinal: 0,
-            bytes: 0,
-            max_entries: 16_384,
-            max_bytes: 16 * 1024 * 1024,
+            shards: std::array::from_fn(|_| RwLock::new(ShardKvCache::default())),
+            insert_epoch: AtomicU64::new(0),
+            total_entries: AtomicUsize::new(0),
+            total_bytes: AtomicUsize::new(0),
+            max_entries: AtomicUsize::new(16_384),
+            max_bytes: AtomicUsize::new(16 * 1024 * 1024),
+            evict_hand: AtomicUsize::new(0),
+            evict_lock: Mutex::new(()),
         }
     }
 }
 
-impl CommittedKvCache {
-    fn lookup(&mut self, key: &KvWriteKey, shard_epoch: u64) -> Option<Option<KvValue>> {
-        let entry = self.entries.get_mut(key)?;
+impl ShardedKvCache {
+    fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        let _guard = self.evict_lock.lock().expect("kv evict lock poisoned");
+        for shard in &self.shards {
+            let mut cache = shard.write().expect("kv shard cache lock poisoned");
+            cache.entries.clear();
+            cache.keys.clear();
+            cache.clock_hand = 0;
+            cache.bytes = 0;
+        }
+        self.total_entries.store(0, Ordering::Release);
+        self.total_bytes.store(0, Ordering::Release);
+        self.max_entries.store(max_entries, Ordering::Release);
+        self.max_bytes.store(max_bytes, Ordering::Release);
+        self.insert_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn lookup(
+        &self,
+        shard: usize,
+        worker_name: &str,
+        binding: &str,
+        key: &str,
+        shard_epoch: u64,
+    ) -> Option<Option<KvValue>> {
+        let cache = self.shards[shard]
+            .read()
+            .expect("kv shard cache lock poisoned");
+        let lookup: &(dyn KvKeyLookup + '_) = &KvKeyRef(worker_name, binding, key);
+        let entry = cache.entries.get(lookup)?;
         if entry.shard_epoch != shard_epoch {
             return None;
         }
-        self.order.remove(&entry.ordinal);
-        entry.ordinal = self.next_ordinal;
-        self.next_ordinal += 1;
-        self.order.insert(entry.ordinal, key.clone());
+        let cur = self.insert_epoch.load(Ordering::Relaxed);
+        if entry.last_seen.load(Ordering::Relaxed) != cur {
+            entry.last_seen.store(cur, Ordering::Relaxed);
+        }
+        if !entry.referenced.load(Ordering::Relaxed) {
+            entry.referenced.store(true, Ordering::Relaxed);
+        }
         Some(entry.value.clone())
     }
 
-    fn remove(&mut self, key: &KvWriteKey) {
-        if let Some(entry) = self.entries.remove(key) {
-            self.order.remove(&entry.ordinal);
-            self.bytes -= entry.bytes;
+    fn evict_one_global(&self, max_entries: usize) -> bool {
+        if max_entries <= 128 {
+            // Exact global (last_seen, referenced) victim selection for small budgets.
+            let mut victim: Option<(usize, (u64, bool), KvWriteKey)> = None;
+            for (idx, shard) in self.shards.iter().enumerate() {
+                let cache = shard.read().expect("kv shard cache lock poisoned");
+                for (k, entry) in &cache.entries {
+                    let score = (
+                        entry.last_seen.load(Ordering::Relaxed),
+                        entry.referenced.load(Ordering::Relaxed),
+                    );
+                    if victim.as_ref().is_none_or(|(_, best, _)| score < *best) {
+                        victim = Some((idx, score, k.clone()));
+                    }
+                }
+            }
+            if let Some((idx, _, key)) = victim {
+                let mut cache = self.shards[idx]
+                    .write()
+                    .expect("kv shard cache lock poisoned");
+                let removed_bytes = cache.remove_key(&key);
+                if removed_bytes > 0 {
+                    self.total_entries.fetch_sub(1, Ordering::Relaxed);
+                    self.total_bytes.fetch_sub(removed_bytes, Ordering::Relaxed);
+                    return true;
+                }
+            }
+            return false;
         }
+
+        // O(1) amortized CLOCK eviction across shards for production budgets.
+        let start = self.evict_hand.fetch_add(1, Ordering::Relaxed) % STATE_SHARDS;
+        for offset in 0..STATE_SHARDS {
+            let idx = (start + offset) % STATE_SHARDS;
+            let mut cache = self.shards[idx]
+                .write()
+                .expect("kv shard cache lock poisoned");
+            if let Some(removed_bytes) = cache.evict_clock_one() {
+                self.total_entries.fetch_sub(1, Ordering::Relaxed);
+                self.total_bytes.fetch_sub(removed_bytes, Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
     }
 
-    fn insert(&mut self, key: KvWriteKey, value: Option<KvValue>, shard_epoch: u64) {
-        self.remove(&key);
+    fn insert(&self, shard: usize, key: KvWriteKey, value: Option<KvValue>, shard_epoch: u64) {
+        let max_entries = self.max_entries.load(Ordering::Acquire);
+        let max_bytes = self.max_bytes.load(Ordering::Acquire);
         let bytes = key.worker_name.len()
             + key.binding.len()
             + key.key.len()
@@ -137,31 +318,53 @@ impl CommittedKvCache {
             + value
                 .as_ref()
                 .map_or(0, |value| value.value.len() + value.encoding.len());
-        if bytes > self.max_bytes || self.max_entries == 0 {
+        {
+            let mut cache = self.shards[shard]
+                .write()
+                .expect("kv shard cache lock poisoned");
+            let removed = cache.remove_key(&key);
+            if removed > 0 {
+                self.total_entries.fetch_sub(1, Ordering::Relaxed);
+                self.total_bytes.fetch_sub(removed, Ordering::Relaxed);
+            }
+        }
+        if bytes > max_bytes || max_entries == 0 {
             return;
         }
-        while self.entries.len() >= self.max_entries || self.bytes + bytes > self.max_bytes {
-            let oldest = self
-                .order
-                .first_key_value()
-                .expect("nonempty cache exceeds limit")
-                .1
-                .clone();
-            self.remove(&oldest);
+        if self.total_entries.load(Ordering::Relaxed) >= max_entries
+            || self.total_bytes.load(Ordering::Relaxed) + bytes > max_bytes
+        {
+            let _guard = self.evict_lock.lock().expect("kv evict lock poisoned");
+            while self.total_entries.load(Ordering::Relaxed) >= max_entries
+                || self.total_bytes.load(Ordering::Relaxed) + bytes > max_bytes
+            {
+                if !self.evict_one_global(max_entries) {
+                    break;
+                }
+            }
         }
-        let ordinal = self.next_ordinal;
-        self.next_ordinal += 1;
-        self.order.insert(ordinal, key.clone());
-        self.entries.insert(
-            key,
-            CachedKvValue {
-                value,
-                ordinal,
-                shard_epoch,
-                bytes,
-            },
-        );
-        self.bytes += bytes;
+        let epoch = self.insert_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let entry = CachedKvValue {
+            value,
+            shard_epoch,
+            bytes,
+            last_seen: AtomicU64::new(epoch),
+            referenced: AtomicBool::new(false),
+        };
+        let mut cache = self.shards[shard]
+            .write()
+            .expect("kv shard cache lock poisoned");
+        let (removed_count, removed_bytes) = cache.insert_key(key, entry);
+        if removed_count == 0 {
+            self.total_entries.fetch_add(1, Ordering::Relaxed);
+        }
+        if bytes >= removed_bytes {
+            self.total_bytes
+                .fetch_add(bytes - removed_bytes, Ordering::Relaxed);
+        } else {
+            self.total_bytes
+                .fetch_sub(removed_bytes - bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -252,21 +455,18 @@ impl KvStore {
         Self {
             state,
             profile: Arc::new(KvProfile::default()),
-            read_cache: Arc::new(Mutex::new(CommittedKvCache::default())),
+            read_cache: Arc::new(ShardedKvCache::default()),
         }
     }
 
     pub fn set_read_cache_limits(&self, max_entries: usize, max_bytes: usize) {
-        let mut cache = self.read_cache.lock().expect("kv cache lock poisoned");
-        cache.entries.clear();
-        cache.order.clear();
-        cache.bytes = 0;
-        cache.epoch += 1;
-        cache.max_entries = max_entries;
-        cache.max_bytes = max_bytes;
+        self.read_cache.set_limits(max_entries, max_bytes);
     }
     pub fn set_profile_enabled(&self, enabled: bool) {
         self.profile.set_enabled(enabled);
+    }
+    pub fn profile_enabled(&self) -> bool {
+        self.profile.enabled()
     }
     pub fn record_profile(&self, metric: KvProfileMetricKind, duration_us: u64, items: u64) {
         self.profile.record(metric, duration_us, items);
@@ -278,6 +478,19 @@ impl KvStore {
         self.profile.reset();
     }
 
+    /// Synchronous lock-free-on-hit read-cache probe (zero allocations on hit).
+    pub fn try_get_cached(
+        &self,
+        worker_name: &str,
+        binding: &str,
+        key: &str,
+    ) -> Option<Option<KvValue>> {
+        let shard = StateStore::shard_index(worker_name, binding, key);
+        let epoch = self.state.epoch(shard);
+        self.read_cache
+            .lookup(shard, worker_name, binding, key, epoch)
+    }
+
     pub async fn get(
         &self,
         worker_name: &str,
@@ -286,16 +499,11 @@ impl KvStore {
     ) -> Result<Option<KvValue>> {
         let shard = StateStore::shard_index(worker_name, binding, key);
         let epoch = self.state.epoch(shard);
-        let cache_key = KvWriteKey {
-            worker_name: worker_name.into(),
-            binding: binding.into(),
-            key: key.into(),
-        };
+        if let Some(value) = self
+            .read_cache
+            .lookup(shard, worker_name, binding, key, epoch)
         {
-            let mut cache = self.read_cache.lock().expect("kv cache lock poisoned");
-            if let Some(value) = cache.lookup(&cache_key, epoch) {
-                return Ok(value);
-            }
+            return Ok(value);
         }
         let value = if let Some(conn) = self.state.read_if_present(shard).await? {
             let mut rows = query_cached(&conn, "SELECT value, encoding FROM worker_kv WHERE worker = ?1 AND binding = ?2 AND key = ?3 AND deleted = 0", (worker_name, binding, key)).await.map_err(storage_error)?;
@@ -314,10 +522,13 @@ impl KvStore {
             None
         };
         if self.state.epoch(shard) == epoch {
+            let cache_key = KvWriteKey {
+                worker_name: worker_name.into(),
+                binding: binding.into(),
+                key: key.into(),
+            };
             self.read_cache
-                .lock()
-                .expect("kv cache lock poisoned")
-                .insert(cache_key, value.clone(), epoch);
+                .insert(shard, cache_key, value.clone(), epoch);
         }
         Ok(value)
     }

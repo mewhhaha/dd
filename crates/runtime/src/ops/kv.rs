@@ -16,6 +16,67 @@ pub(crate) struct KvListItem {
     encoding: String,
 }
 
+/// Synchronous RAM-cache probe for `KV.get` returning a single zero-JSON
+/// tagged string with the frozen clock boundary attached:
+/// - `""` on cache miss (caller falls back to async `op_kv_get`)
+/// - `"N<now>,<perf>"` on cached missing key
+/// - `"T<now>,<perf>:<utf8>"` on cached UTF-8 string hit
+/// - `"H<now>,<perf>:<handle>:<encoding>"` on cached binary hit
+pub(crate) fn op_kv_get_cached(
+    state: &mut OpState,
+    binding: String,
+    key: String,
+) -> std::result::Result<String, OpError> {
+    let profile = state.borrow::<KvStore>().profile_enabled();
+    let started = profile.then(Instant::now);
+    let hit = {
+        let worker_name = &state.borrow::<WorkerCacheNamespace>().0;
+        let store = state.borrow::<KvStore>();
+        store.try_get_cached(worker_name, &binding, &key)
+    };
+    let Some(cached) = hit else {
+        return Ok(String::new());
+    };
+    let time = current_time_boundary();
+    let out = match cached {
+        None => {
+            use std::fmt::Write as _;
+            let mut s = String::with_capacity(32);
+            let _ = write!(s, "N{},{}", time.now_ms, time.perf_ms);
+            Ok(s)
+        }
+        Some(value) => {
+            use std::fmt::Write as _;
+            if value.encoding == "utf8"
+                && let Ok(text) = std::str::from_utf8(&value.value)
+            {
+                let mut s = String::with_capacity(32 + text.len());
+                let _ = write!(s, "T{},{}:{}", time.now_ms, time.perf_ms, text);
+                Ok(s)
+            } else {
+                let mut bodies = state.borrow::<HttpPreparedBodies>().clone();
+                bodies.try_insert(value.value).map(|value_handle| {
+                    let mut s = String::with_capacity(48 + value.encoding.len());
+                    let _ = write!(
+                        s,
+                        "H{},{}:{}:{}",
+                        time.now_ms, time.perf_ms, value_handle, value.encoding
+                    );
+                    s
+                })
+            }
+        }
+    };
+    if let Some(started) = started {
+        state.borrow::<KvStore>().record_profile(
+            KvProfileMetricKind::OpGetValue,
+            started.elapsed().as_micros() as u64,
+            1,
+        );
+    }
+    out
+}
+
 /// The value stored under `key`, or `null` when there is none.
 pub(crate) async fn op_kv_get(
     state: Rc<RefCell<OpState>>,
@@ -30,7 +91,7 @@ pub(crate) async fn op_kv_get(
             op_state.borrow::<HttpPreparedBodies>().clone(),
         )
     };
-    let started = Instant::now();
+    let started = store.profile_enabled().then(Instant::now);
     let result = match store.get(&worker_name, &binding, &key).await {
         Ok(Some(value)) => {
             if value.encoding == "utf8"
@@ -54,11 +115,13 @@ pub(crate) async fn op_kv_get(
         Ok(None) => Ok(None),
         Err(error) => Err(OpError::new(format!("kv get {key}: {error}"))),
     };
-    store.record_profile(
-        KvProfileMetricKind::OpGetValue,
-        started.elapsed().as_micros() as u64,
-        1,
-    );
+    if let Some(started) = started {
+        store.record_profile(
+            KvProfileMetricKind::OpGetValue,
+            started.elapsed().as_micros() as u64,
+            1,
+        );
+    }
     result
 }
 

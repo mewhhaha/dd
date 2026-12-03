@@ -969,6 +969,17 @@ return (() => {
       },
     };
   }
+  function tryTakePreparedNativeStream(stream, consume) {
+    const native = nativeSources.get(stream);
+    if (!native || !(native.source.prepared > 0)) return false;
+    const s = state(streams, stream);
+    if (s.reader || s.disturbed || s.phase !== "readable" || s.pulling || s.queue.length)
+      return false;
+    if (!consume(native.source)) return false;
+    s.disturbed = true;
+    closeStream(s);
+    return true;
+  }
   return {
     ReadableStream,
     ReadableByteStreamController,
@@ -979,6 +990,7 @@ return (() => {
     ReadableStreamPrototype: ReadableStream.prototype,
     nativeStream,
     claimNativeStream,
+    tryTakePreparedNativeStream,
     readableState: (stream) => state(streams, stream),
     readableStreamTee: tee,
     readableStreamCollectIntoUint8Array: collect,

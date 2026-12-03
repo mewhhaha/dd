@@ -616,6 +616,32 @@ const tryCompleteKnownDone = op_try_response_complete_stream_inline.tryKnownDone
 // Completes a settled worker response, using the zero-stream inline path for
 // buffered static responses and falling back to the async reader otherwise.
 // The private compiled continuation may supply a proved default text/json body.
+const flattenResponseHeaders = (headers) => {
+  if (typeof headers === "string") {
+    return headers;
+  }
+  if (!ArrayIsArray(headers) || headers.length === 0) {
+    return "";
+  }
+  let out = "";
+  for (let i = 0; i < headers.length; i++) {
+    const pair = headers[i];
+    if (!ArrayIsArray(pair) || pair.length < 2) {
+      return null;
+    }
+    const name = String(pair[0]);
+    const value = String(pair[1]);
+    if (StringPrototypeIndexOf(name, "\0", 0) >= 0 || StringPrototypeIndexOf(value, "\0", 0) >= 0) {
+      return null;
+    }
+    if (i > 0) {
+      out += "\0";
+    }
+    out += name + "\0" + value;
+  }
+  return out;
+};
+
 const completeSettledResponse = (requestContext, response, provenDefaultText, provenKind = 0) => {
   try {
     let staticBody = provenDefaultText;
@@ -708,6 +734,47 @@ const completeSettledResponse = (requestContext, response, provenDefaultText, pr
             finishWaitUntilWork(requestContext);
           }
           return;
+        }
+      }
+    }
+
+    if (requestContext.streamResponse && requestContext.requestBodyStreamHandle === 0
+        && !isWebSocketAcceptResponse && staticBody === undefined
+        && requestContext.method !== "HEAD" && !isRequestAborted(requestContext)) {
+      const responseBody = ResponsePrototypeGetBody(response);
+      if (responseBody !== null) {
+        const flatHeaders = flattenResponseHeaders(headers);
+        if (flatHeaders !== null) {
+          const finish = requestContext.rootContext.waitUntilPromises === null;
+          let completedTime = null;
+          const taken = tryTakePreparedNativeStream(responseBody, (source) => {
+            const time = op_try_response_complete_prepared_inline(
+              requestContext.completionHandle,
+              requestContext.requestContextHandle,
+              requestContext.memoryRequestScopeHandle,
+              status,
+              source.prepared,
+              finish ? 1 : 0,
+              flatHeaders,
+            );
+            if (time === null) {
+              return false;
+            }
+            source.take();
+            completedTime = time;
+            return true;
+          });
+          if (taken) {
+            cleanupRequestResources(requestContext);
+            setTime(completedTime[0], completedTime[1]);
+            if (finish) {
+              requestContext.memoryRequestScopeHandle = 0;
+              requestContext.requestContextHandle = 0;
+            } else {
+              finishWaitUntilWork(requestContext);
+            }
+            return;
+          }
         }
       }
     }
@@ -844,7 +911,11 @@ const executeWorker = (
         ? peekRequestProjection(worker, ExecutionContextPrototype, executionContextParent)
         : undefined;
       let request, ctx;
-      if (liveFetch !== undefined && workerFetchProjection.has(liveFetch)) {
+      if (
+        liveFetch !== undefined
+        && workerFetchProjection.has(liveFetch)
+        && globalThis.URL === URL
+      ) {
         request = { url };
       } else {
         request = fromHostRequest(

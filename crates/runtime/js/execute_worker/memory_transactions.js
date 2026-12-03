@@ -121,6 +121,17 @@ const ensureMemoryStorageState = (entry) => {
 
 const memoryTxnReadRecord = (txn, key) => op_memory_batch_get(txn.batchHandle, key);
 
+const memoryTxnReadFast = (txn, key) => {
+  const fast = op_memory_batch_get_fast(txn.batchHandle, key);
+  if (fast[0] === "T") {
+    return StringPrototypeSlice(fast, 1);
+  }
+  if (fast[0] === "N") {
+    return null;
+  }
+  return decodeMemoryStorageValue(op_memory_batch_get(txn.batchHandle, key));
+};
+
 const memoryTxnKeys = (txn, prefix) => op_memory_batch_list(txn.batchHandle, prefix);
 
 // Memory ops throw errors of this class when storage itself failed, and the

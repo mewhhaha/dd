@@ -66,6 +66,7 @@ const {
   ReadableStream,
   nativeStream,
   claimNativeStream,
+  tryTakePreparedNativeStream,
   ReadableStreamBYOBReader,
   ReadableStreamBYOBRequest,
   ReadableStreamDefaultController,
@@ -513,6 +514,7 @@ dd.web = ddRuntime;
 dd.webPrimordials = webPrimordials;
 dd.nativeStream = nativeStream;
 dd.claimNativeStream = claimNativeStream;
+dd.tryTakePreparedNativeStream = tryTakePreparedNativeStream;
 dd.fromBlobRef = fromBlobRef;
 dd.takeStaticRequest = takeStaticRequest;
 dd.fromHostRequest = fromHostRequest;

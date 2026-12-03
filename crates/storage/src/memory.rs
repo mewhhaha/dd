@@ -3,9 +3,11 @@ use crate::turso_util::{execute_cached, query_cached};
 use bytes::Bytes;
 use common::{PlatformError, Result};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use turso::Value;
 
@@ -24,20 +26,138 @@ pub fn worker_namespace(worker: &str, binding: &str) -> String {
 pub struct MemoryStore {
     state: Arc<StateStore>,
     profile: Arc<MemoryProfile>,
-    snapshots: Arc<Mutex<SnapshotCache>>,
+    snapshots: Arc<SnapshotCache>,
 }
 pub(crate) type MemorySnapshotKey = (String, String);
 
-pub(crate) struct SnapshotCache {
-    entries: HashMap<MemorySnapshotKey, CachedSnapshot>,
-    loads: HashMap<MemorySnapshotKey, Weak<tokio::sync::Mutex<()>>>,
-    order: BTreeMap<u64, MemorySnapshotKey>,
-    next_ordinal: u64,
+trait SnapshotKeyLookup {
+    fn parts(&self) -> (&str, &str);
+}
+
+impl PartialEq for dyn SnapshotKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn SnapshotKeyLookup + '_ {}
+
+impl Hash for dyn SnapshotKeyLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl SnapshotKeyLookup for MemorySnapshotKey {
+    fn parts(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl<'a> Borrow<dyn SnapshotKeyLookup + 'a> for MemorySnapshotKey {
+    fn borrow(&self) -> &(dyn SnapshotKeyLookup + 'a) {
+        self
+    }
+}
+
+struct SnapshotKeyRef<'a>(&'a str, &'a str);
+
+impl SnapshotKeyLookup for SnapshotKeyRef<'_> {
+    fn parts(&self) -> (&str, &str) {
+        (self.0, self.1)
+    }
+}
+
+struct CachedSnapshot {
+    snapshot: Arc<MemorySnapshot>,
+    limits_valid: bool,
     bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
+    last_seen: AtomicU64,
+    referenced: AtomicBool,
+}
+
+#[derive(Default)]
+struct ShardSnapshotEntries {
+    entries: HashMap<MemorySnapshotKey, CachedSnapshot>,
+    keys: Vec<MemorySnapshotKey>,
+    clock_hand: usize,
+    bytes: usize,
+}
+
+impl ShardSnapshotEntries {
+    fn remove_key(&mut self, key: &MemorySnapshotKey) -> Option<(Arc<MemorySnapshot>, usize)> {
+        let removed = self.entries.remove(key)?;
+        self.bytes -= removed.bytes;
+        if let Some(pos) = self.keys.iter().position(|k| k == key) {
+            self.keys.swap_remove(pos);
+            if self.clock_hand >= self.keys.len() {
+                self.clock_hand = 0;
+            }
+        }
+        Some((removed.snapshot, removed.bytes))
+    }
+
+    fn insert_key(
+        &mut self,
+        key: MemorySnapshotKey,
+        entry: CachedSnapshot,
+    ) -> (Option<Arc<MemorySnapshot>>, usize) {
+        let prev = self.remove_key(&key);
+        let removed_bytes = prev.as_ref().map_or(0, |(_, b)| *b);
+        let prev_snap = prev.map(|(s, _)| s);
+        let added_bytes = entry.bytes;
+        self.keys.push(key.clone());
+        self.entries.insert(key, entry);
+        self.bytes += added_bytes;
+        (prev_snap, removed_bytes)
+    }
+
+    fn evict_clock_one(&mut self) -> Option<(Arc<MemorySnapshot>, usize)> {
+        if self.keys.is_empty() {
+            return None;
+        }
+        let len = self.keys.len();
+        for _ in 0..=len {
+            let idx = self.clock_hand % self.keys.len();
+            let key = &self.keys[idx];
+            if let Some(entry) = self.entries.get(key)
+                && entry.referenced.swap(false, Ordering::Relaxed)
+            {
+                self.clock_hand = (idx + 1) % self.keys.len();
+                continue;
+            }
+            let victim = self.keys.swap_remove(idx);
+            if !self.keys.is_empty() {
+                self.clock_hand = idx % self.keys.len();
+            } else {
+                self.clock_hand = 0;
+            }
+            if let Some(entry) = self.entries.remove(&victim) {
+                self.bytes -= entry.bytes;
+                return Some((entry.snapshot, entry.bytes));
+            }
+        }
+        None
+    }
+}
+
+#[derive(Default)]
+struct SnapshotShard {
+    entries: RwLock<ShardSnapshotEntries>,
+    loads: Mutex<HashMap<MemorySnapshotKey, Weak<tokio::sync::Mutex<()>>>>,
+}
+
+pub(crate) struct SnapshotCache {
+    shards: [SnapshotShard; STATE_SHARDS],
+    insert_epoch: AtomicU64,
+    total_entries: AtomicUsize,
+    total_bytes: AtomicUsize,
+    max_entries: AtomicUsize,
+    max_bytes: AtomicUsize,
+    evict_hand: AtomicUsize,
+    evict_lock: Mutex<()>,
     #[cfg(test)]
-    before_fill: Option<Arc<SnapshotLoadPause>>,
+    before_fill: Mutex<Option<Arc<SnapshotLoadPause>>>,
 }
 
 #[cfg(test)]
@@ -46,38 +166,218 @@ struct SnapshotLoadPause {
     loaded: tokio::sync::Notify,
     resume: tokio::sync::Notify,
 }
-struct CachedSnapshot {
-    snapshot: Arc<MemorySnapshot>,
-    bytes: usize,
-    ordinal: u64,
-}
 
 impl Default for SnapshotCache {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
-            loads: HashMap::new(),
-            order: BTreeMap::new(),
-            next_ordinal: 0,
-            bytes: 0,
-            max_entries: DEFAULT_MEMORY_SNAPSHOT_CACHE_MAX_ENTRIES,
-            max_bytes: DEFAULT_MEMORY_SNAPSHOT_CACHE_MAX_BYTES,
+            shards: std::array::from_fn(|_| SnapshotShard::default()),
+            insert_epoch: AtomicU64::new(0),
+            total_entries: AtomicUsize::new(0),
+            total_bytes: AtomicUsize::new(0),
+            max_entries: AtomicUsize::new(DEFAULT_MEMORY_SNAPSHOT_CACHE_MAX_ENTRIES),
+            max_bytes: AtomicUsize::new(DEFAULT_MEMORY_SNAPSHOT_CACHE_MAX_BYTES),
+            evict_hand: AtomicUsize::new(0),
+            evict_lock: Mutex::new(()),
             #[cfg(test)]
-            before_fill: None,
+            before_fill: Mutex::new(None),
         }
     }
 }
 
 impl SnapshotCache {
-    pub(crate) fn remove(&mut self, key: &MemorySnapshotKey) -> Option<Arc<MemorySnapshot>> {
-        let removed = self.entries.remove(key)?;
-        self.bytes -= removed.bytes;
-        self.order.remove(&removed.ordinal);
-        Some(removed.snapshot)
+    pub(crate) fn set_limits(&self, max_entries: usize, max_bytes: usize) {
+        let _guard = self
+            .evict_lock
+            .lock()
+            .expect("snapshot evict lock poisoned");
+        let mut dropped = Vec::new();
+        for shard in &self.shards {
+            let mut entries = shard
+                .entries
+                .write()
+                .expect("memory snapshots shard lock poisoned");
+            dropped.extend(entries.entries.drain().map(|(_, cached)| cached.snapshot));
+            entries.keys.clear();
+            entries.clock_hand = 0;
+            entries.bytes = 0;
+        }
+        self.total_entries.store(0, Ordering::Release);
+        self.total_bytes.store(0, Ordering::Release);
+        self.max_entries.store(max_entries, Ordering::Release);
+        self.max_bytes.store(max_bytes, Ordering::Release);
+        self.insert_epoch.fetch_add(1, Ordering::Relaxed);
+        drop(dropped);
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        shard: usize,
+        namespace: &str,
+        memory_key: &str,
+    ) -> Option<(Arc<MemorySnapshot>, bool)> {
+        let entries = self.shards[shard]
+            .entries
+            .read()
+            .expect("memory snapshots shard lock poisoned");
+        let lookup: &(dyn SnapshotKeyLookup + '_) = &SnapshotKeyRef(namespace, memory_key);
+        let cached = entries.entries.get(lookup)?;
+        let cur = self.insert_epoch.load(Ordering::Relaxed);
+        if cached.last_seen.load(Ordering::Relaxed) != cur {
+            cached.last_seen.store(cur, Ordering::Relaxed);
+        }
+        if !cached.referenced.load(Ordering::Relaxed) {
+            cached.referenced.store(true, Ordering::Relaxed);
+        }
+        Some((Arc::clone(&cached.snapshot), cached.limits_valid))
+    }
+
+    pub(crate) fn load_lock(
+        &self,
+        shard: usize,
+        cache_key: &MemorySnapshotKey,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut loads = self.shards[shard]
+            .loads
+            .lock()
+            .expect("memory snapshot loads lock poisoned");
+        if loads.len() >= DEFAULT_MEMORY_SNAPSHOT_CACHE_MAX_ENTRIES / STATE_SHARDS {
+            loads.retain(|_, loading| loading.strong_count() > 0);
+        }
+        if let Some(loading) = loads.get(cache_key).and_then(Weak::upgrade) {
+            loading
+        } else {
+            let loading = Arc::new(tokio::sync::Mutex::new(()));
+            loads.insert(cache_key.clone(), Arc::downgrade(&loading));
+            loading
+        }
+    }
+
+    pub(crate) fn remove_in_shard(
+        &self,
+        shard: usize,
+        key: &MemorySnapshotKey,
+    ) -> Option<Arc<MemorySnapshot>> {
+        let mut entries = self.shards[shard]
+            .entries
+            .write()
+            .expect("memory snapshots shard lock poisoned");
+        let (snapshot, bytes) = entries.remove_key(key)?;
+        self.total_entries.fetch_sub(1, Ordering::Relaxed);
+        self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        Some(snapshot)
+    }
+
+    fn evict_one_global(&self, max_entries: usize) -> Option<Arc<MemorySnapshot>> {
+        if max_entries <= 128 {
+            let mut victim: Option<(usize, (u64, bool), MemorySnapshotKey)> = None;
+            for (idx, shard) in self.shards.iter().enumerate() {
+                let entries = shard
+                    .entries
+                    .read()
+                    .expect("memory snapshots shard lock poisoned");
+                for (k, cached) in &entries.entries {
+                    let score = (
+                        cached.last_seen.load(Ordering::Relaxed),
+                        cached.referenced.load(Ordering::Relaxed),
+                    );
+                    if victim.as_ref().is_none_or(|(_, best, _)| score < *best) {
+                        victim = Some((idx, score, k.clone()));
+                    }
+                }
+            }
+            if let Some((idx, _, key)) = victim {
+                return self.remove_in_shard(idx, &key);
+            }
+            return None;
+        }
+        let start = self.evict_hand.fetch_add(1, Ordering::Relaxed) % STATE_SHARDS;
+        for offset in 0..STATE_SHARDS {
+            let idx = (start + offset) % STATE_SHARDS;
+            let mut entries = self.shards[idx]
+                .entries
+                .write()
+                .expect("memory snapshots shard lock poisoned");
+            if let Some((snap, bytes)) = entries.evict_clock_one() {
+                self.total_entries.fetch_sub(1, Ordering::Relaxed);
+                self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
+                return Some(snap);
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_if_current(
+        &self,
+        shard: usize,
+        state: &StateStore,
+        expected_epoch: u64,
+        cache_key: MemorySnapshotKey,
+        snapshot: Arc<MemorySnapshot>,
+        limits_valid: bool,
+        bytes: usize,
+        profile: &MemoryProfile,
+    ) {
+        let max_entries = self.max_entries.load(Ordering::Acquire);
+        let max_bytes = self.max_bytes.load(Ordering::Acquire);
+        let mut evicted_snapshots = Vec::new();
+        if let Some(previous) = self.remove_in_shard(shard, &cache_key) {
+            evicted_snapshots.push(previous);
+        }
+        if state.epoch(shard) == expected_epoch && bytes <= max_bytes && max_entries > 0 {
+            if self.total_entries.load(Ordering::Relaxed) >= max_entries
+                || self.total_bytes.load(Ordering::Relaxed) + bytes > max_bytes
+            {
+                let _guard = self
+                    .evict_lock
+                    .lock()
+                    .expect("snapshot evict lock poisoned");
+                while self.total_entries.load(Ordering::Relaxed) >= max_entries
+                    || self.total_bytes.load(Ordering::Relaxed) + bytes > max_bytes
+                {
+                    let Some(evicted) = self.evict_one_global(max_entries) else {
+                        break;
+                    };
+                    evicted_snapshots.push(evicted);
+                    profile.record(MemoryProfileMetricKind::StoreSnapshotCacheEviction, 0, 1);
+                }
+            }
+            let epoch = self.insert_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut entries = self.shards[shard]
+                .entries
+                .write()
+                .expect("memory snapshots shard lock poisoned");
+            if state.epoch(shard) == expected_epoch {
+                let (prev, removed_bytes) = entries.insert_key(
+                    cache_key,
+                    CachedSnapshot {
+                        snapshot,
+                        limits_valid,
+                        bytes,
+                        last_seen: AtomicU64::new(epoch),
+                        referenced: AtomicBool::new(false),
+                    },
+                );
+                if let Some(prev) = prev {
+                    evicted_snapshots.push(prev);
+                } else {
+                    self.total_entries.fetch_add(1, Ordering::Relaxed);
+                }
+                if bytes >= removed_bytes {
+                    self.total_bytes
+                        .fetch_add(bytes - removed_bytes, Ordering::Relaxed);
+                } else {
+                    self.total_bytes
+                        .fetch_sub(removed_bytes - bytes, Ordering::Relaxed);
+                }
+            }
+        }
+        drop(evicted_snapshots);
     }
 
     pub(crate) fn publish_committed(
-        snapshots: &Mutex<Self>,
+        &self,
+        shard: usize,
         changes: &[(&MemorySnapshotKey, Option<&MemorySnapshotChange>)],
     ) {
         if changes.is_empty() {
@@ -88,18 +388,24 @@ impl SnapshotCache {
             grouped.entry(*key).or_default().push(*change);
         }
         let pending = {
-            let cache = snapshots.lock().expect("memory snapshots lock poisoned");
+            let entries = self.shards[shard]
+                .entries
+                .read()
+                .expect("memory snapshots shard lock poisoned");
             grouped
                 .into_iter()
                 .filter_map(|(key, changes)| {
-                    cache
+                    entries
                         .entries
                         .get(key)
                         .map(|cached| (key, Arc::clone(&cached.snapshot), changes))
                 })
                 .collect::<Vec<_>>()
         };
-        // Copy and merge outside the shared lock. The lease stays with the queued
+        if pending.is_empty() {
+            return;
+        }
+        // Copy and merge outside the shard lock. The lease stays with the queued
         // commit until publication and acknowledgement, including caller cancellation.
         let updated = pending
             .into_iter()
@@ -146,18 +452,23 @@ impl SnapshotCache {
                         next.max_version = change.version;
                     }
                     complete.then(|| {
+                        let limits_valid = next.validate_limits().is_ok();
                         let bytes = next.cache_bytes(key);
-                        (Arc::new(next), bytes)
+                        (Arc::new(next), limits_valid, bytes)
                     })
                 };
                 (key, original, next)
             })
             .collect::<Vec<_>>();
+        let max_bytes = self.max_bytes.load(Ordering::Acquire);
         let mut removed = Vec::new();
         {
-            let mut cache = snapshots.lock().expect("memory snapshots lock poisoned");
+            let mut entries = self.shards[shard]
+                .entries
+                .write()
+                .expect("memory snapshots shard lock poisoned");
             for (key, original, next) in &updated {
-                let Some(cached) = cache.entries.get(*key) else {
+                let Some(cached) = entries.entries.get(*key) else {
                     continue;
                 };
                 // Eviction, resized budgets, or a newer fill win over this derived update.
@@ -165,21 +476,35 @@ impl SnapshotCache {
                     continue;
                 }
                 let previous_bytes = cached.bytes;
-                if let Some((snapshot, bytes)) = next
-                    && *bytes <= cache.max_bytes - (cache.bytes - previous_bytes)
+                let total_without_prev = self
+                    .total_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(previous_bytes);
+                if let Some((snapshot, limits_valid, bytes)) = next
+                    && *bytes <= max_bytes.saturating_sub(total_without_prev)
                 {
-                    cache.bytes = cache.bytes - previous_bytes + bytes;
-                    let cached = cache
+                    entries.bytes = entries.bytes - previous_bytes + *bytes;
+                    if *bytes >= previous_bytes {
+                        self.total_bytes
+                            .fetch_add(*bytes - previous_bytes, Ordering::Relaxed);
+                    } else {
+                        self.total_bytes
+                            .fetch_sub(previous_bytes - *bytes, Ordering::Relaxed);
+                    }
+                    let cached = entries
                         .entries
                         .get_mut(*key)
                         .expect("matched cached snapshot");
                     cached.bytes = *bytes;
+                    cached.limits_valid = *limits_valid;
                     removed.push(std::mem::replace(
                         &mut cached.snapshot,
                         Arc::clone(snapshot),
                     ));
-                } else {
-                    removed.push(cache.remove(key).expect("matched cached snapshot"));
+                } else if let Some((old, old_bytes)) = entries.remove_key(key) {
+                    self.total_entries.fetch_sub(1, Ordering::Relaxed);
+                    self.total_bytes.fetch_sub(old_bytes, Ordering::Relaxed);
+                    removed.push(old);
                 }
             }
         }
@@ -252,10 +577,13 @@ pub struct MemoryCachePerformanceSnapshot {
     pub snapshot_evictions: u64,
 }
 
+#[repr(align(64))]
 #[derive(Default)]
+struct PaddedAtomicU64(AtomicU64);
+
 pub struct MemoryProfile {
     enabled: AtomicBool,
-    snapshot_cache_hits_total: AtomicU64,
+    snapshot_cache_hits_shards: [PaddedAtomicU64; STATE_SHARDS],
     snapshot_cache_misses_total: AtomicU64,
     snapshot_cache_evictions_total: AtomicU64,
     js_read_only_commit: MemoryProfileMetric,
@@ -272,6 +600,31 @@ pub struct MemoryProfile {
     runtime_socket_execution: MemoryProfileMetric,
     runtime_socket_completion_wait: MemoryProfileMetric,
     runtime_outbox_drain: MemoryProfileMetric,
+}
+
+impl Default for MemoryProfile {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            snapshot_cache_hits_shards: std::array::from_fn(|_| PaddedAtomicU64::default()),
+            snapshot_cache_misses_total: AtomicU64::new(0),
+            snapshot_cache_evictions_total: AtomicU64::new(0),
+            js_read_only_commit: MemoryProfileMetric::default(),
+            js_txn_begin: MemoryProfileMetric::default(),
+            js_txn_commit: MemoryProfileMetric::default(),
+            op_snapshot: MemoryProfileMetric::default(),
+            op_apply_batch: MemoryProfileMetric::default(),
+            store_lease: MemoryProfileMetric::default(),
+            store_snapshot_cache_hit: MemoryProfileMetric::default(),
+            store_snapshot_cache_miss: MemoryProfileMetric::default(),
+            store_snapshot_cache_eviction: MemoryProfileMetric::default(),
+            runtime_socket_queue_wait: MemoryProfileMetric::default(),
+            runtime_socket_dispatch_wait: MemoryProfileMetric::default(),
+            runtime_socket_execution: MemoryProfileMetric::default(),
+            runtime_socket_completion_wait: MemoryProfileMetric::default(),
+            runtime_outbox_drain: MemoryProfileMetric::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

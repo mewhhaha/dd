@@ -39,10 +39,20 @@ impl MemoryProfile {
         self.enabled.store(enabled, Ordering::Relaxed);
     }
 
+    fn record_hit_for_shard(&self, shard: usize) {
+        self.snapshot_cache_hits_shards[shard]
+            .0
+            .fetch_add(1, Ordering::Relaxed);
+        if self.enabled.load(Ordering::Relaxed) {
+            self.store_snapshot_cache_hit.record(0, 1);
+        }
+    }
+
     fn record(&self, metric: MemoryProfileMetricKind, duration_us: u64, items: u64) {
         match metric {
             MemoryProfileMetricKind::StoreSnapshotCacheHit => {
-                self.snapshot_cache_hits_total
+                self.snapshot_cache_hits_shards[0]
+                    .0
                     .fetch_add(items.max(1), Ordering::Relaxed);
             }
             MemoryProfileMetricKind::StoreSnapshotCacheMiss => {
@@ -84,8 +94,13 @@ impl MemoryProfile {
     }
 
     fn cache_performance_snapshot(&self) -> MemoryCachePerformanceSnapshot {
+        let snapshot_hits = self
+            .snapshot_cache_hits_shards
+            .iter()
+            .map(|c| c.0.load(Ordering::Relaxed))
+            .sum();
         MemoryCachePerformanceSnapshot {
-            snapshot_hits: self.snapshot_cache_hits_total.load(Ordering::Relaxed),
+            snapshot_hits,
             snapshot_misses: self.snapshot_cache_misses_total.load(Ordering::Relaxed),
             snapshot_evictions: self.snapshot_cache_evictions_total.load(Ordering::Relaxed),
         }

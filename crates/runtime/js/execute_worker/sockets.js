@@ -162,8 +162,7 @@ class MemoryAtomicState {
       throw storageState.failedError;
     }
     const normalizedKey = memoryStorageKey(key);
-    const record = memoryTxnReadRecord(this.#txn, normalizedKey);
-    return record ? decodeMemoryStorageValue(record) : null;
+    return memoryTxnReadFast(this.#txn, normalizedKey);
   }
   put(key, value, options = undefined) {
     this.#assertActive();
@@ -203,7 +202,7 @@ class MemoryAtomicState {
     return listMemoryEntries(
       memoryTxnKeys(txn, prefix),
       memoryListLimit(options),
-      (k) => decodeMemoryStorageValue(memoryTxnReadRecord(txn, k)),
+      (k) => memoryTxnReadFast(txn, k),
     );
   }
   emit(kind, payload = null) {

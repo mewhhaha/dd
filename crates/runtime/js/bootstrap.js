@@ -27,10 +27,13 @@ const {
   ObjectKeys,
   ObjectPrototypeIsPrototypeOf,
   PromisePrototypeThen,
+  PromiseReject,
   PromiseResolve,
   ReflectApply,
   SafeMap,
   String,
+  StringPrototypeIndexOf,
+  StringPrototypeSlice,
   StringPrototypeTrim,
   Symbol,
   TypeError,
@@ -110,6 +113,7 @@ const {
   op_base64_btoa,
   op_cache_delete,
   op_cache_match,
+  op_cache_match_hot,
   op_cache_put,
   op_cache_revalidate,
   op_call_console,
@@ -606,20 +610,99 @@ async function cachedResponseParts(response) {
   return new CachedResponseParts(op_http_body_store(bytes), headers, status);
 }
 
+function decodeFlatCacheHeaders(flat) {
+  if (flat.length === 0) return [];
+  const pairs = [];
+  let pos = 0;
+  let idx = 0;
+  const len = flat.length;
+  while (pos <= len) {
+    const sep1 = StringPrototypeIndexOf(flat, "\0", pos);
+    if (sep1 < 0) break;
+    const name = StringPrototypeSlice(flat, pos, sep1);
+    const sep2 = StringPrototypeIndexOf(flat, "\0", sep1 + 1);
+    if (sep2 < 0) {
+      pairs[idx++] = [name, StringPrototypeSlice(flat, sep1 + 1)];
+      break;
+    }
+    pairs[idx++] = [name, StringPrototypeSlice(flat, sep1 + 1, sep2)];
+    pos = sep2 + 1;
+  }
+  return pairs;
+}
+
+function buildHotCacheResponse(encoded, cacheName, method, url, requestHeaders) {
+  const colon = StringPrototypeIndexOf(encoded, ":", 1);
+  const meta = StringPrototypeSlice(encoded, 1, colon);
+  const c1 = StringPrototypeIndexOf(meta, ",", 0);
+  const c2 = StringPrototypeIndexOf(meta, ",", c1 + 1);
+  const c3 = StringPrototypeIndexOf(meta, ",", c2 + 1);
+  const c4 = StringPrototypeIndexOf(meta, ",", c3 + 1);
+  const status = Number(StringPrototypeSlice(meta, 0, c1));
+  const bodyHandle = Number(StringPrototypeSlice(meta, c1 + 1, c2));
+  const shouldRevalidate = StringPrototypeSlice(meta, c2 + 1, c3) === "1";
+  const nowMs = Number(StringPrototypeSlice(meta, c3 + 1, c4));
+  const perfMs = Number(StringPrototypeSlice(meta, c4 + 1));
+  setFrozenTime(nowMs, perfMs);
+  if (shouldRevalidate) {
+    let handle = 0;
+    try {
+      handle = requestHeaders && requestHeaders.length > 0 ? op_http_headers_store(requestHeaders) : 0;
+      op_cache_revalidate(cacheName, method, url, handle);
+      syncFrozenTimeBoundary();
+    } catch (error) {
+      if (handle) op_http_headers_take(handle);
+      if (bodyHandle > 0) op_http_body_drop(bodyHandle);
+      throw error;
+    }
+  }
+  const headers = decodeFlatCacheHeaders(StringPrototypeSlice(encoded, colon + 1));
+  return preparedBodyResponse(status, headers, bodyHandle, method === "HEAD");
+}
+
 class Cache {
   constructor(name = "default") {
     this.name = String(name || "default");
   }
 
-  async match(request, _options = undefined) {
+  match(request, _options = undefined) {
+    const bypass = dd.cacheBypassStale() ? 1 : 0;
+    if (typeof request === "string") {
+      try {
+        const hot = op_cache_match_hot(this.name, "GET", request, 0, bypass);
+        if (hot.length > 0 && hot[0] === "H") {
+          return PromiseResolve(buildHotCacheResponse(hot, this.name, "GET", request, null));
+        }
+      } catch (error) {
+        return PromiseReject(error);
+      }
+    }
+    return this.#matchSlow(request, bypass);
+  }
+
+  async #matchSlow(request, bypass) {
     const normalizedRequest = toRequest(request);
     const method = RequestPrototypeGetMethod(normalizedRequest);
     const url = RequestPrototypeGetUrl(normalizedRequest);
     const requestHeaders = headerPairs(RequestPrototypeGetHeaders(normalizedRequest));
-    const inputHandle = op_http_headers_store(requestHeaders);
+    const inputHandle = requestHeaders.length > 0 ? op_http_headers_store(requestHeaders) : 0;
+    const hot = op_cache_match_hot(this.name, method, url, inputHandle, bypass);
+    if (hot.length > 0) {
+      if (hot[0] === "N") {
+        const comma = StringPrototypeIndexOf(hot, ",", 1);
+        setFrozenTime(
+          Number(StringPrototypeSlice(hot, 1, comma)),
+          Number(StringPrototypeSlice(hot, comma + 1)),
+        );
+        return undefined;
+      }
+      if (hot[0] === "H") {
+        return buildHotCacheResponse(hot, this.name, method, url, requestHeaders);
+      }
+    }
     let result;
     try {
-      result = await op_cache_match(this.name, method, url, inputHandle, dd.cacheBypassStale() ? 1 : 0);
+      result = await op_cache_match(this.name, method, url, inputHandle, bypass);
     } catch (error) {
       if (inputHandle) op_http_headers_take(inputHandle);
       throw error;
@@ -634,7 +717,7 @@ class Cache {
     if (result.should_revalidate === true) {
       let handle = 0;
       try {
-        handle = op_http_headers_store(requestHeaders);
+        handle = requestHeaders.length > 0 ? op_http_headers_store(requestHeaders) : 0;
         op_cache_revalidate(this.name, method, url, handle);
         syncFrozenTimeBoundary();
       } catch (error) {

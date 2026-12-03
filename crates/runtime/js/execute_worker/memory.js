@@ -1,3 +1,71 @@
+const readFastFromHandle = (readHandle, key) => {
+  const fast = op_memory_read_get_fast(readHandle, key);
+  if (fast[0] === "T") {
+    return StringPrototypeSlice(fast, 1);
+  }
+  if (fast[0] === "N") {
+    return null;
+  }
+  return decodeMemoryStorageValue(op_memory_read_get(readHandle, key));
+};
+
+const runMemoryReadWithHandle = (namespace, memoryKey, readHandle, callback) => {
+  let active = true;
+  const snapshot = {
+    get(key) {
+      if (!active) {
+        throw new Error("memory snapshot is outside its synchronous callback");
+      }
+      return readFastFromHandle(readHandle, memoryStorageKey(key));
+    },
+    list(options = undefined) {
+      if (!active) {
+        throw new Error("memory snapshot is outside its synchronous callback");
+      }
+      const prefix = memoryStorageKey(options?.prefix ?? "");
+      const limit = memoryListLimit(options);
+      return listMemoryEntries(
+        op_memory_read_list(readHandle, prefix),
+        limit,
+        (k) => readFastFromHandle(readHandle, k),
+      );
+    },
+  };
+  try {
+    let value;
+    try {
+      value = withMemoryTxnScope(
+        new MemoryTxnScope(namespace, memoryKey, snapshot),
+        () => callback(snapshot),
+      );
+    } finally {
+      active = false;
+    }
+    if (value != null && (typeof value === "object" || typeof value === "function") && typeof value.then === "function") {
+      throw new Error("stub.read callback must be synchronous");
+    }
+    return value;
+  } finally {
+    active = false;
+    op_memory_read_close(readHandle);
+  }
+};
+
+const commitMemoryTxnAsync = async (entry, batchHandle, leaseHandle, value) => {
+  let applyRes;
+  try {
+    applyRes = await op_memory_batch_apply_and_close(batchHandle, leaseHandle);
+  } catch (error) {
+    syncFrozenTimeNow();
+    throw error;
+  }
+  setTime(applyRes[3], applyRes[4]);
+  if (applyRes[0] === true && applyRes[2] === true) {
+    await gateMemoryOutput(entry, async () => undefined);
+  }
+  return value;
+};
+
 class MemoryStub {
   #namespace;
   #memoryKey;
@@ -31,6 +99,25 @@ class MemoryStub {
     if (typeof callback !== "function" || callback.constructor?.name === "AsyncFunction") {
       throw new Error("memory read requires a synchronous callback");
     }
+    let cached;
+    try {
+      cached = op_memory_read_begin_cached(activeRequestContextHandle(), namespace, memoryKey);
+    } catch (error) {
+      if (isMemoryStorageFailure(error)) {
+        const context = copyRequestContext(currentRequestContext());
+        return asyncContext.run(context, async () => await failMemoryEntry(ensureMemoryEntry(namespace, memoryKey), error));
+      }
+      return PromiseReject(error);
+    }
+    const cachedHandle = cached[0];
+    if (cachedHandle > 0) {
+      setTime(cached[1], cached[2]);
+      try {
+        return PromiseResolve(runMemoryReadWithHandle(namespace, memoryKey, cachedHandle, callback));
+      } catch (error) {
+        return PromiseReject(error);
+      }
+    }
     const context = copyRequestContext(currentRequestContext());
     return asyncContext.run(context, async () => {
       let readHandle;
@@ -44,44 +131,8 @@ class MemoryStub {
         }
         throw error;
       }
-      let active = true;
-      const assertActive = () => {
-        if (!active) throw new Error("memory snapshot is outside its synchronous callback");
-      };
-      const readSnapshotValue = (key) => decodeMemoryStorageValue(
-        op_memory_read_get(readHandle, memoryStorageKey(key)),
-      );
-      const snapshot = ObjectFreeze({
-        get(key) {
-          assertActive();
-          return readSnapshotValue(key);
-        },
-        list(options = undefined) {
-          assertActive();
-          const prefix = memoryStorageKey(options?.prefix ?? "");
-          const limit = memoryListLimit(options);
-          return listMemoryEntries(op_memory_read_list(readHandle, prefix), limit, readSnapshotValue);
-        },
-      });
-      try {
-        syncFrozenTimeNow();
-        let value;
-        try {
-          value = withMemoryTxnScope(
-            new MemoryTxnScope(namespace, memoryKey, snapshot),
-            () => callback(snapshot),
-          );
-        } finally {
-          active = false;
-        }
-        if (value != null && (typeof value === "object" || typeof value === "function") && typeof value.then === "function") {
-          throw new Error("stub.read callback must be synchronous");
-        }
-        return value;
-      } finally {
-        active = false;
-        op_memory_read_close(readHandle);
-      }
+      syncFrozenTimeNow();
+      return runMemoryReadWithHandle(namespace, memoryKey, readHandle, callback);
     });
   }
   atomic(callback, options = undefined) {
@@ -103,6 +154,73 @@ class MemoryStub {
       for (let i = 0; i < optionKeys.length; i++) {
         if (optionKeys[i] !== "idempotencyKey") {
           throw new Error("memory atomic accepts only the idempotencyKey option");
+        }
+      }
+    }
+    if (idempotencyKey.length === 0) {
+      let cached;
+      try {
+        cached = op_memory_atomic_begin_cached(activeRequestContextHandle(), namespace, memoryKey);
+      } catch (error) {
+        return PromiseReject(error);
+      }
+      const leaseHandle = cached[0];
+      if (leaseHandle > 0) {
+        const batchHandle = cached[1];
+        setTime(cached[2], cached[3]);
+        const entry = ensureMemoryEntry(namespace, memoryKey);
+        const txn = new MemoryTxn(entry, batchHandle);
+        const current = currentRequestContext();
+        const prevScope = current.memoryRequestScopeHandle;
+        const prevEntry = current.memoryEntry;
+        const prevSocket = current.socketRuntimeProvider;
+        let handedOff = false;
+        try {
+          let socketRuntime = null;
+          const ensureSocketRuntime = () => {
+            if (socketRuntime === null) {
+              socketRuntime = createMemorySocketRuntime(entry, true, undefined);
+            }
+            return socketRuntime;
+          };
+          const scopedState = createMemoryAtomicState(entry, txn, ensureSocketRuntime);
+          current.memoryRequestScopeHandle = leaseHandle;
+          current.memoryEntry = entry;
+          current.socketRuntimeProvider = ensureSocketRuntime;
+          txn.callbackActive = true;
+          let value;
+          try {
+            value = withMemoryTxnScope(
+              new MemoryTxnScope(entry.binding, entry.memoryKey, scopedState),
+              () => callback(scopedState),
+            );
+          } finally {
+            txn.callbackActive = false;
+          }
+          if (value != null && (typeof value === "object" || typeof value === "function") && typeof value.then === "function") {
+            throw new Error("stub.atomic callback must be synchronous");
+          }
+          const handle = txn.batchHandle;
+          const fin = op_memory_batch_finish_readonly_sync(handle, leaseHandle);
+          if (fin[0] === 1) {
+            txn.batchHandle = 0;
+            handedOff = true;
+            setTime(fin[1], fin[2]);
+            return PromiseResolve(value);
+          }
+          txn.batchHandle = 0;
+          handedOff = true;
+          return commitMemoryTxnAsync(entry, handle, leaseHandle, value);
+        } catch (error) {
+          return PromiseReject(error);
+        } finally {
+          current.memoryRequestScopeHandle = prevScope;
+          current.memoryEntry = prevEntry;
+          current.socketRuntimeProvider = prevSocket;
+          if (!handedOff) {
+            closeMemoryTxnBatch(txn);
+            op_memory_request_scope_close(leaseHandle);
+          }
         }
       }
     }

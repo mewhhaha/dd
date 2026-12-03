@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 
 use boa_ast::{
     LinearSpan, Module, ModuleItem, StatementListItem,
-    declaration::{Binding, ExportDeclaration},
+    declaration::{Binding, Declaration, ExportDeclaration, LexicalDeclaration},
     expression::{
         Expression, Identifier,
         access::{PropertyAccess, PropertyAccessField},
@@ -16,8 +16,9 @@ use boa_interner::{Interner, Sym};
 
 use super::MAX_FETCH_PROJECTION_SOURCE_BYTES;
 
-/// Finds an ordinary default worker method whose only observation of its
-/// sole formal is a leading Get of its URL. The span identifies the method's
+/// Finds an ordinary or async default worker `fetch(request[, env])` method whose
+/// only observation of its request formal is a leading Get of `request.url`
+/// (optionally wrapped in `new URL(request.url)`). The span identifies the method's
 /// exact source for the install-time callable check.
 pub(super) fn projectable_fetch_source(module: &Module, interner: &Interner) -> Option<LinearSpan> {
     let exported = module.items().items().iter().find_map(|item| {
@@ -39,7 +40,10 @@ pub(super) fn projectable_fetch_source(module: &Module, interner: &Interner) -> 
     // UTF-16 length is a lower bound for the original UTF-8 bytes.
     // Avoid walking method bodies whose source cannot fit the caller's cap.
     if span.end().pos() - span.start().pos() > MAX_FETCH_PROJECTION_SOURCE_BYTES
-        || method.kind() != MethodDefinitionKind::Ordinary
+        || !matches!(
+            method.kind(),
+            MethodDefinitionKind::Ordinary | MethodDefinitionKind::Async
+        )
         || interner
             .resolve_expect(method.name().literal()?.sym())
             .to_string()
@@ -49,28 +53,62 @@ pub(super) fn projectable_fetch_source(module: &Module, interner: &Interner) -> 
         return None;
     }
 
-    let [parameter] = method.parameters().as_ref() else {
+    let params = method.parameters().as_ref();
+    if params.is_empty() || params.len() > 2 {
         return None;
-    };
+    }
+    let parameter = &params[0];
     if parameter.is_rest_param() || parameter.init().is_some() {
         return None;
     }
     let Binding::Identifier(parameter) = parameter.variable().binding() else {
         return None;
     };
+    if let Some(env_param) = params.get(1) {
+        if env_param.is_rest_param() || env_param.init().is_some() {
+            return None;
+        }
+        let Binding::Identifier(env_ident) = env_param.variable().binding() else {
+            return None;
+        };
+        if env_ident.sym() == parameter.sym()
+            || matches!(env_ident.sym(), Sym::ARGUMENTS | Sym::EVAL)
+        {
+            return None;
+        }
+    }
 
     let statements = method.body().statements();
-    let StatementListItem::Statement(first) = statements.first()? else {
-        return None;
+    let expression = match statements.first()? {
+        StatementListItem::Statement(first) => match first.as_ref() {
+            Statement::If(conditional) => conditional.cond(),
+            Statement::Return(result) => result.target()?,
+            Statement::Var(var_decl) => {
+                let first_var = var_decl.0.as_ref().first()?;
+                if !matches!(first_var.binding(), Binding::Identifier(_)) {
+                    return None;
+                }
+                first_var.init()?
+            }
+            _ => return None,
+        },
+        StatementListItem::Declaration(decl) => match decl.as_ref() {
+            Declaration::Lexical(
+                LexicalDeclaration::Const(list) | LexicalDeclaration::Let(list),
+            ) => {
+                let first_var = list.as_ref().first()?;
+                if !matches!(first_var.binding(), Binding::Identifier(_)) {
+                    return None;
+                }
+                first_var.init()?
+            }
+            _ => return None,
+        },
     };
-    let expression = match first.as_ref() {
-        Statement::If(conditional) => conditional.cond(),
-        Statement::Return(result) => result.target()?,
-        _ => return None,
-    };
-    let reference = leading_url_receiver(expression, parameter.sym(), interner)?;
+    let (reference, url_ctor_ref) = leading_url_receiver(expression, parameter.sym(), interner)?;
     let mut observation = SoleParameterObservation {
         reference,
+        url_ctor_ref,
         seen: false,
     };
     // Visit nested uses and binding declarations as well. A shadowing
@@ -88,7 +126,18 @@ fn leading_url_receiver<'ast>(
     mut expression: &'ast Expression,
     parameter: Sym,
     interner: &Interner,
-) -> Option<&'ast Identifier> {
+) -> Option<(&'ast Identifier, Option<&'ast Identifier>)> {
+    // Optionally unwrap a single leading `new URL(<leading_url_receiver>)` where
+    // the runtime verifies `globalThis.URL` is the pristine built-in constructor.
+    let mut url_ctor_ref = None;
+    if let Expression::New(new_expr) = expression.flatten()
+        && let Expression::Identifier(ctor) = new_expr.constructor().flatten()
+        && interner.resolve_expect(ctor.sym()).to_string() == "URL"
+        && let [arg] = new_expr.arguments()
+    {
+        url_ctor_ref = Some(ctor);
+        expression = arg;
+    }
     // At each step follow the operand evaluated before arguments or any
     // enclosing member read. A direct call of the URL member would also
     // observe the Request as its receiver.
@@ -107,7 +156,7 @@ fn leading_url_receiver<'ast>(
                     return (!is_direct_callee
                         && identifier.sym() == parameter
                         && interner.resolve_expect(key.sym()).to_string() == "url")
-                        .then_some(identifier);
+                        .then_some((identifier, url_ctor_ref));
                 }
                 expression = member.target();
                 is_direct_callee = false;
@@ -119,6 +168,7 @@ fn leading_url_receiver<'ast>(
 
 struct SoleParameterObservation<'ast> {
     reference: &'ast Identifier,
+    url_ctor_ref: Option<&'ast Identifier>,
     seen: bool,
 }
 
@@ -127,6 +177,12 @@ impl<'ast> Visitor<'ast> for SoleParameterObservation<'ast> {
 
     fn visit_identifier(&mut self, node: &'ast Identifier) -> ControlFlow<Self::BreakTy> {
         if matches!(node.sym(), Sym::ARGUMENTS | Sym::EVAL) {
+            return ControlFlow::Break(());
+        }
+        if let Some(url_ctor) = self.url_ctor_ref
+            && node.sym() == url_ctor.sym()
+            && !std::ptr::eq(node, url_ctor)
+        {
             return ControlFlow::Break(());
         }
         if node.sym() == self.reference.sym() {
@@ -181,6 +237,9 @@ mod tests {
         for source in [
             "export default { fetch(input) { return input.url; } };",
             "export default { fetch(r) { if (r.url.endsWith('/route')) useThis(this); } };",
+            "export default { async fetch(r) { return r.url; } };",
+            "export default { fetch(r, env) { return r.url; } };",
+            "export default { async fetch(r, env) { const url = new URL(r.url); return env.KV.get(url.pathname); } };",
         ] {
             assert!(admitted_source(source).is_some(), "{source}");
         }
@@ -210,8 +269,8 @@ mod tests {
             "export default { fetch(r) { change(); return r.url; } };",
             "export default { ...other, fetch(r) { return r.url; } };",
             "export default { get fetch() { return (r) => r.url; } };",
-            "export default { async fetch(r) { return r.url; } };",
-            "export default { fetch(r, env) { return r.url; } };",
+            "export default { fetch(r, env, ctx) { return r.url; } };",
+            "export default { async fetch(r, env) { const url = new URL(r.url); let URL = 1; return url; } };",
             "export default { fetch({url}) { return url; } };",
             "export default { fetch(...r) { return r.url; } };",
             "export default { fetch(r = defaultRequest) { return r.url; } };",

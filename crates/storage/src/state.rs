@@ -39,9 +39,9 @@ pub struct StateStore {
     shards: Vec<StateShard>,
     _lock: std::fs::File,
     owner_epoch: AtomicI64,
-    leases: Mutex<EntityLeases>,
+    leases: [Mutex<EntityLeases>; STATE_SHARDS],
     lease_admissions: Arc<Semaphore>,
-    pub(crate) memory_snapshots: Arc<Mutex<SnapshotCache>>,
+    pub(crate) memory_snapshots: Arc<SnapshotCache>,
     pub(crate) outbox_claim_budget: Mutex<Arc<OutboxClaimBudget>>,
 }
 
@@ -177,7 +177,7 @@ impl StateShard {
             database,
             readers: Arc::new(ReadPool {
                 idle: Mutex::new(Vec::new()),
-                permits: Arc::new(Semaphore::new(2)),
+                permits: Arc::new(Semaphore::new(8)),
             }),
         };
         let _ = self.opened.set(opened);
@@ -186,7 +186,7 @@ impl StateShard {
 
     async fn ensure_writer(
         &self,
-        memory_snapshots: &Arc<Mutex<SnapshotCache>>,
+        memory_snapshots: &Arc<SnapshotCache>,
     ) -> Result<&mpsc::Sender<WriteCommand>> {
         if let Some(writer) = self.writer.get() {
             return Ok(writer.sender.as_ref().expect("live state writer"));
@@ -197,6 +197,7 @@ impl StateShard {
             return Ok(writer.sender.as_ref().expect("live state writer"));
         }
         let (sender, receiver) = mpsc::channel(QUEUE_COMMANDS);
+        let shard_index = self.index;
         let writer_database = Arc::clone(&opened.database);
         let writer_epoch = Arc::clone(&self.epoch);
         let writer_metrics = Arc::clone(&self.metrics);
@@ -209,6 +210,7 @@ impl StateShard {
                     .build()
                     .expect("state writer runtime");
                 runtime.block_on(run_writer(
+                    shard_index,
                     writer_database,
                     writer_epoch,
                     writer_metrics,
@@ -411,7 +413,7 @@ impl StateStore {
             ))
         })?;
         let mut shards = Vec::with_capacity(STATE_SHARDS);
-        let memory_snapshots = Arc::new(Mutex::new(SnapshotCache::default()));
+        let memory_snapshots = Arc::new(SnapshotCache::default());
         let mut owner_epoch = 0i64;
         for index in 0..STATE_SHARDS {
             let path = root.join(format!("shard-{index:02}.db"));
@@ -504,7 +506,7 @@ impl StateStore {
             shards,
             _lock: lock,
             owner_epoch: AtomicI64::new(owner_epoch),
-            leases: Mutex::new(HashMap::new()),
+            leases: std::array::from_fn(|_| Mutex::new(HashMap::new())),
             lease_admissions: Arc::new(Semaphore::new(4096)),
             memory_snapshots,
             outbox_claim_budget: Mutex::new(Arc::new(OutboxClaimBudget::new(
@@ -524,6 +526,61 @@ impl StateStore {
         u64::from_be_bytes(digest[..8].try_into().expect("SHA-256 prefix")) as usize % STATE_SHARDS
     }
 
+    fn lease_shard_index(namespace: &str, entity: &str) -> usize {
+        if let Ok((worker, binding)) = crate::memory::namespace_owner(namespace) {
+            Self::shard_index(worker, binding, entity)
+        } else {
+            Self::shard_index(namespace, "", entity)
+        }
+    }
+
+    fn get_or_insert_lease_mutex(
+        &self,
+        namespace: &str,
+        entity: &str,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let shard = Self::lease_shard_index(namespace, entity);
+        let key = (namespace.to_owned(), entity.to_owned());
+        let mut leases = self.leases[shard]
+            .lock()
+            .expect("memory lease map poisoned");
+        if leases.len() >= 4096 / STATE_SHARDS {
+            leases.retain(|_, lease| lease.strong_count() > 0);
+        }
+        if let Some(mutex) = leases.get(&key).and_then(Weak::upgrade) {
+            mutex
+        } else {
+            let mutex = Arc::new(tokio::sync::Mutex::new(()));
+            leases.insert(key, Arc::downgrade(&mutex));
+            mutex
+        }
+    }
+
+    pub fn try_acquire_lease_sync(
+        &self,
+        namespace: &str,
+        entity: &str,
+    ) -> Result<Option<Arc<MemoryLease>>> {
+        if namespace.len() + entity.len() > 1024 || entity.is_empty() {
+            return Err(PlatformError::bad_request(format!(
+                "memory lease identity length {} exceeds 1024 or entity is empty",
+                namespace.len() + entity.len()
+            )));
+        }
+        let admission = Arc::clone(&self.lease_admissions)
+            .try_acquire_owned()
+            .map_err(|_| PlatformError::overloaded("memory lease admission limit 4096 exceeded"))?;
+        let mutex = self.get_or_insert_lease_mutex(namespace, entity);
+        let Ok(guard) = mutex.try_lock_owned() else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(MemoryLease {
+            owner_epoch: self.next_owner_epoch()?,
+            _guard: guard,
+            _admission: admission,
+        })))
+    }
+
     pub async fn acquire_lease(&self, namespace: &str, entity: &str) -> Result<Arc<MemoryLease>> {
         if namespace.len() + entity.len() > 1024 || entity.is_empty() {
             return Err(PlatformError::bad_request(format!(
@@ -534,20 +591,7 @@ impl StateStore {
         let admission = Arc::clone(&self.lease_admissions)
             .try_acquire_owned()
             .map_err(|_| PlatformError::overloaded("memory lease admission limit 4096 exceeded"))?;
-        let key = (namespace.to_owned(), entity.to_owned());
-        let mutex = {
-            let mut leases = self.leases.lock().expect("memory lease map poisoned");
-            if leases.len() >= 4096 {
-                leases.retain(|_, lease| lease.strong_count() > 0);
-            }
-            if let Some(mutex) = leases.get(&key).and_then(Weak::upgrade) {
-                mutex
-            } else {
-                let mutex = Arc::new(tokio::sync::Mutex::new(()));
-                leases.insert(key, Arc::downgrade(&mutex));
-                mutex
-            }
-        };
+        let mutex = self.get_or_insert_lease_mutex(namespace, entity);
         let guard = mutex.lock_owned().await;
         Ok(Arc::new(MemoryLease {
             owner_epoch: self.next_owner_epoch()?,
@@ -557,14 +601,20 @@ impl StateStore {
     }
 
     pub fn next_owner_epoch(&self) -> Result<i64> {
-        self.owner_epoch
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |epoch| {
-                epoch.checked_add(1)
-            })
-            .map(|epoch| epoch + 1)
-            .map_err(|epoch| {
-                PlatformError::runtime(format!("memory owner epoch exhausted at {epoch}"))
-            })
+        let current = self.owner_epoch.load(Ordering::Relaxed);
+        if current == i64::MAX {
+            return Err(PlatformError::runtime(format!(
+                "memory owner epoch exhausted at {current}"
+            )));
+        }
+        let prev = self.owner_epoch.fetch_add(1, Ordering::AcqRel);
+        if prev == i64::MAX {
+            self.owner_epoch.store(i64::MAX, Ordering::Release);
+            return Err(PlatformError::runtime(format!(
+                "memory owner epoch exhausted at {prev}"
+            )));
+        }
+        Ok(prev + 1)
     }
 
     pub fn owner_epoch_floor(&self) -> u64 {
@@ -820,10 +870,11 @@ async fn health_check_state_connection(index: usize, conn: &Connection) -> Resul
 }
 
 async fn run_writer(
+    shard_index: usize,
     database: Arc<Database>,
     epoch: Arc<AtomicU64>,
     metrics: Arc<WriterMetrics>,
-    snapshots: Arc<Mutex<SnapshotCache>>,
+    snapshots: Arc<SnapshotCache>,
     mut receiver: mpsc::Receiver<WriteCommand>,
 ) {
     let mut conn = None;
@@ -843,7 +894,16 @@ async fn run_writer(
                     .fetch_add(queued_at.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
-        let result = commit_group(&database, &mut conn, &metrics, &epoch, &snapshots, &batch).await;
+        let result = commit_group(
+            shard_index,
+            &database,
+            &mut conn,
+            &metrics,
+            &epoch,
+            &snapshots,
+            &batch,
+        )
+        .await;
         match result {
             Ok(replies) => {
                 for (command, reply) in batch.into_iter().zip(replies) {
@@ -853,6 +913,7 @@ async fn run_writer(
             Err(_) if batch.len() > 1 => {
                 for command in batch {
                     let result = commit_group(
+                        shard_index,
                         &database,
                         &mut conn,
                         &metrics,
@@ -873,8 +934,9 @@ async fn run_writer(
 }
 
 fn invalidate_memory_snapshots(
+    shard_index: usize,
     epoch: &AtomicU64,
-    snapshots: &Mutex<SnapshotCache>,
+    snapshots: &SnapshotCache,
     batch: &[WriteCommand],
 ) {
     // Advancing before eviction rejects old fills that reach the cache afterward.
@@ -886,26 +948,24 @@ fn invalidate_memory_snapshots(
         return;
     }
     let mut removed = Vec::with_capacity(batch.len());
+    for key in batch
+        .iter()
+        .filter_map(|command| command.options.invalidate_memory.as_ref())
     {
-        let mut cache = snapshots.lock().expect("memory snapshots lock poisoned");
-        for key in batch
-            .iter()
-            .filter_map(|command| command.options.invalidate_memory.as_ref())
-        {
-            if let Some(snapshot) = cache.remove(key) {
-                removed.push(snapshot);
-            }
+        if let Some(snapshot) = snapshots.remove_in_shard(shard_index, key) {
+            removed.push(snapshot);
         }
     }
     drop(removed);
 }
 
 async fn commit_group(
+    shard_index: usize,
     database: &Database,
     slot: &mut Option<Connection>,
     metrics: &WriterMetrics,
     epoch: &AtomicU64,
-    snapshots: &Mutex<SnapshotCache>,
+    snapshots: &SnapshotCache,
     batch: &[WriteCommand],
 ) -> Result<Vec<WriteOutcome<WriteReply>>> {
     // Each attempt takes the connection and returns it unless its rollback
@@ -969,7 +1029,7 @@ async fn commit_group(
             if result.is_err() {
                 if execute_cached(conn, "ROLLBACK", ()).await.is_err() {
                     // A failed rollback leaves the commit outcome unknown before a retry.
-                    invalidate_memory_snapshots(epoch, snapshots, batch);
+                    invalidate_memory_snapshots(shard_index, epoch, snapshots, batch);
                     metrics
                         .discarded_connections
                         .fetch_add(1, Ordering::Relaxed);
@@ -986,7 +1046,7 @@ async fn commit_group(
     let replies = match result {
         Ok(replies) => replies,
         Err(error) => {
-            invalidate_memory_snapshots(epoch, snapshots, batch);
+            invalidate_memory_snapshots(shard_index, epoch, snapshots, batch);
             return Err(error.into());
         }
     };
@@ -1004,7 +1064,7 @@ async fn commit_group(
                 .map(|key| (key, reply.snapshot.as_ref()))
         })
         .collect::<Vec<_>>();
-    SnapshotCache::publish_committed(snapshots, &changes);
+    snapshots.publish_committed(shard_index, &changes);
     metrics.committed_groups.fetch_add(1, Ordering::Relaxed);
     metrics
         .committed_commands

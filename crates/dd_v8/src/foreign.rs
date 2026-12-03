@@ -11,10 +11,20 @@ use ForeignValueType::{Number, StringUtf16};
 pub(crate) const DIRECT_OPS: &[(&str, &[ForeignValueType])] = &[
     ("call_sync_0", &[]),
     ("call_sync_u32", &[Number]),
+    ("call_sync_u32_2", &[Number, Number]),
     ("call_sync_text", &[StringUtf16]),
+    ("call_sync_str2", &[StringUtf16, StringUtf16]),
     ("call_sync_u32_str", &[Number, StringUtf16]),
     ("call_sync_u32_str_str", &[Number, StringUtf16, StringUtf16]),
     ("call_sync_u32_4", &[Number, Number, Number, Number]),
+    (
+        "call_sync_str3_u32_2",
+        &[StringUtf16, StringUtf16, StringUtf16, Number, Number],
+    ),
+    (
+        "call_sync_u32_6_str",
+        &[Number, Number, Number, Number, Number, Number, StringUtf16],
+    ),
     ("start_async_u32", &[Number]),
     ("start_async_u32_2", &[Number, Number]),
     ("start_async_str2", &[StringUtf16, StringUtf16]),

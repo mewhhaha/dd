@@ -261,6 +261,16 @@ impl HttpPreparedBodies {
         Ok(inner.handles.insert(body))
     }
 
+    pub(crate) fn peek_len(&self, handle: u32) -> Option<usize> {
+        if handle == 0 {
+            return Some(0);
+        }
+        RefCell::borrow(&self.bodies)
+            .handles
+            .get(handle)
+            .map(|entry| entry.bytes.len())
+    }
+
     pub(crate) fn take(&mut self, handle: u32) -> Option<Bytes> {
         self.take_prepared(handle).map(|body| body.bytes)
     }
@@ -304,6 +314,13 @@ impl HttpPreparedHeaders {
             return 0;
         }
         self.headers.borrow_mut().insert(headers)
+    }
+
+    pub(crate) fn peek_cloned(&self, handle: u32) -> Option<Vec<(String, String)>> {
+        if handle == 0 {
+            return Some(Vec::new());
+        }
+        RefCell::borrow(&self.headers).get(handle).cloned()
     }
 
     pub(crate) fn take(&mut self, handle: u32) -> Option<Vec<(String, String)>> {

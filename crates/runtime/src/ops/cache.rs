@@ -9,6 +9,104 @@ pub(crate) struct CacheMatch {
     body_handle: u32,
 }
 
+/// Synchronous hot-cache probe for `caches.*.match()`:
+/// - `""` when SQLite disk fallback is required (leaves `headers_handle` intact)
+/// - `"N<now>,<perf>"` on confirmed miss with no on-disk cache DB
+/// - `"H<status>,<body_handle>,<reval>,<now>,<perf>:<k>\0<v>..."` on hot RAM hit
+pub(crate) fn op_cache_match_hot(
+    state: &mut OpState,
+    cache_name: String,
+    method: String,
+    url: String,
+    headers_handle: u32,
+    bypass_stale: u32,
+) -> std::result::Result<String, OpError> {
+    let headers = if headers_handle == 0 {
+        Vec::new()
+    } else {
+        state
+            .borrow::<HttpPreparedHeaders>()
+            .peek_cloned(headers_handle)
+            .unwrap_or_default()
+    };
+    let scoped_name = {
+        let worker = &state.borrow::<WorkerCacheNamespace>().0;
+        format!("worker:{worker}:{}", cache_name.trim())
+    };
+    let request = CacheRequest {
+        cache_name: scoped_name,
+        method,
+        url,
+        headers,
+        bypass_stale: bypass_stale != 0,
+    };
+    let hot = state
+        .borrow::<CacheStore>()
+        .try_get_hot(&request)
+        .map_err(js_error)?;
+    let Some(lookup) = hot else {
+        return Ok(String::new());
+    };
+    let (mut response, should_revalidate) = match lookup {
+        CacheLookup::Fresh(response) => (response, false),
+        CacheLookup::StaleWhileRevalidate(response) => (response, true),
+        CacheLookup::StaleIfError(_) | CacheLookup::Miss => {
+            if headers_handle != 0 {
+                let _ = state
+                    .borrow_mut::<HttpPreparedHeaders>()
+                    .take(headers_handle);
+            }
+            let time = current_time_boundary();
+            use std::fmt::Write as _;
+            let mut out = String::with_capacity(32);
+            let _ = write!(out, "N{},{}", time.now_ms, time.perf_ms);
+            return Ok(out);
+        }
+    };
+    crate::web::normalize_headers(&mut response.headers)?;
+    if response
+        .headers
+        .iter()
+        .any(|(k, v)| k.contains('\0') || v.contains('\0'))
+    {
+        return Ok(String::new());
+    }
+    if headers_handle != 0 {
+        let _ = state
+            .borrow_mut::<HttpPreparedHeaders>()
+            .take(headers_handle);
+    }
+    let body_handle = state
+        .borrow_mut::<HttpPreparedBodies>()
+        .try_insert(response.body)?;
+    let time = current_time_boundary();
+    let header_bytes: usize = response
+        .headers
+        .iter()
+        .map(|(k, v)| k.len() + v.len() + 2)
+        .sum();
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64 + header_bytes);
+    let _ = write!(
+        out,
+        "H{},{},{},{},{}:",
+        response.status,
+        body_handle,
+        u8::from(should_revalidate),
+        time.now_ms,
+        time.perf_ms,
+    );
+    for (i, (k, v)) in response.headers.iter().enumerate() {
+        if i > 0 {
+            out.push('\0');
+        }
+        out.push_str(k);
+        out.push('\0');
+        out.push_str(v);
+    }
+    Ok(out)
+}
+
 /// The cached response for a request, or `null` on a miss.
 pub(crate) async fn op_cache_match(
     state: Rc<RefCell<OpState>>,

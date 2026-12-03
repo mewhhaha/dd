@@ -187,6 +187,149 @@ pub(in crate::ops) enum MemoryAtomicBeginResult {
 
 /// Fused lease acquisition + committed snapshot batch begin for `stub.atomic(cb)` without
 /// an idempotency key, avoiding a separate async Wasm<->Rust roundtrip for `op_memory_batch_begin`.
+/// Synchronous RAM-cache + uncontended-lease fast path for `MemoryStub.atomic()`.
+/// Returns `(lease_handle, batch_handle, now_ms, perf_ms)` when both lease and
+/// snapshot are immediately available in RAM, or `(0, 0, 0, 0.0)` so JS falls
+/// back to async `op_memory_atomic_begin`.
+pub(in crate::ops) fn op_memory_atomic_begin_cached(
+    state: &mut OpState,
+    request_context_handle: u32,
+    binding: String,
+    key: String,
+) -> std::result::Result<(u32, u32, u64, f64), OpError> {
+    if request_context_handle == 0 {
+        return Err(OpError::new(
+            "memory batch begin requires request_context_handle",
+        ));
+    }
+    if binding.is_empty() || key.is_empty() || binding.len() + key.len() > 1024 {
+        return Err(js_error(PlatformError::bad_request(format!(
+            "memory lease requires binding and key within 1024 bytes; got {} and {} bytes",
+            binding.len(),
+            key.len()
+        ))));
+    }
+    #[cfg(test)]
+    if state.try_borrow::<MemoryBatchBeginFailure>().is_some() {
+        return Ok((0, 0, 0, 0.0));
+    }
+    let request = state
+        .borrow::<RequestSecretContexts>()
+        .get(request_context_handle)
+        .ok_or_else(|| {
+            js_error(PlatformError::runtime(
+                "memory lease request is unavailable",
+            ))
+        })?;
+    if request.is_canceled() {
+        return Err(js_error(PlatformError::runtime(
+            "memory lease request was canceled",
+        )));
+    }
+    let namespace = {
+        let worker = &state.borrow::<WorkerCacheNamespace>().0;
+        crate::memory::worker_namespace(worker, &binding)
+    };
+    let lease = {
+        let store = state.borrow::<MemoryStore>();
+        match store
+            .try_acquire_lease_sync(&namespace, &key)
+            .map_err(js_error)?
+        {
+            Some(lease) => lease,
+            None => return Ok((0, 0, 0, 0.0)),
+        }
+    };
+    let profile = state.borrow::<MemoryStore>().profile_enabled();
+    let started = profile.then(Instant::now);
+    let snapshot = {
+        let store = state.borrow::<MemoryStore>();
+        match store.try_cached_snapshot(&namespace, &key) {
+            Ok(Some((snapshot, _))) => snapshot,
+            Ok(None) | Err(_) => return Ok((0, 0, 0, 0.0)),
+        }
+    };
+    if let Some(started) = started {
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        let store = state.borrow::<MemoryStore>();
+        store.record_profile(MemoryProfileMetricKind::OpSnapshot, elapsed_us, 1);
+        store.record_profile(MemoryProfileMetricKind::JsTxnBegin, elapsed_us, 1);
+    }
+    let owner_epoch = lease.owner_epoch();
+    let lease_handle = state
+        .borrow_mut::<MemoryRequestScopes>()
+        .insert(MemoryRequestScope {
+            namespace: binding,
+            memory_key: key.clone(),
+            owner_epoch,
+            request_context_handle,
+            lease: Some(Arc::clone(&lease)),
+        });
+    let batch = MemoryBatchHandle {
+        request_context_handle,
+        namespace,
+        memory_key: key,
+        owner_epoch,
+        _lease: Some(lease),
+        command_handle: 0,
+        snapshot,
+        staged_bytes: 0,
+        accepted: false,
+        command_result: None,
+        mutations: Vec::new(),
+        effects: Vec::new(),
+    };
+    let batch_handle = match state
+        .borrow_mut::<MemoryBatchHandles>()
+        .insert(batch, MEMORY_MAX_BATCH_HANDLES_PER_REQUEST)
+    {
+        Ok(handle) => {
+            super::mark_memory_handles_touched(state);
+            handle
+        }
+        Err(error) => {
+            clear_memory_request_scope(state, lease_handle);
+            return Err(js_error(error));
+        }
+    };
+    let time = current_time_boundary();
+    Ok((lease_handle, batch_handle, time.now_ms, time.perf_ms))
+}
+
+/// Synchronous read-only finish for `MemoryStub.atomic()`.
+/// If the batch has no mutations/effects/command_result/accept, closes both
+/// batch and lease synchronously and returns `(1, now_ms, perf_ms)`.
+/// Otherwise leaves handles untouched and returns `(0, 0, 0.0)` so JS runs
+/// async `op_memory_batch_apply_and_close`.
+pub(in crate::ops) fn op_memory_batch_finish_readonly_sync(
+    state: &mut OpState,
+    batch_handle: u32,
+    lease_handle: u32,
+) -> std::result::Result<(u32, u64, f64), OpError> {
+    let requires_commit = {
+        let batch = memory_batch_handle(state, batch_handle)?;
+        memory_batch_requires_commit(batch)
+    };
+    if requires_commit {
+        return Ok((0, 0, 0.0));
+    }
+    let _batch = state
+        .borrow_mut::<MemoryBatchHandles>()
+        .remove(batch_handle);
+    if lease_handle > 0 {
+        clear_memory_request_scope(state, lease_handle);
+    }
+    if state.borrow::<MemoryStore>().profile_enabled() {
+        state.borrow::<MemoryStore>().record_profile(
+            MemoryProfileMetricKind::JsReadOnlyCommit,
+            0,
+            1,
+        );
+    }
+    let time = current_time_boundary();
+    Ok((1, time.now_ms, time.perf_ms))
+}
+
 pub(in crate::ops) async fn op_memory_atomic_begin(
     state: Rc<RefCell<OpState>>,
     request_context_handle: u32,
@@ -267,7 +410,7 @@ pub(in crate::ops) async fn op_memory_atomic_begin(
         ));
     }
 
-    let started = Instant::now();
+    let started = store.profile_enabled().then(Instant::now);
     let snapshot = match store.snapshot(&namespace, &key).await {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -282,9 +425,11 @@ pub(in crate::ops) async fn op_memory_atomic_begin(
             ));
         }
     };
-    let elapsed_us = started.elapsed().as_micros() as u64;
-    store.record_profile(MemoryProfileMetricKind::OpSnapshot, elapsed_us, 1);
-    store.record_profile(MemoryProfileMetricKind::JsTxnBegin, elapsed_us, 1);
+    if let Some(started) = started {
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        store.record_profile(MemoryProfileMetricKind::OpSnapshot, elapsed_us, 1);
+        store.record_profile(MemoryProfileMetricKind::JsTxnBegin, elapsed_us, 1);
+    }
 
     if canceled.load(Ordering::SeqCst) {
         let time = current_time_boundary();
@@ -490,6 +635,30 @@ pub(in crate::ops) fn op_memory_batch_write_utf8(
     stage_memory_batch_mutation(batch, next).map_err(js_error)
 }
 
+/// Zero-JSON tagged string fast path for reading `key` from an open atomic batch.
+pub(in crate::ops) fn op_memory_batch_get_fast(
+    state: &mut OpState,
+    batch_handle: u32,
+    key: String,
+) -> std::result::Result<String, OpError> {
+    let batch = memory_batch_handle(state, batch_handle)?;
+    if let Some(mutation) = batch.mutations.iter().find(|mutation| mutation.key == key) {
+        if mutation.deleted {
+            return Ok("N".to_owned());
+        }
+        if mutation.encoding == "utf8"
+            && let Ok(text) = std::str::from_utf8(&mutation.value)
+        {
+            let mut out = String::with_capacity(1 + text.len());
+            out.push('T');
+            out.push_str(text);
+            return Ok(out);
+        }
+        return Ok("B".to_owned());
+    }
+    Ok(encode_memory_snapshot_fast(&batch.snapshot, &key))
+}
+
 /// The value the batch holds for `key`, its own writes over its snapshot, or
 /// `null` when it holds none.
 pub(in crate::ops) fn op_memory_batch_get(
@@ -649,7 +818,8 @@ pub(in crate::ops) async fn op_memory_batch_apply(
     state: Rc<RefCell<OpState>>,
     batch_handle: u32,
 ) -> std::result::Result<(bool, usize, bool, u64, f64), OpError> {
-    let started = std::time::Instant::now();
+    let profile = state.borrow().borrow::<MemoryStore>().profile_enabled();
+    let started = profile.then(std::time::Instant::now);
     let mut batch = state
         .borrow_mut()
         .borrow_mut::<MemoryBatchHandles>()
@@ -658,12 +828,13 @@ pub(in crate::ops) async fn op_memory_batch_apply(
     let mutation_count = batch.mutations.len();
     let effect_count = batch.effects.len();
     if !memory_batch_requires_commit(&batch) {
-        let store = state.borrow().borrow::<MemoryStore>().clone();
-        store.record_profile(
-            MemoryProfileMetricKind::JsReadOnlyCommit,
-            started.elapsed().as_micros() as u64,
-            1,
-        );
+        if let Some(started) = started {
+            state.borrow().borrow::<MemoryStore>().record_profile(
+                MemoryProfileMetricKind::JsReadOnlyCommit,
+                started.elapsed().as_micros() as u64,
+                1,
+            );
+        }
         let time = current_time_boundary();
         return Ok((false, mutation_count, false, time.now_ms, time.perf_ms));
     }
@@ -685,10 +856,12 @@ pub(in crate::ops) async fn op_memory_batch_apply(
         .await
         .map_err(js_error)?;
     close_memory_command_for_committed_batch(&state, &batch);
-    let elapsed_us = started.elapsed().as_micros() as u64;
-    let items = mutation_count as u64 + 1;
-    store.record_profile(MemoryProfileMetricKind::OpApplyBatch, elapsed_us, items);
-    store.record_profile(MemoryProfileMetricKind::JsTxnCommit, elapsed_us, items);
+    if let Some(started) = started {
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        let items = mutation_count as u64 + 1;
+        store.record_profile(MemoryProfileMetricKind::OpApplyBatch, elapsed_us, items);
+        store.record_profile(MemoryProfileMetricKind::JsTxnCommit, elapsed_us, items);
+    }
     let time = current_time_boundary();
     Ok((
         true,

@@ -136,6 +136,91 @@ pub(crate) fn op_response_complete_inline(
     )
 }
 
+/// Send a prepared-body response (e.g. from `caches.default.match`) in one
+/// zero-copy call when the stream has room for it. Leaves `body_handle` intact
+/// and returns `None` if admission fails so JS can fall back to streaming.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn op_try_response_complete_prepared_inline(
+    state: &mut OpState,
+    completion_handle: u32,
+    request_context_handle: u32,
+    memory_scope_handle: u32,
+    status: u16,
+    body_handle: u32,
+    finish_wait_until: u32,
+    flat_headers: String,
+) -> Option<(u64, f64)> {
+    let body_len = state.borrow::<HttpPreparedBodies>().peek_len(body_handle)?;
+    let body_permit = if body_len == 0 {
+        None
+    } else {
+        let limits = state.borrow::<RuntimeExecutionLimits>();
+        if body_len
+            > limits
+                .max_response_body_bytes
+                .min(response_chunk_limit(limits))
+        {
+            return None;
+        }
+        Some(
+            limits
+                .response_byte_budget
+                .clone()
+                .try_acquire_many_owned(body_len as u32)
+                .ok()?,
+        )
+    };
+    let context = active_request_context_for_completion(state, completion_handle)?;
+    let body = if body_handle == 0 {
+        Bytes::new()
+    } else {
+        state
+            .borrow_mut::<HttpPreparedBodies>()
+            .take(body_handle)
+            .unwrap_or_default()
+    };
+    let mut headers = Vec::new();
+    if !flat_headers.is_empty() {
+        let mut parts = flat_headers.split('\0');
+        while let (Some(name), Some(value)) = (parts.next(), parts.next()) {
+            headers.push((name.to_owned(), value.to_owned()));
+        }
+    }
+    let headers = crate::web::sorted_headers(headers);
+    let finished_at = Instant::now();
+    emit_isolate_event(
+        state,
+        IsolateEventPayload::Completion {
+            request_id: context.request_id,
+            completion_token: context.completion_token,
+            wait_until_count: context.wait_until_count,
+            completed_stream_body: Some(body),
+            body_permit,
+            known_content_type: None,
+            finished_at: Some(finished_at),
+            result: Ok(WorkerOutput {
+                status,
+                headers,
+                body: Vec::new(),
+            }),
+        },
+    )
+    .ok()?;
+    if context.wait_until_count == 0 {
+        clear_memory_handles(state, context.request_context_handle);
+    }
+    if finish_wait_until != 0 {
+        if memory_scope_handle > 0 {
+            clear_memory_request_scope(state, memory_scope_handle);
+        }
+        if request_context_handle > 0 {
+            clear_request_secret_context(state, request_context_handle);
+        }
+    }
+    let time = current_time_boundary_at(finished_at);
+    Some((time.now_ms, time.perf_ms))
+}
+
 /// Send a static text response in one call when the stream has room for it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn op_try_response_complete_stream_inline(

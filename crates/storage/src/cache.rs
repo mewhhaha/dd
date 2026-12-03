@@ -5,10 +5,14 @@ use crate::turso_util::{
 };
 use bytes::Bytes;
 use common::{PlatformError, Result};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::borrow::Borrow;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
 #[cfg(test)]
@@ -122,11 +126,55 @@ pub struct CacheStore {
     test_hooks: Arc<CacheTestHooks>,
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+trait CacheBaseKeyLookup {
+    fn parts(&self) -> (&str, &str, &str);
+}
+
+impl PartialEq for dyn CacheBaseKeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn CacheBaseKeyLookup + '_ {}
+
+impl Hash for dyn CacheBaseKeyLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct CacheBaseKey {
     cache_name: String,
     method: String,
     url: String,
+}
+
+impl Hash for CacheBaseKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl CacheBaseKeyLookup for CacheBaseKey {
+    fn parts(&self) -> (&str, &str, &str) {
+        (&self.cache_name, &self.method, &self.url)
+    }
+}
+
+impl<'a> Borrow<dyn CacheBaseKeyLookup + 'a> for CacheBaseKey {
+    fn borrow(&self) -> &(dyn CacheBaseKeyLookup + 'a) {
+        self
+    }
+}
+
+struct CacheBaseKeyRef<'a>(&'a str, &'a str, &'a str);
+
+impl CacheBaseKeyLookup for CacheBaseKeyRef<'_> {
+    fn parts(&self) -> (&str, &str, &str) {
+        (self.0, self.1, self.2)
+    }
 }
 
 impl CacheBaseKey {
@@ -139,7 +187,6 @@ impl CacheBaseKey {
     }
 }
 
-#[derive(Clone)]
 struct HotCacheEntry {
     id: String,
     base_key: CacheBaseKey,
@@ -150,6 +197,9 @@ struct HotCacheEntry {
     swr_until_ms: i64,
     sie_until_ms: i64,
     size_bytes: usize,
+    last_seen: AtomicU64,
+    referenced: AtomicBool,
+    access_seq: AtomicI64,
 }
 
 impl HotCacheEntry {
@@ -181,6 +231,9 @@ impl HotCacheEntry {
             swr_until_ms,
             sie_until_ms,
             size_bytes,
+            last_seen: AtomicU64::new(0),
+            referenced: AtomicBool::new(false),
+            access_seq: AtomicI64::new(0),
         }
     }
 }
@@ -189,16 +242,15 @@ struct HotCache {
     max_recency_entries: usize,
     max_entries: usize,
     max_bytes: usize,
-    state: Mutex<HotCacheState>,
+    insert_epoch: AtomicU64,
+    state: RwLock<HotCacheState>,
 }
 
 #[derive(Default)]
 struct HotCacheState {
     entries: HashMap<String, Arc<HotCacheEntry>>,
     base_index: HashMap<CacheBaseKey, Vec<String>>,
-    lru: VecDeque<(String, u64)>,
-    lru_recency: HashMap<String, u64>,
-    lru_clock: u64,
+    insert_seq: u64,
     total_bytes: usize,
     recency: HashMap<String, i64>,
 }
@@ -285,88 +337,139 @@ impl HotCache {
             max_recency_entries: config.max_entries,
             max_entries: config.max_entries.min(HOT_CACHE_MAX_ENTRIES),
             max_bytes: config.max_bytes.min(HOT_CACHE_MAX_BYTES),
-            state: Mutex::new(HotCacheState::default()),
+            insert_epoch: AtomicU64::new(0),
+            state: RwLock::new(HotCacheState::default()),
         }
     }
 
-    fn lookup(
-        &self,
-        base_key: &CacheBaseKey,
-        request_headers: &HashMap<String, String>,
-        now_ms: i64,
-        bypass_stale: bool,
-    ) -> Option<(String, CacheLookup)> {
-        let mut candidates = {
-            let state = self.lock_state();
-            state
-                .base_index
-                .get(base_key)?
-                .iter()
-                .filter_map(|id| {
-                    Some((
-                        *state.lru_recency.get(id)?,
-                        Arc::clone(state.entries.get(id)?),
-                    ))
-                })
-                .collect::<Vec<_>>()
-        };
-        candidates.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.0));
-
-        for (_, entry) in candidates {
-            if !vary_values_match(&entry.vary_headers, &entry.vary_values, request_headers) {
-                continue;
-            }
-
-            if now_ms <= entry.expires_at_ms {
-                self.touch_if_current(&entry);
-                return Some((entry.id.clone(), CacheLookup::Fresh(entry.response.clone())));
-            }
-
-            if now_ms > entry.swr_until_ms.max(entry.sie_until_ms) {
-                self.remove_if_current(&entry);
-                continue;
-            }
-            if bypass_stale {
-                continue;
-            }
-
-            if now_ms <= entry.swr_until_ms && entry.swr_until_ms > entry.expires_at_ms {
-                self.touch_if_current(&entry);
-                return Some((
-                    entry.id.clone(),
-                    CacheLookup::StaleWhileRevalidate(entry.response.clone()),
-                ));
-            }
-            if now_ms <= entry.sie_until_ms && entry.sie_until_ms > entry.expires_at_ms {
-                self.touch_if_current(&entry);
-                return Some((
-                    entry.id.clone(),
-                    CacheLookup::StaleIfError(entry.response.clone()),
-                ));
+    fn touch_entry_shared(&self, entry: &HotCacheEntry, access_seq_counter: &AtomicU64) {
+        let cur_epoch = self.insert_epoch.load(Ordering::Relaxed);
+        if entry.last_seen.load(Ordering::Relaxed) != cur_epoch {
+            entry.last_seen.store(cur_epoch, Ordering::Relaxed);
+        }
+        if !entry.referenced.load(Ordering::Relaxed) {
+            entry.referenced.store(true, Ordering::Relaxed);
+        }
+        if self.max_recency_entries > 0 {
+            let cur_seq = access_seq_counter.load(Ordering::Relaxed) as i64;
+            let entry_seq = entry.access_seq.load(Ordering::Relaxed);
+            if entry_seq.saturating_add(1) < cur_seq {
+                let next = access_seq_counter.fetch_add(1, Ordering::Relaxed) as i64;
+                entry.access_seq.store(next, Ordering::Relaxed);
             }
         }
+    }
 
-        None
+    #[allow(clippy::too_many_arguments)]
+    fn lookup(
+        &self,
+        cache_name: &str,
+        method: &str,
+        url: &str,
+        request_headers: Option<&HashMap<String, String>>,
+        now_ms: i64,
+        bypass_stale: bool,
+        access_seq_counter: &AtomicU64,
+    ) -> Option<CacheLookup> {
+        let empty_headers = HashMap::new();
+        let mut expired_to_remove: Vec<Arc<HotCacheEntry>> = Vec::new();
+        let found = {
+            let state = self.read_state();
+            let lookup: &(dyn CacheBaseKeyLookup + '_) = &CacheBaseKeyRef(cache_name, method, url);
+            let ids = state.base_index.get(lookup)?;
+            if ids.len() == 1 {
+                let entry = state.entries.get(&ids[0])?;
+                let headers_map = request_headers.unwrap_or(&empty_headers);
+                if entry.vary_headers.is_empty()
+                    || vary_values_match(&entry.vary_headers, &entry.vary_values, headers_map)
+                {
+                    if now_ms <= entry.expires_at_ms {
+                        self.touch_entry_shared(entry, access_seq_counter);
+                        return Some(CacheLookup::Fresh(entry.response.clone()));
+                    }
+                    if now_ms > entry.swr_until_ms.max(entry.sie_until_ms) {
+                        expired_to_remove.push(Arc::clone(entry));
+                        None
+                    } else if bypass_stale {
+                        None
+                    } else if now_ms <= entry.swr_until_ms
+                        && entry.swr_until_ms > entry.expires_at_ms
+                    {
+                        self.touch_entry_shared(entry, access_seq_counter);
+                        return Some(CacheLookup::StaleWhileRevalidate(entry.response.clone()));
+                    } else if now_ms <= entry.sie_until_ms
+                        && entry.sie_until_ms > entry.expires_at_ms
+                    {
+                        self.touch_entry_shared(entry, access_seq_counter);
+                        return Some(CacheLookup::StaleIfError(entry.response.clone()));
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                let mut candidates = ids
+                    .iter()
+                    .filter_map(|id| {
+                        let entry = state.entries.get(id)?;
+                        let score = (
+                            entry.last_seen.load(Ordering::Relaxed),
+                            entry.referenced.load(Ordering::Relaxed),
+                        );
+                        Some((score, Arc::clone(entry)))
+                    })
+                    .collect::<Vec<_>>();
+                candidates.sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.0));
+                let headers_map = request_headers.unwrap_or(&empty_headers);
+                let mut result = None;
+                for (_, entry) in candidates {
+                    if !entry.vary_headers.is_empty()
+                        && !vary_values_match(&entry.vary_headers, &entry.vary_values, headers_map)
+                    {
+                        continue;
+                    }
+                    if now_ms <= entry.expires_at_ms {
+                        self.touch_entry_shared(&entry, access_seq_counter);
+                        result = Some(CacheLookup::Fresh(entry.response.clone()));
+                        break;
+                    }
+                    if now_ms > entry.swr_until_ms.max(entry.sie_until_ms) {
+                        expired_to_remove.push(entry);
+                        continue;
+                    }
+                    if bypass_stale {
+                        continue;
+                    }
+                    if now_ms <= entry.swr_until_ms && entry.swr_until_ms > entry.expires_at_ms {
+                        self.touch_entry_shared(&entry, access_seq_counter);
+                        result = Some(CacheLookup::StaleWhileRevalidate(entry.response.clone()));
+                        break;
+                    }
+                    if now_ms <= entry.sie_until_ms && entry.sie_until_ms > entry.expires_at_ms {
+                        self.touch_entry_shared(&entry, access_seq_counter);
+                        result = Some(CacheLookup::StaleIfError(entry.response.clone()));
+                        break;
+                    }
+                }
+                result
+            }
+        };
+        for entry in expired_to_remove {
+            self.remove_if_current(&entry);
+        }
+        found
     }
 
     fn insert(&self, entry: HotCacheEntry) {
-        let mut state = self.lock_state();
+        let epoch = self.insert_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        entry.last_seen.store(epoch, Ordering::Relaxed);
+        let mut state = self.write_state();
         state.insert(entry, self.max_entries, self.max_bytes);
     }
 
-    fn touch_if_current(&self, entry: &Arc<HotCacheEntry>) {
-        let mut state = self.lock_state();
-        if state
-            .entries
-            .get(&entry.id)
-            .is_some_and(|current| Arc::ptr_eq(current, entry))
-        {
-            state.touch_lru(&entry.id);
-        }
-    }
-
     fn remove_if_current(&self, entry: &Arc<HotCacheEntry>) {
-        let mut state = self.lock_state();
+        let mut state = self.write_state();
         if state
             .entries
             .get(&entry.id)
@@ -377,7 +480,7 @@ impl HotCache {
     }
 
     fn invalidate_ids<'a>(&self, ids: impl IntoIterator<Item = &'a str>) {
-        let mut state = self.lock_state();
+        let mut state = self.write_state();
         for id in ids {
             state.remove_entry(id);
             state.recency.remove(id);
@@ -385,7 +488,7 @@ impl HotCache {
     }
 
     fn invalidate_base(&self, base_key: &CacheBaseKey) {
-        let mut state = self.lock_state();
+        let mut state = self.write_state();
         let ids = state.base_index.get(base_key).cloned().unwrap_or_default();
         for id in ids {
             state.remove_entry(&id);
@@ -394,7 +497,11 @@ impl HotCache {
     }
 
     fn record_access(&self, id: String, sequence: i64) {
-        let mut state = self.lock_state();
+        let mut state = self.write_state();
+        if let Some(entry) = state.entries.get(&id) {
+            entry.access_seq.store(sequence, Ordering::Relaxed);
+            return;
+        }
         if state.recency.len() >= self.max_recency_entries
             && !state.recency.contains_key(&id)
             && let Some(oldest) = state
@@ -410,9 +517,15 @@ impl HotCache {
         }
     }
 
-    fn lock_state(&self) -> MutexGuard<'_, HotCacheState> {
+    fn read_state(&self) -> RwLockReadGuard<'_, HotCacheState> {
         self.state
-            .lock()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn write_state(&self) -> RwLockWriteGuard<'_, HotCacheState> {
+        self.state
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
@@ -433,6 +546,10 @@ impl HotCacheState {
             self.remove_entry(&victim_id);
         }
 
+        self.insert_seq += 1;
+        if entry.last_seen.load(Ordering::Relaxed) == 0 {
+            entry.last_seen.store(self.insert_seq, Ordering::Relaxed);
+        }
         let entry = Arc::new(entry);
         self.total_bytes = self.total_bytes.saturating_add(entry.size_bytes);
         self.base_index
@@ -440,7 +557,6 @@ impl HotCacheState {
             .or_default()
             .push(entry.id.clone());
         self.entries.insert(entry.id.clone(), Arc::clone(&entry));
-        self.mark_recent(&entry.id);
     }
 
     fn remove_entry(&mut self, id: &str) {
@@ -448,7 +564,10 @@ impl HotCacheState {
             return;
         };
         self.total_bytes = self.total_bytes.saturating_sub(entry.size_bytes);
-        self.lru_recency.remove(id);
+        let seq = entry.access_seq.load(Ordering::Relaxed);
+        if seq > 0 {
+            self.recency.insert(entry.id.clone(), seq);
+        }
         let remove_base = if let Some(ids) = self.base_index.get_mut(&entry.base_key) {
             ids.retain(|candidate| candidate != id);
             ids.is_empty()
@@ -460,60 +579,16 @@ impl HotCacheState {
         }
     }
 
-    fn touch_lru(&mut self, id: &str) {
-        if !self.entries.contains_key(id) {
-            return;
-        }
-        self.mark_recent(id);
-    }
-
-    fn mark_recent(&mut self, id: &str) {
-        if self.lru_clock == u64::MAX {
-            self.renumber_lru();
-        }
-        self.lru_clock += 1;
-        let sequence = self.lru_clock;
-        self.lru_recency.insert(id.to_string(), sequence);
-        self.lru.push_back((id.to_string(), sequence));
-        if self.lru.len() > self.entries.len().max(64).saturating_mul(16) {
-            self.rebuild_lru();
-        }
-    }
-
-    fn oldest_live_entry(&mut self) -> Option<String> {
-        while let Some((id, sequence)) = self.lru.pop_front() {
-            if self.lru_recency.get(&id) == Some(&sequence) {
-                return Some(id);
-            }
-        }
-        None
-    }
-
-    fn rebuild_lru(&mut self) {
-        let mut live = self
-            .lru_recency
+    fn oldest_live_entry(&self) -> Option<String> {
+        self.entries
             .iter()
-            .map(|(id, sequence)| (id.clone(), *sequence))
-            .collect::<Vec<_>>();
-        live.sort_unstable_by_key(|(_, sequence)| *sequence);
-        self.lru = live.into();
-    }
-
-    fn renumber_lru(&mut self) {
-        let mut ids = self
-            .lru_recency
-            .iter()
-            .map(|(id, sequence)| (id.clone(), *sequence))
-            .collect::<Vec<_>>();
-        ids.sort_unstable_by_key(|(_, sequence)| *sequence);
-        self.lru.clear();
-        self.lru_recency.clear();
-        for (index, (id, _)) in ids.into_iter().enumerate() {
-            let sequence = index as u64 + 1;
-            self.lru_recency.insert(id.clone(), sequence);
-            self.lru.push_back((id, sequence));
-        }
-        self.lru_clock = self.lru_recency.len() as u64;
+            .min_by_key(|(_, entry)| {
+                (
+                    entry.last_seen.load(Ordering::Relaxed),
+                    entry.referenced.load(Ordering::Relaxed),
+                )
+            })
+            .map(|(id, _)| id.clone())
     }
 }
 
@@ -576,29 +651,77 @@ impl CacheStore {
         self.db.database.get().is_some()
     }
 
+    /// Synchronous hot-cache lookup returning `Some(CacheLookup)` when answered
+    /// directly from RAM (or when no cache DB exists on disk), and `None` when
+    /// callers must fall back to SQLite via [`Self::get`].
+    pub fn try_get_hot(&self, request: &CacheRequest) -> Result<Option<CacheLookup>> {
+        let Some(method) = normalize_cache_method_ref(&request.method) else {
+            return Ok(Some(CacheLookup::Miss));
+        };
+        let request_headers = if request.headers.is_empty() {
+            None
+        } else {
+            let map = to_header_map(&request.headers);
+            let request_control = parse_cache_control(header_value(&map, "cache-control"));
+            if request_control.no_store || request_control.no_cache {
+                return Ok(Some(CacheLookup::Miss));
+            }
+            Some(map)
+        };
+        let cache_name = normalize_cache_name_ref(&request.cache_name);
+        let now_ms = epoch_ms_i64()?;
+        if let Some(lookup) = self.hot_cache.lookup(
+            cache_name,
+            method,
+            &request.url,
+            request_headers.as_ref(),
+            now_ms,
+            request.bypass_stale,
+            &self.access_seq,
+        ) {
+            return Ok(Some(lookup));
+        }
+        if !self.db.exists_on_disk.load(Ordering::Acquire) {
+            return Ok(Some(CacheLookup::Miss));
+        }
+        Ok(None)
+    }
+
     pub async fn get(&self, request: &CacheRequest) -> Result<CacheLookup> {
-        let Some(method) = normalize_cache_method(&request.method) else {
+        let Some(method_ref) = normalize_cache_method_ref(&request.method) else {
             return Ok(CacheLookup::Miss);
         };
-        let request_headers = to_header_map(&request.headers);
-        let request_control = parse_cache_control(header_value(&request_headers, "cache-control"));
-        if request_control.no_store || request_control.no_cache {
-            return Ok(CacheLookup::Miss);
-        }
+        let request_headers_opt = if request.headers.is_empty() {
+            None
+        } else {
+            let map = to_header_map(&request.headers);
+            let request_control = parse_cache_control(header_value(&map, "cache-control"));
+            if request_control.no_store || request_control.no_cache {
+                return Ok(CacheLookup::Miss);
+            }
+            Some(map)
+        };
 
-        let cache_name = normalize_cache_name(&request.cache_name);
+        let cache_name_ref = normalize_cache_name_ref(&request.cache_name);
         let now_ms = epoch_ms_i64()?;
-        let base_key = CacheBaseKey::new(cache_name.clone(), method.clone(), request.url.clone());
-        if let Some((id, lookup)) =
-            self.hot_cache
-                .lookup(&base_key, &request_headers, now_ms, request.bypass_stale)
-        {
-            self.hot_cache.record_access(id, self.next_access_seq());
+        if let Some(lookup) = self.hot_cache.lookup(
+            cache_name_ref,
+            method_ref,
+            &request.url,
+            request_headers_opt.as_ref(),
+            now_ms,
+            request.bypass_stale,
+            &self.access_seq,
+        ) {
             return Ok(lookup);
         }
         if !self.db.exists_on_disk.load(Ordering::Acquire) {
             return Ok(CacheLookup::Miss);
         }
+        let cache_name = cache_name_ref.to_string();
+        let method = method_ref.to_string();
+        let request_headers = request_headers_opt.unwrap_or_default();
+        let base_key = CacheBaseKey::new(cache_name.clone(), method.clone(), request.url.clone());
 
         let mutation_epoch = self.mutation_epoch.load(Ordering::Acquire);
         let conn = self.connect().await?;
@@ -890,14 +1013,16 @@ impl CacheStore {
         }
         self.cleanup_expired(&conn, now_ms).await?;
         self.evict_if_needed(&conn).await?;
-        self.hot_cache.insert(HotCacheEntry::new(
+        let hot_entry = HotCacheEntry::new(
             committed_id,
             base_key,
             vary_headers,
             vary_values,
             response,
             expires_at_ms,
-        ));
+        );
+        hot_entry.access_seq.store(access_seq, Ordering::Relaxed);
+        self.hot_cache.insert(hot_entry);
         Ok(true)
     }
 
@@ -1078,9 +1203,15 @@ impl CacheStore {
             }
             drop(rows);
             let victim = {
-                let state = self.hot_cache.lock_state();
+                let state = self.hot_cache.read_state();
                 candidates.into_iter().min_by_key(|(id, sequence)| {
-                    state.recency.get(id).copied().unwrap_or(*sequence)
+                    state
+                        .entries
+                        .get(id)
+                        .map(|entry| entry.access_seq.load(Ordering::Relaxed))
+                        .filter(|&seq| seq > 0)
+                        .or_else(|| state.recency.get(id).copied())
+                        .unwrap_or(*sequence)
                 })
             };
             let Some((id, _)) = victim else {
@@ -1204,22 +1335,30 @@ fn row_to_record(row: &turso::Row) -> Result<CacheRecord> {
     })
 }
 
+fn normalize_cache_method_ref(method: &str) -> Option<&'static str> {
+    let method = method.trim();
+    if method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("HEAD") {
+        Some("GET")
+    } else {
+        None
+    }
+}
+
 fn normalize_cache_method(method: &str) -> Option<String> {
-    let method = method.trim().to_ascii_uppercase();
-    match method.as_str() {
-        "GET" => Some(method),
-        "HEAD" => Some("GET".to_string()),
-        _ => None,
+    normalize_cache_method_ref(method).map(str::to_string)
+}
+
+fn normalize_cache_name_ref(value: &str) -> &str {
+    let normalized = value.trim();
+    if normalized.is_empty() {
+        "default"
+    } else {
+        normalized
     }
 }
 
 fn normalize_cache_name(value: &str) -> String {
-    let normalized = value.trim();
-    if normalized.is_empty() {
-        "default".to_string()
-    } else {
-        normalized.to_string()
-    }
+    normalize_cache_name_ref(value).to_string()
 }
 
 fn to_header_map(headers: &[(String, String)]) -> HashMap<String, String> {

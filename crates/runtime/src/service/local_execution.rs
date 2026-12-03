@@ -580,7 +580,18 @@ fn run_pending() -> LocalTurn {
         isolate.id,
         command,
     );
-    let delivered_at = DELIVERED.take().flatten();
+    let mut delivered_at = DELIVERED.get().flatten();
+    let mut pre_pump_result: Option<Result<()>> = None;
+    if launch_error.is_none() && delivered_at.is_none() {
+        // Async fetch handlers whose awaited ops resolved synchronously (for
+        // example hot KV, Memory, or Cache RAM hits) only need a single
+        // microtask/event-loop turn to deliver their response inline without
+        // waking and unparking the isolate task.
+        let pump = pump_event_loop_once(runtime, &isolate.waker);
+        delivered_at = DELIVERED.get().flatten();
+        pre_pump_result = Some(pump);
+    }
+    DELIVERED.set(None);
     let completed = delivered_at.is_some();
     let mut turn = if completed {
         LocalTurn::Complete
@@ -591,6 +602,20 @@ fn run_pending() -> LocalTurn {
     let must_notify = if let Some(error) = launch_error {
         isolate.launch_error.set(Some(error));
         true
+    } else if let Some(pump) = pre_pump_result {
+        match pump {
+            Ok(()) if completed => {
+                !isolate.gc_watch.get()
+                    || runtime.pending_io_count() != 0
+                    || !isolate.pending_events.borrow().is_empty()
+            }
+            Ok(()) => true,
+            Err(error) => {
+                isolate.report_failure(error);
+                turn = LocalTurn::Retiring(WorkerRetirement::new(isolate.shutdown.clone()));
+                true
+            }
+        }
     } else if completed {
         // Synchronous completion can still queue promises, exceptions, and Rust
         // operations. Drive them with the isolate's waker before repolling HTTP.
