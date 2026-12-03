@@ -33,8 +33,9 @@ use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 const MAX_OPS_PER_TICK: usize = 1024;
 
@@ -221,61 +222,223 @@ impl CompiledProgram {
     }
 }
 
-struct CompressedHeapSnapshot {
-    captured_budget: usize,
-    uncompressed_len: usize,
-    compressed: Box<[u8]>,
-    /// Keeps the decoded snapshot alive only while concurrent restores are
-    /// actively referencing it; drops immediately when idle so the multi-MiB
-    /// raw heap buffer does not stay permanently resident in process PSS.
-    live: Mutex<std::sync::Weak<EmbeddedSnapshot>>,
+enum BootstrapSnapshotState {
+    /// Background prewarm thread is currently capturing the compacted heap snapshot.
+    Pending,
+    /// Decoded snapshot kept warm in RAM for sub-2ms cold isolate starts and
+    /// high-churn spin-up/spin-down bursts. Evicted to `Cold` on idle/scale-to-zero.
+    Warm {
+        captured_budget: usize,
+        decoded: Arc<EmbeddedSnapshot>,
+        compressed: Option<(usize, Box<[u8]>)>,
+        last_used: Instant,
+    },
+    /// Zstd-compressed snapshot held at idle (~0.8 MiB vs ~3.9 MiB decoded).
+    Cold {
+        captured_budget: usize,
+        uncompressed_len: usize,
+        compressed: Box<[u8]>,
+    },
+    /// Snapshot capture failed or was disabled; callers fall back to JS init.
+    Failed,
 }
 
-const BOOTSTRAP_SNAPSHOT_ZSTD_LEVEL: i32 = 6;
+struct BootstrapHeapSnapshot {
+    state: Mutex<BootstrapSnapshotState>,
+    ready: Condvar,
+}
 
-impl CompressedHeapSnapshot {
-    fn from_captured(captured_budget: usize, captured: EmbeddedSnapshot) -> Option<Self> {
-        let raw = captured.to_bytes().ok()?;
-        let uncompressed_len = raw.len();
-        let compressed = zstd::bulk::compress(&raw, BOOTSTRAP_SNAPSHOT_ZSTD_LEVEL).ok()?;
-        drop(raw);
-        drop(captured);
-        Some(Self {
-            captured_budget,
-            uncompressed_len,
-            compressed: compressed.into_boxed_slice(),
-            live: Mutex::new(std::sync::Weak::new()),
-        })
-    }
+struct PendingSnapshotGuard<'a> {
+    target: &'a BootstrapHeapSnapshot,
+    finished: bool,
+}
 
-    fn load(&self, engine: &wasmtime::Engine) -> Result<Arc<EmbeddedSnapshot>, Error> {
-        // Serialize cold decompress+decode under `self.live` so concurrent Weak
-        // misses share a single decoded snapshot instead of duplicating peak RAM.
-        let mut guard = self.live.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = guard.upgrade() {
-            return Ok(existing);
+impl Drop for PendingSnapshotGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.target.finish_failed();
         }
-        let raw = zstd::bulk::decompress(&self.compressed, self.uncompressed_len)
-            .map_err(|e| Error::new(format!("bootstrap heap snapshot decompress failed: {e}")))?;
-        // SAFETY: `raw` was serialized in-process by `EmbeddedSnapshot::to_bytes`
-        // against this exact `shared_engine()`.
-        let decoded = unsafe { EmbeddedSnapshot::from_bytes(engine, &raw) }
-            .map_err(|e| Error::new(format!("bootstrap heap snapshot decode failed: {e}")))?;
-        drop(raw);
-        let arc = Arc::new(decoded);
-        *guard = Arc::downgrade(&arc);
-        Ok(arc)
     }
+}
+
+/// Fast compression level for idle snapshot eviction (~2.5 ms once, ~0.85 MiB).
+const BOOTSTRAP_SNAPSHOT_ZSTD_LEVEL: i32 = 1;
+
+impl BootstrapHeapSnapshot {
+    fn new_pending() -> Self {
+        Self {
+            state: Mutex::new(BootstrapSnapshotState::Pending),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn finish_warm(&self, captured_budget: usize, captured: EmbeddedSnapshot) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = BootstrapSnapshotState::Warm {
+            captured_budget,
+            decoded: Arc::new(captured),
+            compressed: None,
+            last_used: Instant::now(),
+        };
+        self.ready.notify_all();
+    }
+
+    fn finish_failed(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*guard, BootstrapSnapshotState::Pending) {
+            *guard = BootstrapSnapshotState::Failed;
+            self.ready.notify_all();
+        }
+    }
+
+    fn load(
+        &self,
+        engine: &wasmtime::Engine,
+    ) -> Result<Option<(usize, Arc<EmbeddedSnapshot>)>, Error> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            match &mut *guard {
+                BootstrapSnapshotState::Pending => {
+                    guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                BootstrapSnapshotState::Failed => return Ok(None),
+                BootstrapSnapshotState::Warm {
+                    captured_budget,
+                    decoded,
+                    last_used,
+                    ..
+                } => {
+                    *last_used = Instant::now();
+                    return Ok(Some((*captured_budget, Arc::clone(decoded))));
+                }
+                BootstrapSnapshotState::Cold {
+                    captured_budget,
+                    uncompressed_len,
+                    compressed,
+                } => {
+                    let budget = *captured_budget;
+                    let uncomp_len = *uncompressed_len;
+                    let raw = zstd::bulk::decompress(compressed, uncomp_len).map_err(|e| {
+                        Error::new(format!("bootstrap heap snapshot decompress failed: {e}"))
+                    })?;
+                    // SAFETY: `raw` was serialized in-process by `EmbeddedSnapshot::to_bytes`
+                    // against this exact `shared_engine()`.
+                    let decoded =
+                        unsafe { EmbeddedSnapshot::from_bytes(engine, &raw) }.map_err(|e| {
+                            Error::new(format!("bootstrap heap snapshot decode failed: {e}"))
+                        })?;
+                    drop(raw);
+                    let arc = Arc::new(decoded);
+                    let prev = std::mem::replace(&mut *guard, BootstrapSnapshotState::Failed);
+                    let compressed_owned = match prev {
+                        BootstrapSnapshotState::Cold { compressed, .. } => compressed,
+                        _ => unreachable!(),
+                    };
+                    *guard = BootstrapSnapshotState::Warm {
+                        captured_budget: budget,
+                        decoded: Arc::clone(&arc),
+                        compressed: Some((uncomp_len, compressed_owned)),
+                        last_used: Instant::now(),
+                    };
+                    return Ok(Some((budget, arc)));
+                }
+            }
+        }
+    }
+
+    /// Compresses (lazily, once) and drops the decoded snapshot when idle so
+    /// resting/scaled-to-zero PSS stays minimal without slowing cold-start bursts.
+    fn evict_if_idle(&self, min_idle: Option<Duration>) -> bool {
+        let (decoded_to_compress, expected_last_used) = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let BootstrapSnapshotState::Warm {
+                captured_budget,
+                decoded,
+                compressed,
+                last_used,
+            } = &mut *guard
+            else {
+                return false;
+            };
+            if min_idle.is_some_and(|d| last_used.elapsed() < d) {
+                return false;
+            }
+            if let Some((uncompressed_len, compressed_bytes)) = compressed.take() {
+                let budget = *captured_budget;
+                *guard = BootstrapSnapshotState::Cold {
+                    captured_budget: budget,
+                    uncompressed_len,
+                    compressed: compressed_bytes,
+                };
+                return true;
+            }
+            (Arc::clone(decoded), *last_used)
+        };
+
+        // Compress outside the mutex so concurrent cold starts never stall on zstd.
+        let Ok(raw) = decoded_to_compress.to_bytes() else {
+            return false;
+        };
+        let uncompressed_len = raw.len();
+        let Ok(compressed_vec) = zstd::bulk::compress(&raw, BOOTSTRAP_SNAPSHOT_ZSTD_LEVEL) else {
+            return false;
+        };
+        drop(raw);
+        drop(decoded_to_compress);
+        let compressed_box = compressed_vec.into_boxed_slice();
+
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let BootstrapSnapshotState::Warm {
+            captured_budget,
+            compressed,
+            last_used,
+            ..
+        } = &mut *guard
+        else {
+            return false;
+        };
+        if *last_used == expected_last_used {
+            let budget = *captured_budget;
+            *guard = BootstrapSnapshotState::Cold {
+                captured_budget: budget,
+                uncompressed_len,
+                compressed: compressed_box,
+            };
+            true
+        } else {
+            // A cold start arrived while compressing; keep warm and stash the
+            // compressed bytes so the next idle transition is instant.
+            *compressed = Some((uncompressed_len, compressed_box));
+            false
+        }
+    }
+}
+
+/// Drops decoded bootstrap heap snapshots that have been idle for at least
+/// `min_idle` (or immediately when `min_idle` is `None`), retaining only a
+/// compact zstd-compressed image in RAM. Returns `true` if any snapshot was evicted.
+pub fn reclaim_idle_bootstrap_snapshots(min_idle: Option<Duration>) -> bool {
+    let snapshots: Vec<Arc<CompiledSnapshot>> = SNAPSHOTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    let mut evicted = false;
+    for snap in snapshots {
+        if snap.heap_snapshot.evict_if_idle(min_idle) {
+            evicted = true;
+        }
+    }
+    evicted
 }
 
 struct CompiledSnapshot {
     runtime: Arc<CompiledProgram>,
     op_names: Vec<String>,
-    /// Pre-warmed zstd-compressed binary GC heap snapshot plus the
-    /// `max_op_argument_bytes` baked into it. Decompressing and restoring into a
-    /// fresh Store takes ~1.5–2 ms instead of replaying `dd_bootstrap.wtmn` JS
-    /// (~15 ms), while keeping idle dirty RAM at ~0.5 MiB instead of ~3.1 MiB.
-    heap_snapshot: OnceLock<CompressedHeapSnapshot>,
+    /// Pre-warmed compacted GC heap snapshot kept hot in RAM during active cold
+    /// starts / worker churn (~1.5 ms restore) and compressed on idle reclaim.
+    heap_snapshot: Arc<BootstrapHeapSnapshot>,
 }
 
 pub(crate) fn shared_engine() -> Result<&'static wasmtime::Engine, Error> {
@@ -535,7 +698,9 @@ fn js_compiler_disabled() -> Error {
     Error::new("JavaScript compilation is disabled in this runtime-only build")
 }
 
-fn compile_embedded_module(source: &str) -> Result<Arc<CompiledProgram>, Error> {
+fn compile_embedded_module_with_origin(
+    source: &str,
+) -> Result<(Arc<CompiledProgram>, bool), Error> {
     let engine = shared_engine()?;
     let declarations =
         crate::foreign::registry().map_err(|e| Error::new(format!("dd:host declarations: {e}")))?;
@@ -557,7 +722,7 @@ fn compile_embedded_module(source: &str) -> Result<Arc<CompiledProgram>, Error> 
                         declarations.clone(),
                     )
                 } {
-                    return Ok(Arc::new(CompiledProgram::new(embedded)));
+                    return Ok((Arc::new(CompiledProgram::new(embedded)), true));
                 }
             }
             PrecompiledBundleSource::File {
@@ -586,7 +751,7 @@ fn compile_embedded_module(source: &str) -> Result<Arc<CompiledProgram>, Error> 
                         path.display()
                     ))
                 })?;
-                return Ok(Arc::new(CompiledProgram::new(embedded)));
+                return Ok((Arc::new(CompiledProgram::new(embedded)), true));
             }
         }
     }
@@ -614,8 +779,12 @@ fn compile_embedded_module(source: &str) -> Result<Arc<CompiledProgram>, Error> 
             })?;
         let embedded = EmbeddedRuntime::compile_native_host(engine, &artifact)
             .map_err(|e| Error::new(format!("wtime-aot compile_native_host failed: {e}")))?;
-        Ok(Arc::new(CompiledProgram::new(embedded)))
+        Ok((Arc::new(CompiledProgram::new(embedded)), false))
     }
+}
+
+fn compile_embedded_module(source: &str) -> Result<Arc<CompiledProgram>, Error> {
+    compile_embedded_module_with_origin(source).map(|(program, _)| program)
 }
 
 fn base_kernel_runtime() -> Result<Arc<CompiledProgram>, Error> {
@@ -1226,6 +1395,10 @@ impl JsRuntime {
     /// the live heap intact. Safe to call when an isolate becomes idle.
     pub fn reclaim_inactive_gc_space(&mut self) {
         if let Some(ref mut vm) = self.vm {
+            // Compact any dirty nursery/dead objects into Old Space first so
+            // `reclaim_inactive_gc_space` sees an empty nursery and returns
+            // both nursery and inactive semi-space pages to the OS.
+            let _ = vm.store.gc(None);
             vm.store.reclaim_inactive_gc_space();
         }
     }
@@ -2725,7 +2898,24 @@ impl JsRuntime {
 
     /// AOT-compiles all recorded bootstrap steps + extension scripts into a
     /// process-cached native x64 `EmbeddedRuntime` and returns its handle blob.
-    pub fn snapshot(mut self) -> Result<Box<[u8]>, Error> {
+    pub fn snapshot(self) -> Result<Box<[u8]>, Error> {
+        self.snapshot_inner(None)
+    }
+
+    /// Like [`Self::snapshot`], but for build-time precompiled bundles spawns a
+    /// background prewarm thread using `make_ops` to capture the compacted GC
+    /// heap snapshot without blocking process startup before TCP bind.
+    pub fn snapshot_with_background_prewarm(
+        self,
+        make_ops: fn() -> Vec<OpDecl>,
+    ) -> Result<Box<[u8]>, Error> {
+        self.snapshot_inner(Some(make_ops))
+    }
+
+    fn snapshot_inner(
+        mut self,
+        background_prewarm_ops: Option<fn() -> Vec<OpDecl>>,
+    ) -> Result<Box<[u8]>, Error> {
         if !self.state.modules.borrow().is_empty() {
             return Err(Error::new("a snapshot cannot include ES modules"));
         }
@@ -2737,7 +2927,7 @@ impl JsRuntime {
             .take()
             .ok_or_else(|| Error::new("runtime was not created with new_for_snapshot"))?;
         let bundle_src = recorder.generate_bundle_mjs();
-        let runtime = compile_embedded_module(&bundle_src)?;
+        let (runtime, was_precompiled) = compile_embedded_module_with_origin(&bundle_src)?;
 
         let op_names: Vec<String> = self
             .state
@@ -2745,29 +2935,97 @@ impl JsRuntime {
             .iter()
             .map(|op| op.name.to_string())
             .collect();
+        let heap_snapshot = Arc::new(BootstrapHeapSnapshot::new_pending());
         let compiled = Arc::new(CompiledSnapshot {
             runtime: Arc::clone(&runtime),
             op_names,
-            heap_snapshot: OnceLock::new(),
+            heap_snapshot: Arc::clone(&heap_snapshot),
         });
-
-        // Pre-warm the compacted StoreSnapshot once per process so even the very first
-        // isolate (and `cold-start/deploy` round 1) restores in ~1.5 ms instead of
-        // replaying bootstrap JS. Also validates dynamically-compiled snapshots eagerly.
-        let (test_vm, _) = instantiate_vm(
-            &runtime,
-            &self.state,
-            self.max_heap_bytes,
-            true,
-            Some(&compiled),
-        )?;
-        drop(test_vm);
 
         let snap_id = NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed);
         SNAPSHOTS
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(snap_id, compiled);
+            .insert(snap_id, Arc::clone(&compiled));
+
+        if was_precompiled && let Some(make_ops) = background_prewarm_ops {
+            let bg_runtime = Arc::clone(&runtime);
+            let bg_max_heap = self.max_heap_bytes;
+            let bg_max_arg_bytes = self.state.max_op_argument_bytes;
+            let bg_snap = Arc::clone(&heap_snapshot);
+            let spawn_res = std::thread::Builder::new()
+                .name("dd-bootstrap-prewarm".to_string())
+                .spawn(move || {
+                    let mut guard = PendingSnapshotGuard {
+                        target: &bg_snap,
+                        finished: false,
+                    };
+                    let waker = Arc::new(AtomicWaker::new());
+                    let terminated = Arc::new(AtomicBool::new(false));
+                    let active_guest_interrupt = Arc::new(Mutex::new(None));
+                    let inspector = Arc::new(OnceLock::new());
+                    let state = Rc::new(RuntimeState {
+                        op_state: Rc::new(RefCell::new(OpState::new(Arc::clone(&waker)))),
+                        max_op_argument_bytes: bg_max_arg_bytes,
+                        ops: make_ops(),
+                        pending_ops: RefCell::new(FuturesUnordered::new()),
+                        pending_meta: RefCell::new(HashMap::new()),
+                        next_pending_id: RefCell::new(1),
+                        waker,
+                        loader: Rc::new(NoModules),
+                        modules: RefCell::new(ModuleMap::default()),
+                        precompiled_worker: RefCell::new(None),
+                        wasm: RefCell::new(WasmHostState::new(bg_max_heap)),
+                        terminated,
+                        active_guest_interrupt,
+                        inspector,
+                        last_wire_out: RefCell::new(Vec::new()),
+                        pending_bytes_fallback: RefCell::new(None),
+                    });
+                    if let Ok((test_vm, _)) =
+                        instantiate_vm_and_capture(&bg_runtime, &state, bg_max_heap, &bg_snap)
+                    {
+                        guard.finished = true;
+                        drop(test_vm);
+                    }
+                    drop(state);
+                    reclaim_process_allocator_pages();
+                    reclaim_cold_file_backed_pages();
+                });
+            if spawn_res.is_err() {
+                let mut guard = PendingSnapshotGuard {
+                    target: &heap_snapshot,
+                    finished: false,
+                };
+                let (test_vm, _) = instantiate_vm_and_capture(
+                    &runtime,
+                    &self.state,
+                    self.max_heap_bytes,
+                    &heap_snapshot,
+                )?;
+                guard.finished = true;
+                drop(test_vm);
+                reclaim_process_allocator_pages();
+                reclaim_cold_file_backed_pages();
+            }
+        } else {
+            // Pre-warm synchronously for dynamically-compiled snapshots so invalid
+            // custom bootstrap JS fails eagerly inside `.snapshot()`.
+            let mut guard = PendingSnapshotGuard {
+                target: &heap_snapshot,
+                finished: false,
+            };
+            let (test_vm, _) = instantiate_vm_and_capture(
+                &runtime,
+                &self.state,
+                self.max_heap_bytes,
+                &heap_snapshot,
+            )?;
+            guard.finished = true;
+            drop(test_vm);
+            reclaim_process_allocator_pages();
+            reclaim_cold_file_backed_pages();
+        }
 
         let mut blob = Vec::with_capacity(16);
         blob.extend_from_slice(SNAPSHOT_MAGIC);
@@ -2967,12 +3225,46 @@ fn lookup_snapshot(blob: &[u8], ops: &[OpDecl]) -> Result<Arc<CompiledSnapshot>,
     Ok(snap)
 }
 
+fn instantiate_vm_and_capture(
+    embedded: &Arc<CompiledProgram>,
+    state: &Rc<RuntimeState>,
+    max_heap_bytes: usize,
+    capture_into: &BootstrapHeapSnapshot,
+) -> Result<(LiveVm, wasmtime::InterruptHandle), Error> {
+    instantiate_vm_inner(
+        embedded,
+        state,
+        max_heap_bytes,
+        true,
+        None,
+        Some(capture_into),
+    )
+}
+
 fn instantiate_vm(
     embedded: &Arc<CompiledProgram>,
     state: &Rc<RuntimeState>,
     max_heap_bytes: usize,
     run_snapshot_export: bool,
     compiled_snap: Option<&CompiledSnapshot>,
+) -> Result<(LiveVm, wasmtime::InterruptHandle), Error> {
+    instantiate_vm_inner(
+        embedded,
+        state,
+        max_heap_bytes,
+        run_snapshot_export,
+        compiled_snap,
+        None,
+    )
+}
+
+fn instantiate_vm_inner(
+    embedded: &Arc<CompiledProgram>,
+    state: &Rc<RuntimeState>,
+    max_heap_bytes: usize,
+    run_snapshot_export: bool,
+    compiled_snap: Option<&CompiledSnapshot>,
+    capture_into: Option<&BootstrapHeapSnapshot>,
 ) -> Result<(LiveVm, wasmtime::InterruptHandle), Error> {
     let engine = shared_engine()?;
     let mut store_state = embedded
@@ -3002,12 +3294,12 @@ fn instantiate_vm(
         .map_err(|e| Error::new(format!("scriptw instantiate failed: {e}")))?;
 
     // Fast path: restore compacted post-bootstrap GC heap + globals/tables/memories directly
-    // via `StoreSnapshot` (~1.5 ms) instead of re-executing `initialize()` + `__dd_run_snapshot`.
+    // via `StoreSnapshot` (~1.0 ms) instead of re-executing `initialize()` + `__dd_run_snapshot`.
     if run_snapshot_export
+        && capture_into.is_none()
         && let Some(snap_holder) = compiled_snap
-        && let Some(compressed_snap) = snap_holder.heap_snapshot.get()
+        && let Some((captured_budget, heap_snap)) = snap_holder.heap_snapshot.load(engine)?
     {
-        let heap_snap = compressed_snap.load(engine)?;
         let restored = instance
             .restore_snapshot(&mut store, &heap_snap)
             .map_err(|e| {
@@ -3025,7 +3317,7 @@ fn instantiate_vm(
             instance,
             exports,
         };
-        if state.max_op_argument_bytes != compressed_snap.captured_budget {
+        if state.max_op_argument_bytes != captured_budget {
             let budget_v = vm
                 .instance
                 .value(
@@ -3130,14 +3422,12 @@ fn instantiate_vm(
     // objects remain in the compacted Old Space heap.
     drop(init_fn);
     if run_snapshot_export {
-        if let Some(snap_holder) = compiled_snap {
+        if let Some(target) = capture_into {
             let export_refs = vm.exports.as_refs();
-            if let Ok(captured) = vm.instance.capture_snapshot(&mut vm.store, &export_refs)
-                && let Some(compressed) =
-                    CompressedHeapSnapshot::from_captured(state.max_op_argument_bytes, captured)
-            {
-                let _ = snap_holder.heap_snapshot.set(compressed);
+            if let Ok(captured) = vm.instance.capture_snapshot(&mut vm.store, &export_refs) {
+                target.finish_warm(state.max_op_argument_bytes, captured);
             } else {
+                target.finish_failed();
                 let _ = vm.store.gc(None);
             }
         } else {
@@ -4509,5 +4799,38 @@ mod memory_reclaim_tests {
         reclaim_process_allocator_pages();
         assert_eq!(sentinel.len(), 256 * 1024);
         assert!(sentinel.iter().all(|&b| b == 42));
+    }
+
+    #[cfg(feature = "js-compiler")]
+    #[test]
+    fn bootstrap_heap_snapshot_stays_warm_then_evicts_and_restores_cleanly() {
+        let mut creator = JsRuntime::new_for_snapshot(RuntimeOptions::default())
+            .expect("create snapshot runtime");
+        creator
+            .execute_script("init.js", "globalThis.__snap_answer = 42;")
+            .expect("execute snapshot init");
+        let blob: &'static [u8] = Box::leak(creator.snapshot().expect("build snapshot"));
+
+        // Immediate idle check with a long threshold must NOT evict while active.
+        assert!(!reclaim_idle_bootstrap_snapshots(Some(
+            Duration::from_secs(60)
+        )));
+
+        // Force idle eviction (Warm -> Cold compressed) and verify subsequent restore works.
+        assert!(reclaim_idle_bootstrap_snapshots(None));
+        assert!(!reclaim_idle_bootstrap_snapshots(None));
+
+        let mut rt = JsRuntime::new(RuntimeOptions {
+            startup_snapshot: Some(blob),
+            ..Default::default()
+        })
+        .expect("restore from cold compressed snapshot");
+        let val = rt
+            .execute_script("check.js", "globalThis.__snap_answer")
+            .expect("read snapshot global");
+        assert_eq!(rt.value_to_string(&val).expect("value_to_string"), "42");
+
+        // Second eviction drops the re-promoted Warm handle immediately (compressed cached).
+        assert!(reclaim_idle_bootstrap_snapshots(None));
     }
 }

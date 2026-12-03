@@ -963,6 +963,20 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             IdleTurn::Collect => {
                                                 if local_isolate.can_collect() {
                                                     runtime.reclaim_inactive_gc_space();
+                                                    let evicted = dd_v8::reclaim_idle_bootstrap_snapshots(Some(
+                                                        std::time::Duration::from_millis(200),
+                                                    ));
+                                                    if evicted {
+                                                        dd_v8::reclaim_process_allocator_pages();
+                                                    }
+                                                    static RECLAIMED_COLD_PAGES_ONCE: std::sync::atomic::AtomicBool =
+                                                        std::sync::atomic::AtomicBool::new(false);
+                                                    if !RECLAIMED_COLD_PAGES_ONCE
+                                                        .swap(true, std::sync::atomic::Ordering::AcqRel)
+                                                    {
+                                                        dd_v8::reclaim_process_allocator_pages();
+                                                        dd_v8::reclaim_cold_file_backed_pages();
+                                                    }
                                                     gc_reclaimed_while_idle = true;
                                                 }
                                             }

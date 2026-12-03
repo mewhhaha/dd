@@ -232,7 +232,15 @@ impl ControlStore {
     }
 
     async fn migrate(&self) -> Result<()> {
-        self.reject_unrecognized_existing_schema().await?;
+        let conn = self.connect().await?;
+        let already_current = Self::inspect_existing_schema(&conn).await?;
+        if already_current && Self::validate_v1_schema_on(&conn).await.is_ok() {
+            return Ok(());
+        }
+        // Keep the underlying Turso `Database` alive across the DDL transaction and
+        // schema verification so startup opens `control.db` once instead of three times.
+        let _db_pin = Arc::clone(&conn._database);
+        drop(conn);
         self.with_write_transaction(|tx| {
             Box::pin(async move {
                 tx.execute(
@@ -323,11 +331,11 @@ impl ControlStore {
             })
         })
         .await?;
-        self.validate_v1_schema().await
+        let verify_conn = self.connect().await?;
+        Self::validate_v1_schema_on(&verify_conn).await
     }
 
-    async fn reject_unrecognized_existing_schema(&self) -> Result<()> {
-        let conn = self.connect().await?;
+    async fn inspect_existing_schema(conn: &ControlConnection) -> Result<bool> {
         let mut migrations = conn
             .query(
                 "SELECT 1 FROM sqlite_schema
@@ -356,7 +364,7 @@ impl ControlStore {
                     "unsupported future control database schema version {version}"
                 )));
             }
-            return Ok(());
+            return Ok(true);
         }
 
         let mut tables = conn
@@ -373,11 +381,10 @@ impl ControlStore {
                 "unrecognized control database format: table {name} exists without migration state"
             )));
         }
-        Ok(())
+        Ok(false)
     }
 
-    async fn validate_v1_schema(&self) -> Result<()> {
-        let conn = self.connect().await?;
+    async fn validate_v1_schema_on(conn: &ControlConnection) -> Result<()> {
         for &(table, expected_columns) in CONTROL_V1_TABLE_COLUMNS {
             let mut rows = conn
                 .query(&format!("PRAGMA table_info({table})"), ())

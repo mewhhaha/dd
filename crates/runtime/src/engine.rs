@@ -81,17 +81,27 @@ fn record_bootstrap_runtime(ops: Vec<OpDecl>) -> Result<JsRuntime> {
 /// Builds (once per process) the AOT-compiled snapshot every isolate starts from:
 /// all 20 Web Platform scripts, primordials, core, web/init, dd bootstrap, and
 /// execute_worker compiled directly into native machine code by Scriptw + wtime.
+///
+/// For build-time precompiled bootstrap images (`dd_bootstrap.wtmn`), this loads
+/// the native program synchronously (~2 ms) and captures the compacted GC heap
+/// snapshot on a background thread so process startup binds TCP without waiting
+/// for bootstrap execution or compression.
 pub async fn build_bootstrap_snapshot() -> Result<&'static [u8]> {
+    tokio::task::spawn_blocking(build_bootstrap_snapshot_sync)
+        .await
+        .map_err(|error| {
+            PlatformError::internal(format!("bootstrap snapshot task failed: {error}"))
+        })?
+}
+
+fn build_bootstrap_snapshot_sync() -> Result<&'static [u8]> {
     crate::ops::init_process_clock();
     BOOTSTRAP_SNAPSHOT
         .get_or_init(|| {
             crate::external_assets::register_bootstrap_bundle()?;
-            let result = record_bootstrap_runtime(runtime_ops())?
-                .snapshot()
-                .map_err(runtime_error);
-            dd_v8::reclaim_process_allocator_pages();
-            dd_v8::reclaim_cold_file_backed_pages();
-            result
+            record_bootstrap_runtime(runtime_ops())?
+                .snapshot_with_background_prewarm(runtime_ops)
+                .map_err(runtime_error)
         })
         .as_deref()
         .map_err(Clone::clone)

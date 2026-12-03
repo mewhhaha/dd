@@ -270,6 +270,7 @@ async fn serve_listener(
                 let runtime = state.runtime.clone();
                 let connection_affinity = affinity.clone();
                 let active_guard = ActiveConnectionGuard::new(Arc::clone(&active_connections));
+                let idle_connections = Arc::clone(&active_connections);
                 let reclaimed_version = Arc::clone(&reclaimed_catalog_version);
                 let connection = async move {
                     fast_http1::serve_public_connection(
@@ -292,8 +293,25 @@ async fn serve_listener(
                         && reclaimed_version.swap(catalog_version, Ordering::AcqRel)
                             != catalog_version
                     {
+                        runtime::reclaim_idle_bootstrap_snapshots(Some(
+                            std::time::Duration::from_millis(150),
+                        ));
                         runtime::reclaim_process_allocator_pages();
                         runtime::reclaim_cold_host_text_pages();
+                        // If a burst of cold starts happened within the last 150 ms, schedule a
+                        // single deferred idle sweep so resting PSS still drops once the burst ends.
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+                            if idle_connections.load(Ordering::Acquire) == 0
+                                && state.operations.active_requests() == 0
+                                && runtime::reclaim_idle_bootstrap_snapshots(Some(
+                                    std::time::Duration::from_millis(150),
+                                ))
+                            {
+                                runtime::reclaim_process_allocator_pages();
+                            }
+                        });
                     }
                 };
                 tokio::spawn(worker_connection::serve(runtime, affinity, connection));

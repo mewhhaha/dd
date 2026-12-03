@@ -349,6 +349,9 @@ impl WorkerManager {
             }
             self.cleanup_drained_generations_for(&worker_name);
         }
+        if dd_v8::reclaim_idle_bootstrap_snapshots(Some(Duration::from_millis(500))) {
+            dd_v8::reclaim_process_allocator_pages();
+        }
     }
 
     pub(super) fn oldest_idle_isolate(&self) -> Option<(Instant, Arc<str>, u64, u64)> {

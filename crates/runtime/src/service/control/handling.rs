@@ -479,6 +479,21 @@ impl WorkerManager {
                 self.handle_isolate_exited(&worker_name, generation, isolate_id);
                 self.dispatch_pool(&worker_name, generation, event_tx);
                 self.cleanup_drained_generations_for(&worker_name);
+                // When the last live isolate scales down to zero, evict any warm
+                // decoded bootstrap heap snapshot and drop cold executable/allocator
+                // pages so idle multi-tenant memory drops back near empty-server PSS.
+                if self.regular_isolate_slots_used() == 0 && self.exiting_isolate_slots.is_empty() {
+                    let reclaim = || {
+                        dd_v8::reclaim_idle_bootstrap_snapshots(None);
+                        dd_v8::reclaim_process_allocator_pages();
+                        dd_v8::reclaim_cold_file_backed_pages();
+                    };
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        drop(handle.spawn_blocking(reclaim));
+                    } else {
+                        reclaim();
+                    }
+                }
             }
             RuntimeEvent::MemoryOutboxDelivery {
                 shard_index,

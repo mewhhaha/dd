@@ -255,10 +255,17 @@ impl RuntimeService {
                 ))
             })?;
 
-        let state_store =
-            ::storage::state::StateStore::open(storage.store_dir.join("state")).await?;
-        let control_store = ControlStore::open(&storage.store_dir).await?;
-        let bootstrap_snapshot = build_bootstrap_snapshot().await?;
+        let cache_config = CacheConfig {
+            max_entries: runtime.cache_max_entries,
+            max_bytes: runtime.cache_max_bytes,
+            default_ttl: runtime.cache_default_ttl,
+        };
+        let (state_store, control_store, bootstrap_snapshot, cache_store) = tokio::try_join!(
+            ::storage::state::StateStore::open(storage.store_dir.join("state")),
+            ControlStore::open(&storage.store_dir),
+            build_bootstrap_snapshot(),
+            CacheStore::open(storage.store_dir.join("cache.db"), cache_config),
+        )?;
         let kv_store = KvStore::from_state(Arc::clone(&state_store));
         kv_store.set_profile_enabled(runtime.kv_profile_enabled);
         kv_store.set_read_cache_limits(
@@ -272,15 +279,6 @@ impl RuntimeService {
             storage.memory_snapshot_cache_max_bytes,
         );
         memory_store.set_profile_enabled(runtime.memory_profile_enabled);
-        let cache_store = CacheStore::open(
-            storage.store_dir.join("cache.db"),
-            CacheConfig {
-                max_entries: runtime.cache_max_entries,
-                max_bytes: runtime.cache_max_bytes,
-                default_ttl: runtime.cache_default_ttl,
-            },
-        )
-        .await?;
         let (sender, receiver) = mpsc::channel(256);
         let (fast_sender, cancel_receiver) = mpsc::channel(RUNTIME_FAST_COMMAND_CHANNEL_CAPACITY);
         let (cancel_sender, cancellation_receiver) = mpsc::unbounded_channel();
@@ -404,8 +402,19 @@ impl RuntimeService {
             return Ok(());
         }
         let now_ms = epoch_ms_i64()?;
+        let active = self.control_store.active_deployments().await?;
+        if active.is_empty() {
+            return Ok(());
+        }
+        let prior_failures: std::collections::HashSet<String> = self
+            .control_store
+            .restore_failures()
+            .await?
+            .into_iter()
+            .map(|entry| entry.worker)
+            .collect();
         let mut restored = 0usize;
-        for stored in self.control_store.active_deployments().await? {
+        for stored in active {
             if stored
                 .expires_at_ms
                 .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
@@ -436,9 +445,11 @@ impl RuntimeService {
                 })
                 .await;
             let diagnostic = restore_result.as_ref().map(|_| ()).map_err(Clone::clone);
-            self.control_store
-                .record_restore_result(&worker, Some(&deployment_id), &diagnostic)
-                .await?;
+            if diagnostic.is_err() || prior_failures.contains(&worker) {
+                self.control_store
+                    .record_restore_result(&worker, Some(&deployment_id), &diagnostic)
+                    .await?;
+            }
             match restore_result {
                 Ok(restored_id) => {
                     restored += 1;
