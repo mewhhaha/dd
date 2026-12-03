@@ -26,6 +26,7 @@ pub(super) struct WorkerManager {
     pub(super) stream_registrations: HashMap<String, StreamRegistration>,
     pub(super) response_byte_budget: Arc<tokio::sync::Semaphore>,
     pub(super) admission: Arc<RuntimeAdmission>,
+    pub(super) direct_pool: Arc<ArcSwapOption<super::direct::DirectPool>>,
     pub(super) worker_http_lanes: crate::worker_http::WorkerHttpLanes,
     pub(super) revalidation_keys: HashSet<String>,
     pub(super) revalidation_requests: HashMap<String, String>,
@@ -611,7 +612,7 @@ pub(super) struct FinishRequest {
     pub(super) finished_at: Instant,
     pub(super) wait_until_count: usize,
     pub(super) completed_stream_body: Option<Bytes>,
-    pub(super) body_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    pub(super) body_permit: Option<crate::ops::ResponseBytePermit>,
     pub(super) known_content_type: Option<&'static str>,
     pub(super) result: Result<WorkerOutput>,
 }
@@ -682,6 +683,7 @@ pub(super) struct IsolateThreadStart {
     pub(super) source: crate::ops::WorkerSource,
     pub(super) module_registry: crate::module_registry::ModuleRegistry,
     pub(super) deployment_config: Arc<crate::ops::WorkerDeploymentPayload>,
+    pub(super) request_context: RequestExecutionContext,
     pub(super) policy: crate::engine::IsolatePolicy,
     pub(super) console: crate::ops::WorkerConsoleSink,
     pub(super) inspector: Option<InspectorRegistry>,
@@ -755,6 +757,7 @@ pub(super) struct IsolateHandle {
     pub(super) slot_starting: Arc<AtomicBool>,
     pub(super) id: u64,
     pub(super) sender: mpsc::Sender<IsolateCommand>,
+    pub(super) direct: Arc<super::direct::DirectIsolate>,
     pub(super) v8_handle: Arc<StdMutex<Option<dd_v8::RuntimeHandle>>>,
     pub(super) startup: IsolateStartup,
     pub(super) hibernated: bool,
@@ -774,7 +777,36 @@ pub(super) struct PendingWaitUntil {
 }
 
 impl IsolateHandle {
+    #[inline]
+    pub(super) fn total_inflight(&self) -> usize {
+        self.inflight_count + self.direct.direct_inflight()
+    }
+
+    #[inline]
+    pub(super) fn total_wait_until(&self) -> usize {
+        self.pending_wait_until.len() + self.direct.direct_wait_until()
+    }
+
+    #[inline]
+    pub(super) fn is_idle(&self) -> bool {
+        self.total_inflight() == 0
+            && self.total_wait_until() == 0
+            && self.active_websocket_sessions == 0
+    }
+
+    #[inline]
+    pub(super) fn effective_last_used_at(&self) -> Instant {
+        self.direct.last_used_instant(self.last_used_at)
+    }
+
+    #[inline]
+    pub(super) fn total_served_requests(&self) -> u64 {
+        self.served_requests
+            .saturating_add(self.direct.served_requests())
+    }
+
     pub(super) fn request_shutdown(&self) {
+        self.direct.set_accepting(false);
         self.shutdown.send_replace(());
         if let Some(handle) = self
             .v8_handle
@@ -784,6 +816,12 @@ impl IsolateHandle {
         {
             handle.terminate_execution();
         }
+    }
+
+    pub(super) fn fail_and_shutdown(&self, error: PlatformError) {
+        self.direct.set_accepting(false);
+        self.direct.set_failure(error);
+        self.request_shutdown();
     }
 }
 

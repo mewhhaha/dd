@@ -23,10 +23,10 @@ pub use external_assets::{
 };
 pub use kv::KvStore;
 pub use memory::{MemoryBatchMutation, MemoryStore};
-pub use ops::{WorkerConsoleLevel, WorkerConsoleLine};
+pub use ops::{ResponseBytePermit, WorkerConsoleLevel, WorkerConsoleLine};
 pub use service::{
-    FrontCacheDeployment, InspectorMode, InspectorSession, InspectorTarget, InvocationTarget,
-    InvokeRequestBodyReceiver, IoHibernationStorage, PendingDirectStream,
+    BorrowedDirectStream, FrontCacheDeployment, InspectorMode, InspectorSession, InspectorTarget,
+    InvocationTarget, InvokeRequestBodyReceiver, IoHibernationStorage, PendingDirectStream,
     PublicRouteAssetResolution, PublicWorkerRoute, RuntimeAdminSnapshot, RuntimeCheckpointResult,
     RuntimeConfig, RuntimeReadiness, RuntimeRestoreFailure, RuntimeService, RuntimeServiceConfig,
     RuntimeStorageConfig, RuntimeWorkerStatus, WebSocketFrameLease, WebSocketFrameOutput,

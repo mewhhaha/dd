@@ -14,22 +14,78 @@ pub struct WebSocketSession {
     pub started_at: Instant,
 }
 
+const ACTIVE_REQUEST_SHARDS: usize = 32;
+
+#[repr(align(64))]
+#[derive(Default)]
+struct CachePaddedAtomicUsize(AtomicUsize);
+
+fn current_active_request_shard() -> usize {
+    static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT_SHARD.fetch_add(1, Ordering::Relaxed) & (ACTIVE_REQUEST_SHARDS - 1);
+    }
+    SHARD.with(|shard| *shard)
+}
+
 #[derive(Clone, Default)]
 pub struct OperationalState {
     inner: Arc<OperationalStateInner>,
 }
 
-#[derive(Default)]
 struct OperationalStateInner {
     draining: AtomicBool,
     shutting_down: AtomicBool,
-    active_requests: AtomicUsize,
     active_control_operations: AtomicUsize,
     drained: Notify,
+    active_request_shards: [CachePaddedAtomicUsize; ACTIVE_REQUEST_SHARDS],
+}
+
+impl Default for OperationalStateInner {
+    fn default() -> Self {
+        Self {
+            draining: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            active_control_operations: AtomicUsize::new(0),
+            drained: Notify::new(),
+            active_request_shards: std::array::from_fn(|_| CachePaddedAtomicUsize::default()),
+        }
+    }
+}
+
+impl OperationalStateInner {
+    #[inline]
+    fn is_draining_or_shutting_down(&self) -> bool {
+        self.draining.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire)
+    }
+
+    fn sum_active_requests(&self) -> usize {
+        self.active_request_shards
+            .iter()
+            .map(|shard| shard.0.load(Ordering::SeqCst))
+            .sum()
+    }
+
+    #[inline]
+    fn finish_request_shard(&self, shard: usize) {
+        self.active_request_shards[shard]
+            .0
+            .fetch_sub(1, Ordering::SeqCst);
+        if self.draining.load(Ordering::SeqCst) && self.sum_active_requests() == 0 {
+            self.drained.notify_waiters();
+        }
+    }
 }
 
 pub struct ActiveRequestGuard {
     inner: Arc<OperationalStateInner>,
+    shard: usize,
+    active: bool,
+}
+
+pub struct ScopedActiveRequestGuard<'a> {
+    inner: &'a OperationalStateInner,
+    shard: usize,
     active: bool,
 }
 
@@ -63,7 +119,7 @@ impl OperationalState {
     }
 
     pub fn active_requests(&self) -> usize {
-        self.inner.active_requests.load(Ordering::Acquire)
+        self.inner.sum_active_requests()
     }
 
     pub fn active_control_operations(&self) -> usize {
@@ -80,18 +136,50 @@ impl OperationalState {
     }
 
     pub fn try_begin_request(&self) -> Option<ActiveRequestGuard> {
-        if self.is_draining() || self.is_shutting_down() {
+        if self.inner.is_draining_or_shutting_down() {
             return None;
         }
 
-        self.inner.active_requests.fetch_add(1, Ordering::AcqRel);
-        if self.is_draining() || self.is_shutting_down() {
-            self.request_finished();
+        let shard = current_active_request_shard();
+        self.inner.active_request_shards[shard]
+            .0
+            .fetch_add(1, Ordering::SeqCst);
+        if self.inner.draining.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            self.inner.finish_request_shard(shard);
             return None;
         }
 
         Some(ActiveRequestGuard {
             inner: Arc::clone(&self.inner),
+            shard,
+            active: true,
+        })
+    }
+
+    /// Borrowed fast-path request guard that avoids `Arc::clone`/`Arc::drop`
+    /// atomic refcount traffic on keep-alive connections.
+    #[inline]
+    pub fn try_begin_request_scoped(&self) -> Option<ScopedActiveRequestGuard<'_>> {
+        if self.inner.is_draining_or_shutting_down() {
+            return None;
+        }
+
+        let shard = current_active_request_shard();
+        self.inner.active_request_shards[shard]
+            .0
+            .fetch_add(1, Ordering::SeqCst);
+        if self.inner.draining.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            self.inner.finish_request_shard(shard);
+            return None;
+        }
+
+        Some(ScopedActiveRequestGuard {
+            inner: &self.inner,
+            shard,
             active: true,
         })
     }
@@ -103,14 +191,14 @@ impl OperationalState {
     }
 
     pub fn begin_drain(&self) {
-        self.inner.draining.store(true, Ordering::Release);
+        self.inner.draining.store(true, Ordering::SeqCst);
         if self.active_requests() == 0 {
             self.inner.drained.notify_waiters();
         }
     }
 
     pub fn begin_shutdown(&self) {
-        self.inner.shutting_down.store(true, Ordering::Release);
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
         self.begin_drain();
     }
 
@@ -118,7 +206,7 @@ impl OperationalState {
         if self.is_shutting_down() {
             return false;
         }
-        self.inner.draining.store(false, Ordering::Release);
+        self.inner.draining.store(false, Ordering::SeqCst);
         true
     }
 
@@ -137,12 +225,6 @@ impl OperationalState {
         };
         tokio::time::timeout(timeout, wait).await.is_ok()
     }
-
-    fn request_finished(&self) {
-        if self.inner.active_requests.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.inner.drained.notify_waiters();
-        }
-    }
 }
 
 impl ActiveRequestGuard {
@@ -151,13 +233,29 @@ impl ActiveRequestGuard {
             return;
         }
         self.active = false;
-        if self.inner.active_requests.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.inner.drained.notify_waiters();
-        }
+        self.inner.finish_request_shard(self.shard);
     }
 }
 
 impl Drop for ActiveRequestGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+impl ScopedActiveRequestGuard<'_> {
+    #[inline]
+    pub fn finish(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        self.inner.finish_request_shard(self.shard);
+    }
+}
+
+impl Drop for ScopedActiveRequestGuard<'_> {
+    #[inline]
     fn drop(&mut self) {
         self.finish();
     }

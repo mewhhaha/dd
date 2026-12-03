@@ -9,6 +9,111 @@ pub(crate) struct CacheMatch {
     body_handle: u32,
 }
 
+const CACHE_L1_SLOTS: usize = 64;
+const CACHE_L1_MAX_BODY_BYTES: usize = 64 * 1024;
+
+struct CacheLocalEntry {
+    shard: usize,
+    epoch: u64,
+    expires_at_ms: i64,
+    swr_until_ms: i64,
+    cache_name: Box<str>,
+    method: Box<str>,
+    url: Box<str>,
+    status: u16,
+    flat_headers: Box<str>,
+    body: Box<[u8]>,
+}
+
+/// Per-isolate epoch-validated direct-mapped L1 cache for Vary-free Cache API
+/// hits. Lazily allocated on first hit so workers that do not use Cache API pay
+/// zero bytes.
+#[derive(Default)]
+pub(crate) struct CacheLocalL1 {
+    slots: Option<Box<[Option<CacheLocalEntry>; CACHE_L1_SLOTS]>>,
+}
+
+impl CacheLocalL1 {
+    #[inline]
+    fn slot_index(cache_name: &str, method: &str, url: &str) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for part in [cache_name.as_bytes(), method.as_bytes(), url.as_bytes()] {
+            for &byte in part {
+                h ^= u64::from(byte);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        ((h ^ (h >> 32)) as usize) & (CACHE_L1_SLOTS - 1)
+    }
+
+    #[inline]
+    fn normalize_method(method: &str) -> Option<&'static str> {
+        let trimmed = method.trim();
+        if trimmed.eq_ignore_ascii_case("GET") {
+            Some("GET")
+        } else if trimmed.eq_ignore_ascii_case("HEAD") {
+            Some("HEAD")
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn lookup(
+        &self,
+        store: &CacheStore,
+        cache_name: &str,
+        method: &str,
+        url: &str,
+    ) -> Option<&CacheLocalEntry> {
+        let slots = self.slots.as_ref()?;
+        let entry = slots[Self::slot_index(cache_name, method, url)].as_ref()?;
+        if entry.cache_name.as_ref() == cache_name
+            && entry.method.as_ref() == method
+            && entry.url.as_ref() == url
+            && store.hot_shard_epoch(entry.shard) == entry.epoch
+        {
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(
+        &mut self,
+        meta: storage::cache::HotCacheL1Meta,
+        cache_name: &str,
+        method: &str,
+        url: &str,
+        status: u16,
+        flat_headers: &str,
+        body: &[u8],
+    ) {
+        if body.len() > CACHE_L1_MAX_BODY_BYTES {
+            return;
+        }
+        let slot = Self::slot_index(cache_name, method, url);
+        let slots = self
+            .slots
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        slots[slot] = Some(CacheLocalEntry {
+            shard: meta.shard,
+            epoch: meta.shard_epoch,
+            expires_at_ms: meta.expires_at_ms,
+            swr_until_ms: meta.swr_until_ms,
+            cache_name: cache_name.into(),
+            method: method.into(),
+            url: url.into(),
+            status,
+            flat_headers: flat_headers.into(),
+            body: body.into(),
+        });
+    }
+}
+
 /// Synchronous hot-cache probe for `caches.*.match()`:
 /// - `""` when SQLite disk fallback is required (leaves `headers_handle` intact)
 /// - `"N<now>,<perf>"` on confirmed miss with no on-disk cache DB
@@ -21,6 +126,56 @@ pub(crate) fn op_cache_match_hot(
     headers_handle: u32,
     bypass_stale: u32,
 ) -> std::result::Result<String, OpError> {
+    let trimmed_cache = cache_name.trim();
+    let normalized_method = CacheLocalL1::normalize_method(&method);
+    let can_use_l1 = normalized_method.is_some()
+        && (headers_handle == 0
+            || !state
+                .borrow::<HttpPreparedHeaders>()
+                .has_cache_control(headers_handle));
+
+    if can_use_l1 && let Some(norm_method) = normalized_method {
+        let time = current_time_boundary();
+        let now_ms = time.now_ms as i64;
+        let l1_hit = {
+            let store = state.borrow::<CacheStore>();
+            state
+                .try_borrow::<CacheLocalL1>()
+                .and_then(|l1| l1.lookup(store, trimmed_cache, norm_method, &url))
+                .and_then(|entry| {
+                    let revalidate = if now_ms <= entry.expires_at_ms {
+                        false
+                    } else if bypass_stale == 0
+                        && now_ms <= entry.swr_until_ms
+                        && entry.swr_until_ms > entry.expires_at_ms
+                    {
+                        true
+                    } else {
+                        return None;
+                    };
+                    let mut bodies = state.borrow::<HttpPreparedBodies>().clone();
+                    let body_handle = bodies.try_insert(Bytes::copy_from_slice(&entry.body));
+                    Some(
+                        (
+                            entry.status,
+                            revalidate,
+                            entry.flat_headers.as_ref(),
+                            body_handle,
+                        )
+                            .into_l1_string(time),
+                    )
+                })
+        };
+        if let Some(out) = l1_hit {
+            if headers_handle != 0 {
+                let _ = state
+                    .borrow_mut::<HttpPreparedHeaders>()
+                    .take(headers_handle);
+            }
+            return out;
+        }
+    }
+
     let headers = if headers_handle == 0 {
         Vec::new()
     } else {
@@ -31,7 +186,7 @@ pub(crate) fn op_cache_match_hot(
     };
     let scoped_name = {
         let worker = &state.borrow::<WorkerCacheNamespace>().0;
-        format!("worker:{worker}:{}", cache_name.trim())
+        format!("worker:{worker}:{trimmed_cache}")
     };
     let request = CacheRequest {
         cache_name: scoped_name,
@@ -65,6 +220,19 @@ pub(crate) fn op_cache_match_hot(
     let Some(flat_headers) = hit.flat_headers else {
         return Ok(String::new());
     };
+    if let (Some(meta), Some(norm_method)) = (hit.l1_meta, normalized_method)
+        && let Some(l1) = state.try_borrow_mut::<CacheLocalL1>()
+    {
+        l1.insert(
+            meta,
+            trimmed_cache,
+            norm_method,
+            &request.url,
+            hit.status,
+            &flat_headers,
+            &hit.body,
+        );
+    }
     if headers_handle != 0 {
         let _ = state
             .borrow_mut::<HttpPreparedHeaders>()
@@ -87,6 +255,30 @@ pub(crate) fn op_cache_match_hot(
         flat_headers,
     );
     Ok(out)
+}
+
+trait CacheL1Format {
+    fn into_l1_string(self, time: TimeBoundary) -> std::result::Result<String, OpError>;
+}
+
+impl CacheL1Format for (u16, bool, &str, std::result::Result<u32, OpError>) {
+    fn into_l1_string(self, time: TimeBoundary) -> std::result::Result<String, OpError> {
+        let (status, revalidate, flat_headers, body_handle) = self;
+        let body_handle = body_handle?;
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(64 + flat_headers.len());
+        let _ = write!(
+            out,
+            "H{},{},{},{},{}:{}",
+            status,
+            body_handle,
+            u8::from(revalidate),
+            time.now_ms,
+            time.perf_ms,
+            flat_headers,
+        );
+        Ok(out)
+    }
 }
 
 /// The cached response for a request, or `null` on a miss.
@@ -252,4 +444,127 @@ pub(crate) fn op_cache_revalidate(
             headers,
         }),
     );
+}
+
+#[cfg(test)]
+mod l1_tests {
+    use super::*;
+
+    fn extract_body_handle(encoded: &str) -> u32 {
+        assert!(
+            encoded.starts_with('H'),
+            "expected hot hit, got {encoded:?}"
+        );
+        let meta = encoded[1..].split(':').next().expect("meta");
+        meta.split(',')
+            .nth(1)
+            .expect("body_handle")
+            .parse()
+            .expect("u32")
+    }
+
+    #[tokio::test]
+    async fn cache_l1_cache_serves_hits_and_invalidates_immediately_on_put_and_delete() {
+        let dir = std::env::temp_dir().join(format!("dd-cache-l1-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store = CacheStore::open(dir.join("cache.db"), crate::cache::CacheConfig::default())
+            .await
+            .expect("cache store");
+        let req = CacheRequest {
+            cache_name: "worker:worker-a:default".to_string(),
+            method: "GET".to_string(),
+            url: "https://example.com/item".to_string(),
+            headers: Vec::new(),
+            bypass_stale: false,
+        };
+        let put_v1 = store
+            .put(
+                &req,
+                CacheResponse {
+                    status: 200,
+                    headers: vec![
+                        ("content-type".to_string(), "text/plain".to_string()),
+                        ("cache-control".to_string(), "max-age=60".to_string()),
+                    ],
+                    body: Bytes::from_static(b"body-v1"),
+                },
+            )
+            .await
+            .expect("put v1");
+        assert!(put_v1);
+
+        let mut op_state = OpState::default();
+        op_state.put(store.clone());
+        op_state.put(WorkerCacheNamespace("worker-a".to_string()));
+        op_state.put(HttpPreparedBodies::default());
+        op_state.put(HttpPreparedHeaders::default());
+        op_state.put(CacheLocalL1::default());
+
+        // First call populates L1, second call serves directly from L1.
+        for _ in 0..2 {
+            let encoded = op_cache_match_hot(
+                &mut op_state,
+                "default".to_string(),
+                "GET".to_string(),
+                "https://example.com/item".to_string(),
+                0,
+                0,
+            )
+            .expect("match v1");
+            let handle = extract_body_handle(&encoded);
+            let body = op_state
+                .borrow_mut::<HttpPreparedBodies>()
+                .take(handle)
+                .expect("body");
+            assert_eq!(body.as_ref(), b"body-v1");
+        }
+
+        // Overwrite immediately invalidates isolate L1.
+        store
+            .put(
+                &req,
+                CacheResponse {
+                    status: 200,
+                    headers: vec![
+                        ("content-type".to_string(), "text/plain".to_string()),
+                        ("cache-control".to_string(), "max-age=60".to_string()),
+                    ],
+                    body: Bytes::from_static(b"body-v2"),
+                },
+            )
+            .await
+            .expect("put v2");
+        let encoded = op_cache_match_hot(
+            &mut op_state,
+            "default".to_string(),
+            "GET".to_string(),
+            "https://example.com/item".to_string(),
+            0,
+            0,
+        )
+        .expect("match v2");
+        let handle = extract_body_handle(&encoded);
+        let body = op_state
+            .borrow_mut::<HttpPreparedBodies>()
+            .take(handle)
+            .expect("body");
+        assert_eq!(body.as_ref(), b"body-v2");
+
+        // Delete immediately invalidates L1 (no stale hit).
+        assert!(store.delete(&req).await.expect("delete"));
+        let after_delete = op_cache_match_hot(
+            &mut op_state,
+            "default".to_string(),
+            "GET".to_string(),
+            "https://example.com/item".to_string(),
+            0,
+            0,
+        )
+        .expect("match after delete");
+        assert!(
+            !after_delete.starts_with('H'),
+            "expected miss after delete, got {after_delete:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

@@ -268,7 +268,7 @@ fn read_handles_release_snapshots_and_keep_request_quotas_separate() {
     });
     let read = |request_context_handle| MemoryReadHandle {
         request_context_handle,
-        snapshot: Arc::clone(&snapshot),
+        snapshot: MemoryReadSnapshot::Shared(Arc::clone(&snapshot)),
     };
     let mut handles = MemoryReadHandles::default();
     let first = handles.insert(read(1), 1).unwrap();
@@ -320,4 +320,124 @@ fn memory_batch_handles_enforce_owner_count_limit() {
     handles.clear_owner(1);
     assert_eq!(handles.usage(1), 0);
     assert_eq!(handles.usage(2), 1);
+}
+
+#[tokio::test]
+async fn memory_l1_cache_serves_hits_and_invalidates_immediately_on_commit() {
+    let dir = std::env::temp_dir().join(format!("dd-mem-l1-{}", uuid::Uuid::new_v4()));
+    let state_store = storage::state::StateStore::open(dir.join("state"))
+        .await
+        .expect("state store");
+    let memory = MemoryStore::from_state(state_store);
+    let ns = crate::memory::worker_namespace("worker-a", "MEM");
+
+    memory
+        .apply_batch(
+            &ns,
+            "entity-1",
+            crate::memory::MemoryCommit {
+                mutations: vec![MemoryBatchMutation {
+                    key: "k".to_string(),
+                    value: Bytes::from_static(b"v1"),
+                    encoding: "utf8".to_string(),
+                    deleted: false,
+                }],
+                command_result: None,
+                outbox_effects: Vec::new(),
+                owner_epoch: None,
+                lease: None,
+            },
+        )
+        .await
+        .expect("seed v1");
+    let _ = memory.snapshot(&ns, "entity-1").await.expect("warm cache");
+
+    let mut op_state = OpState::default();
+    op_state.put(memory.clone());
+    op_state.put(WorkerCacheNamespace("worker-a".to_string()));
+    op_state.put(MemoryReadHandles::default());
+    op_state.put(MemoryHandlesTouched::default());
+    op_state.put(MemoryLocalL1::new(3));
+    op_state.put(RequestSecretContexts::default());
+    let req_handle =
+        register_request_secret_context(&mut op_state, RequestExecutionContext::default());
+
+    let hits_before = memory.cache_performance_snapshot().snapshot_hits;
+    // First cached read populates isolate-local L1.
+    let (h1, _, _) = op_memory_read_begin_cached(
+        &mut op_state,
+        req_handle,
+        "MEM".to_string(),
+        "entity-1".to_string(),
+    )
+    .expect("read 1");
+    assert_ne!(h1, 0);
+    assert_eq!(
+        op_memory_read_get_fast(&mut op_state, h1, "k".to_string()).expect("get 1"),
+        "Tv1"
+    );
+    op_memory_read_close(&mut op_state, h1);
+
+    // Second cached read hits isolate-local L1 and still records snapshot_hits.
+    let (h2, _, _) = op_memory_read_begin_cached(
+        &mut op_state,
+        req_handle,
+        "MEM".to_string(),
+        "entity-1".to_string(),
+    )
+    .expect("read 2");
+    assert_ne!(h2, 0);
+    assert!(matches!(
+        op_state
+            .borrow::<MemoryReadHandles>()
+            .get(h2)
+            .expect("h2")
+            .snapshot,
+        MemoryReadSnapshot::Local(_)
+    ));
+    assert_eq!(
+        op_memory_read_get_fast(&mut op_state, h2, "k".to_string()).expect("get 2"),
+        "Tv1"
+    );
+    op_memory_read_close(&mut op_state, h2);
+    assert_eq!(
+        memory.cache_performance_snapshot().snapshot_hits,
+        hits_before + 2
+    );
+
+    // A write from any isolate immediately invalidates the shard epoch.
+    memory
+        .apply_batch(
+            &ns,
+            "entity-1",
+            crate::memory::MemoryCommit {
+                mutations: vec![MemoryBatchMutation {
+                    key: "k".to_string(),
+                    value: Bytes::from_static(b"v2"),
+                    encoding: "utf8".to_string(),
+                    deleted: false,
+                }],
+                command_result: None,
+                outbox_effects: Vec::new(),
+                owner_epoch: None,
+                lease: None,
+            },
+        )
+        .await
+        .expect("update v2");
+
+    let (h3, _, _) = op_memory_read_begin_cached(
+        &mut op_state,
+        req_handle,
+        "MEM".to_string(),
+        "entity-1".to_string(),
+    )
+    .expect("read 3");
+    assert_ne!(h3, 0);
+    assert_eq!(
+        op_memory_read_get_fast(&mut op_state, h3, "k".to_string()).expect("get 3"),
+        "Tv2"
+    );
+    op_memory_read_close(&mut op_state, h3);
+    let _ = std::fs::remove_dir_all(dir);
 }

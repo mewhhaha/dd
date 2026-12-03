@@ -290,6 +290,44 @@ impl MemoryStore {
         Ok(self.cached_snapshot(cache_shard, namespace, memory_key))
     }
 
+    /// Synchronous shared-read cache lookup returning `(snapshot, limits_valid, shard, l1_epoch)`
+    /// so isolates can maintain an epoch-validated L1 read cache without shared
+    /// `RwLock` or `Arc` refcount contention.
+    pub fn try_cached_snapshot_with_epoch(
+        &self,
+        namespace: &str,
+        memory_key: &str,
+        hit_slot: usize,
+    ) -> Result<Option<CachedMemorySnapshot>> {
+        namespace_owner(namespace)?;
+        let cache_shard = cache_shard_2(namespace, memory_key);
+        let Some((snapshot, limits_valid, l1_epoch)) =
+            self.snapshots
+                .lookup_with_epoch(cache_shard, namespace, memory_key)
+        else {
+            return Ok(None);
+        };
+        self.profile
+            .record_hit_for_shard(hit_slot & (CACHE_SHARDS - 1));
+        Ok(Some(CachedMemorySnapshot {
+            snapshot,
+            limits_valid,
+            shard: cache_shard,
+            l1_epoch,
+        }))
+    }
+
+    #[inline]
+    pub fn snapshot_shard_epoch(&self, shard: usize) -> u64 {
+        self.snapshots.shard_epoch(shard)
+    }
+
+    #[inline]
+    pub fn record_local_snapshot_hit(&self, hit_slot: usize) {
+        self.profile
+            .record_hit_for_shard(hit_slot & (CACHE_SHARDS - 1));
+    }
+
     pub async fn snapshot(&self, namespace: &str, memory_key: &str) -> Result<Arc<MemorySnapshot>> {
         let (worker, binding) = namespace_owner(namespace)?;
         let cache_shard = cache_shard_2(namespace, memory_key);

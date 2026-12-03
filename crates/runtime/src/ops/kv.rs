@@ -16,6 +16,102 @@ pub(crate) struct KvListItem {
     encoding: String,
 }
 
+const KV_L1_SLOTS: usize = 128;
+const KV_L1_MAX_VALUE_BYTES: usize = 16 * 1024;
+
+enum KvLocalValue {
+    Missing,
+    Utf8(Box<str>),
+    Binary {
+        bytes: Box<[u8]>,
+        encoding: Box<str>,
+    },
+}
+
+struct KvLocalEntry {
+    shard: usize,
+    epoch: u64,
+    binding: Box<str>,
+    key: Box<str>,
+    value: KvLocalValue,
+}
+
+/// Per-isolate epoch-validated direct-mapped L1 cache for hot KV reads.
+/// Lazily allocated on first hit so workers that do not touch KV pay zero bytes.
+#[derive(Default)]
+pub(crate) struct KvLocalL1 {
+    slots: Option<Box<[Option<KvLocalEntry>; KV_L1_SLOTS]>>,
+}
+
+impl KvLocalL1 {
+    #[inline]
+    fn slot_index(binding: &str, key: &str) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for part in [binding.as_bytes(), key.as_bytes()] {
+            for &byte in part {
+                h ^= u64::from(byte);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        ((h ^ (h >> 32)) as usize) & (KV_L1_SLOTS - 1)
+    }
+
+    #[inline]
+    fn lookup(&self, store: &KvStore, binding: &str, key: &str) -> Option<&KvLocalValue> {
+        let slots = self.slots.as_ref()?;
+        let entry = slots[Self::slot_index(binding, key)].as_ref()?;
+        if entry.binding.as_ref() == binding
+            && entry.key.as_ref() == key
+            && store.cache_shard_epoch(entry.shard) == entry.epoch
+        {
+            Some(&entry.value)
+        } else {
+            None
+        }
+    }
+
+    fn insert(
+        &mut self,
+        shard: usize,
+        epoch: u64,
+        binding: &str,
+        key: &str,
+        value: Option<&crate::kv::KvValue>,
+    ) {
+        let local = match value {
+            None => KvLocalValue::Missing,
+            Some(v) => {
+                if v.value.len() > KV_L1_MAX_VALUE_BYTES {
+                    return;
+                }
+                if v.encoding == "utf8"
+                    && let Ok(text) = std::str::from_utf8(&v.value)
+                {
+                    KvLocalValue::Utf8(text.into())
+                } else {
+                    KvLocalValue::Binary {
+                        bytes: v.value.as_ref().into(),
+                        encoding: v.encoding.as_str().into(),
+                    }
+                }
+            }
+        };
+        let slot = Self::slot_index(binding, key);
+        let slots = self
+            .slots
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+        slots[slot] = Some(KvLocalEntry {
+            shard,
+            epoch,
+            binding: binding.into(),
+            key: key.into(),
+            value: local,
+        });
+    }
+}
+
 /// Synchronous RAM-cache probe for `KV.get` returning a single zero-JSON
 /// tagged string with the frozen clock boundary attached:
 /// - `""` on cache miss (caller falls back to async `op_kv_get`)
@@ -29,14 +125,68 @@ pub(crate) fn op_kv_get_cached(
 ) -> std::result::Result<String, OpError> {
     let profile = state.borrow::<KvStore>().profile_enabled();
     let started = profile.then(Instant::now);
+
+    // Fast path: isolate-local L1 validated by a single MESI-Shared shard epoch load.
+    let l1_out = {
+        let store = state.borrow::<KvStore>();
+        state
+            .try_borrow::<KvLocalL1>()
+            .and_then(|l1| l1.lookup(store, &binding, &key))
+            .map(|value| {
+                let time = current_time_boundary();
+                use std::fmt::Write as _;
+                match value {
+                    KvLocalValue::Missing => {
+                        let mut s = String::with_capacity(32);
+                        let _ = write!(s, "N{},{}", time.now_ms, time.perf_ms);
+                        Ok(s)
+                    }
+                    KvLocalValue::Utf8(text) => {
+                        let mut s = String::with_capacity(32 + text.len());
+                        let _ = write!(s, "T{},{}:{}", time.now_ms, time.perf_ms, text);
+                        Ok(s)
+                    }
+                    KvLocalValue::Binary { bytes, encoding } => {
+                        let mut bodies = state.borrow::<HttpPreparedBodies>().clone();
+                        bodies
+                            .try_insert(Bytes::copy_from_slice(bytes))
+                            .map(|value_handle| {
+                                let mut s = String::with_capacity(48 + encoding.len());
+                                let _ = write!(
+                                    s,
+                                    "H{},{}:{}:{}",
+                                    time.now_ms, time.perf_ms, value_handle, encoding
+                                );
+                                s
+                            })
+                    }
+                }
+            })
+    };
+    if let Some(out) = l1_out {
+        if let Some(started) = started {
+            state.borrow::<KvStore>().record_profile(
+                KvProfileMetricKind::OpGetValue,
+                started.elapsed().as_micros() as u64,
+                1,
+            );
+        }
+        return out;
+    }
+
     let hit = {
         let worker_name = &state.borrow::<WorkerCacheNamespace>().0;
         let store = state.borrow::<KvStore>();
-        store.try_get_cached(worker_name, &binding, &key)
+        store.try_get_cached_with_epoch(worker_name, &binding, &key)
     };
-    let Some(cached) = hit else {
+    let Some((cached, shard, l1_epoch)) = hit else {
         return Ok(String::new());
     };
+    if let Some(epoch) = l1_epoch
+        && let Some(l1) = state.try_borrow_mut::<KvLocalL1>()
+    {
+        l1.insert(shard, epoch, &binding, &key, cached.as_ref());
+    }
     let time = current_time_boundary();
     let out = match cached {
         None => {
@@ -231,4 +381,41 @@ pub(crate) async fn op_kv_list(
         }
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod l1_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn kv_l1_cache_serves_hits_and_invalidates_immediately_on_put_and_delete() {
+        let dir = std::env::temp_dir().join(format!("dd-kv-l1-{}", uuid::Uuid::new_v4()));
+        let state_store = storage::state::StateStore::open(dir.join("state"))
+            .await
+            .expect("state store");
+        let kv = KvStore::from_state(state_store);
+        kv.put("worker-a", "KV", "hot", "v1").await.expect("put v1");
+
+        let mut op_state = OpState::default();
+        op_state.put(kv.clone());
+        op_state.put(WorkerCacheNamespace("worker-a".to_string()));
+        op_state.put(HttpPreparedBodies::default());
+        op_state.put(KvLocalL1::default());
+
+        let r1 = op_kv_get_cached(&mut op_state, "KV".to_string(), "hot".to_string()).expect("r1");
+        assert!(r1.starts_with('T') && r1.ends_with(":v1"), "r1={r1}");
+        let r2 = op_kv_get_cached(&mut op_state, "KV".to_string(), "hot".to_string()).expect("r2");
+        assert!(r2.starts_with('T') && r2.ends_with(":v1"), "r2={r2}");
+
+        // Overwrite from another isolate immediately bumps shard epoch.
+        kv.put("worker-a", "KV", "hot", "v2").await.expect("put v2");
+        let r3 = op_kv_get_cached(&mut op_state, "KV".to_string(), "hot".to_string()).expect("r3");
+        assert!(r3.starts_with('T') && r3.ends_with(":v2"), "r3={r3}");
+
+        // Delete immediately invalidates L1 and exposes missing key.
+        kv.delete("worker-a", "KV", "hot").await.expect("delete");
+        let r4 = op_kv_get_cached(&mut op_state, "KV".to_string(), "hot".to_string()).expect("r4");
+        assert!(r4.starts_with('N'), "r4={r4}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

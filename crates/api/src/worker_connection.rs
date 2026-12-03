@@ -5,10 +5,9 @@
 use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::runtime::Handle;
@@ -18,15 +17,15 @@ const OFFER: u8 = 1;
 const LOCAL: u8 = 2;
 const RECLAIMED: u8 = 3;
 
-const WORKER_PROBE_INTERVAL: Duration = Duration::from_millis(5);
-const WORKER_PROBE_TIMEOUT: Duration = Duration::from_millis(4);
+const MAX_EMPTY_LEASE_ATTEMPTS: u8 = 4;
 const SMALL_WRITE_CAPACITY: usize = 256;
 
 pub(super) struct Affinity {
     target: OnceLock<(String, String)>,
     phase: AtomicU8,
+    lane_epoch: AtomicU64,
     changed: tokio::sync::Notify,
-    worker_reactor: Mutex<Option<Handle>>,
+    worker_reactor: Mutex<Option<(u64, Handle)>>,
 }
 
 impl Affinity {
@@ -34,6 +33,7 @@ impl Affinity {
         Arc::new(Self {
             target: OnceLock::new(),
             phase: AtomicU8::new(HOME),
+            lane_epoch: AtomicU64::new(0),
             changed: Default::default(),
             worker_reactor: Mutex::new(None),
         })
@@ -82,6 +82,20 @@ impl Affinity {
         {
             self.changed.notify_one();
         }
+    }
+
+    fn return_home(&self) -> bool {
+        let returned = self
+            .phase
+            .compare_exchange(LOCAL, HOME, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if returned {
+            self.worker_reactor
+                .lock()
+                .expect("worker reactor mutex poisoned")
+                .take();
+        }
+        returned
     }
 
     fn reclaim(&self) {
@@ -133,7 +147,7 @@ impl HomeSocket {
 struct LocalSocket {
     affinity: Arc<Affinity>,
     stream: Option<TcpStream>,
-    attempted: bool,
+    attempted_epoch: u64,
 }
 
 impl LaneTcpStream {
@@ -141,7 +155,7 @@ impl LaneTcpStream {
         let local = affinity.map(|affinity| LocalSocket {
             affinity: affinity.clone(),
             stream: None,
-            attempted: false,
+            attempted_epoch: 0,
         });
         Self {
             home: HomeSocket::Registered(home),
@@ -157,14 +171,21 @@ impl LaneTcpStream {
         match phase {
             Some(LOCAL) => {
                 let local = self.local.as_mut().expect("checked local socket");
-                if !local.attempted {
-                    local.attempted = true;
+                let epoch = local.affinity.lane_epoch.load(Ordering::Acquire);
+                if local.attempted_epoch != epoch {
+                    // If moving directly from an older local lane, resume home first.
+                    if let Some(previous) = local.stream.take() {
+                        self.home.resume(&previous)?;
+                    }
+                    local.attempted_epoch = epoch;
                     let reactor = local
                         .affinity
                         .worker_reactor
                         .lock()
                         .expect("worker reactor mutex poisoned")
-                        .clone();
+                        .as_ref()
+                        .filter(|(saved_epoch, _)| *saved_epoch == epoch)
+                        .map(|(_, handle)| handle.clone());
                     if let (Some(reactor), HomeSocket::Registered(home)) = (reactor, &self.home) {
                         match clone_into(home, &reactor) {
                             Ok(socket) => {
@@ -182,6 +203,14 @@ impl LaneTcpStream {
                 }
                 if let Some(socket) = local.stream.as_mut() {
                     return Ok(socket);
+                }
+            }
+            Some(HOME | OFFER) => {
+                if let Some(local) = self.local.as_mut()
+                    && let Some(socket) = local.stream.take()
+                {
+                    self.home.resume(&socket)?;
+                    local.attempted_epoch = 0;
                 }
             }
             Some(RECLAIMED) => {
@@ -297,18 +326,6 @@ impl Drop for StopLocal {
     }
 }
 
-async fn worker_probe(handle: &Handle) -> bool {
-    tokio::time::sleep(WORKER_PROBE_INTERVAL).await;
-    let task = handle.spawn(async {});
-    let _stop = StopLocal(task.abort_handle());
-    // A short scheduling pause should not permanently move a healthy connection.
-    // A stalled worker still yields the socket to the independent executor.
-    matches!(
-        tokio::time::timeout(WORKER_PROBE_TIMEOUT, task).await,
-        Ok(Ok(()))
-    )
-}
-
 impl<F: Future<Output = ()>> Driver<F> {
     fn wait_for_retirement(&self, retirement: runtime::worker_http::WorkerRetirement) {
         self.state
@@ -325,9 +342,17 @@ impl<F: Future<Output = ()>> Driver<F> {
             .take()
     }
 
-    fn poll(&self, cx: &mut Context<'_>, phase: &AtomicU8, local: bool) -> Poll<()> {
+    fn poll(
+        &self,
+        cx: &mut Context<'_>,
+        affinity: &Affinity,
+        local_epoch: Option<u64>,
+    ) -> Poll<()> {
         let mut state = self.state.lock().expect("connection mutex poisoned");
-        if local && phase.load(Ordering::Acquire) != LOCAL {
+        if let Some(expected_epoch) = local_epoch
+            && (affinity.phase.load(Ordering::Acquire) != LOCAL
+                || affinity.lane_epoch.load(Ordering::Acquire) != expected_epoch)
+        {
             return Poll::Ready(());
         }
         if let Some(retirement) = &mut state.retirement {
@@ -363,85 +388,136 @@ pub(super) async fn serve<F: Future<Output = ()> + Send + 'static>(
         }),
     });
     let _owner = ConnectionOwner(driver.clone());
-    let home = || poll_fn(|cx| driver.poll(cx, &affinity.phase, false));
-    tokio::select! {
-        () = home() => return,
-        () = affinity.changed.notified() => {}
-    }
-    if affinity.phase.load(Ordering::Acquire) == RECLAIMED {
-        if let Some(future) = driver.take_future() {
-            future.await;
-        }
-        return;
-    }
-    let Some((_, worker)) = affinity.target.get() else {
-        affinity.reclaim();
-        if let Some(future) = driver.take_future() {
-            future.await;
-        }
-        return;
-    };
-    let Some((handle, _lease, mut topology)) = runtime.lease_worker_http_lane(worker) else {
-        // The worker lane is either occupied by another connection, scaled
-        // beyond one isolate, or pure Wasm. Stay on the independent
-        // executor directly without retrying on every request.
-        affinity.reclaim();
-        if let Some(future) = driver.take_future() {
-            future.await;
-        }
-        return;
-    };
-    *affinity
-        .worker_reactor
-        .lock()
-        .expect("worker reactor mutex poisoned") = Some(handle.clone());
-    if affinity
-        .phase
-        .compare_exchange(OFFER, LOCAL, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        affinity
-            .worker_reactor
-            .lock()
-            .expect("worker reactor mutex poisoned")
-            .take();
-        if let Some(future) = driver.take_future() {
-            future.await;
-        }
-        return;
-    }
-    let d = driver.clone();
-    let a = affinity.clone();
-    let mut local = handle.spawn(async move {
-        tracing::debug!(target:"dd_connection_affinity",thread=?std::thread::current().name(),"polling HTTP on worker");
-        poll_fn(|cx| runtime::worker_http::poll_connection(
-            cx,
-            |cx| d.poll(cx, &a.phase, true),
-            |retirement| d.wait_for_retirement(retirement),
-        )).await
-    });
-    let _stop = StopLocal(local.abort_handle());
-    tracing::debug!(target:"dd_connection_affinity", worker = %worker, "connection acquired worker executor");
+    let home = || poll_fn(|cx| driver.poll(cx, &affinity, None));
+    let mut empty_lease_attempts = 0u8;
+
     loop {
         tokio::select! {
-            _ = &mut local => break,
-            _ = topology.changed() => break,
-            () = affinity.changed.notified() => {
-                if affinity.phase.load(Ordering::Acquire) != LOCAL {
-                    break;
+            () = home() => return,
+            () = affinity.changed.notified() => {}
+        }
+        if affinity.phase.load(Ordering::Acquire) == RECLAIMED {
+            break;
+        }
+        if affinity.phase.load(Ordering::Acquire) != OFFER {
+            continue;
+        }
+        let Some((_, worker)) = affinity.target.get() else {
+            affinity.reclaim();
+            break;
+        };
+        let Some(mut lease) = runtime.lease_worker_http_lane(worker) else {
+            empty_lease_attempts = empty_lease_attempts.saturating_add(1);
+            if empty_lease_attempts >= MAX_EMPTY_LEASE_ATTEMPTS {
+                // Worker has no eligible JS HTTP lane (e.g. pure Wasm) or all
+                // lanes are full. Stay on the independent executor directly.
+                affinity.reclaim();
+                break;
+            }
+            let _ =
+                affinity
+                    .phase
+                    .compare_exchange(OFFER, HOME, Ordering::AcqRel, Ordering::Acquire);
+            continue;
+        };
+        empty_lease_attempts = 0;
+        let epoch = affinity.lane_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        let handle = lease.handle().clone();
+        *affinity
+            .worker_reactor
+            .lock()
+            .expect("worker reactor mutex poisoned") = Some((epoch, handle.clone()));
+        if affinity
+            .phase
+            .compare_exchange(OFFER, LOCAL, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            affinity
+                .worker_reactor
+                .lock()
+                .expect("worker reactor mutex poisoned")
+                .take();
+            drop(lease);
+            break;
+        }
+        lease.ensure_probe(&driver.home);
+        let d = driver.clone();
+        let a = affinity.clone();
+        let mut local = handle.spawn(async move {
+            tracing::debug!(target:"dd_connection_affinity",thread=?std::thread::current().name(),"polling HTTP on worker");
+            poll_fn(|cx| runtime::worker_http::poll_connection(
+                cx,
+                |cx| d.poll(cx, &a, Some(epoch)),
+                |retirement| d.wait_for_retirement(retirement),
+            ))
+            .await
+        });
+        let stop_local = StopLocal(local.abort_handle());
+        tracing::debug!(target:"dd_connection_affinity", worker = %worker, "connection acquired worker executor");
+
+        enum LocalExit {
+            Finished,
+            Reoffer,
+            Reclaim,
+        }
+
+        let exit = loop {
+            tokio::select! {
+                _ = &mut local => break LocalExit::Finished,
+                event = lease.wait_event() => {
+                    match event {
+                        runtime::worker_http::WorkerLaneEvent::Retired
+                        | runtime::worker_http::WorkerLaneEvent::Rebalance
+                        | runtime::worker_http::WorkerLaneEvent::Unhealthy => {
+                            break LocalExit::Reoffer;
+                        }
+                    }
+                }
+                () = affinity.changed.notified() => {
+                    if affinity.phase.load(Ordering::Acquire) != LOCAL {
+                        break LocalExit::Reclaim;
+                    }
                 }
             }
-            healthy = worker_probe(&handle) => {
-                if !healthy {
+        };
+
+        match exit {
+            LocalExit::Finished => {
+                affinity.reclaim();
+                drop(stop_local);
+                drop(lease);
+                break;
+            }
+            LocalExit::Reoffer => {
+                let returned = affinity.return_home();
+                drop(stop_local);
+                drop(lease);
+                tracing::debug!(target:"dd_connection_affinity", worker = %worker, "rebalancing connection across worker lanes");
+                if !returned {
                     break;
                 }
+                continue;
+            }
+            LocalExit::Reclaim => {
+                affinity.reclaim();
+                drop(stop_local);
+                drop(lease);
+                tracing::debug!(target:"dd_connection_affinity", worker = %worker, "connection returned to independent executor");
+                break;
             }
         }
     }
-    affinity.reclaim();
-    local.abort();
-    drop(_lease);
-    tracing::debug!(target:"dd_connection_affinity", worker = %worker, "connection returned to independent executor");
+
+    if let Some(future) = driver.take_future() {
+        // Ensure home socket is resumed before awaiting the raw future directly
+        // if we were previously local.
+        let _ = driver
+            .state
+            .lock()
+            .expect("connection mutex poisoned")
+            .future
+            .replace(future);
+    }
     home().await;
 }
 
@@ -903,6 +979,67 @@ export default {
         assert_eq!((status, body.as_slice()), (200, b"ok".as_slice()));
         drop(conn);
 
+        server.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial]
+    async fn multi_isolate_keep_alive_scales_out_and_rebalances_across_isolates() {
+        let server = TestServer::start(RuntimeConfig {
+            min_isolates: 4,
+            max_global_isolates: 4,
+            max_isolates_per_worker: 4,
+            max_inflight_per_isolate: 8,
+            ..RuntimeConfig::default()
+        })
+        .await;
+        server
+            .deploy_public(
+                "scale",
+                r#"
+const isolateId = Math.random().toString(36).slice(2);
+export default {
+  fetch() {
+    return new Response(isolateId);
+  }
+};
+"#,
+            )
+            .await;
+
+        let mut tasks = Vec::new();
+        for _ in 0..16 {
+            let addr = server.public_addr;
+            tasks.push(tokio::spawn(async move {
+                let mut conn = KeepAliveClient::connect(addr).await;
+                let mut seen = std::collections::HashSet::new();
+                for _ in 0..40 {
+                    let (status, body) = conn.request("GET", "/", "scale.example.com", b"").await;
+                    assert_eq!(status, 200);
+                    seen.insert(String::from_utf8(body).expect("utf8"));
+                }
+                seen
+            }));
+        }
+        let mut all_isolates = std::collections::HashSet::new();
+        for task in tasks {
+            all_isolates.extend(task.await.expect("client task"));
+        }
+        let stats = server
+            .state
+            .runtime
+            .stats("scale".to_string())
+            .await
+            .expect("worker stats");
+        assert_eq!(
+            stats.isolates_total, 4,
+            "min_isolates=4 should warm all 4 isolates"
+        );
+        assert!(
+            all_isolates.len() >= 2,
+            "16 keep-alive clients should spread across multiple isolates, saw {:?}",
+            all_isolates
+        );
         server.shutdown().await;
     }
 }

@@ -25,18 +25,52 @@ pub(in crate::ops) fn op_memory_read_begin_cached(
             "memory read request was canceled",
         )));
     }
-    let namespace = {
-        let worker = &state.borrow::<WorkerCacheNamespace>().0;
-        crate::memory::worker_namespace(worker, &binding)
-    };
     let profile = state.borrow::<MemoryStore>().profile_enabled();
     let started = profile.then(Instant::now);
-    let cached = state
-        .borrow::<MemoryStore>()
-        .try_cached_snapshot(&namespace, &key)
-        .map_err(|error| OpError::custom(MEMORY_STORAGE_FAILURE, error.to_string()))?;
-    let Some((snapshot, limits_valid)) = cached else {
-        return Ok((0, 0, 0.0));
+
+    // Fast path: isolate-local 2-way L1 validated by one MESI-Shared shard epoch load.
+    let l1_hit = {
+        let store = state.borrow::<MemoryStore>();
+        state.try_borrow::<MemoryLocalL1>().and_then(|l1| {
+            let (snapshot, limits_valid) = l1.lookup(store, &binding, &key)?;
+            store.record_local_snapshot_hit(l1.isolate_slot());
+            Some((MemoryReadSnapshot::Local(snapshot), limits_valid))
+        })
+    };
+
+    let (snapshot, limits_valid) = if let Some(hit) = l1_hit {
+        hit
+    } else {
+        let namespace = {
+            let worker = &state.borrow::<WorkerCacheNamespace>().0;
+            crate::memory::worker_namespace(worker, &binding)
+        };
+        let hit_slot = state
+            .try_borrow::<MemoryLocalL1>()
+            .map_or(0, MemoryLocalL1::isolate_slot);
+        let cached = state
+            .borrow::<MemoryStore>()
+            .try_cached_snapshot_with_epoch(&namespace, &key, hit_slot)
+            .map_err(|error| OpError::custom(MEMORY_STORAGE_FAILURE, error.to_string()))?;
+        let Some(cached) = cached else {
+            return Ok((0, 0, 0.0));
+        };
+        let limits_valid = cached.limits_valid;
+        let read_snapshot = if let Some(epoch) = cached.l1_epoch
+            && let Some(l1) = state.try_borrow_mut::<MemoryLocalL1>()
+            && let Some(local) = l1.insert(
+                cached.shard,
+                epoch,
+                &binding,
+                &key,
+                &cached.snapshot,
+                limits_valid,
+            ) {
+            MemoryReadSnapshot::Local(local)
+        } else {
+            MemoryReadSnapshot::Shared(cached.snapshot)
+        };
+        (read_snapshot, limits_valid)
     };
     if let Some(started) = started {
         state.borrow::<MemoryStore>().record_profile(
@@ -138,7 +172,7 @@ pub(in crate::ops) async fn op_memory_read_begin(
         let handle = op_state.borrow_mut::<MemoryReadHandles>().insert(
             MemoryReadHandle {
                 request_context_handle,
-                snapshot,
+                snapshot: MemoryReadSnapshot::Shared(snapshot),
             },
             MEMORY_MAX_READ_HANDLES_PER_REQUEST,
         )?;

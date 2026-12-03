@@ -67,6 +67,12 @@ pub struct OpState {
     pub waker: Arc<AtomicWaker>,
 }
 
+impl Default for OpState {
+    fn default() -> Self {
+        Self::new(Arc::default())
+    }
+}
+
 impl OpState {
     pub(crate) fn new(waker: Arc<AtomicWaker>) -> Self {
         Self {

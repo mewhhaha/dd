@@ -389,11 +389,7 @@ impl RuntimeService {
     pub fn lease_worker_http_lane(
         &self,
         worker: &str,
-    ) -> Option<(
-        tokio::runtime::Handle,
-        tokio::sync::OwnedSemaphorePermit,
-        tokio::sync::watch::Receiver<()>,
-    )> {
+    ) -> Option<crate::worker_http::WorkerLaneLease> {
         self.worker_http_lanes.lease(worker)
     }
 

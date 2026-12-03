@@ -10,6 +10,7 @@ pub(super) struct WorkerRoutes {
 #[derive(Clone)]
 pub(super) struct WorkerRoute {
     assist: Arc<IdleScheduler>,
+    direct: Arc<ArcSwapOption<super::direct::DirectPool>>,
     pub(super) commands: mpsc::Sender<RuntimeCommand>,
     pub(super) internal: mpsc::Sender<RuntimeCommand>,
     pub(super) cancellation: mpsc::UnboundedSender<RuntimeCommand>,
@@ -167,46 +168,84 @@ impl RuntimeCommandSender {
     #[allow(clippy::result_large_err)]
     pub(crate) fn try_dispatch_direct_public_stream(
         &self,
-        route: PublicWorkerRoute,
+        route: &PublicWorkerRoute,
         request: WorkerInvocation,
     ) -> std::result::Result<
         (
-            PublicWorkerRoute,
             crate::ops::CompactToken,
             local_execution::StreamReplyReceiver,
+            Option<Arc<super::direct::DirectIsolate>>,
         ),
-        (PublicWorkerRoute, WorkerInvocation),
+        WorkerInvocation,
     > {
         if self.coordinator.is_closed()
             || !matches!(self.lane, CommandLane::Request)
             || !matches!(request.method.as_str(), "GET" | "HEAD")
             || !request.body.is_empty()
         {
-            return Err((route, request));
+            return Err(request);
         }
         let bytes = super::dispatch::estimate_pending_invoke_bytes(&request, false);
         if !self.admission.can_admit_direct(bytes) {
-            return Err((route, request));
+            return Err(request);
         }
         let routes = self.routes.snapshot.load();
         let Some(entry) = routes.get(route.worker_name()) else {
-            return Err((route, request));
+            return Err(request);
         };
+
+        // Fast path A: 100% lock-free per-isolate direct pool (all N isolates,
+        // local-thread or cross-thread, inline completion without IdleScheduler).
+        if let Some(direct_pool) = entry.direct.load().as_ref() {
+            let runtime_request_id = next_runtime_token_compact("req");
+            let (ready_tx, ready_rx) = local_execution::stream_reply_channel();
+            match direct_pool.try_dispatch_with_route(
+                Some(route),
+                runtime_request_id.clone(),
+                request,
+                ready_tx,
+            ) {
+                Ok(dispatched) => {
+                    if dispatched.request_scale_up {
+                        let _ = entry.internal.try_send(RuntimeCommand::ScaleUpHint {
+                            worker_name: direct_pool.worker_name.as_ref().to_owned(),
+                            generation: direct_pool.generation,
+                        });
+                    }
+                    return Ok((runtime_request_id, ready_rx, Some(dispatched.isolate)));
+                }
+                Err((request, _)) => {
+                    if !entry.assist.can_dispatch_fast() {
+                        return Err(request);
+                    }
+                    let runtime_request_id = next_runtime_token_compact("req");
+                    let (ready_tx, ready_rx) = local_execution::stream_reply_channel();
+                    return match entry.assist.try_dispatch_direct_parts(
+                        InvocationTarget::Public(route.clone()),
+                        runtime_request_id.clone(),
+                        request,
+                        ready_tx,
+                    ) {
+                        Ok(()) => Ok((runtime_request_id, ready_rx, None)),
+                        Err((_, _, request, _)) => Err(request),
+                    };
+                }
+            }
+        }
+
         if !entry.assist.can_dispatch_fast() {
-            return Err((route, request));
+            return Err(request);
         }
         let runtime_request_id = next_runtime_token_compact("req");
         let (ready_tx, ready_rx) = local_execution::stream_reply_channel();
-        let cancel_route = route.clone();
         match entry.assist.try_dispatch_direct_parts(
-            InvocationTarget::Public(route),
+            InvocationTarget::Public(route.clone()),
             runtime_request_id.clone(),
             request,
             ready_tx,
         ) {
-            Ok(()) => Ok((cancel_route, runtime_request_id, ready_rx)),
-            Err((InvocationTarget::Public(route), _, request, _)) => Err((route, request)),
-            Err((InvocationTarget::Worker(_), _, _, _)) => unreachable!(),
+            Ok(()) => Ok((runtime_request_id, ready_rx, None)),
+            Err((_, _, request, _)) => Err(request),
         }
     }
 
@@ -228,12 +267,49 @@ impl RuntimeCommandSender {
             let bytes = super::dispatch::estimate_pending_invoke_bytes(request, false);
             if self.admission.can_admit_direct(bytes) {
                 let routes = self.routes.snapshot.load();
-                if let Some(route) = routes.get(target.worker_name())
-                    && route.assist.can_dispatch_fast()
-                {
-                    match route.assist.try_dispatch_direct(command) {
-                        Ok(()) => return Ok(()),
-                        Err(unsent) => command = unsent,
+                if let Some(route) = routes.get(target.worker_name()) {
+                    if let Some(direct_pool) = route.direct.load().as_ref() {
+                        let RuntimeCommand::InvokeStream {
+                            target,
+                            runtime_request_id,
+                            request,
+                            request_body: None,
+                            ready,
+                        } = command
+                        else {
+                            unreachable!()
+                        };
+                        match direct_pool.try_dispatch(
+                            &target,
+                            runtime_request_id.clone(),
+                            request,
+                            ready,
+                        ) {
+                            Ok(dispatched) => {
+                                if dispatched.request_scale_up {
+                                    let _ = route.internal.try_send(RuntimeCommand::ScaleUpHint {
+                                        worker_name: direct_pool.worker_name.as_ref().to_owned(),
+                                        generation: direct_pool.generation,
+                                    });
+                                }
+                                return Ok(());
+                            }
+                            Err((request, ready)) => {
+                                command = RuntimeCommand::InvokeStream {
+                                    target,
+                                    runtime_request_id,
+                                    request,
+                                    request_body: None,
+                                    ready,
+                                };
+                            }
+                        }
+                    }
+                    if route.assist.can_dispatch_fast() {
+                        match route.assist.try_dispatch_direct(command) {
+                            Ok(()) => return Ok(()),
+                            Err(unsent) => command = unsent,
+                        }
                     }
                 }
             }
@@ -346,6 +422,7 @@ impl RuntimeCommand {
             | Self::DiscardStagedDeployment { worker_name, .. }
             | Self::Undeploy { worker_name, .. }
             | Self::Cancel { worker_name, .. }
+            | Self::ScaleUpHint { worker_name, .. }
             | Self::Stats { worker_name, .. }
             | Self::DebugDump { worker_name, .. }
             | Self::OpenWebsocket { worker_name, .. }
@@ -423,7 +500,11 @@ impl RuntimeAdmission {
             && used_bytes.saturating_add(bytes) <= self.max_queued_bytes
     }
 
-    fn publish_idle_isolate(&self, worker: &str, candidate: Option<(Instant, Arc<str>, u64, u64)>) {
+    pub(super) fn publish_idle_isolate(
+        &self,
+        worker: &str,
+        candidate: Option<(Instant, Arc<str>, u64, u64)>,
+    ) {
         let mut candidates = self
             .idle_candidates
             .lock()
@@ -674,7 +755,9 @@ impl RuntimeCommand {
             Self::ServiceBindingFetchStart { reply, .. } => {
                 let _ = reply.send(Err(error));
             }
-            Self::Cancel { .. } | Self::DiscardStagedDeployment { .. } => {}
+            Self::Cancel { .. }
+            | Self::ScaleUpHint { .. }
+            | Self::DiscardStagedDeployment { .. } => {}
             #[cfg(test)]
             Self::ForceFailIsolate { reply, .. } => {
                 let _ = reply.send(false);
@@ -761,7 +844,15 @@ pub(super) async fn run_runtime_coordinator(
                             let (cancellation, cancellation_rx) = mpsc::unbounded_channel();
                             let (events, events_rx) = mpsc::channel(4096);
                             let assist = Arc::new(IdleScheduler::new());
-                            let route = Arc::new(WorkerRoute { commands, internal, cancellation, events, assist: Arc::clone(&assist) });
+                            let direct = Arc::new(ArcSwapOption::empty());
+                            let route = Arc::new(WorkerRoute {
+                                commands,
+                                internal,
+                                cancellation,
+                                events,
+                                assist: Arc::clone(&assist),
+                                direct: Arc::clone(&direct),
+                            });
                             routes.insert(worker.clone(), Arc::clone(&route));
                             let scheduler_worker = worker.clone();
                             let scheduler_init = init.clone();
@@ -769,8 +860,17 @@ pub(super) async fn run_runtime_coordinator(
                             let scheduler_events = route.events.clone();
                             let task = async move {
                                 run_worker_scheduler(
-                                    scheduler_worker.clone(), scheduler_init, command_rx, internal_rx, cancellation_rx, events_rx, scheduler_events, assist,
-                                ).await;
+                                    scheduler_worker.clone(),
+                                    scheduler_init,
+                                    command_rx,
+                                    internal_rx,
+                                    cancellation_rx,
+                                    events_rx,
+                                    scheduler_events,
+                                    assist,
+                                    direct,
+                                )
+                                .await;
                                 (scheduler_worker, retired_commands)
                             };
                             if let Some(executor) = &worker_scheduler {
@@ -952,6 +1052,7 @@ async fn run_worker_scheduler(
     event_rx: RuntimeEventReceiver,
     event_tx: RuntimeEventSender,
     assist: Arc<IdleScheduler>,
+    direct_pool: Arc<ArcSwapOption<super::direct::DirectPool>>,
 ) {
     let mut capacity_changed = init.admission.capacity_changed.subscribe();
     let mut reclaim_idle = init.admission.reclaim_idle.subscribe();
@@ -962,7 +1063,7 @@ async fn run_worker_scheduler(
     let mut state = Box::new(SchedulerState {
         worker_name: Arc::<str>::from(worker_name.as_str()),
         local_reply: None,
-        manager: WorkerManager::new(init),
+        manager: WorkerManager::new(init, direct_pool),
         receiver,
         internal_receiver,
         cancellation_receiver,
@@ -1055,6 +1156,15 @@ async fn run_worker_scheduler(
             && drain_ready_runtime_work(manager, receiver, internal_receiver, event_rx, &event_tx)
                 .await;
         manager.finish_runtime_batch(&event_tx);
+        if receiver.is_empty()
+            && internal_receiver.is_empty()
+            && cancellation_receiver.is_empty()
+            && event_rx.is_empty()
+        {
+            manager.sync_direct_pool(&worker_name);
+        } else {
+            manager.disable_direct_pool();
+        }
         let idle_candidate = manager.oldest_idle_isolate();
         if published_idle.as_ref() != Some(&idle_candidate) {
             manager
@@ -1105,6 +1215,7 @@ async fn run_worker_scheduler(
     let SchedulerState {
         manager, event_rx, ..
     } = &mut *state;
+    manager.disable_direct_pool();
     manager.admission.publish_idle_isolate(&worker_name, None);
     event_rx.close();
     if !shutdown_complete && let Err(error) = manager.shutdown_all().await {

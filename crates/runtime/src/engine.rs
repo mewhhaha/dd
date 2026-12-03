@@ -301,6 +301,9 @@ pub fn transfer_hibernated_host_state(
     move_if_present::<crate::ops::WorkerDeploymentHandles>(&mut src, &mut dst);
     move_if_present::<crate::ops::RequestBodyStreams>(&mut src, &mut dst);
     move_if_present::<crate::ops::ActiveRequestContextHandles>(&mut src, &mut dst);
+    move_if_present::<crate::service::direct::DirectRequestReplies>(&mut src, &mut dst);
+    move_if_present::<crate::ops::RequestExecutionContext>(&mut src, &mut dst);
+    move_if_present::<std::sync::Arc<crate::ops::IsolateByteBudget>>(&mut src, &mut dst);
     move_if_present::<crate::ops::RequestSecretContexts>(&mut src, &mut dst);
     move_if_present::<crate::ops::RuntimeExecutionLimits>(&mut src, &mut dst);
     move_if_present::<crate::ops::IsolateEventSender>(&mut src, &mut dst);

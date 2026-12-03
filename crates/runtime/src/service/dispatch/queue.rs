@@ -183,6 +183,7 @@ impl WorkerManager {
             return;
         }
 
+        self.disable_direct_pool();
         self.dispatch_pool(&worker_name, generation, event_tx);
     }
 
@@ -287,6 +288,8 @@ impl WorkerManager {
     ) {
         let request_wall_timeout = self.config.request_wall_timeout;
         let now = Instant::now();
+        let now_ms = crate::ops::process_mono_ms(now);
+        let wall_timeout_ms = u64::try_from(request_wall_timeout.as_millis()).unwrap_or(u64::MAX);
         let mut expired_isolates = Vec::new();
         let mut next_expiry: Option<Instant> = None;
 
@@ -297,7 +300,7 @@ impl WorkerManager {
                     continue;
                 }
                 for isolate in &pool.isolates {
-                    let expired_request_ids = isolate
+                    let mut expired_request_ids = isolate
                         .pending_replies
                         .iter()
                         .map(|(id, pending)| (id, pending.dispatched_at, false))
@@ -324,6 +327,9 @@ impl WorkerManager {
                             })
                         })
                         .collect::<Vec<_>>();
+                    if !pure_wasm && isolate.direct.is_stalled(now_ms, wall_timeout_ms) {
+                        expired_request_ids.push("direct".to_string());
+                    }
                     if expired_request_ids.is_empty() {
                         continue;
                     }
@@ -338,16 +344,20 @@ impl WorkerManager {
                         isolate.id,
                         expired_request_ids,
                         v8_handle,
+                        Arc::clone(&isolate.direct),
                     ));
                 }
             }
         }
 
         self.next_wasm_expiry_at = next_expiry;
-        for (worker_name, generation, isolate_id, expired_request_ids, v8_handle) in
+        for (worker_name, generation, isolate_id, expired_request_ids, v8_handle, direct) in
             expired_isolates
         {
             let timeout_ms = request_wall_timeout.as_millis() as u64;
+            let timeout_error = PlatformError::runtime(format!(
+                "request exceeded wall-time limit of {timeout_ms}ms; isolate retired"
+            ));
             warn!(
                 worker = %worker_name,
                 generation,
@@ -356,17 +366,12 @@ impl WorkerManager {
                 expired_requests = %expired_request_ids.join(","),
                 "terminating isolate after request wall-time limit"
             );
+            direct.set_accepting(false);
+            direct.set_failure(timeout_error.clone());
             if let Some(v8_handle) = v8_handle {
                 let _ = v8_handle.terminate_execution();
             }
-            self.fail_isolate(
-                &worker_name,
-                generation,
-                isolate_id,
-                PlatformError::runtime(format!(
-                    "request exceeded wall-time limit of {timeout_ms}ms; isolate retired"
-                )),
-            );
+            self.fail_isolate(&worker_name, generation, isolate_id, timeout_error);
             self.dispatch_pool(&worker_name, generation, event_tx);
             self.cleanup_drained_generations_for(&worker_name);
         }
@@ -563,12 +568,27 @@ impl WorkerManager {
             self.dispatch_pool(&worker_name, generation, event_tx);
         }
         if !matched {
-            remember_pre_canceled_request(
-                &mut self.pre_canceled,
-                worker_name.clone(),
-                runtime_request_id.clone(),
-                Instant::now(),
-            );
+            let mut aborted_direct = false;
+            if let Some(entry) = self.workers.get(&worker_name) {
+                for pool in entry.pools.values() {
+                    for isolate in &pool.isolates {
+                        if isolate.direct.direct_inflight() > 0 {
+                            let _ = isolate.sender.try_send(IsolateCommand::Abort {
+                                runtime_request_id: runtime_request_id.clone(),
+                            });
+                            aborted_direct = true;
+                        }
+                    }
+                }
+            }
+            if !aborted_direct {
+                remember_pre_canceled_request(
+                    &mut self.pre_canceled,
+                    worker_name.clone(),
+                    runtime_request_id.clone(),
+                    Instant::now(),
+                );
+            }
             self.fail_stream_registration(
                 &worker_name,
                 &runtime_request_id,

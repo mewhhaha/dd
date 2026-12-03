@@ -44,6 +44,7 @@ mod request_types;
 #[path = "ops/response.rs"]
 mod response_ops;
 
+pub(crate) use self::cache_ops::CacheLocalL1;
 use self::cache_ops::*;
 pub(crate) use self::console_ops::WorkerConsoleSink;
 pub use self::console_ops::{WorkerConsoleLevel, WorkerConsoleLine};
@@ -52,6 +53,7 @@ pub(crate) use self::handles::{HandleTable, OwnedHandle, OwnedHandleTable};
 use self::http_ops::*;
 mod upload;
 pub(crate) use self::http_ops::{HttpResponseBodies, PreparedFetches, UnscopedFetch};
+pub(crate) use self::kv_ops::KvLocalL1;
 use self::kv_ops::*;
 pub(crate) use self::memory_ops::clear_memory_handles;
 use self::memory_ops::*;
@@ -60,6 +62,8 @@ use self::request_control_ops::*;
 pub(crate) use self::request_control_types::*;
 use self::request_ops::*;
 pub(crate) use self::request_types::*;
+pub(crate) use self::response_ops::IsolateByteBudget;
+pub use self::response_ops::ResponseBytePermit;
 use self::response_ops::*;
 pub(crate) use upload::Uploads;
 use upload::*;
@@ -133,10 +137,20 @@ pub enum IsolateEventPayload {
         completion_token: CompactToken,
         wait_until_count: usize,
         completed_stream_body: Option<Bytes>,
-        body_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        body_permit: Option<ResponseBytePermit>,
         known_content_type: Option<&'static str>,
         finished_at: Option<Instant>,
         result: Result<WorkerOutput>,
+    },
+    DirectStreamStart {
+        request_id: CompactToken,
+        completion_token: CompactToken,
+        dispatched_at: Instant,
+        status: u16,
+        headers: Vec<(String, String)>,
+        first_chunk: Option<Bytes>,
+        ready: crate::service::local_execution::StreamReplySender,
+        transfer: crate::service::direct::DirectInflightTransfer,
     },
     WaitUntilDone {
         request_id: String,
@@ -204,6 +218,24 @@ fn emit_isolate_event_from_rc(
 
 pub(crate) fn init_process_clock() {
     let _ = PROCESS_MONO_START.get_or_init(Instant::now);
+}
+
+/// Non-zero coarse monotonic milliseconds since process start (`0` = unset).
+#[inline]
+pub(crate) fn process_mono_ms(instant: Instant) -> u64 {
+    let start = *PROCESS_MONO_START.get_or_init(|| instant);
+    let ms =
+        u64::try_from(instant.saturating_duration_since(start).as_millis()).unwrap_or(u64::MAX - 1);
+    ms.saturating_add(1)
+}
+
+#[inline]
+pub(crate) fn instant_from_mono_ms(mono_ms: u64) -> Option<Instant> {
+    if mono_ms == 0 {
+        return None;
+    }
+    let start = *PROCESS_MONO_START.get()?;
+    start.checked_add(Duration::from_millis(mono_ms - 1))
 }
 
 pub(crate) fn current_time_boundary() -> TimeBoundary {
@@ -423,13 +455,23 @@ pub fn register_memory_request_scope(
         })
 }
 
+#[cfg(test)]
 pub fn register_request_secret_context(
     state: &mut OpState,
     execution: RequestExecutionContext,
 ) -> u32 {
-    state
-        .borrow_mut::<RequestSecretContexts>()
-        .insert(RequestSecretContext::new(execution))
+    register_request_secret_context_opt(state, Some(execution))
+}
+
+pub fn register_request_secret_context_opt(
+    state: &mut OpState,
+    execution: Option<RequestExecutionContext>,
+) -> u32 {
+    let context = match execution {
+        Some(execution) => RequestSecretContext::new(execution),
+        None => RequestSecretContext::new_inherited(),
+    };
+    state.borrow_mut::<RequestSecretContexts>().insert(context)
 }
 
 pub fn register_active_request_context(
@@ -490,6 +532,11 @@ pub fn clear_request_secret_context(state: &mut OpState, request_context_handle:
     state
         .borrow_mut::<ActiveRequestContextHandles>()
         .remove_handle(request_context_handle);
+    if let Some(direct_replies) =
+        state.try_borrow_mut::<crate::service::direct::DirectRequestReplies>()
+    {
+        direct_replies.clear_request_context(request_context_handle);
+    }
     drop(
         state
             .borrow_mut::<RequestSecretContexts>()

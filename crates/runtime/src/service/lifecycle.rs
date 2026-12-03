@@ -24,6 +24,15 @@ impl WorkerManager {
             self.abort_staged_deployment(error);
             return;
         }
+        if let Some(isolate) = self
+            .workers
+            .get(worker_name)
+            .and_then(|entry| entry.pools.get(&generation))
+            .and_then(|pool| pool.isolate_idx(isolate_id).map(|idx| &pool.isolates[idx]))
+        {
+            isolate.direct.set_accepting(false);
+            isolate.direct.set_failure(error.clone());
+        }
         let failed = self.remove_isolate_by_id(worker_name, generation, isolate_id);
         if !failed.removed {
             return;
@@ -154,6 +163,7 @@ impl WorkerManager {
         };
         isolate.hibernated = true;
         isolate.hibernated_bytes = bytes;
+        isolate.direct.set_accepting(false);
         pool.stats.hibernate_count = pool.stats.hibernate_count.saturating_add(1);
         pool.log_stats("hibernated");
     }
@@ -221,7 +231,7 @@ impl WorkerManager {
                     self.reject_pending_invoke(worker_name, pending, error.clone());
                 }
                 for isolate in pool.isolates {
-                    isolate.request_shutdown();
+                    isolate.fail_and_shutdown(error.clone());
                     self.track_exiting_isolate_slot(
                         worker_name,
                         pool.generation,
@@ -261,6 +271,15 @@ impl WorkerManager {
                 isolate.startup = IsolateStartup::Retiring;
             }
             if let Some(isolate) = pool.swap_remove_isolate(isolate_idx) {
+                let direct_served = isolate.direct.served_requests();
+                if isolate.served_requests > 0 {
+                    pool.stats.reuse_count = pool.stats.reuse_count.saturating_add(direct_served);
+                } else {
+                    pool.stats.reuse_count = pool
+                        .stats
+                        .reuse_count
+                        .saturating_add(direct_served.saturating_sub(1));
+                }
                 isolate.request_shutdown();
                 removed_isolate_id = Some(isolate.id);
                 pool.memory_shard_affinity
@@ -362,15 +381,13 @@ impl WorkerManager {
                     pool.isolates.iter().filter_map(move |isolate| {
                         if !pool.queue.is_empty()
                             || !isolate.startup.is_ready()
-                            || isolate.inflight_count != 0
+                            || !isolate.is_idle()
                             || !isolate.pending_replies.is_empty()
-                            || !isolate.pending_wait_until.is_empty()
-                            || isolate.active_websocket_sessions != 0
                         {
                             return None;
                         }
                         Some((
-                            isolate.last_used_at,
+                            isolate.effective_last_used_at(),
                             &pool.request_context.worker_name,
                             *generation,
                             isolate.id,
@@ -393,6 +410,10 @@ impl WorkerManager {
             return false;
         }
         let candidate = self.oldest_idle_isolate();
+        if let Some((_, ref candidate_worker, _, _)) = candidate {
+            self.admission
+                .publish_idle_isolate(candidate_worker.as_ref(), candidate.clone());
+        }
         if !candidate
             .as_ref()
             .is_some_and(|candidate| self.admission.claim_idle_isolate(candidate))
@@ -410,7 +431,15 @@ impl WorkerManager {
         let Some(isolate_idx) = isolate_idx else {
             return false;
         };
+        // Dekker handshake: stop direct arrivals first, then verify the isolate
+        // is still completely idle before retiring it.
         if let Some(pool) = self.get_pool_mut(&worker_name, generation) {
+            let isolate = &pool.isolates[isolate_idx];
+            isolate.direct.set_accepting(false);
+            if !isolate.is_idle() {
+                isolate.direct.set_accepting(true);
+                return false;
+            }
             pool.stats.scale_down_count = pool.stats.scale_down_count.saturating_add(1);
             pool.log_stats("budget_pressure");
         }
@@ -439,6 +468,7 @@ impl WorkerManager {
             .collect::<HashSet<_>>();
         let mut removed = Vec::new();
         let mut removed_slots = Vec::new();
+        let mut skipped_busy = HashSet::new();
         if let Some(pool) = self.get_pool_mut(worker_name, generation) {
             loop {
                 let above_minimum = pool.isolates.len() > min_isolates;
@@ -446,25 +476,43 @@ impl WorkerManager {
                     .isolates
                     .iter()
                     .enumerate()
+                    .filter(|(_, isolate)| !skipped_busy.contains(&isolate.id))
                     .filter(|(_, isolate)| {
                         above_minimum || internal_rescue_isolate_ids.contains(&isolate.id)
                     })
-                    .filter(|(_, isolate)| isolate.inflight_count == 0)
-                    .filter(|(_, isolate)| isolate.pending_wait_until.is_empty())
-                    .filter(|(_, isolate)| isolate.active_websocket_sessions == 0)
-                    .filter(|(_, isolate)| now.duration_since(isolate.last_used_at) >= idle_ttl)
+                    .filter(|(_, isolate)| isolate.is_idle())
+                    .filter(|(_, isolate)| {
+                        now.saturating_duration_since(isolate.effective_last_used_at()) >= idle_ttl
+                    })
                     .min_by_key(|(_, isolate)| {
                         (
                             !internal_rescue_isolate_ids.contains(&isolate.id),
-                            isolate.last_used_at,
+                            isolate.effective_last_used_at(),
                         )
                     });
                 let Some((idx, _)) = candidate else {
                     break;
                 };
+                // Dekker handshake: stop direct arrivals, then re-verify idle.
+                let candidate_id = pool.isolates[idx].id;
+                pool.isolates[idx].direct.set_accepting(false);
+                if !pool.isolates[idx].is_idle() {
+                    pool.isolates[idx].direct.set_accepting(true);
+                    skipped_busy.insert(candidate_id);
+                    continue;
+                }
                 let isolate = pool
                     .swap_remove_isolate(idx)
                     .expect("selected isolate index must be present");
+                let direct_served = isolate.direct.served_requests();
+                if isolate.served_requests > 0 {
+                    pool.stats.reuse_count = pool.stats.reuse_count.saturating_add(direct_served);
+                } else {
+                    pool.stats.reuse_count = pool
+                        .stats
+                        .reuse_count
+                        .saturating_add(direct_served.saturating_sub(1));
+                }
                 removed_slots.push((isolate.id, isolate.startup));
                 pool.stats.scale_down_count += 1;
                 removed.push(isolate);
@@ -552,7 +600,9 @@ impl WorkerManager {
                     ));
                 }
                 for isolate in pool.isolates {
-                    isolate.request_shutdown();
+                    isolate.fail_and_shutdown(PlatformError::runtime(format!(
+                        "worker {worker_name} generation {generation} retired"
+                    )));
                     exiting_slots.push((generation, isolate.id, isolate.startup));
                     for (request_id, pending) in isolate.pending_replies {
                         self.fail_stream_registration(

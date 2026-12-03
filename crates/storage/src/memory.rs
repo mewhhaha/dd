@@ -1,5 +1,7 @@
 use crate::state::{MemoryWritePayload, STATE_SHARDS, StateStore, WriteOptions, storage_error};
-use crate::turso_util::{CACHE_SHARDS, cache_shard_2, execute_cached, query_cached};
+use crate::turso_util::{
+    AlignedAtomicU64, CACHE_SHARDS, EpochWriteGuard, cache_shard_2, execute_cached, query_cached,
+};
 use bytes::Bytes;
 use common::{PlatformError, Result};
 use serde::Serialize;
@@ -28,6 +30,14 @@ pub struct MemoryStore {
     profile: Arc<MemoryProfile>,
     snapshots: Arc<SnapshotCache>,
 }
+#[derive(Clone)]
+pub struct CachedMemorySnapshot {
+    pub snapshot: Arc<MemorySnapshot>,
+    pub limits_valid: bool,
+    pub shard: usize,
+    pub l1_epoch: Option<u64>,
+}
+
 pub(crate) type MemorySnapshotKey = (String, String);
 
 trait SnapshotKeyLookup {
@@ -144,6 +154,7 @@ impl ShardSnapshotEntries {
 #[derive(Default)]
 struct SnapshotShard {
     entries: RwLock<ShardSnapshotEntries>,
+    epoch: AlignedAtomicU64,
     loads: Mutex<HashMap<MemorySnapshotKey, Weak<tokio::sync::Mutex<()>>>>,
 }
 
@@ -185,17 +196,30 @@ impl Default for SnapshotCache {
 }
 
 impl SnapshotCache {
+    #[inline]
+    fn write_shard(&self, idx: usize) -> EpochWriteGuard<'_, ShardSnapshotEntries> {
+        EpochWriteGuard::new(
+            self.shards[idx]
+                .entries
+                .write()
+                .expect("memory snapshots shard lock poisoned"),
+            &self.shards[idx].epoch,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn shard_epoch(&self, shard: usize) -> u64 {
+        self.shards[shard].epoch.load(Ordering::Acquire)
+    }
+
     pub(crate) fn set_limits(&self, max_entries: usize, max_bytes: usize) {
         let _guard = self
             .evict_lock
             .lock()
             .expect("snapshot evict lock poisoned");
         let mut dropped = Vec::new();
-        for shard in &self.shards {
-            let mut entries = shard
-                .entries
-                .write()
-                .expect("memory snapshots shard lock poisoned");
+        for idx in 0..CACHE_SHARDS {
+            let mut entries = self.write_shard(idx);
             dropped.extend(entries.entries.drain().map(|(_, cached)| cached.snapshot));
             entries.keys.clear();
             entries.clock_hand = 0;
@@ -209,12 +233,12 @@ impl SnapshotCache {
         drop(dropped);
     }
 
-    pub(crate) fn lookup(
+    pub(crate) fn lookup_with_epoch(
         &self,
         shard: usize,
         namespace: &str,
         memory_key: &str,
-    ) -> Option<(Arc<MemorySnapshot>, bool)> {
+    ) -> Option<(Arc<MemorySnapshot>, bool, Option<u64>)> {
         let entries = self.shards[shard]
             .entries
             .read()
@@ -228,7 +252,19 @@ impl SnapshotCache {
         if !cached.referenced.load(Ordering::Relaxed) {
             cached.referenced.store(true, Ordering::Relaxed);
         }
-        Some((Arc::clone(&cached.snapshot), cached.limits_valid))
+        let l1_epoch = (self.max_entries.load(Ordering::Relaxed) > 128)
+            .then(|| self.shards[shard].epoch.load(Ordering::Acquire));
+        Some((Arc::clone(&cached.snapshot), cached.limits_valid, l1_epoch))
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        shard: usize,
+        namespace: &str,
+        memory_key: &str,
+    ) -> Option<(Arc<MemorySnapshot>, bool)> {
+        self.lookup_with_epoch(shard, namespace, memory_key)
+            .map(|(snapshot, limits_valid, _)| (snapshot, limits_valid))
     }
 
     pub(crate) fn lookup_key(
@@ -269,10 +305,7 @@ impl SnapshotCache {
         cache_shard: usize,
         key: &MemorySnapshotKey,
     ) -> Option<Arc<MemorySnapshot>> {
-        let mut entries = self.shards[cache_shard]
-            .entries
-            .write()
-            .expect("memory snapshots shard lock poisoned");
+        let mut entries = self.write_shard(cache_shard);
         let (snapshot, bytes) = entries.remove_key(key)?;
         self.total_entries.fetch_sub(1, Ordering::Relaxed);
         self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
@@ -305,10 +338,7 @@ impl SnapshotCache {
         let start = self.evict_hand.fetch_add(1, Ordering::Relaxed) % CACHE_SHARDS;
         for offset in 0..CACHE_SHARDS {
             let idx = (start + offset) % CACHE_SHARDS;
-            let mut entries = self.shards[idx]
-                .entries
-                .write()
-                .expect("memory snapshots shard lock poisoned");
+            let mut entries = self.write_shard(idx);
             if let Some((snap, bytes)) = entries.evict_clock_one() {
                 self.total_entries.fetch_sub(1, Ordering::Relaxed);
                 self.total_bytes.fetch_sub(bytes, Ordering::Relaxed);
@@ -356,10 +386,7 @@ impl SnapshotCache {
                 }
             }
             let epoch = self.insert_epoch.fetch_add(1, Ordering::Relaxed) + 1;
-            let mut entries = self.shards[cache_shard]
-                .entries
-                .write()
-                .expect("memory snapshots shard lock poisoned");
+            let mut entries = self.write_shard(cache_shard);
             if state.epoch(disk_shard) == expected_epoch {
                 let (prev, removed_bytes) = entries.insert_key(
                     cache_key,
@@ -493,10 +520,7 @@ impl SnapshotCache {
         let max_bytes = self.max_bytes.load(Ordering::Acquire);
         let mut removed = Vec::new();
         {
-            let mut entries = self.shards[shard]
-                .entries
-                .write()
-                .expect("memory snapshots shard lock poisoned");
+            let mut entries = self.write_shard(shard);
             for (key, original, next) in &updated {
                 let Some(cached) = entries.entries.get(*key) else {
                     continue;

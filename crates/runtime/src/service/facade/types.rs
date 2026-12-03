@@ -62,6 +62,14 @@ impl PublicWorkerRoute {
     pub(in crate::service) fn permits(&self, pool: &WorkerPool) -> bool {
         Arc::ptr_eq(&self.0, &pool.catalog_entry)
     }
+
+    #[inline]
+    pub(in crate::service) fn matches_catalog(
+        &self,
+        catalog_entry: &Arc<AssetCatalogEntry>,
+    ) -> bool {
+        Arc::ptr_eq(&self.0, catalog_entry)
+    }
 }
 
 pub enum InvocationTarget {
@@ -336,7 +344,7 @@ pub struct WorkerStreamBody {
 }
 
 enum WorkerStreamSource {
-    Complete(Option<(Bytes, Option<tokio::sync::OwnedSemaphorePermit>)>),
+    Complete(Option<(Bytes, Option<crate::ops::ResponseBytePermit>)>),
     Streaming {
         receiver: mpsc::Receiver<Bytes>,
         completion: Option<oneshot::Receiver<Result<()>>>,
@@ -345,7 +353,7 @@ enum WorkerStreamSource {
 
 struct AdmittedBodyBytes {
     bytes: Bytes,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: crate::ops::ResponseBytePermit,
 }
 
 impl AsRef<[u8]> for AdmittedBodyBytes {
@@ -379,7 +387,7 @@ impl WorkerStreamBody {
 
     pub(in crate::service) fn completed_admitted(
         body: Bytes,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        permit: Option<crate::ops::ResponseBytePermit>,
     ) -> Self {
         Self {
             source: WorkerStreamSource::Complete(Some((body, permit))),
@@ -390,7 +398,7 @@ impl WorkerStreamBody {
     /// Take the response body and its byte-budget permit when already completed.
     pub fn take_completed_admitted(
         &mut self,
-    ) -> Option<(Bytes, Option<tokio::sync::OwnedSemaphorePermit>)> {
+    ) -> Option<(Bytes, Option<crate::ops::ResponseBytePermit>)> {
         match &mut self.source {
             WorkerStreamSource::Complete(body) => body.take(),
             WorkerStreamSource::Streaming { .. } => None,

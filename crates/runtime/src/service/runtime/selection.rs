@@ -135,8 +135,8 @@ pub(in crate::service) fn select_dispatch_candidate(
                         debug_assert!(pending.memory_route.is_none());
                         if isolate.startup.is_ready()
                             && IsolateEligibility::for_pending(pending).accepts(isolate)
-                            && isolate.inflight_count < max_inflight
-                            && (!require_wait_until_idle || isolate.pending_wait_until.is_empty())
+                            && isolate.total_inflight() < max_inflight
+                            && (!require_wait_until_idle || isolate.total_wait_until() == 0)
                         {
                             Some(DispatchReadiness::Ready(DispatchSelection::Dispatch(
                                 DispatchCandidate {

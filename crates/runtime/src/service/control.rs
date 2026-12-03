@@ -10,7 +10,10 @@ pub(super) use messages::RuntimeEvent;
 pub(crate) use messages::{RuntimeCommand, RuntimeFastCommandSender};
 
 impl WorkerManager {
-    pub(super) fn new(init: WorkerManagerInit) -> Self {
+    pub(super) fn new(
+        init: WorkerManagerInit,
+        direct_pool: Arc<ArcSwapOption<super::direct::DirectPool>>,
+    ) -> Self {
         let WorkerManagerInit {
             bootstrap_snapshot,
             console,
@@ -53,6 +56,7 @@ impl WorkerManager {
             stream_registrations: HashMap::new(),
             response_byte_budget,
             admission,
+            direct_pool,
             worker_http_lanes,
             revalidation_keys: HashSet::new(),
             revalidation_requests: HashMap::new(),
@@ -122,7 +126,104 @@ impl WorkerManager {
             .and_then(|entry| entry.pools.get_mut(&generation))
     }
 
+    pub(super) fn disable_direct_pool(&self) {
+        if let Some(previous) = self.direct_pool.swap(None) {
+            previous.disable();
+        }
+    }
+
+    pub(super) fn sync_direct_pool(&self, worker_name: &str) {
+        if self.staged_deployment.is_some()
+            || self.runtime_batch_depth > 0
+            || worker_name.trim() != worker_name
+            || self.pre_canceled.contains_key(worker_name)
+            || self
+                .config
+                .queue_warn_thresholds
+                .first()
+                .is_some_and(|&n| n <= 1)
+        {
+            self.disable_direct_pool();
+            return;
+        }
+        let Some(entry) = self.workers.get(worker_name) else {
+            self.disable_direct_pool();
+            return;
+        };
+        if entry.pools.len() != 1 {
+            self.disable_direct_pool();
+            return;
+        }
+        let Some(pool) = entry.pools.get(&entry.current_generation) else {
+            self.disable_direct_pool();
+            return;
+        };
+        if !pool.queue.is_empty()
+            || pool.retired_at.is_some()
+            || pool.expires_at_ms.is_some()
+            || pool.internal_trace.is_some()
+            || matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
+        {
+            self.disable_direct_pool();
+            return;
+        }
+        let max_inflight = if pool.strict_request_isolation {
+            1
+        } else {
+            self.config.max_inflight_per_isolate
+        };
+        let mut eligible = Vec::with_capacity(pool.isolates.len());
+        let mut regular_count = 0usize;
+        let mut has_starting = false;
+        for isolate in &pool.isolates {
+            if !isolate.internal_rescue {
+                regular_count += 1;
+            }
+            if isolate.startup.is_starting() {
+                has_starting = true;
+            }
+            let can_accept = isolate.startup.is_ready()
+                && !isolate.hibernated
+                && !isolate.internal_rescue
+                && isolate.active_websocket_sessions == 0
+                && isolate.pending_wait_until.is_empty();
+            isolate.direct.set_accepting(can_accept);
+            if can_accept {
+                eligible.push(Arc::clone(&isolate.direct));
+            }
+        }
+        if eligible.is_empty() {
+            self.disable_direct_pool();
+            return;
+        }
+        let scale_up_allowed = !has_starting && regular_count < self.config.max_isolates_per_worker;
+        if let Some(current) = self.direct_pool.load_full()
+            && current.matches_topology(
+                pool.generation,
+                &pool.catalog_entry,
+                max_inflight,
+                scale_up_allowed,
+                &eligible,
+            )
+        {
+            return;
+        }
+        let next = Arc::new(super::direct::DirectPool::new(
+            Arc::clone(&pool.request_context.worker_name),
+            pool.generation,
+            Arc::clone(&pool.catalog_entry),
+            max_inflight,
+            self.config.request_wall_timeout,
+            scale_up_allowed,
+            eligible,
+        ));
+        if let Some(previous) = self.direct_pool.swap(Some(next)) {
+            previous.disable();
+        }
+    }
+
     pub(super) async fn shutdown_all(&mut self) -> Result<()> {
+        self.disable_direct_pool();
         self.abort_staged_deployment(PlatformError::internal("runtime shutting down"));
         let worker_names = self.workers.keys().cloned().collect::<Vec<_>>();
         for worker_name in worker_names {
@@ -142,7 +243,7 @@ impl WorkerManager {
                 }
                 pool.clear_isolate_indices();
                 for isolate in pool.isolates.drain(..) {
-                    isolate.request_shutdown();
+                    isolate.fail_and_shutdown(PlatformError::internal("runtime shutting down"));
                     exiting_slots.push((
                         worker_name.clone(),
                         *generation,

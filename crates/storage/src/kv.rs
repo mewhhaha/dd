@@ -1,5 +1,7 @@
 use crate::state::{KvWritePayload, STATE_SHARDS, StateStore, storage_error};
-use crate::turso_util::{CACHE_SHARDS, cache_shard_3, query_cached};
+use crate::turso_util::{
+    AlignedAtomicU64, CACHE_SHARDS, EpochWriteGuard, cache_shard_3, query_cached,
+};
 use bytes::Bytes;
 use common::Result;
 use serde::Serialize;
@@ -201,6 +203,7 @@ impl ShardKvCache {
 
 pub(crate) struct ShardedKvCache {
     shards: [RwLock<ShardKvCache>; CACHE_SHARDS],
+    shard_epochs: [AlignedAtomicU64; CACHE_SHARDS],
     insert_epoch: AtomicU64,
     total_entries: AtomicUsize,
     total_bytes: AtomicUsize,
@@ -214,6 +217,7 @@ impl Default for ShardedKvCache {
     fn default() -> Self {
         Self {
             shards: std::array::from_fn(|_| RwLock::new(ShardKvCache::default())),
+            shard_epochs: std::array::from_fn(|_| AlignedAtomicU64::default()),
             insert_epoch: AtomicU64::new(0),
             total_entries: AtomicUsize::new(0),
             total_bytes: AtomicUsize::new(0),
@@ -226,10 +230,25 @@ impl Default for ShardedKvCache {
 }
 
 impl ShardedKvCache {
+    #[inline]
+    fn write_shard(&self, idx: usize) -> EpochWriteGuard<'_, ShardKvCache> {
+        EpochWriteGuard::new(
+            self.shards[idx]
+                .write()
+                .expect("kv shard cache lock poisoned"),
+            &self.shard_epochs[idx],
+        )
+    }
+
+    #[inline]
+    pub(crate) fn shard_epoch(&self, shard: usize) -> u64 {
+        self.shard_epochs[shard].load(Ordering::Acquire)
+    }
+
     fn set_limits(&self, max_entries: usize, max_bytes: usize) {
         let _guard = self.evict_lock.lock().expect("kv evict lock poisoned");
-        for shard in &self.shards {
-            let mut cache = shard.write().expect("kv shard cache lock poisoned");
+        for idx in 0..CACHE_SHARDS {
+            let mut cache = self.write_shard(idx);
             cache.entries.clear();
             cache.keys.clear();
             cache.clock_hand = 0;
@@ -242,12 +261,12 @@ impl ShardedKvCache {
         self.insert_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn lookup(
+    pub(crate) fn lookup_with_epoch(
         &self,
         worker_name: &str,
         binding: &str,
         key: &str,
-    ) -> Option<Option<KvValue>> {
+    ) -> Option<(Option<KvValue>, usize, Option<u64>)> {
         let shard = cache_shard_3(worker_name, binding, key);
         let cache = self.shards[shard]
             .read()
@@ -261,7 +280,19 @@ impl ShardedKvCache {
         if !entry.referenced.load(Ordering::Relaxed) {
             entry.referenced.store(true, Ordering::Relaxed);
         }
-        Some(entry.value.clone())
+        let l1_epoch = (self.max_entries.load(Ordering::Relaxed) > 128)
+            .then(|| self.shard_epochs[shard].load(Ordering::Acquire));
+        Some((entry.value.clone(), shard, l1_epoch))
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        worker_name: &str,
+        binding: &str,
+        key: &str,
+    ) -> Option<Option<KvValue>> {
+        self.lookup_with_epoch(worker_name, binding, key)
+            .map(|(value, _, _)| value)
     }
 
     pub(crate) fn remove_key(&self, worker_name: &str, binding: &str, key: &str) {
@@ -271,9 +302,7 @@ impl ShardedKvCache {
             binding: binding.to_owned(),
             key: key.to_owned(),
         };
-        let mut cache = self.shards[shard]
-            .write()
-            .expect("kv shard cache lock poisoned");
+        let mut cache = self.write_shard(shard);
         let removed = cache.remove_key(&lookup);
         if removed > 0 {
             self.total_entries.fetch_sub(1, Ordering::Relaxed);
@@ -298,9 +327,7 @@ impl ShardedKvCache {
                 }
             }
             if let Some((idx, _, key)) = victim {
-                let mut cache = self.shards[idx]
-                    .write()
-                    .expect("kv shard cache lock poisoned");
+                let mut cache = self.write_shard(idx);
                 let removed_bytes = cache.remove_key(&key);
                 if removed_bytes > 0 {
                     self.total_entries.fetch_sub(1, Ordering::Relaxed);
@@ -315,9 +342,7 @@ impl ShardedKvCache {
         let start = self.evict_hand.fetch_add(1, Ordering::Relaxed) % CACHE_SHARDS;
         for offset in 0..CACHE_SHARDS {
             let idx = (start + offset) % CACHE_SHARDS;
-            let mut cache = self.shards[idx]
-                .write()
-                .expect("kv shard cache lock poisoned");
+            let mut cache = self.write_shard(idx);
             if let Some(removed_bytes) = cache.evict_clock_one() {
                 self.total_entries.fetch_sub(1, Ordering::Relaxed);
                 self.total_bytes.fetch_sub(removed_bytes, Ordering::Relaxed);
@@ -344,9 +369,7 @@ impl ShardedKvCache {
                 .as_ref()
                 .map_or(0, |value| value.value.len() + value.encoding.len());
         {
-            let mut cache = self.shards[shard]
-                .write()
-                .expect("kv shard cache lock poisoned");
+            let mut cache = self.write_shard(shard);
             let removed = cache.remove_key(&key);
             if removed > 0 {
                 self.total_entries.fetch_sub(1, Ordering::Relaxed);
@@ -380,9 +403,7 @@ impl ShardedKvCache {
             last_seen: AtomicU64::new(epoch),
             referenced: AtomicBool::new(false),
         };
-        let mut cache = self.shards[shard]
-            .write()
-            .expect("kv shard cache lock poisoned");
+        let mut cache = self.write_shard(shard);
         if let Some((state, disk_shard, expected_epoch)) = guard_epoch
             && state.kv_epoch(disk_shard) != expected_epoch
         {
@@ -542,6 +563,23 @@ impl KvStore {
         key: &str,
     ) -> Option<Option<KvValue>> {
         self.read_cache.lookup(worker_name, binding, key)
+    }
+
+    /// Synchronous read-cache probe returning `(value, shard, l1_epoch)` so
+    /// isolates can maintain an epoch-validated L1 read cache without shared
+    /// `RwLock` or `Bytes` refcount contention.
+    pub fn try_get_cached_with_epoch(
+        &self,
+        worker_name: &str,
+        binding: &str,
+        key: &str,
+    ) -> Option<(Option<KvValue>, usize, Option<u64>)> {
+        self.read_cache.lookup_with_epoch(worker_name, binding, key)
+    }
+
+    #[inline]
+    pub fn cache_shard_epoch(&self, shard: usize) -> u64 {
+        self.read_cache.shard_epoch(shard)
     }
 
     pub async fn get(

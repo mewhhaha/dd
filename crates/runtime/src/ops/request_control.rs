@@ -22,8 +22,14 @@ fn service_binding_owner_for_request(
     let context = contexts
         .get(request_context_handle)
         .ok_or_else(|| PlatformError::runtime("service binding request scope is unavailable"))?;
-    let target_worker = context
+    let execution = context
         .execution
+        .as_ref()
+        .or_else(|| state.try_borrow::<RequestExecutionContext>())
+        .ok_or_else(|| {
+            PlatformError::runtime("service binding execution context is unavailable")
+        })?;
+    let target_worker = execution
         .service_bindings
         .get(binding)
         .cloned()
@@ -31,8 +37,8 @@ fn service_binding_owner_for_request(
             PlatformError::runtime(format!("service binding is not allowed: {binding}"))
         })?;
     Ok((
-        context.execution.worker_name.as_ref().to_string(),
-        context.execution.generation,
+        execution.worker_name.as_ref().to_string(),
+        execution.generation,
         target_worker,
     ))
 }

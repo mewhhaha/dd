@@ -1,6 +1,173 @@
 use super::*;
 use dd_v8::{InlineResponse, InlineResponseHeaders};
 
+#[repr(align(64))]
+struct CachePaddedAtomicUsize(AtomicUsize);
+
+/// Holds buffered response byte admission either from the global semaphore or
+/// from an isolate-local cached slice of that semaphore.
+pub struct ResponseBytePermit(ResponseBytePermitInner);
+
+enum ResponseBytePermitInner {
+    Global(#[allow(dead_code)] tokio::sync::OwnedSemaphorePermit),
+    Local {
+        budget: Arc<IsolateByteBudget>,
+        bytes: usize,
+    },
+}
+
+impl std::fmt::Debug for ResponseBytePermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            ResponseBytePermitInner::Global(_) => f.write_str("ResponseBytePermit::Global"),
+            ResponseBytePermitInner::Local { bytes, .. } => f
+                .debug_struct("ResponseBytePermit::Local")
+                .field("bytes", bytes)
+                .finish(),
+        }
+    }
+}
+
+impl ResponseBytePermit {
+    pub(crate) fn global(permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+        Self(ResponseBytePermitInner::Global(permit))
+    }
+
+    fn local(budget: Arc<IsolateByteBudget>, bytes: usize) -> Self {
+        Self(ResponseBytePermitInner::Local { budget, bytes })
+    }
+}
+
+impl Drop for ResponseBytePermitInner {
+    fn drop(&mut self) {
+        if let Self::Local { budget, bytes } = self {
+            budget.available.0.fetch_add(*bytes, Ordering::Release);
+        }
+    }
+}
+
+/// Per-isolate cached byte-budget slice leased from the global response byte
+/// semaphore so steady-state inline responses avoid cross-core semaphore CAS.
+pub(crate) struct IsolateByteBudget {
+    global: Arc<tokio::sync::Semaphore>,
+    chunk_bytes: usize,
+    max_cached_chunks: usize,
+    available: CachePaddedAtomicUsize,
+    held_permits: StdMutex<Vec<(usize, tokio::sync::OwnedSemaphorePermit)>>,
+}
+
+impl IsolateByteBudget {
+    pub(crate) fn new(
+        global: Arc<tokio::sync::Semaphore>,
+        max_buffered_response_bytes: usize,
+    ) -> Arc<Self> {
+        let chunk_bytes = if max_buffered_response_bytes >= 512 * 1024 {
+            (max_buffered_response_bytes / 32).clamp(16 * 1024, 256 * 1024)
+        } else {
+            0
+        };
+        Arc::new(Self {
+            global,
+            chunk_bytes,
+            max_cached_chunks: 2,
+            available: CachePaddedAtomicUsize(AtomicUsize::new(0)),
+            held_permits: StdMutex::new(Vec::new()),
+        })
+    }
+
+    pub(crate) fn try_acquire(self: &Arc<Self>, len: usize) -> Option<ResponseBytePermit> {
+        if self.chunk_bytes > 0 && len <= self.chunk_bytes {
+            let mut avail = self.available.0.load(Ordering::Acquire);
+            while avail >= len {
+                match self.available.0.compare_exchange_weak(
+                    avail,
+                    avail - len,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Some(ResponseBytePermit::local(Arc::clone(self), len)),
+                    Err(observed) => avail = observed,
+                }
+            }
+            // Refill one local chunk from the global semaphore if below cap.
+            if let Ok(mut held) = self.held_permits.try_lock()
+                && held.len() < self.max_cached_chunks
+                && let Ok(permit) = self
+                    .global
+                    .clone()
+                    .try_acquire_many_owned(self.chunk_bytes as u32)
+            {
+                held.push((self.chunk_bytes, permit));
+                let remainder = self.chunk_bytes - len;
+                if remainder > 0 {
+                    self.available.0.fetch_add(remainder, Ordering::Release);
+                }
+                return Some(ResponseBytePermit::local(Arc::clone(self), len));
+            }
+        }
+        let amount = u32::try_from(len).ok()?;
+        self.global
+            .clone()
+            .try_acquire_many_owned(amount)
+            .ok()
+            .map(ResponseBytePermit::global)
+    }
+
+    pub(crate) fn reclaim_idle(&self) {
+        let Ok(mut held) = self.held_permits.lock() else {
+            return;
+        };
+        while let Some((chunk_size, _)) = held.last() {
+            let size = *chunk_size;
+            let mut avail = self.available.0.load(Ordering::Acquire);
+            let mut reclaimed = false;
+            while avail >= size {
+                match self.available.0.compare_exchange_weak(
+                    avail,
+                    avail - size,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        reclaimed = true;
+                        break;
+                    }
+                    Err(observed) => avail = observed,
+                }
+            }
+            if reclaimed {
+                drop(held.pop());
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn try_acquire_response_byte_permit(state: &OpState, len: usize) -> Option<ResponseBytePermit> {
+    if let Some(local_budget) = state.try_borrow::<Arc<IsolateByteBudget>>() {
+        return local_budget.try_acquire(len);
+    }
+    let limits = state.borrow::<RuntimeExecutionLimits>();
+    let amount = u32::try_from(len).ok()?;
+    limits
+        .response_byte_budget
+        .clone()
+        .try_acquire_many_owned(amount)
+        .ok()
+        .map(ResponseBytePermit::global)
+}
+
+fn take_direct_reply(
+    state: &mut OpState,
+    completion_handle: u32,
+    has_wait_until: bool,
+) -> Option<crate::service::direct::DirectReplyHandle> {
+    state
+        .try_borrow_mut::<crate::service::direct::DirectRequestReplies>()?
+        .take_reply(completion_handle, has_wait_until)
+}
+
 pub(crate) fn op_response_complete(
     state: &mut OpState,
     completion_handle: u32,
@@ -20,17 +187,27 @@ pub(crate) fn op_response_complete(
     let Some(context) = active_request_context_for_completion(state, completion_handle) else {
         return;
     };
+    let output = WorkerOutput {
+        status,
+        headers: crate::web::sorted_headers(headers),
+        body: Vec::from(body),
+    };
+    if let Some(direct_reply) =
+        take_direct_reply(state, completion_handle, context.wait_until_count > 0)
+    {
+        if context.wait_until_count == 0 && context.request_context_handle > 0 {
+            clear_memory_handles(state, context.request_context_handle);
+        }
+        direct_reply.complete_buffered(output, Instant::now());
+        return;
+    }
     emit_completion_result(
         state,
         context.request_id,
         context.completion_token,
         context.request_context_handle,
         context.wait_until_count,
-        Ok(WorkerOutput {
-            status,
-            headers: crate::web::sorted_headers(headers),
-            body: Vec::from(body),
-        }),
+        Ok(output),
     );
 }
 
@@ -58,18 +235,28 @@ pub(super) fn complete_buffered_inline(
             }
             InlineResponseHeaders::Custom(headers) => crate::web::sorted_headers(headers),
         };
-        emit_completion_result(
-            state,
-            context.request_id,
-            context.completion_token,
-            context.request_context_handle,
-            context.wait_until_count,
-            Ok(WorkerOutput {
-                status,
-                headers,
-                body,
-            }),
-        );
+        let output = WorkerOutput {
+            status,
+            headers,
+            body,
+        };
+        if let Some(direct_reply) =
+            take_direct_reply(state, completion_handle, context.wait_until_count > 0)
+        {
+            if context.wait_until_count == 0 && context.request_context_handle > 0 {
+                clear_memory_handles(state, context.request_context_handle);
+            }
+            direct_reply.complete_buffered(output, Instant::now());
+        } else {
+            emit_completion_result(
+                state,
+                context.request_id,
+                context.completion_token,
+                context.request_context_handle,
+                context.wait_until_count,
+                Ok(output),
+            );
+        }
     }
     finish_inline_response(
         state,
@@ -166,13 +353,7 @@ pub(crate) fn op_try_response_complete_prepared_inline(
         {
             return None;
         }
-        Some(
-            limits
-                .response_byte_budget
-                .clone()
-                .try_acquire_many_owned(body_len as u32)
-                .ok()?,
-        )
+        Some(try_acquire_response_byte_permit(state, body_len)?)
     };
     let context = active_request_context_for_completion(state, completion_handle)?;
     let body = if body_handle == 0 {
@@ -192,24 +373,30 @@ pub(crate) fn op_try_response_complete_prepared_inline(
     }
     let headers = crate::web::sorted_headers(headers);
     let finished_at = Instant::now();
-    emit_isolate_event(
-        state,
-        IsolateEventPayload::Completion {
-            request_id: context.request_id,
-            completion_token: context.completion_token,
-            wait_until_count: context.wait_until_count,
-            completed_stream_body: Some(body),
-            body_permit,
-            known_content_type: None,
-            finished_at: Some(finished_at),
-            result: Ok(WorkerOutput {
-                status,
-                headers,
-                body: Vec::new(),
-            }),
-        },
-    )
-    .ok()?;
+    if let Some(direct_reply) =
+        take_direct_reply(state, completion_handle, context.wait_until_count > 0)
+    {
+        direct_reply.complete_inline(status, headers, None, body, body_permit, finished_at);
+    } else {
+        emit_isolate_event(
+            state,
+            IsolateEventPayload::Completion {
+                request_id: context.request_id,
+                completion_token: context.completion_token,
+                wait_until_count: context.wait_until_count,
+                completed_stream_body: Some(body),
+                body_permit,
+                known_content_type: None,
+                finished_at: Some(finished_at),
+                result: Ok(WorkerOutput {
+                    status,
+                    headers,
+                    body: Vec::new(),
+                }),
+            },
+        )
+        .ok()?;
+    }
     if context.wait_until_count == 0 {
         clear_memory_handles(state, context.request_context_handle);
     }
@@ -276,24 +463,37 @@ pub(super) fn try_complete_stream_inline(
         InlineResponseHeaders::Custom(headers) => (None, crate::web::sorted_headers(headers)),
     };
     let finished_at = Instant::now();
-    emit_isolate_event(
-        state,
-        IsolateEventPayload::Completion {
-            request_id: context.request_id,
-            completion_token: context.completion_token,
-            wait_until_count: context.wait_until_count,
-            completed_stream_body: Some(body),
-            body_permit,
+    if let Some(direct_reply) =
+        take_direct_reply(state, completion_handle, context.wait_until_count > 0)
+    {
+        direct_reply.complete_inline(
+            status,
+            headers,
             known_content_type,
-            finished_at: Some(finished_at),
-            result: Ok(WorkerOutput {
-                status,
-                headers,
-                body: Vec::new(),
-            }),
-        },
-    )
-    .ok()?;
+            body,
+            body_permit,
+            finished_at,
+        );
+    } else {
+        emit_isolate_event(
+            state,
+            IsolateEventPayload::Completion {
+                request_id: context.request_id,
+                completion_token: context.completion_token,
+                wait_until_count: context.wait_until_count,
+                completed_stream_body: Some(body),
+                body_permit,
+                known_content_type,
+                finished_at: Some(finished_at),
+                result: Ok(WorkerOutput {
+                    status,
+                    headers,
+                    body: Vec::new(),
+                }),
+            },
+        )
+        .ok()?;
+    }
     if context.wait_until_count == 0 {
         clear_memory_handles(state, context.request_context_handle);
     }
@@ -343,6 +543,15 @@ pub(crate) fn op_response_fail(state: &mut OpState, completion_handle: u32, erro
     } else {
         error
     };
+    if let Some(direct_reply) =
+        take_direct_reply(state, completion_handle, context.wait_until_count > 0)
+    {
+        if context.wait_until_count == 0 && context.request_context_handle > 0 {
+            clear_memory_handles(state, context.request_context_handle);
+        }
+        direct_reply.fail(PlatformError::runtime(message));
+        return;
+    }
     emit_completion_result(
         state,
         context.request_id,
@@ -390,6 +599,12 @@ pub(crate) fn op_request_wait_until_finish(state: &mut OpState, completion_handl
     if request_context_handle > 0 {
         clear_memory_handles(state, request_context_handle);
     }
+    if state
+        .try_borrow_mut::<crate::service::direct::DirectRequestReplies>()
+        .is_some_and(|replies| replies.finish_wait_until(completion_handle))
+    {
+        return true;
+    }
     let _ = emit_isolate_event(
         state,
         IsolateEventPayload::WaitUntilDone {
@@ -418,13 +633,33 @@ pub(crate) fn op_response_start(
 
     let first_chunk = static_body.and_then(|body| try_admit_response_chunk(state, body.into_vec()));
     let admitted = first_chunk.is_some();
+    let sorted = crate::web::sorted_headers(headers);
+    if let Some(direct_reply) = take_direct_reply(state, completion_handle, false)
+        && let Some((ready, transfer, dispatched_at)) = direct_reply.promote_to_stream()
+    {
+        return emit_isolate_event(
+            state,
+            IsolateEventPayload::DirectStreamStart {
+                request_id: context.request_id,
+                completion_token: context.completion_token,
+                dispatched_at,
+                status,
+                headers: sorted,
+                first_chunk,
+                ready,
+                transfer,
+            },
+        )
+        .is_ok()
+            && admitted;
+    }
     emit_isolate_event(
         state,
         IsolateEventPayload::ResponseStart {
             request_id: context.request_id.to_string(),
             completion_token: context.completion_token.to_string(),
             status,
-            headers: crate::web::sorted_headers(headers),
+            headers: sorted,
             first_chunk,
         },
     )
@@ -432,10 +667,7 @@ pub(crate) fn op_response_start(
         && admitted
 }
 
-fn try_admit_complete_body(
-    state: &OpState,
-    body: Vec<u8>,
-) -> Option<(Bytes, tokio::sync::OwnedSemaphorePermit)> {
+fn try_admit_complete_body(state: &OpState, body: Vec<u8>) -> Option<(Bytes, ResponseBytePermit)> {
     let limits = state.borrow::<RuntimeExecutionLimits>();
     if body.is_empty()
         || body.len()
@@ -445,11 +677,7 @@ fn try_admit_complete_body(
     {
         return None;
     }
-    let permit = limits
-        .response_byte_budget
-        .clone()
-        .try_acquire_many_owned(body.len() as u32)
-        .ok()?;
+    let permit = try_acquire_response_byte_permit(state, body.len())?;
     Some((Bytes::from(body), permit))
 }
 
@@ -462,7 +690,7 @@ fn response_chunk_limit(limits: &RuntimeExecutionLimits) -> usize {
     limits.max_buffered_response_bytes.min(64 * 1024)
 }
 
-fn admitted_response_chunk(bytes: Bytes, permit: tokio::sync::OwnedSemaphorePermit) -> Bytes {
+fn admitted_response_chunk(bytes: Bytes, permit: ResponseBytePermit) -> Bytes {
     Bytes::from_owner(BufferedResponseChunk {
         bytes,
         _permit: permit,
@@ -471,7 +699,7 @@ fn admitted_response_chunk(bytes: Bytes, permit: tokio::sync::OwnedSemaphorePerm
 
 struct BufferedResponseChunk {
     bytes: Bytes,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: ResponseBytePermit,
 }
 
 impl AsRef<[u8]> for BufferedResponseChunk {
@@ -534,8 +762,11 @@ impl ResponseSink {
                 .map_err(|_| PlatformError::internal("response byte budget closed"))?;
             // Unknown slices may retain an allocation larger than their payload.
             let owned = Vec::from(bytes.split_to(len)).into_boxed_slice().into();
-            self.send_chunk(admitted_response_chunk(owned, permit))
-                .await?;
+            self.send_chunk(admitted_response_chunk(
+                owned,
+                ResponseBytePermit::global(permit),
+            ))
+            .await?;
         }
         Ok(())
     }
@@ -556,7 +787,7 @@ impl ResponseSink {
         let Some(permit) = permit else {
             return self.write(bytes).await;
         };
-        let mut admitted = admitted_response_chunk(bytes, permit);
+        let mut admitted = admitted_response_chunk(bytes, ResponseBytePermit::global(permit));
         let max_chunk = response_chunk_limit(&self.limits);
         while !admitted.is_empty() {
             self.send_chunk(admitted.split_to(admitted.len().min(max_chunk)))

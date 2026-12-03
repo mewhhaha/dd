@@ -26,6 +26,7 @@ struct Isolate {
     worker: Arc<str>,
     generation: u64,
     id: u64,
+    direct: Arc<super::direct::DirectIsolate>,
     handle: tokio::runtime::Handle,
     pending_events: Rc<RefCell<VecDeque<RuntimeEvent>>>,
     notified: Arc<Notify>,
@@ -37,7 +38,7 @@ struct Isolate {
     launch_error: Cell<Option<RuntimeEvent>>,
     request_headers: RefCell<Vec<(String, String)>>,
     request_strings: RefCell<Option<(String, String, String)>>,
-    reply_slot: Arc<LocalReplySlot>,
+    reply_slots: [Arc<LocalReplySlot>; 4],
     failure: Cell<Option<LocalFailure>>,
     last_activity: Cell<Option<Instant>>,
     gc_watch: Cell<bool>,
@@ -278,8 +279,13 @@ impl Future for StreamReplyReceiver {
 fn is_current_local_reply_slot(slot: &Arc<LocalReplySlot>) -> bool {
     DELIVERED.get().is_some()
         && IDLE.with_borrow(|idle| {
-            idle.as_ref()
-                .is_some_and(|isolate| Arc::ptr_eq(&isolate.0.reply_slot, slot))
+            idle.as_ref().is_some_and(|isolate| {
+                isolate
+                    .0
+                    .reply_slots
+                    .iter()
+                    .any(|candidate| Arc::ptr_eq(candidate, slot))
+            })
         })
 }
 
@@ -287,7 +293,12 @@ pub(in crate::service) fn stream_reply_channel() -> (StreamReplySender, StreamRe
     if HTTP_POLL.get() {
         let local = IDLE.with_borrow(|slot| {
             let isolate = slot.as_ref()?;
-            isolate.0.reply_slot.try_acquire()
+            for candidate in &isolate.0.reply_slots {
+                if let Some(pair) = candidate.try_acquire() {
+                    return Some(pair);
+                }
+            }
+            None
         });
         if let Some((tx, rx)) = local {
             return (StreamReplySender::Local(tx), StreamReplyReceiver::Local(rx));
@@ -371,6 +382,7 @@ impl LocalIsolate {
         worker: &str,
         generation: u64,
         id: u64,
+        direct: Arc<super::direct::DirectIsolate>,
         pending_events: Rc<RefCell<VecDeque<RuntimeEvent>>>,
         notified: Arc<Notify>,
         waker: Waker,
@@ -381,6 +393,7 @@ impl LocalIsolate {
             worker: Arc::<str>::from(worker),
             generation,
             id,
+            direct,
             handle: tokio::runtime::Handle::current(),
             pending_events,
             notified,
@@ -392,7 +405,7 @@ impl LocalIsolate {
             launch_error: Cell::new(None),
             request_headers: RefCell::new(Vec::new()),
             request_strings: RefCell::new(None),
-            reply_slot: Arc::new(LocalReplySlot::new()),
+            reply_slots: std::array::from_fn(|_| Arc::new(LocalReplySlot::new())),
             failure: Cell::new(None),
             last_activity: Cell::new(None),
             gc_watch: Cell::new(false),
@@ -519,6 +532,29 @@ pub(super) fn available(worker: &str, generation: u64, id: u64) -> Option<LocalI
                     && isolate.pending_events.borrow().is_empty()
             })
             .cloned()
+    })
+}
+
+pub(super) fn available_direct(
+    worker: &str,
+    generation: u64,
+) -> Option<(LocalIsolate, Arc<super::direct::DirectIsolate>)> {
+    if !HTTP_POLL.get() {
+        return None;
+    }
+    IDLE.with_borrow(|slot| {
+        let isolate = slot.as_ref()?;
+        let inner = &isolate.0;
+        if inner.worker.as_ref() == worker
+            && inner.generation == generation
+            && !inner.awaiting_actor.get()
+            && inner.runtime.borrow().is_some()
+            && inner.pending_events.borrow().is_empty()
+        {
+            Some((isolate.clone(), Arc::clone(&inner.direct)))
+        } else {
+            None
+        }
     })
 }
 

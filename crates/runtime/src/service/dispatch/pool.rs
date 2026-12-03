@@ -160,7 +160,7 @@ impl WorkerManager {
                     continue;
                 }
 
-                let should_count_reuse = pool.isolates[isolate_idx].served_requests > 0;
+                let should_count_reuse = pool.isolates[isolate_idx].total_served_requests() > 0;
                 if should_count_reuse {
                     pool.stats.reuse_count += 1;
                 }
@@ -259,6 +259,152 @@ impl WorkerManager {
                 self.next_wasm_expiry_at =
                     dispatched_at.checked_add(self.config.request_wall_timeout);
             }
+            // If every ready regular isolate is now executing at least one request
+            // and free global capacity exists, scale up asynchronously so parallel
+            // load fans out across CPU cores instead of piling onto one isolate.
+            let should_hint_scale_up = self.regular_isolate_slots_used()
+                < self.config.max_global_isolates
+                && self
+                    .get_pool_mut(worker_name, generation)
+                    .is_some_and(|pool| {
+                        pool.retired_at.is_none()
+                            && !pool.has_starting_isolate()
+                            && pool
+                                .isolates
+                                .iter()
+                                .filter(|isolate| !isolate.internal_rescue)
+                                .count()
+                                < max_isolates
+                            && {
+                                let mut all_busy = true;
+                                let mut has_excess_concurrency = !pool.queue.is_empty();
+                                for isolate in pool.isolates.iter().filter(|isolate| {
+                                    !isolate.internal_rescue && isolate.startup.is_ready()
+                                }) {
+                                    let inflight = isolate.total_inflight();
+                                    if inflight == 0 {
+                                        all_busy = false;
+                                        break;
+                                    }
+                                    if inflight >= 2 {
+                                        has_excess_concurrency = true;
+                                    }
+                                }
+                                all_busy && has_excess_concurrency
+                            }
+                    });
+            if should_hint_scale_up {
+                let _ = self.spawn_isolate(
+                    worker_name,
+                    generation,
+                    event_tx.clone(),
+                    IsolateSpawnPolicy::WithinGlobalBudget,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn ensure_min_isolates(
+        &mut self,
+        worker_name: &str,
+        generation: u64,
+        event_tx: &RuntimeEventSender,
+    ) {
+        let target = self
+            .config
+            .min_isolates
+            .min(self.config.max_isolates_per_worker);
+        if target <= 1 {
+            return;
+        }
+        loop {
+            if self.regular_isolate_slots_used() >= self.config.max_global_isolates {
+                break;
+            }
+            let needs_more = self
+                .workers
+                .get(worker_name)
+                .and_then(|entry| entry.pools.get(&generation))
+                .is_some_and(|pool| {
+                    pool.retired_at.is_none()
+                        && pool
+                            .isolates
+                            .iter()
+                            .filter(|isolate| !isolate.internal_rescue)
+                            .count()
+                            < target
+                });
+            if !needs_more {
+                break;
+            }
+            if self
+                .spawn_isolate(
+                    worker_name,
+                    generation,
+                    event_tx.clone(),
+                    IsolateSpawnPolicy::WithinGlobalBudget,
+                )
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    pub(crate) fn handle_scale_up_hint(
+        &mut self,
+        worker_name: &str,
+        generation: u64,
+        event_tx: &RuntimeEventSender,
+    ) {
+        if self.regular_isolate_slots_used() >= self.config.max_global_isolates {
+            return;
+        }
+        let max_isolates = self.config.max_isolates_per_worker;
+        let should_spawn = self
+            .workers
+            .get(worker_name)
+            .and_then(|entry| entry.pools.get(&generation))
+            .is_some_and(|pool| {
+                if pool.retired_at.is_some() || pool.has_starting_isolate() {
+                    return false;
+                }
+                let regular_count = pool
+                    .isolates
+                    .iter()
+                    .filter(|isolate| !isolate.internal_rescue)
+                    .count();
+                if regular_count >= max_isolates {
+                    return false;
+                }
+                if regular_count < self.config.min_isolates {
+                    return true;
+                }
+                let mut all_busy = true;
+                let mut has_excess_concurrency = !pool.queue.is_empty();
+                for isolate in pool
+                    .isolates
+                    .iter()
+                    .filter(|isolate| !isolate.internal_rescue && isolate.startup.is_ready())
+                {
+                    let inflight = isolate.total_inflight();
+                    if inflight == 0 {
+                        all_busy = false;
+                        break;
+                    }
+                    if inflight >= 2 {
+                        has_excess_concurrency = true;
+                    }
+                }
+                all_busy && has_excess_concurrency
+            });
+        if should_spawn {
+            let _ = self.spawn_isolate(
+                worker_name,
+                generation,
+                event_tx.clone(),
+                IsolateSpawnPolicy::WithinGlobalBudget,
+            );
         }
     }
 
@@ -318,6 +464,7 @@ impl WorkerManager {
             source: pool.source.clone(),
             module_registry: self.module_registry.clone(),
             deployment_config: Arc::clone(&pool.deployment_config),
+            request_context: pool.request_context.clone_detached(),
             policy: crate::engine::IsolatePolicy::for_config(&self.config),
             console: self.console.clone(),
             inspector: self.inspector.clone(),

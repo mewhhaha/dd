@@ -323,6 +323,21 @@ impl HttpPreparedHeaders {
         RefCell::borrow(&self.headers).get(handle).cloned()
     }
 
+    /// Returns `true` if the prepared header list contains a `cache-control`
+    /// directive without cloning the underlying `Vec`.
+    pub(crate) fn has_cache_control(&self, handle: u32) -> bool {
+        if handle == 0 {
+            return false;
+        }
+        RefCell::borrow(&self.headers)
+            .get(handle)
+            .is_some_and(|pairs| {
+                pairs
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("cache-control"))
+            })
+    }
+
     pub(crate) fn take(&mut self, handle: u32) -> Option<Vec<(String, String)>> {
         if handle == 0 {
             return Some(Vec::new());
@@ -705,8 +720,21 @@ pub(crate) struct RequestExecutionContextInit {
     pub(crate) egress_allow_hosts: Vec<String>,
 }
 
+impl RequestExecutionContext {
+    /// Creates an independent `Arc` copy for one isolate thread so per-request
+    /// reads and clones inside that isolate never contend on a shared refcount.
+    pub(crate) fn clone_detached(&self) -> Self {
+        Self(Arc::new(RequestExecutionContextInner {
+            worker_name: Arc::<str>::from(self.0.worker_name.as_ref()),
+            generation: self.0.generation,
+            service_bindings: Arc::new((*self.0.service_bindings).clone()),
+            egress_allow_hosts: Arc::new((*self.0.egress_allow_hosts).clone()),
+        }))
+    }
+}
+
 pub(crate) struct RequestSecretContext {
-    pub(crate) execution: RequestExecutionContext,
+    pub(crate) execution: Option<RequestExecutionContext>,
     canceled: Cell<bool>,
     observers: OnceCell<(Arc<AtomicBool>, Arc<Notify>)>,
 }
@@ -714,7 +742,15 @@ pub(crate) struct RequestSecretContext {
 impl RequestSecretContext {
     pub(crate) fn new(execution: RequestExecutionContext) -> Self {
         Self {
-            execution,
+            execution: Some(execution),
+            canceled: Cell::new(false),
+            observers: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn new_inherited() -> Self {
+        Self {
+            execution: None,
             canceled: Cell::new(false),
             observers: OnceCell::new(),
         }
@@ -918,7 +954,7 @@ mod tests {
         use futures_util::FutureExt;
 
         let context = || RequestSecretContext {
-            execution: RequestExecutionContext::default(),
+            execution: Some(RequestExecutionContext::default()),
             canceled: Cell::new(false),
             observers: OnceCell::new(),
         };

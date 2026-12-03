@@ -6,6 +6,76 @@ use crate::service::dispatch::estimate_pending_invoke_bytes;
 const RESPONSE_STREAM_CHANNEL_CAPACITY: usize = 16;
 
 impl WorkerManager {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_direct_stream_start(
+        &mut self,
+        worker_name: &str,
+        generation: u64,
+        isolate_id: u64,
+        request_id: &str,
+        completion_token: &str,
+        dispatched_at: Instant,
+        status: u16,
+        headers: Vec<(String, String)>,
+        first_chunk: Option<Bytes>,
+        ready: super::super::local_execution::StreamReplySender,
+        transfer: super::super::direct::DirectInflightTransfer,
+    ) {
+        let Some(pool) = self.get_pool_mut(worker_name, generation) else {
+            let _ = ready.send(Err(PlatformError::internal(
+                "worker generation retired before stream started",
+            )));
+            return;
+        };
+        let Some(isolate) = pool
+            .isolates
+            .iter_mut()
+            .find(|isolate| isolate.id == isolate_id)
+        else {
+            let _ = ready.send(Err(PlatformError::internal("isolate is unavailable")));
+            return;
+        };
+        isolate.inflight_count += 1;
+        isolate.pending_replies.insert(
+            request_id.to_owned(),
+            PendingReply {
+                wasm_cancel: None,
+                completion_token: completion_token.to_owned(),
+                canceled: false,
+                memory_key: None,
+                active_memory_lease: None,
+                memory_outbox_shard: None,
+                internal_origin: false,
+                reply: InvocationReply::Stream,
+                completion_meta: None,
+                kind: PendingReplyKind::Stream,
+                dispatched_at,
+            },
+        );
+        transfer.consume();
+        self.stream_registrations.insert(
+            request_id.to_owned(),
+            StreamRegistration {
+                worker_name: worker_name.to_owned(),
+                completion_token: Some(completion_token.to_owned()),
+                ready: Some(ready),
+                body_sender: None,
+                completion: None,
+                pending_send: None,
+                bytes_sent: 0,
+                max_bytes: self.config.max_response_body_bytes,
+            },
+        );
+        self.handle_response_start(
+            worker_name,
+            request_id,
+            completion_token,
+            status,
+            headers,
+            first_chunk,
+        );
+    }
+
     pub(crate) fn handle_response_start(
         &mut self,
         worker_name: &str,
@@ -35,13 +105,21 @@ impl WorkerManager {
         let (completion, completed) = oneshot::channel();
         registration.body_sender = Some(sender);
         registration.completion = Some(completion);
-        if let Some(ready) = registration.ready.take() {
-            let _ = ready.send(Ok(WorkerStreamOutput {
-                status,
-                headers,
-                known_content_type: None,
-                body: WorkerStreamBody::new(body, completed),
-            }));
+        if let Some(ready) = registration.ready.take()
+            && ready
+                .send(Ok(WorkerStreamOutput {
+                    status,
+                    headers,
+                    known_content_type: None,
+                    body: WorkerStreamBody::new(body, completed),
+                }))
+                .is_err()
+        {
+            self.fail_stream_registration(
+                worker_name,
+                request_id,
+                PlatformError::runtime("request was aborted"),
+            );
         }
     }
 
@@ -280,7 +358,7 @@ impl WorkerManager {
         completion_token: &str,
         result: Result<WorkerOutput>,
         completed_stream_body: Option<Bytes>,
-        body_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        body_permit: Option<crate::ops::ResponseBytePermit>,
         known_content_type: Option<&'static str>,
     ) -> Option<CompletedStreamDelivery> {
         let mut registration = self.stream_registrations.remove(request_id)?;

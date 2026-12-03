@@ -109,9 +109,9 @@ impl SchedulerState {
                 && isolate.startup.is_ready()
                 && !isolate.hibernated
                 && !isolate.internal_rescue
-                && isolate.inflight_count < max_inflight
+                && isolate.total_inflight() < max_inflight
                 && isolate.active_websocket_sessions == 0
-                && isolate.pending_wait_until.is_empty()
+                && isolate.total_wait_until() == 0
             {
                 hints |= HINT_DISPATCH;
             }
@@ -169,11 +169,11 @@ impl SchedulerState {
                 isolate.startup.is_ready()
                     && !isolate.hibernated
                     && !isolate.internal_rescue
-                    && isolate.inflight_count < max_inflight
+                    && isolate.total_inflight() < max_inflight
                     && isolate.active_websocket_sessions == 0
-                    && isolate.pending_wait_until.is_empty()
+                    && isolate.total_wait_until() == 0
             })
-            .min_by_key(|(_, isolate)| isolate.inflight_count)
+            .min_by_key(|(_, isolate)| isolate.total_inflight())
             .map(|(idx, _)| idx)
     }
 
@@ -241,7 +241,7 @@ impl SchedulerState {
             wasm_cancel: None,
             runtime_request_id: runtime_request_id.clone(),
             completion_token: completion_token.clone(),
-            request_context: pool.request_context.clone(),
+            request_context: Some(pool.request_context.clone()),
             request,
             request_body: None,
             stream_response: true,
@@ -249,6 +249,7 @@ impl SchedulerState {
             memory_route: None,
             dispatched_at,
             profile_memory_atomic: false,
+            direct_reply: None,
         };
         if isolate.served_requests > 0 {
             pool.stats.reuse_count += 1;
@@ -358,7 +359,7 @@ impl LocalDirectReply {
         self,
         output: WorkerOutput,
         body: Bytes,
-        body_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        body_permit: Option<crate::ops::ResponseBytePermit>,
         known_content_type: Option<&'static str>,
     ) -> CompletedStreamDelivery {
         CompletedStreamDelivery {

@@ -12,7 +12,7 @@ use lifecycle::RuntimeServiceLifetime;
 pub(super) use lifecycle::RuntimeShutdownState;
 
 pub use config::*;
-pub use invoke::PendingDirectStream;
+pub use invoke::{BorrowedDirectStream, PendingDirectStream};
 pub use types::*;
 
 pub(super) const RUNTIME_FAST_COMMAND_CHANNEL_CAPACITY: usize = 4096;

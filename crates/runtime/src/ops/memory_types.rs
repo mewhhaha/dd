@@ -59,11 +59,165 @@ impl MemoryByteHandles {
     }
 }
 
+pub(crate) enum MemoryReadSnapshot {
+    Shared(Arc<crate::memory::MemorySnapshot>),
+    Local(Rc<crate::memory::MemorySnapshot>),
+}
+
+impl std::ops::Deref for MemoryReadSnapshot {
+    type Target = crate::memory::MemorySnapshot;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Shared(snapshot) => snapshot,
+            Self::Local(snapshot) => snapshot,
+        }
+    }
+}
+
 pub(crate) type MemoryReadHandles = OwnedHandleTable<MemoryReadHandle>;
 
 pub(crate) struct MemoryReadHandle {
     pub(crate) request_context_handle: u32,
-    pub(crate) snapshot: Arc<crate::memory::MemorySnapshot>,
+    pub(crate) snapshot: MemoryReadSnapshot,
+}
+
+const MEMORY_L1_SETS: usize = 256;
+const MEMORY_L1_MAX_ENTRY_BYTES: usize = 16 * 1024;
+
+struct MemoryLocalEntry {
+    shard: usize,
+    epoch: u64,
+    binding: Box<str>,
+    key: Box<str>,
+    snapshot: Rc<crate::memory::MemorySnapshot>,
+    limits_valid: bool,
+}
+
+/// Per-isolate epoch-validated 2-way set-associative L1 cache for Memory
+/// snapshots. Lazily allocated on first hit so workers that do not use Memory
+/// pay zero memory overhead.
+pub(crate) struct MemoryLocalL1 {
+    isolate_slot: usize,
+    sets: Option<Box<[[Option<MemoryLocalEntry>; 2]; MEMORY_L1_SETS]>>,
+    next_way: u8,
+}
+
+impl Default for MemoryLocalL1 {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl MemoryLocalL1 {
+    pub(crate) fn new(isolate_slot: usize) -> Self {
+        Self {
+            isolate_slot,
+            sets: None,
+            next_way: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn isolate_slot(&self) -> usize {
+        self.isolate_slot
+    }
+
+    #[inline]
+    fn set_index(binding: &str, key: &str) -> usize {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for part in [binding.as_bytes(), key.as_bytes()] {
+            for &byte in part {
+                h ^= u64::from(byte);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            h ^= 0xff;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        ((h ^ (h >> 32)) as usize) & (MEMORY_L1_SETS - 1)
+    }
+
+    #[inline]
+    pub(crate) fn lookup(
+        &self,
+        store: &MemoryStore,
+        binding: &str,
+        key: &str,
+    ) -> Option<(Rc<crate::memory::MemorySnapshot>, bool)> {
+        let sets = self.sets.as_ref()?;
+        let set = &sets[Self::set_index(binding, key)];
+        for slot in set.iter().flatten() {
+            if slot.binding.as_ref() == binding && slot.key.as_ref() == key {
+                if store.snapshot_shard_epoch(slot.shard) == slot.epoch {
+                    return Some((Rc::clone(&slot.snapshot), slot.limits_valid));
+                }
+                return None;
+            }
+        }
+        None
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        shard: usize,
+        epoch: u64,
+        binding: &str,
+        key: &str,
+        snapshot: &crate::memory::MemorySnapshot,
+        limits_valid: bool,
+    ) -> Option<Rc<crate::memory::MemorySnapshot>> {
+        let mut approx_bytes = 64usize;
+        for entry in &snapshot.entries {
+            approx_bytes = approx_bytes
+                .saturating_add(entry.key.len())
+                .saturating_add(entry.value.len())
+                .saturating_add(entry.encoding.len())
+                .saturating_add(32);
+            if approx_bytes > MEMORY_L1_MAX_ENTRY_BYTES {
+                return None;
+            }
+        }
+        // Detach `Bytes` buffers so reads never touch cross-core refcounts.
+        let local_snapshot = Rc::new(crate::memory::MemorySnapshot {
+            max_version: snapshot.max_version,
+            entries: snapshot
+                .entries
+                .iter()
+                .map(|entry| crate::memory::MemorySnapshotEntry {
+                    key: entry.key.clone(),
+                    value: Bytes::copy_from_slice(&entry.value),
+                    encoding: entry.encoding.clone(),
+                    version: entry.version,
+                    deleted: entry.deleted,
+                })
+                .collect(),
+        });
+        let sets = self
+            .sets
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| [None, None])));
+        let set = &mut sets[Self::set_index(binding, key)];
+        let new_entry = MemoryLocalEntry {
+            shard,
+            epoch,
+            binding: binding.into(),
+            key: key.into(),
+            snapshot: Rc::clone(&local_snapshot),
+            limits_valid,
+        };
+        for slot in set.iter_mut() {
+            if slot.as_ref().is_none_or(|existing| {
+                existing.binding.as_ref() == binding && existing.key.as_ref() == key
+            }) {
+                *slot = Some(new_entry);
+                return Some(local_snapshot);
+            }
+        }
+        let way = usize::from(self.next_way & 1);
+        self.next_way = self.next_way.wrapping_add(1);
+        set[way] = Some(new_entry);
+        Some(local_snapshot)
+    }
 }
 
 impl OwnedHandle for MemoryReadHandle {

@@ -3,7 +3,7 @@ pub(super) struct IsolateExecutePayload {
     pub(super) wasm_cancel: Option<dd_v8::PureWasmCancellation>,
     pub(super) runtime_request_id: crate::ops::CompactToken,
     pub(super) completion_token: crate::ops::CompactToken,
-    pub(super) request_context: RequestExecutionContext,
+    pub(super) request_context: Option<RequestExecutionContext>,
     pub(super) request: WorkerInvocation,
     pub(super) request_body: Option<InvokeRequestBodyReceiver>,
     pub(super) stream_response: bool,
@@ -11,6 +11,7 @@ pub(super) struct IsolateExecutePayload {
     pub(super) memory_route: Option<Box<MemoryRoute>>,
     pub(super) dispatched_at: Instant,
     pub(super) profile_memory_atomic: bool,
+    pub(super) direct_reply: Option<super::direct::DirectReplyHandle>,
 }
 
 pub(super) enum IsolateCommand {

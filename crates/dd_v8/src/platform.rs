@@ -32,7 +32,9 @@ pub fn configure_process_allocator() {
             const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
             const M_ARENA_MAX: std::ffi::c_int = -8;
             const THRESHOLD_BYTES: std::ffi::c_int = 128 * 1024;
-            const DEFAULT_ARENA_MAX: std::ffi::c_int = 2;
+            let default_arena_max = std::thread::available_parallelism()
+                .map_or(8, |n| n.get().clamp(4, 16))
+                as std::ffi::c_int;
 
             unsafe extern "C" {
                 fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
@@ -45,7 +47,7 @@ pub fn configure_process_allocator() {
                 if std::env::var_os("MALLOC_ARENA_MAX").is_none()
                     && std::env::var_os("GLIBC_TUNABLES").is_none()
                 {
-                    let _ = mallopt(M_ARENA_MAX, DEFAULT_ARENA_MAX);
+                    let _ = mallopt(M_ARENA_MAX, default_arena_max);
                 }
             }
         }

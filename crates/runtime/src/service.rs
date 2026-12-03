@@ -3,6 +3,7 @@ mod config;
 mod control;
 mod debug;
 mod deployment;
+pub(crate) mod direct;
 mod dispatch;
 mod facade;
 mod inspector;
@@ -35,12 +36,12 @@ use crate::ops::{
     CacheRevalidatePayload, IsolateEventPayload, IsolateEventSender, RequestBodyStreams,
     RequestExecutionContext, RequestExecutionContextInit, clear_request_body_stream,
     clear_request_secret_context, register_memory_request_scope, register_request_body_stream,
-    register_request_secret_context,
+    register_request_secret_context_opt,
 };
 use crate::static_assets::{
     AssetBundle, AssetRequest, AssetResponse, compile_asset_bundle, resolve_asset,
 };
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
 use common::{
     DeployAsset, DeployConfig, DeployServerModule, ErrorKind, PlatformError, Result,
@@ -82,13 +83,13 @@ type RuntimeEventSender = mpsc::Sender<RuntimeEvent>;
 type AssetCatalogSnapshot = Arc<ArcSwap<HashMap<String, Arc<AssetCatalogEntry>>>>;
 pub(crate) use self::control::{RuntimeCommand, RuntimeFastCommandSender};
 pub use self::facade::{
-    FrontCacheDeployment, InvocationTarget, InvokeRequestBodyReceiver, IoHibernationStorage,
-    MemoryOutboxDebug, MemorySchedulerDebug, MemoryShardDebug, PendingDirectStream,
-    PublicRouteAssetResolution, PublicWorkerRoute, RuntimeAdminSnapshot, RuntimeCheckpointResult,
-    RuntimeConfig, RuntimeReadiness, RuntimeRestoreFailure, RuntimeService, RuntimeServiceConfig,
-    RuntimeStorageConfig, RuntimeWorkerStatus, WebSocketFrameLease, WebSocketFrameOutput,
-    WebSocketOpen, WorkerDebugDump, WorkerDebugIsolate, WorkerDebugRequest, WorkerStats,
-    WorkerStreamBody, WorkerStreamOutput,
+    BorrowedDirectStream, FrontCacheDeployment, InvocationTarget, InvokeRequestBodyReceiver,
+    IoHibernationStorage, MemoryOutboxDebug, MemorySchedulerDebug, MemoryShardDebug,
+    PendingDirectStream, PublicRouteAssetResolution, PublicWorkerRoute, RuntimeAdminSnapshot,
+    RuntimeCheckpointResult, RuntimeConfig, RuntimeReadiness, RuntimeRestoreFailure,
+    RuntimeService, RuntimeServiceConfig, RuntimeStorageConfig, RuntimeWorkerStatus,
+    WebSocketFrameLease, WebSocketFrameOutput, WebSocketOpen, WorkerDebugDump, WorkerDebugIsolate,
+    WorkerDebugRequest, WorkerStats, WorkerStreamBody, WorkerStreamOutput,
 };
 use self::inspector::InspectorRegistry;
 pub use self::inspector::{InspectorMode, InspectorSession, InspectorTarget};

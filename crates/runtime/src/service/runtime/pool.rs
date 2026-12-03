@@ -31,7 +31,7 @@ impl BuildExecuteCommand {
         IsolateCommand::Execute(Box::new(IsolateExecutePayload {
             runtime_request_id: runtime_request_id.into(),
             completion_token: completion_token.into(),
-            request_context,
+            request_context: Some(request_context),
             request,
             request_body,
             stream_response,
@@ -40,6 +40,7 @@ impl BuildExecuteCommand {
             dispatched_at,
             wasm_cancel,
             profile_memory_atomic,
+            direct_reply: None,
         }))
     }
 }
@@ -48,8 +49,8 @@ impl WorkerPool {
     pub(in crate::service) fn has_dispatch_capacity(&self, max_inflight: usize) -> bool {
         self.isolates.iter().any(|isolate| {
             isolate.startup.is_ready()
-                && isolate.inflight_count < max_inflight
-                && (!self.strict_request_isolation || isolate.pending_wait_until.is_empty())
+                && isolate.total_inflight() < max_inflight
+                && (!self.strict_request_isolation || isolate.total_wait_until() == 0)
         })
     }
 
@@ -57,8 +58,8 @@ impl WorkerPool {
         self.isolates.iter().any(|isolate| {
             !isolate.internal_rescue
                 && isolate.startup.is_ready()
-                && isolate.inflight_count < max_inflight
-                && (!self.strict_request_isolation || isolate.pending_wait_until.is_empty())
+                && isolate.total_inflight() < max_inflight
+                && (!self.strict_request_isolation || isolate.total_wait_until() == 0)
         })
     }
 
@@ -121,7 +122,19 @@ impl WorkerPool {
             hibernate_count: self.stats.hibernate_count,
             wake_count: self.stats.wake_count,
             spawn_count: self.stats.spawn_count,
-            reuse_count: self.stats.reuse_count,
+            reuse_count: self.stats.reuse_count.saturating_add(
+                self.isolates
+                    .iter()
+                    .map(|isolate| {
+                        let direct_served = isolate.direct.served_requests();
+                        if isolate.served_requests > 0 {
+                            direct_served
+                        } else {
+                            direct_served.saturating_sub(1)
+                        }
+                    })
+                    .sum::<u64>(),
+            ),
             scale_down_count: self.stats.scale_down_count,
             targeted_lane_queued: lane_depths.targeted,
             memory_lane_queued: lane_depths.memory,
@@ -190,12 +203,12 @@ impl WorkerPool {
     fn activity_snapshot(&self) -> PoolActivity {
         let mut activity = PoolActivity::default();
         for isolate in &self.isolates {
-            let wait_until = isolate.pending_wait_until.len();
-            if isolate.inflight_count > 0 || wait_until > 0 || isolate.active_websocket_sessions > 0
-            {
+            let inflight = isolate.total_inflight();
+            let wait_until = isolate.total_wait_until();
+            if inflight > 0 || wait_until > 0 || isolate.active_websocket_sessions > 0 {
                 activity.busy += 1;
             }
-            activity.inflight_total += isolate.inflight_count;
+            activity.inflight_total += inflight;
             activity.wait_until_total += wait_until;
             activity.active_websocket_total += isolate.active_websocket_sessions;
         }

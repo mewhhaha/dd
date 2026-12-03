@@ -339,7 +339,7 @@ pub(super) async fn serve_public_connection(
             .await;
         }
 
-        let Some(mut active_request) = state.operations.try_begin_request() else {
+        let Some(mut active_request) = state.operations.try_begin_request_scoped() else {
             return handoff_to_hyper(
                 stream,
                 read_buf,
@@ -353,12 +353,12 @@ pub(super) async fn serve_public_connection(
         };
 
         let catalog_version = state.runtime.route_catalog_version();
-        let route = if let Some((cached_host, cached_version, cached)) = &cached_route
-            && *cached_version == catalog_version
-            && cached_host == parsed.host
-        {
-            cached.clone()
-        } else {
+        let cache_hit = matches!(
+            &cached_route,
+            Some((cached_host, cached_version, _))
+                if *cached_version == catalog_version && cached_host == parsed.host
+        );
+        if !cache_hit {
             let Ok(worker_name) =
                 parse_worker_from_host_cow(parsed.host, &state.public_base_domain)
             else {
@@ -387,9 +387,12 @@ pub(super) async fn serve_public_connection(
                 )
                 .await;
             };
-            cached_route = Some((parsed.host.to_owned(), catalog_version, route.clone()));
-            route
-        };
+            cached_route = Some((parsed.host.to_owned(), catalog_version, route));
+        }
+        let route = &cached_route
+            .as_ref()
+            .expect("cached route populated above")
+            .2;
 
         if route.is_cache_enabled() {
             drop(active_request);
@@ -454,15 +457,15 @@ pub(super) async fn serve_public_connection(
         // Release borrows on `read_buf` before awaiting worker execution.
         let result = match state
             .runtime
-            .try_start_direct_public_stream(route, invocation)
+            .try_start_direct_public_stream_ref(route, invocation)
         {
             Ok(pending) => pending.await,
-            Err((route, mut invocation)) => {
+            Err(mut invocation) => {
                 next_request_id_into(&mut invocation.request_id);
                 state
                     .runtime
                     .invoke_stream_target(
-                        runtime::InvocationTarget::Public(route),
+                        runtime::InvocationTarget::Public(route.clone()),
                         invocation,
                         None,
                     )

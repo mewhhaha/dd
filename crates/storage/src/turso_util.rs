@@ -1,8 +1,9 @@
 use common::{PlatformError, Result};
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLockWriteGuard};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 use turso::{Connection, IntoParams, Row, Rows};
@@ -19,6 +20,75 @@ static STORAGE_RETRY_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Number of in-memory lock stripes for caches, entity leases, and counters,
 /// decoupled from on-disk SQLite shard count (`STATE_SHARDS`).
 pub(crate) const CACHE_SHARDS: usize = 32;
+
+/// Cache-line-padded atomic counter used for read-mostly per-shard invalidation
+/// epochs so concurrent readers across cores keep the line in MESI Shared state.
+#[repr(align(64))]
+pub(crate) struct AlignedAtomicU64(AtomicU64);
+
+impl AlignedAtomicU64 {
+    pub(crate) const fn new(value: u64) -> Self {
+        Self(AtomicU64::new(value))
+    }
+
+    #[inline]
+    pub(crate) fn load(&self, ordering: Ordering) -> u64 {
+        self.0.load(ordering)
+    }
+
+    #[inline]
+    pub(crate) fn bump_release(&self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Default for AlignedAtomicU64 {
+    fn default() -> Self {
+        Self::new(1)
+    }
+}
+
+/// Write guard that atomically increments a shard's invalidation epoch with
+/// `Release` ordering while still holding the exclusive `RwLockWriteGuard`.
+/// Any reader that observes `epoch` while holding the matching `RwLockReadGuard`
+/// and later validates `shard_epoch.load(Acquire) == epoch` is strictly
+/// linearizable with every shard mutation.
+pub(crate) struct EpochWriteGuard<'a, T> {
+    guard: RwLockWriteGuard<'a, T>,
+    epoch: &'a AlignedAtomicU64,
+}
+
+impl<'a, T> EpochWriteGuard<'a, T> {
+    #[inline]
+    pub(crate) fn new(guard: RwLockWriteGuard<'a, T>, epoch: &'a AlignedAtomicU64) -> Self {
+        Self { guard, epoch }
+    }
+}
+
+impl<T> Deref for EpochWriteGuard<'_, T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl<T> DerefMut for EpochWriteGuard<'_, T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for EpochWriteGuard<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        // Runs before field `guard` is dropped, so the epoch increment happens
+        // under the exclusive shard write lock.
+        self.epoch.bump_release();
+    }
+}
 
 /// Fast non-cryptographic FNV-1a hash for in-memory shard striping.
 #[inline]

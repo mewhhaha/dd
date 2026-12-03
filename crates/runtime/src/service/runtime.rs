@@ -115,9 +115,9 @@ fn least_loaded_isolate_idx(
         .enumerate()
         .filter(|(_, isolate)| isolate.startup.is_ready())
         .filter(|(_, isolate)| eligibility.accepts(isolate))
-        .filter(|(_, isolate)| isolate.inflight_count < max_inflight)
-        .filter(|(_, isolate)| !require_wait_until_idle || isolate.pending_wait_until.is_empty())
-        .min_by_key(|(_, isolate)| (isolate.hibernated, isolate.inflight_count))
+        .filter(|(_, isolate)| isolate.total_inflight() < max_inflight)
+        .filter(|(_, isolate)| !require_wait_until_idle || isolate.total_wait_until() == 0)
+        .min_by_key(|(_, isolate)| (isolate.hibernated, isolate.total_inflight()))
         .map(|(idx, _)| idx)
 }
 
@@ -130,7 +130,7 @@ fn least_loaded_isolate_any_idx(
         .enumerate()
         .filter(|(_, isolate)| isolate.startup.is_ready())
         .filter(|(_, isolate)| eligibility.accepts(isolate))
-        .min_by_key(|(_, isolate)| (isolate.hibernated, isolate.inflight_count))
+        .min_by_key(|(_, isolate)| (isolate.hibernated, isolate.total_inflight()))
         .map(|(idx, _)| idx)
 }
 
@@ -292,6 +292,28 @@ fn runtime_event_from_isolate_payload(
             isolate_id,
             request_id,
             completion_token,
+        },
+        IsolateEventPayload::DirectStreamStart {
+            request_id,
+            completion_token,
+            dispatched_at,
+            status,
+            headers,
+            first_chunk,
+            ready,
+            transfer,
+        } => RuntimeEvent::DirectStreamStart {
+            worker_name: worker_name.as_ref().to_owned(),
+            generation,
+            isolate_id,
+            request_id,
+            completion_token,
+            dispatched_at,
+            status,
+            headers,
+            first_chunk,
+            ready,
+            transfer,
         },
         IsolateEventPayload::ResponseStart {
             request_id,
@@ -511,6 +533,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
         source,
         module_registry,
         deployment_config,
+        request_context: isolate_request_context,
         policy,
         console,
         inspector,
@@ -534,6 +557,8 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
     let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(());
     let slot_starting = Arc::clone(&admission.starting);
     let (command_tx, mut command_rx) = mpsc::channel(ISOLATE_COMMAND_CHANNEL_CAPACITY);
+    let direct_isolate = super::direct::DirectIsolate::new(command_tx.clone());
+    let thread_direct_isolate = Arc::clone(&direct_isolate);
     let v8_handle = Arc::new(StdMutex::new(None));
     let thread_v8_handle = Arc::clone(&v8_handle);
     let event_loop_notify = Arc::new(Notify::new());
@@ -618,6 +643,10 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             return;
                         }
 
+                        let isolate_byte_budget = crate::ops::IsolateByteBudget::new(
+                            Arc::clone(&execution_limits.response_byte_budget),
+                            execution_limits.max_buffered_response_bytes,
+                        );
                         {
                             let event_sender = {
                                 let pending_isolate_events = Rc::clone(&pending_isolate_events);
@@ -680,7 +709,13 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             op_state.put(crate::ops::MemoryHandlesTouched::default());
                             op_state.put(crate::ops::MemoryRequestScopes::default());
                             op_state.put(crate::ops::ActiveRequestContextHandles::default());
+                            op_state.put(super::direct::DirectRequestReplies::default());
+                            op_state.put(Arc::clone(&isolate_byte_budget));
                             op_state.put(crate::ops::RequestSecretContexts::default());
+                            op_state.put(isolate_request_context);
+                            op_state.put(crate::ops::KvLocalL1::default());
+                            op_state.put(crate::ops::CacheLocalL1::default());
+                            op_state.put(crate::ops::MemoryLocalL1::new(isolate_id as usize));
                             op_state.put(execution_limits.clone());
                             op_state.put(crate::ops::ServiceFetchAborts::default());
                             op_state.put(RuntimeFastCommandSender(runtime_fast_sender.clone()));
@@ -734,6 +769,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             &worker_name,
                             generation,
                             isolate_id,
+                            Arc::clone(&thread_direct_isolate),
                             pending_isolate_events.clone(),
                             event_loop_notify.clone(),
                             event_loop_waker.clone(),
@@ -800,6 +836,20 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                     }
                                     if !flush_pending_isolate_events(&pending_isolate_events, &event_tx).await {
                                         return;
+                                    }
+
+                                    if thread_direct_isolate.direct_inflight() > 0 {
+                                        let expired = {
+                                            let op_state = runtime.op_state();
+                                            let mut op_state = op_state.borrow_mut();
+                                            op_state
+                                                .try_borrow_mut::<super::direct::DirectRequestReplies>()
+                                                .map(|replies| replies.expire_overdue(Instant::now()))
+                                                .unwrap_or_default()
+                                        };
+                                        for (ctx_handle, _) in expired {
+                                            let _ = abort_worker_request_handle(&mut runtime, ctx_handle);
+                                        }
                                     }
 
                                     if made_progress {
@@ -962,6 +1012,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             }
                                             IdleTurn::Collect => {
                                                 if local_isolate.can_collect() {
+                                                    isolate_byte_budget.reclaim_idle();
                                                     runtime.reclaim_inactive_gc_space();
                                                     let evicted = dd_v8::reclaim_idle_bootstrap_snapshots(Some(
                                                         std::time::Duration::from_millis(200),
@@ -1082,6 +1133,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
         slot_starting,
         id: isolate_id,
         sender: command_tx,
+        direct: direct_isolate,
         v8_handle,
         startup: IsolateStartup::Starting {
             started_at: Instant::now(),
@@ -1117,6 +1169,7 @@ pub(super) fn launch_isolate_execute(
         memory_route,
         dispatched_at,
         profile_memory_atomic,
+        direct_reply,
     } = command;
     if profile_memory_atomic {
         let store = js_runtime
@@ -1153,13 +1206,19 @@ pub(super) fn launch_isolate_execute(
                 route.owner_epoch,
             );
         }
-        request_context_handle = register_request_secret_context(&mut op_state, request_context);
+        request_context_handle =
+            register_request_secret_context_opt(&mut op_state, request_context);
         completion_handle = crate::ops::register_active_request_context(
             &mut op_state,
             runtime_request_id.clone(),
             completion_token.clone(),
             request_context_handle,
         );
+        if let Some(reply) = direct_reply {
+            op_state
+                .borrow_mut::<super::direct::DirectRequestReplies>()
+                .insert(completion_handle, request_context_handle, reply);
+        }
     }
     let debug_tracing_enabled = tracing::enabled!(Level::DEBUG);
     let execute_span = if debug_tracing_enabled {
@@ -1192,19 +1251,27 @@ pub(super) fn launch_isolate_execute(
                 request,
             },
         ) {
-            {
+            let direct_reply = {
                 let op_state = js_runtime.op_state();
                 let mut op_state = op_state.borrow_mut();
+                let direct_reply = op_state
+                    .try_borrow_mut::<super::direct::DirectRequestReplies>()
+                    .and_then(|replies| replies.take_reply(completion_handle, false));
                 clear_request_body_stream(&mut op_state, request_body_stream_handle);
                 crate::ops::clear_memory_request_scope(&mut op_state, memory_request_scope_handle);
                 crate::ops::clear_memory_handles(&mut op_state, request_context_handle);
                 clear_request_secret_context(&mut op_state, request_context_handle);
-            }
+                direct_reply
+            };
             tracing::warn!(
                 dispatch_ms = started_at.map_or(0, |t| t.elapsed().as_millis() as u64),
                 error = %error,
                 "failed to dispatch request into isolate"
             );
+            if let Some(reply) = direct_reply {
+                reply.fail(error);
+                return None;
+            }
             Some(RuntimeEvent::RequestFinished {
                 worker_name: Arc::from(worker_name),
                 generation,
@@ -1333,6 +1400,7 @@ fn spawn_pure_wasm_isolate_thread(
     let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(());
     let slot_starting = Arc::clone(&admission.starting);
     let (command_tx, mut command_rx) = mpsc::channel(ISOLATE_COMMAND_CHANNEL_CAPACITY);
+    let direct_isolate = super::direct::DirectIsolate::new(command_tx.clone());
     let v8_handle = Arc::new(StdMutex::new(None));
     let thread_v8_handle = Arc::clone(&v8_handle);
     let thread_name = format!("dd-wasm-{worker_name}-{generation}-{isolate_id}");
@@ -1594,6 +1662,7 @@ fn spawn_pure_wasm_isolate_thread(
         slot_starting,
         id: isolate_id,
         sender: command_tx,
+        direct: direct_isolate,
         v8_handle,
         startup: IsolateStartup::Starting {
             started_at: Instant::now(),

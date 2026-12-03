@@ -88,6 +88,7 @@ impl WorkerManager {
                 stage_attempt,
                 reply,
             } => {
+                self.disable_direct_pool();
                 let result = self.deploy(&prepared, deployment_id, expires_at_ms, stage_attempt);
                 let _ = reply.send(result);
                 true
@@ -98,6 +99,7 @@ impl WorkerManager {
                 attempt,
                 reply,
             } => {
+                self.disable_direct_pool();
                 self.stage_deployment(&prepared, deployment_id, attempt, reply, event_tx);
                 true
             }
@@ -106,6 +108,7 @@ impl WorkerManager {
                 true
             }
             RuntimeCommand::Undeploy { worker_name, reply } => {
+                self.disable_direct_pool();
                 let result = if self.workers.contains_key(&worker_name) {
                     self.retire_worker_completely_with_error(
                         &worker_name,
@@ -206,6 +209,7 @@ impl WorkerManager {
                 session_id,
                 reply,
             } => {
+                self.disable_direct_pool();
                 if !self.workers.contains_key(worker_name.trim()) {
                     let _ = reply.send(Err(PlatformError::not_found("Worker not found")));
                     return true;
@@ -297,6 +301,13 @@ impl WorkerManager {
                 runtime_request_id,
             } => {
                 self.cancel_invoke(worker_name, runtime_request_id, event_tx);
+                true
+            }
+            RuntimeCommand::ScaleUpHint {
+                worker_name,
+                generation,
+            } => {
+                self.handle_scale_up_hint(&worker_name, generation, event_tx);
                 true
             }
             RuntimeCommand::Stats { worker_name, reply } => {
@@ -395,6 +406,33 @@ impl WorkerManager {
                 );
                 self.cleanup_drained_generations_for(&worker_name);
             }
+            RuntimeEvent::DirectStreamStart {
+                worker_name,
+                generation,
+                isolate_id,
+                request_id,
+                completion_token,
+                dispatched_at,
+                status,
+                headers,
+                first_chunk,
+                ready,
+                transfer,
+            } => {
+                self.handle_direct_stream_start(
+                    &worker_name,
+                    generation,
+                    isolate_id,
+                    &request_id,
+                    &completion_token,
+                    dispatched_at,
+                    status,
+                    headers,
+                    first_chunk,
+                    ready,
+                    transfer,
+                );
+            }
             RuntimeEvent::ResponseStart {
                 worker_name,
                 request_id,
@@ -444,6 +482,7 @@ impl WorkerManager {
                 isolate_id,
             } => {
                 self.mark_isolate_ready(&worker_name, generation, isolate_id);
+                self.ensure_min_isolates(&worker_name, generation, event_tx);
                 self.dispatch_pool(&worker_name, generation, event_tx);
             }
             RuntimeEvent::IsolateHibernated {

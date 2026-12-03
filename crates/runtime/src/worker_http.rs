@@ -1,10 +1,17 @@
-//! Per-runtime HTTP/1 connection lanes on single-isolate worker executors.
+//! Per-runtime HTTP/1 connection lanes across multi-isolate worker executors.
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+
+const MAX_CONNECTIONS_PER_LANE: usize = 64;
+const LANE_PROBE_INTERVAL: Duration = Duration::from_millis(10);
+const LANE_PROBE_TIMEOUT: Duration = Duration::from_millis(12);
+const LANE_PROBE_MISSES_BEFORE_UNHEALTHY: u8 = 3;
 
 /// Collects current request headers, reusing a parked worker's strings when available.
 pub fn take_request_strings() -> (String, String, String) {
@@ -77,7 +84,9 @@ pub fn poll_connection(
 
 struct WorkerLaneEntry {
     lanes: Vec<Weak<WorkerLane>>,
-    changes: watch::Sender<()>,
+    rr_cursor: usize,
+    pending_rebalances: usize,
+    topology: watch::Sender<usize>,
 }
 
 /// Scoped per `RuntimeService` so independent runtime instances never share
@@ -92,18 +101,190 @@ pub(crate) struct WorkerLane {
     registry: Arc<Mutex<HashMap<Arc<str>, WorkerLaneEntry>>>,
     handle: Handle,
     slot: Arc<Semaphore>,
+    active_connections: AtomicUsize,
+    retired_tx: watch::Sender<bool>,
+    unhealthy_tx: watch::Sender<u64>,
+    probe_active: AtomicBool,
+    stalled: AtomicBool,
+}
+
+impl WorkerLane {
+    fn ensure_probe(self: &Arc<Self>, home_executor: &Handle) {
+        if self.probe_active.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        home_executor.spawn(async move {
+            let mut consecutive_misses = 0u8;
+            loop {
+                tokio::time::sleep(LANE_PROBE_INTERVAL).await;
+                let Some(lane) = weak.upgrade() else {
+                    return;
+                };
+                if *lane.retired_tx.borrow() {
+                    lane.probe_active.store(false, Ordering::Release);
+                    return;
+                }
+                if lane.active_connections.load(Ordering::Acquire) == 0
+                    && !lane.stalled.load(Ordering::Acquire)
+                {
+                    lane.probe_active.store(false, Ordering::Release);
+                    if (lane.active_connections.load(Ordering::Acquire) == 0
+                        && !lane.stalled.load(Ordering::Acquire))
+                        || lane.probe_active.swap(true, Ordering::AcqRel)
+                    {
+                        return;
+                    }
+                }
+                let probe = lane.handle.spawn(async {});
+                let abort_handle = probe.abort_handle();
+                let healthy = matches!(
+                    tokio::time::timeout(LANE_PROBE_TIMEOUT, probe).await,
+                    Ok(Ok(()))
+                );
+                if healthy {
+                    consecutive_misses = 0;
+                    if lane.stalled.swap(false, Ordering::AcqRel) {
+                        // A previously stalled lane recovered; wake topology watchers
+                        // so connections can rebalance back onto it.
+                        if let Ok(map) = lane.registry.lock()
+                            && let Some(entry) = map.get(&lane.worker)
+                        {
+                            entry.topology.send_modify(|n| *n = n.wrapping_add(0));
+                        }
+                    }
+                } else {
+                    abort_handle.abort();
+                    consecutive_misses = consecutive_misses.saturating_add(1);
+                    if consecutive_misses >= LANE_PROBE_MISSES_BEFORE_UNHEALTHY {
+                        lane.stalled.store(true, Ordering::Release);
+                        lane.unhealthy_tx.send_modify(|seq| {
+                            *seq = seq.wrapping_add(1);
+                        });
+                    }
+                }
+            }
+        });
+    }
 }
 
 impl Drop for WorkerLane {
     fn drop(&mut self) {
+        let _ = self.retired_tx.send(true);
         if let Ok(mut map) = self.registry.lock()
             && let Some(entry) = map.get_mut(&self.worker)
         {
             entry.lanes.retain(|lane| lane.strong_count() > 0);
-            entry.changes.send_replace(());
-            if entry.lanes.is_empty() {
+            let len = entry.lanes.len();
+            entry.topology.send_replace(len);
+            if len == 0 {
                 map.remove(&self.worker);
             }
+        }
+    }
+}
+
+/// Active connection lease onto one specific isolate's HTTP executor lane.
+pub struct WorkerLaneLease {
+    lane: Arc<WorkerLane>,
+    _permit: OwnedSemaphorePermit,
+    retired_rx: watch::Receiver<bool>,
+    unhealthy_rx: watch::Receiver<u64>,
+    topology_rx: watch::Receiver<usize>,
+    counted: bool,
+}
+
+/// Control signal observed by a connection leased onto a worker isolate lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkerLaneEvent {
+    Retired,
+    Rebalance,
+    Unhealthy,
+}
+
+impl WorkerLaneLease {
+    #[inline]
+    pub fn handle(&self) -> &Handle {
+        &self.lane.handle
+    }
+
+    /// Starts the shared per-lane liveness probe on `home_executor` if not
+    /// already running for this isolate lane.
+    pub fn ensure_probe(&self, home_executor: &Handle) {
+        self.lane.ensure_probe(home_executor);
+    }
+
+    /// Waits for retirement, scale-up rebalancing, or a liveness stall on this
+    /// lane.
+    pub async fn wait_event(&mut self) -> WorkerLaneEvent {
+        loop {
+            if *self.retired_rx.borrow() {
+                return WorkerLaneEvent::Retired;
+            }
+            tokio::select! {
+                res = self.retired_rx.changed() => {
+                    if res.is_err() || *self.retired_rx.borrow() {
+                        return WorkerLaneEvent::Retired;
+                    }
+                }
+                res = self.unhealthy_rx.changed() => {
+                    if res.is_ok() {
+                        return WorkerLaneEvent::Unhealthy;
+                    }
+                }
+                res = self.topology_rx.changed() => {
+                    if res.is_ok() && self.try_claim_rebalance() {
+                        return WorkerLaneEvent::Rebalance;
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_claim_rebalance(&mut self) -> bool {
+        if !self.counted {
+            return false;
+        }
+        let Ok(mut map) = self.lane.registry.lock() else {
+            return false;
+        };
+        let Some(entry) = map.get_mut(&self.lane.worker) else {
+            return false;
+        };
+        entry.lanes.retain(|lane| lane.strong_count() > 0);
+        let mut live_count = 0usize;
+        let mut total_active = 0usize;
+        for weak in &entry.lanes {
+            if let Some(lane) = weak.upgrade()
+                && !lane.stalled.load(Ordering::Acquire)
+            {
+                let active = lane.active_connections.load(Ordering::Acquire);
+                live_count += 1;
+                total_active += active;
+            }
+        }
+        if live_count <= 1 {
+            return false;
+        }
+        let mine = self.lane.active_connections.load(Ordering::Acquire);
+        let fair_target = total_active
+            .saturating_add(entry.pending_rebalances)
+            .div_ceil(live_count);
+        if mine > fair_target {
+            self.counted = false;
+            self.lane.active_connections.fetch_sub(1, Ordering::AcqRel);
+            entry.pending_rebalances = entry.pending_rebalances.saturating_add(1);
+            return true;
+        }
+        false
+    }
+}
+
+impl Drop for WorkerLaneLease {
+    fn drop(&mut self) {
+        if self.counted {
+            self.counted = false;
+            self.lane.active_connections.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -111,41 +292,84 @@ impl Drop for WorkerLane {
 impl WorkerHttpLanes {
     pub(crate) fn ready(&self, worker: &str) -> Arc<WorkerLane> {
         let worker_arc: Arc<str> = Arc::from(worker);
+        let (retired_tx, _) = watch::channel(false);
+        let (unhealthy_tx, _) = watch::channel(0u64);
         let lane = Arc::new(WorkerLane {
             worker: Arc::clone(&worker_arc),
             registry: Arc::clone(&self.inner),
             handle: Handle::current(),
-            slot: Arc::new(Semaphore::new(1)),
+            slot: Arc::new(Semaphore::new(MAX_CONNECTIONS_PER_LANE)),
+            active_connections: AtomicUsize::new(0),
+            retired_tx,
+            unhealthy_tx,
+            probe_active: AtomicBool::new(false),
+            stalled: AtomicBool::new(false),
         });
         let mut map = self.inner.lock().expect("HTTP lane mutex poisoned");
         let entry = map.entry(worker_arc).or_insert_with(|| WorkerLaneEntry {
-            lanes: Vec::with_capacity(1),
-            changes: watch::channel(()).0,
+            lanes: Vec::with_capacity(4),
+            rr_cursor: 0,
+            pending_rebalances: 0,
+            topology: watch::channel(0usize).0,
         });
         entry.lanes.retain(|existing| existing.strong_count() > 0);
         entry.lanes.push(Arc::downgrade(&lane));
-        entry.changes.send_replace(());
+        entry.pending_rebalances = 0;
+        let len = entry.lanes.len();
+        entry.topology.send_replace(len);
         lane
     }
 
-    pub(crate) fn lease(
-        &self,
-        worker: &str,
-    ) -> Option<(Handle, OwnedSemaphorePermit, watch::Receiver<()>)> {
-        // Release the registry lock before `lane` can drop (either on failed
-        // permit acquisition or function return), because `WorkerLane::drop`
-        // reacquires `self.inner` if the worker concurrently dropped its owner Arc.
-        let (lane, changes) = {
+    pub(crate) fn lease(&self, worker: &str) -> Option<WorkerLaneLease> {
+        // Release the registry lock before any upgraded `Arc<WorkerLane>` can
+        // drop, because `WorkerLane::drop` reacquires `self.inner` if the
+        // worker concurrently dropped its owner Arc.
+        let (candidates, topology_rx) = {
             let mut map = self.inner.lock().ok()?;
             let entry = map.get_mut(worker)?;
             entry.lanes.retain(|existing| existing.strong_count() > 0);
-            let [single] = entry.lanes.as_slice() else {
+            if entry.lanes.is_empty() {
                 return None;
-            };
-            (single.upgrade()?, entry.changes.subscribe())
+            }
+            let len = entry.lanes.len();
+            let start = entry.rr_cursor % len;
+            entry.rr_cursor = entry.rr_cursor.wrapping_add(1);
+            entry.pending_rebalances = entry.pending_rebalances.saturating_sub(1);
+            let mut upgraded = Vec::with_capacity(len);
+            for offset in 0..len {
+                let idx = (start + offset) % len;
+                if let Some(lane) = entry.lanes[idx].upgrade() {
+                    let load = lane.active_connections.load(Ordering::Acquire);
+                    upgraded.push((load, lane));
+                }
+            }
+            (upgraded, entry.topology.subscribe())
         };
-        let permit = lane.slot.clone().try_acquire_owned().ok()?;
-        Some((lane.handle.clone(), permit, changes))
+        if candidates.is_empty() {
+            return None;
+        }
+        // Sort by least active connections (preserving round-robin tie-break order).
+        let mut sorted = candidates;
+        sorted.sort_by_key(|(load, _)| *load);
+        for (_, lane) in sorted {
+            if *lane.retired_tx.borrow() || lane.stalled.load(Ordering::Acquire) {
+                continue;
+            }
+            if let Ok(permit) = lane.slot.clone().try_acquire_owned() {
+                let retired_rx = lane.retired_tx.subscribe();
+                let unhealthy_rx = lane.unhealthy_tx.subscribe();
+                lane.active_connections.fetch_add(1, Ordering::AcqRel);
+                return Some(WorkerLaneLease {
+                    lane,
+                    _permit: permit,
+                    retired_rx,
+                    unhealthy_rx,
+                    topology_rx,
+                    counted: true,
+                });
+            }
+        }
+        None
     }
 }
 
@@ -165,5 +389,41 @@ mod tests {
             let _ = lease_lanes.lease("race-worker");
             dropper.await.expect("dropper task");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn multi_isolate_leases_balance_evenly_and_rebalance_on_scale_up() {
+        let lanes = WorkerHttpLanes::default();
+        let lane1 = lanes.ready("multi-worker");
+
+        // 4 connections land on lane 1 initially.
+        let mut leases = (0..4)
+            .map(|_| lanes.lease("multi-worker").expect("lease on lane 1"))
+            .collect::<Vec<_>>();
+        assert_eq!(lane1.active_connections.load(Ordering::Acquire), 4);
+
+        // Second isolate lane joins; exactly 2 connections should claim rebalance.
+        let lane2 = lanes.ready("multi-worker");
+        let mut rebalanced = 0usize;
+        for lease in &mut leases {
+            if lease.try_claim_rebalance() {
+                rebalanced += 1;
+            }
+        }
+        assert_eq!(rebalanced, 2);
+        assert_eq!(lane1.active_connections.load(Ordering::Acquire), 2);
+
+        // Two new leases should both go straight to empty lane 2.
+        let l5 = lanes.lease("multi-worker").expect("lease 5");
+        let l6 = lanes.lease("multi-worker").expect("lease 6");
+        assert!(Arc::ptr_eq(&l5.lane, &lane2));
+        assert!(Arc::ptr_eq(&l6.lane, &lane2));
+        assert_eq!(lane2.active_connections.load(Ordering::Acquire), 2);
+
+        drop(l5);
+        drop(l6);
+        drop(leases);
+        assert_eq!(lane1.active_connections.load(Ordering::Acquire), 0);
+        assert_eq!(lane2.active_connections.load(Ordering::Acquire), 0);
     }
 }

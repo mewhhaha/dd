@@ -1,8 +1,8 @@
 use crate::turso_util::{
-    CACHE_SHARDS, cache_shard_3, checkpoint_database, configure_turso_connection, drive_local,
-    ensure_storage_migration_table, execute_cached, health_check_database,
-    is_retryable_turso_error, query_cached, record_storage_schema_version, retry_busy,
-    storage_schema_version,
+    AlignedAtomicU64, CACHE_SHARDS, EpochWriteGuard, cache_shard_3, checkpoint_database,
+    configure_turso_connection, drive_local, ensure_storage_migration_table, execute_cached,
+    health_check_database, is_retryable_turso_error, query_cached, record_storage_schema_version,
+    retry_busy, storage_schema_version,
 };
 use bytes::Bytes;
 use common::{PlatformError, Result};
@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex as AsyncMutex;
 #[cfg(test)]
@@ -84,12 +84,21 @@ pub enum CacheLookup {
     Miss,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct HotCacheL1Meta {
+    pub shard: usize,
+    pub shard_epoch: u64,
+    pub expires_at_ms: i64,
+    pub swr_until_ms: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct HotCacheHit {
     pub status: u16,
     pub flat_headers: Option<Arc<str>>,
     pub body: Bytes,
     pub revalidate: bool,
+    pub l1_meta: Option<HotCacheL1Meta>,
 }
 
 #[derive(Clone, Debug)]
@@ -336,6 +345,7 @@ struct HotCache {
     total_bytes: AtomicUsize,
     evict_lock: Mutex<()>,
     shards: [RwLock<HotCacheShard>; CACHE_SHARDS],
+    shard_epochs: [AlignedAtomicU64; CACHE_SHARDS],
     recency: Mutex<HashMap<String, i64>>,
 }
 
@@ -432,8 +442,33 @@ impl HotCache {
             total_bytes: AtomicUsize::new(0),
             evict_lock: Mutex::new(()),
             shards: std::array::from_fn(|_| RwLock::new(HotCacheShard::default())),
+            shard_epochs: std::array::from_fn(|_| AlignedAtomicU64::default()),
             recency: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[inline]
+    fn shard_epoch(&self, shard: usize) -> u64 {
+        self.shard_epochs[shard].load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn l1_meta_for(
+        &self,
+        shard_idx: usize,
+        entry: &HotCacheEntry,
+        kind: u8,
+    ) -> Option<HotCacheL1Meta> {
+        (kind <= 1
+            && self.max_entries > 128
+            && self.max_recency_entries > 128
+            && entry.vary_headers.is_empty())
+        .then(|| HotCacheL1Meta {
+            shard: shard_idx,
+            shard_epoch: self.shard_epochs[shard_idx].load(Ordering::Acquire),
+            expires_at_ms: entry.expires_at_ms,
+            swr_until_ms: entry.swr_until_ms,
+        })
     }
 
     fn shard_for(cache_name: &str, method: &str, url: &str) -> usize {
@@ -468,7 +503,7 @@ impl HotCache {
         now_ms: i64,
         bypass_stale: bool,
         access_seq_counter: &AtomicU64,
-    ) -> Option<(Arc<HotCacheEntry>, u8)> {
+    ) -> Option<(Arc<HotCacheEntry>, u8, Option<HotCacheL1Meta>)> {
         let shard_idx = Self::shard_for(cache_name, method, url);
         let empty_headers = HashMap::new();
         let mut expired_to_remove: Vec<Arc<HotCacheEntry>> = Vec::new();
@@ -484,7 +519,8 @@ impl HotCache {
                 {
                     if now_ms <= entry.expires_at_ms {
                         self.touch_entry_shared(entry, access_seq_counter);
-                        return Some((Arc::clone(entry), 0));
+                        let meta = self.l1_meta_for(shard_idx, entry, 0);
+                        return Some((Arc::clone(entry), 0, meta));
                     }
                     if now_ms > entry.swr_until_ms.max(entry.sie_until_ms) {
                         expired_to_remove.push(Arc::clone(entry));
@@ -495,12 +531,13 @@ impl HotCache {
                         && entry.swr_until_ms > entry.expires_at_ms
                     {
                         self.touch_entry_shared(entry, access_seq_counter);
-                        return Some((Arc::clone(entry), 1));
+                        let meta = self.l1_meta_for(shard_idx, entry, 1);
+                        return Some((Arc::clone(entry), 1, meta));
                     } else if now_ms <= entry.sie_until_ms
                         && entry.sie_until_ms > entry.expires_at_ms
                     {
                         self.touch_entry_shared(entry, access_seq_counter);
-                        return Some((Arc::clone(entry), 2));
+                        return Some((Arc::clone(entry), 2, None));
                     } else {
                         None
                     }
@@ -530,7 +567,8 @@ impl HotCache {
                     }
                     if now_ms <= entry.expires_at_ms {
                         self.touch_entry_shared(&entry, access_seq_counter);
-                        result = Some((entry, 0));
+                        let meta = self.l1_meta_for(shard_idx, &entry, 0);
+                        result = Some((entry, 0, meta));
                         break;
                     }
                     if now_ms > entry.swr_until_ms.max(entry.sie_until_ms) {
@@ -542,12 +580,13 @@ impl HotCache {
                     }
                     if now_ms <= entry.swr_until_ms && entry.swr_until_ms > entry.expires_at_ms {
                         self.touch_entry_shared(&entry, access_seq_counter);
-                        result = Some((entry, 1));
+                        let meta = self.l1_meta_for(shard_idx, &entry, 1);
+                        result = Some((entry, 1, meta));
                         break;
                     }
                     if now_ms <= entry.sie_until_ms && entry.sie_until_ms > entry.expires_at_ms {
                         self.touch_entry_shared(&entry, access_seq_counter);
-                        result = Some((entry, 2));
+                        result = Some((entry, 2, None));
                         break;
                     }
                 }
@@ -571,7 +610,7 @@ impl HotCache {
         bypass_stale: bool,
         access_seq_counter: &AtomicU64,
     ) -> Option<CacheLookup> {
-        let (entry, kind) = self.lookup_entry(
+        let (entry, kind, _) = self.lookup_entry(
             cache_name,
             method,
             url,
@@ -599,7 +638,7 @@ impl HotCache {
         bypass_stale: bool,
         access_seq_counter: &AtomicU64,
     ) -> Option<HotCacheHit> {
-        let (entry, kind) = self.lookup_entry(
+        let (entry, kind, l1_meta) = self.lookup_entry(
             cache_name,
             method,
             url,
@@ -613,6 +652,7 @@ impl HotCache {
             flat_headers: entry.flat_headers.clone(),
             body: entry.response.body.clone(),
             revalidate: kind == 1,
+            l1_meta,
         })
     }
 
@@ -758,10 +798,8 @@ impl HotCache {
         if id_list.is_empty() {
             return;
         }
-        for shard in &self.shards {
-            let mut state = shard
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for idx in 0..CACHE_SHARDS {
+            let mut state = self.write_shard(idx);
             for id in &id_list {
                 if let Some(old) = state.remove_entry(id) {
                     self.total_entries.fetch_sub(1, Ordering::Relaxed);
@@ -843,10 +881,13 @@ impl HotCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn write_shard(&self, idx: usize) -> RwLockWriteGuard<'_, HotCacheShard> {
-        self.shards[idx]
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn write_shard(&self, idx: usize) -> EpochWriteGuard<'_, HotCacheShard> {
+        EpochWriteGuard::new(
+            self.shards[idx]
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            &self.shard_epochs[idx],
+        )
     }
 }
 
@@ -934,6 +975,11 @@ impl CacheStore {
 
     pub fn is_database_open(&self) -> bool {
         self.db.database.get().is_some()
+    }
+
+    #[inline]
+    pub fn hot_shard_epoch(&self, shard: usize) -> u64 {
+        self.hot_cache.shard_epoch(shard)
     }
 
     /// Fast synchronous hot-cache lookup returning pre-flattened headers + shared

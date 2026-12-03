@@ -170,15 +170,33 @@ impl Extractor for TraceparentExtractor<'_> {
     }
 }
 
+const RUNTIME_TOKEN_BATCH_SIZE: u64 = 4096;
+
+#[inline]
+fn next_runtime_token_id() -> u64 {
+    use std::cell::Cell;
+    thread_local! {
+        static LOCAL_RANGE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    }
+    LOCAL_RANGE.with(|range| {
+        let (cur, end) = range.get();
+        if cur < end {
+            range.set((cur + 1, end));
+            cur
+        } else {
+            let base = NEXT_RUNTIME_TOKEN.fetch_add(RUNTIME_TOKEN_BATCH_SIZE, Ordering::Relaxed);
+            range.set((base + 1, base + RUNTIME_TOKEN_BATCH_SIZE));
+            base
+        }
+    })
+}
+
 pub(super) fn next_runtime_token_compact(prefix: &str) -> crate::ops::CompactToken {
-    crate::ops::CompactToken::from_hex_token(
-        prefix,
-        NEXT_RUNTIME_TOKEN.fetch_add(1, Ordering::Relaxed),
-    )
+    crate::ops::CompactToken::from_hex_token(prefix, next_runtime_token_id())
 }
 
 pub(super) fn next_runtime_token(prefix: &str) -> String {
-    let mut value = NEXT_RUNTIME_TOKEN.fetch_add(1, Ordering::Relaxed);
+    let mut value = next_runtime_token_id();
     let mut digits = [0u8; 16];
     let mut start = digits.len();
     loop {

@@ -7,6 +7,7 @@ pub struct PendingDirectStream {
     route: Option<PublicWorkerRoute>,
     runtime_request_id: crate::ops::CompactToken,
     ready_rx: super::super::local_execution::StreamReplyReceiver,
+    direct_isolate: Option<Arc<super::super::direct::DirectIsolate>>,
     armed: bool,
 }
 
@@ -50,6 +51,80 @@ impl std::future::Future for PendingDirectStream {
 impl Drop for PendingDirectStream {
     fn drop(&mut self) {
         if !self.armed {
+            return;
+        }
+        if let Some(direct_isolate) = self.direct_isolate.take() {
+            let _ = direct_isolate.sender.try_send(IsolateCommand::Abort {
+                runtime_request_id: self.runtime_request_id.to_string(),
+            });
+            return;
+        }
+        if let Some(route) = self.route.take() {
+            let _ = self.cancel_sender.send(RuntimeCommand::Cancel {
+                worker_name: route.worker_name().to_string(),
+                runtime_request_id: self.runtime_request_id.to_string(),
+            });
+        }
+    }
+}
+
+/// Zero-clone borrowed direct stream future used by the fast HTTP/1 loop where
+/// both `&RuntimeService` and `&PublicWorkerRoute` outlive the request await.
+pub struct BorrowedDirectStream<'a> {
+    cancel_sender: &'a RuntimeCancellationSender,
+    route: Option<&'a PublicWorkerRoute>,
+    runtime_request_id: crate::ops::CompactToken,
+    ready_rx: super::super::local_execution::StreamReplyReceiver,
+    direct_isolate: Option<Arc<super::super::direct::DirectIsolate>>,
+    armed: bool,
+}
+
+impl std::future::Future for BorrowedDirectStream<'_> {
+    type Output = Result<WorkerStreamOutput>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        match std::pin::Pin::new(&mut this.ready_rx).poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Pending,
+            std::task::Poll::Ready(Err(())) => {
+                this.armed = false;
+                std::task::Poll::Ready(Err(PlatformError::internal(
+                    "runtime stream channel closed",
+                )))
+            }
+            std::task::Poll::Ready(Ok(Ok(mut output))) => {
+                this.armed = false;
+                if !output.body.is_completed()
+                    && let Some(route) = this.route.take()
+                {
+                    output.body.attach_cancel_guard(InvokeCancelGuard::new(
+                        this.cancel_sender.clone(),
+                        route.worker_name().to_string(),
+                        this.runtime_request_id.to_string(),
+                    ));
+                }
+                std::task::Poll::Ready(Ok(output))
+            }
+            std::task::Poll::Ready(Ok(Err(error))) => {
+                this.armed = false;
+                std::task::Poll::Ready(Err(error))
+            }
+        }
+    }
+}
+
+impl Drop for BorrowedDirectStream<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(direct_isolate) = self.direct_isolate.take() {
+            let _ = direct_isolate.sender.try_send(IsolateCommand::Abort {
+                runtime_request_id: self.runtime_request_id.to_string(),
+            });
             return;
         }
         if let Some(route) = self.route.take() {
@@ -165,16 +240,42 @@ impl RuntimeService {
         }
         match self
             .sender
-            .try_dispatch_direct_public_stream(route, request)
+            .try_dispatch_direct_public_stream(&route, request)
         {
-            Ok((cancel_route, runtime_request_id, ready_rx)) => Ok(PendingDirectStream {
+            Ok((runtime_request_id, ready_rx, direct_isolate)) => Ok(PendingDirectStream {
                 cancel_sender: self.cancel_sender.clone(),
-                route: Some(cancel_route),
+                route: Some(route),
                 runtime_request_id,
                 ready_rx,
+                direct_isolate,
                 armed: true,
             }),
-            Err((route, request)) => Err((route, request)),
+            Err(request) => Err((route, request)),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub fn try_start_direct_public_stream_ref<'a>(
+        &'a self,
+        route: &'a PublicWorkerRoute,
+        request: WorkerInvocation,
+    ) -> std::result::Result<BorrowedDirectStream<'a>, WorkerInvocation> {
+        if tracing::enabled!(Level::DEBUG) {
+            return Err(request);
+        }
+        match self
+            .sender
+            .try_dispatch_direct_public_stream(route, request)
+        {
+            Ok((runtime_request_id, ready_rx, direct_isolate)) => Ok(BorrowedDirectStream {
+                cancel_sender: &self.cancel_sender,
+                route: Some(route),
+                runtime_request_id,
+                ready_rx,
+                direct_isolate,
+                armed: true,
+            }),
+            Err(request) => Err(request),
         }
     }
 

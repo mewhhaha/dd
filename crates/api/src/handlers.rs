@@ -61,12 +61,12 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub enum ResponseBody {
     Full {
         body: Full<Bytes>,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        permit: Option<runtime::ResponseBytePermit>,
     },
     TrackedFull {
         body: Full<Bytes>,
         request: Option<ActiveRequestGuard>,
-        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        permit: Option<runtime::ResponseBytePermit>,
     },
     Boxed(BoxBody<Bytes, BoxError>),
 }
