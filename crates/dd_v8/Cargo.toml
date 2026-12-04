@@ -23,7 +23,7 @@ embed-kernel = ["js-compiler"]
 
 [dependencies]
 boa_ast = { version = "0.21.1", features = ["annex-b"], optional = true }
-boa_interner = { version = "0.21.1", optional = true }
+boa_interner = { version = "0.22.0", optional = true }
 boa_parser = { version = "0.21.1", features = ["annex-b"], optional = true }
 bytes.workspace = true
 futures-util.workspace = true
@@ -31,7 +31,7 @@ scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "96dea
 scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "96deaeacdeb08e3a43748cf970fe24011254b0ba", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
-sha2 = "0.10.9"
+sha2 = "0.11.0"
 tokio = { workspace = true }
 wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtime.git", rev = "9eea93bb4746916f9ffb086b0973a07f96d6bd3c" }
 zstd.workspace = true
