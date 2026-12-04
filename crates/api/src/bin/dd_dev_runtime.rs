@@ -177,6 +177,7 @@ async fn main() -> Result<(), String> {
         max_inflight_per_isolate: 4,
         idle_ttl: Duration::from_secs(10),
         scale_tick: Duration::from_millis(50),
+        isolate_startup_timeout: Duration::from_secs(180),
         debug_code_generation: allow_code_generation,
         dev_unscoped_fetch: true,
         ..RuntimeConfig::default()

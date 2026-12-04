@@ -576,6 +576,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
 
     thread::Builder::new()
         .name(thread_name)
+        .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             let runtime = match Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime,
@@ -1417,6 +1418,7 @@ fn spawn_pure_wasm_isolate_thread(
 
     thread::Builder::new()
         .name(thread_name)
+        .stack_size(16 * 1024 * 1024)
         .spawn(move || {
             let runtime = match Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime,

@@ -244,6 +244,7 @@ try {
   if (process.env.DD_CLI_BIN) {
     const { stdout } = await runFile(process.env.DD_CLI_BIN, [
       "package-deploy-config", join(root, "dist/config-check-worker/dd.deploy.json"),
+      "--raw-source",
       "--allow-outside-config-root",
     ], { maxBuffer: 4 * 1024 * 1024 });
     const request = JSON.parse(stdout);
@@ -253,6 +254,17 @@ try {
       assert.deepEqual(Buffer.from(module.content_base64, "base64"), privateModules[index].bytes);
     }
     assert(request.assets.every((asset) => !asset.path.includes("private/") && !asset.path.includes("server-modules/")));
+
+    const { stdout: precompiledStdout } = await runFile(process.env.DD_CLI_BIN, [
+      "package-deploy-config", join(root, "dist/config-check-worker/dd.deploy.json"),
+      "--allow-outside-config-root",
+    ], { maxBuffer: 16 * 1024 * 1024 });
+    const precompiled = JSON.parse(precompiledStdout);
+    assert.equal(precompiled.source, "");
+    assert.equal(precompiled.server_modules.length, 1);
+    assert.equal(precompiled.server_modules[0].type, "PrecompiledWorker");
+    assert(precompiled.server_modules[0].content_base64.length > 0);
+    assert(precompiled.assets.every((asset) => !asset.path.includes("private/") && !asset.path.includes("server-modules/")));
   }
   const workerArtifact = await readFile(join(root, "dist/config-check-worker/worker.js"), "utf8");
   assert(workerArtifact, "dd worker artifact should be emitted even when an unrelated ssr environment exists");
@@ -403,7 +415,12 @@ try {
         assert.equal(configured.server_modules.length, privateModules.length);
       }
       if (process.env.DD_CLI_BIN) {
-        const { stdout } = await runFile(process.env.DD_CLI_BIN, ["package-deploy-config", configPath, "--allow-outside-config-root"]);
+        const { stdout } = await runFile(process.env.DD_CLI_BIN, [
+          "package-deploy-config",
+          configPath,
+          "--raw-source",
+          "--allow-outside-config-root",
+        ]);
         const request = JSON.parse(stdout);
         assert.equal(request.source, artifact, "CLI packaging must resolve custom entrypoint relative to its config directory");
         if (record.role === "entry") {

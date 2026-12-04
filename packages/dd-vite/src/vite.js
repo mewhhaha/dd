@@ -1453,8 +1453,12 @@ function frameworkServerEntry(framework, root) {
 }
 
 async function buildFramework(framework, root) {
+  const args = [viteBinPath(root), "build"];
+  if (viteSupportsBypassLock(root)) {
+    args.push("--bypass-lock");
+  }
   await new Promise((resolveBuild, rejectBuild) => {
-    const child = spawn(process.execPath, [viteBinPath(root), "build"], {
+    const child = spawn(process.execPath, args, {
       cwd: root,
       env: {
         ...process.env,
@@ -1496,6 +1500,28 @@ function viteBinPath(root) {
     return require.resolve("vite/bin/vite.js");
   } catch {
     return resolve(root, "node_modules/vite/bin/vite.js");
+  }
+}
+
+function viteSupportsBypassLock(root) {
+  const require = createRequire(join(root, "package.json"));
+  let pkgPath;
+  try {
+    pkgPath = require.resolve("vite/package.json");
+  } catch {
+    pkgPath = resolve(root, "node_modules/vite/package.json");
+  }
+  try {
+    const { version } = JSON.parse(readFileSync(pkgPath, "utf8"));
+    const match = /^(\d+)\.(\d+)\./.exec(String(version ?? ""));
+    if (!match) {
+      return false;
+    }
+    const major = Number(match[1]);
+    const minor = Number(match[2]);
+    return major > 8 || (major === 8 && minor >= 4);
+  } catch {
+    return false;
   }
 }
 

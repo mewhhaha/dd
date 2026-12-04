@@ -7,6 +7,7 @@ import { normalizeRuntimeConfig } from "./vite/config.js";
 
 const DEFAULT_WORKER_NAME = "test-worker";
 const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_DEPLOY_TIMEOUT_MS = 180_000;
 const DEFAULT_CLOSE_TIMEOUT_MS = 1_000;
 const TERMINATE_TIMEOUT_MS = 1_000;
 const require = createRequire(import.meta.url);
@@ -30,6 +31,7 @@ export class DdRuntimeClient {
   constructor(options = {}) {
     this.options = {
       timeoutMs: DEFAULT_TIMEOUT_MS,
+      deployTimeoutMs: options.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS,
       closeTimeoutMs: DEFAULT_CLOSE_TIMEOUT_MS,
       allowCodeGeneration: true,
       onConsole: printWorkerConsole,
@@ -43,12 +45,15 @@ export class DdRuntimeClient {
   }
 
   async deploy(name, source, config = {}) {
-    const result = await this.request({
-      op: "deploy",
-      name,
-      source,
-      config: normalizeRuntimeConfig(config, `worker ${name} config`),
-    });
+    const result = await this.request(
+      {
+        op: "deploy",
+        name,
+        source,
+        config: normalizeRuntimeConfig(config, `worker ${name} config`),
+      },
+      { timeoutMs: this.options.deployTimeoutMs },
+    );
     this.#workers.set(name, result.url);
     return result;
   }

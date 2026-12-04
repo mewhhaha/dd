@@ -48,6 +48,7 @@ impl DeploymentValidator {
             let (reply, receive) = oneshot::channel();
             std::thread::Builder::new()
                 .name("dd-wasm-deployment-validation".to_string())
+                .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
                     let _permit = permit;
                     let result = dd_v8::PureWasmModule::compile(&bytes)
@@ -81,6 +82,7 @@ impl DeploymentValidator {
         let (reply, receive) = oneshot::channel();
         std::thread::Builder::new()
             .name("dd-deployment-validation".to_string())
+            .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let _permit = permit;
                 let result = (|| {

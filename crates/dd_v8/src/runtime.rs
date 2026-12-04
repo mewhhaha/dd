@@ -3025,6 +3025,7 @@ impl JsRuntime {
             let bg_snap = Arc::clone(&heap_snapshot);
             let spawn_res = std::thread::Builder::new()
                 .name("dd-bootstrap-prewarm".to_string())
+                .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
                     let mut guard = PendingSnapshotGuard {
                         target: &bg_snap,

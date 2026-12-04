@@ -851,20 +851,76 @@ fn transform_js_module(
     })
 }
 
-/// Rewrites `import.meta` -> `__dd_meta` and `import(` -> `__dd_dyn_import(`
-/// while skipping string literals, template text, and JS comments.
 #[cfg(feature = "js-compiler")]
-fn rewrite_import_meta_and_dynamic_import(src: &str) -> String {
+fn skip_js_escape(src: &str, i: usize) -> usize {
+    let next = i + 1;
+    if next >= src.len() {
+        return src.len();
+    }
+    next + src[next..].chars().next().map_or(0, char::len_utf8)
+}
+
+#[cfg(feature = "js-compiler")]
+fn scan_template_chunk(
+    src: &str,
+    i: &mut usize,
+    out: &mut String,
+    brace_depth: &mut usize,
+    tmpl_brace_stack: &mut Vec<usize>,
+) -> bool {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let chunk_start = *i;
+    while *i < len {
+        if bytes[*i] == b'\\' {
+            *i = skip_js_escape(src, *i);
+        } else if bytes[*i] == b'`' {
+            *i += 1;
+            out.push_str(&src[chunk_start..*i]);
+            return false;
+        } else if bytes[*i] == b'$' && *i + 1 < len && bytes[*i + 1] == b'{' {
+            *i += 2;
+            out.push_str(&src[chunk_start..*i]);
+            *brace_depth += 1;
+            tmpl_brace_stack.push(*brace_depth);
+            return true;
+        } else {
+            *i += 1;
+        }
+    }
+    out.push_str(&src[chunk_start..*i]);
+    false
+}
+
+/// Rewrites `import.meta` (when `rewrite_import_meta` is true) and dynamic
+/// `import(` calls while skipping comments, strings, regexes, and arbitrarily
+/// nested template literals.
+#[cfg(feature = "js-compiler")]
+fn rewrite_import_expressions(src: &str, rewrite_import_meta: bool) -> (String, bool) {
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len + 32);
     let mut i = 0usize;
-    let mut prev_ident_char = false;
+    let mut replaced = false;
+    let mut allows_regex = true;
+    let mut brace_depth = 0usize;
+    let mut tmpl_brace_stack: Vec<usize> = Vec::new();
 
+    let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
     let is_id_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
 
     while i < len {
         let b = bytes[i];
+        // Whitespace preserves `allows_regex`.
+        if b.is_ascii_whitespace() {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push_str(&src[start..i]);
+            continue;
+        }
         // Line comment
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
             let start = i;
@@ -873,175 +929,9 @@ fn rewrite_import_meta_and_dynamic_import(src: &str) -> String {
                 i += 1;
             }
             out.push_str(&src[start..i]);
-            prev_ident_char = false;
             continue;
         }
         // Block comment
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            let start = i;
-            i += 2;
-            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            if i + 1 < len {
-                i += 2;
-            }
-            out.push_str(&src[start..i]);
-            prev_ident_char = false;
-            continue;
-        }
-        // String literals (' or ")
-        if b == b'\'' || b == b'"' {
-            let quote = b;
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
-                } else if bytes[i] == quote {
-                    i += 1;
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            out.push_str(&src[start..i]);
-            prev_ident_char = false;
-            continue;
-        }
-        // Template literal (simple scan; skips static parts, scans ${...} naturally? Keep intact unless ${)
-        if b == b'`' {
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
-                } else if bytes[i] == b'`' {
-                    i += 1;
-                    break;
-                } else if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
-                    // Flush static chunk up to `${` and scan expression normally!
-                    i += 2;
-                    out.push_str(&src[start..i]);
-                    let mut depth = 1usize;
-                    let expr_start = i;
-                    while i < len && depth > 0 {
-                        if bytes[i] == b'{' {
-                            depth += 1;
-                        } else if bytes[i] == b'}' {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        i += 1;
-                    }
-                    let rewritten_expr =
-                        rewrite_import_meta_and_dynamic_import(&src[expr_start..i]);
-                    out.push_str(&rewritten_expr);
-                    if i < len {
-                        out.push('}');
-                        i += 1;
-                    }
-                    // Continue template after `}`
-                    let cont_start = i;
-                    while i < len {
-                        if bytes[i] == b'\\' {
-                            i = (i + 2).min(len);
-                        } else if bytes[i] == b'`' {
-                            i += 1;
-                            break;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                    out.push_str(&src[cont_start..i]);
-                    // Jump out of template loop
-                    break;
-                } else {
-                    i += 1;
-                }
-            }
-            if !out.ends_with('`') && i > start && i <= len && bytes[i - 1] == b'`' {
-                out.push_str(&src[start..i]);
-            }
-            prev_ident_char = false;
-            continue;
-        }
-
-        // Check for `import` keyword (not preceded by `.` or identifier char).
-        if !prev_ident_char
-            && bytes[i..].starts_with(b"import")
-            && (i + 6 == len || !is_id_byte(bytes[i + 6]))
-        {
-            // Check not preceded by `.` (ignoring whitespace).
-            let trimmed_prev = out.trim_end();
-            let after_dot = trimmed_prev.ends_with('.');
-            if !after_dot {
-                let mut j = i + 6;
-                while j < len && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                // `import.meta`
-                if j < len && bytes[j] == b'.' {
-                    let mut k = j + 1;
-                    while k < len && bytes[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    if bytes[k..].starts_with(b"meta")
-                        && (k + 4 == len || !is_id_byte(bytes[k + 4]))
-                    {
-                        out.push_str("__dd_meta");
-                        i = k + 4;
-                        prev_ident_char = true;
-                        continue;
-                    }
-                }
-                // Dynamic `import(`
-                if j < len && bytes[j] == b'(' {
-                    out.push_str("__dd_dyn_import");
-                    i += 6;
-                    prev_ident_char = true;
-                    continue;
-                }
-            }
-        }
-
-        let ch = src[i..].chars().next().unwrap();
-        out.push(ch);
-        prev_ident_char = ch.is_ascii_alphanumeric() || ch == '_' || ch == '$';
-        i += ch.len_utf8();
-    }
-    out
-}
-
-/// Rewrites dynamic `import(` calls inside a classic script to `__dd_dyn_import(`.
-/// Returns `None` when the script contains no dynamic `import(` calls.
-#[cfg(feature = "js-compiler")]
-pub(crate) fn rewrite_script_dynamic_import(src: &str) -> Option<String> {
-    if !src.contains("import") {
-        return None;
-    }
-    let bytes = src.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len + 16);
-    let mut i = 0;
-    let mut prev_ident_char = false;
-    let mut replaced = false;
-
-    let is_id_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-
-    while i < len {
-        let b = bytes[i];
-        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
-            let start = i;
-            i += 2;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push_str(&src[start..i]);
-            continue;
-        }
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             let start = i;
             i += 2;
@@ -1052,13 +942,45 @@ pub(crate) fn rewrite_script_dynamic_import(src: &str) -> Option<String> {
             out.push_str(&src[start..i]);
             continue;
         }
+        // Regex literal
+        if b == b'/' && allows_regex {
+            let start = i;
+            i += 1;
+            let mut in_class = false;
+            while i < len {
+                let c = bytes[i];
+                if c == b'\\' {
+                    i = skip_js_escape(src, i);
+                } else if c == b'[' {
+                    in_class = true;
+                    i += 1;
+                } else if c == b']' {
+                    in_class = false;
+                    i += 1;
+                } else if c == b'/' && !in_class {
+                    i += 1;
+                    while i < len && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    break;
+                } else if c == b'\n' || c == b'\r' {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push_str(&src[start..i]);
+            allows_regex = false;
+            continue;
+        }
+        // String literals (' or ")
         if b == b'\'' || b == b'"' {
             let quote = b;
             let start = i;
             i += 1;
             while i < len {
                 if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
+                    i = skip_js_escape(src, i);
                 } else if bytes[i] == quote {
                     i += 1;
                     break;
@@ -1067,33 +989,159 @@ pub(crate) fn rewrite_script_dynamic_import(src: &str) -> Option<String> {
                 }
             }
             out.push_str(&src[start..i]);
-            prev_ident_char = false;
+            allows_regex = false;
             continue;
         }
-        if !prev_ident_char
-            && bytes[i..].starts_with(b"import")
-            && (i + 6 == len || !is_id_byte(bytes[i + 6]))
-        {
-            let trimmed_prev = out.trim_end();
-            if !trimmed_prev.ends_with('.') {
-                let mut j = i + 6;
+        // Template literal opening
+        if b == b'`' {
+            out.push('`');
+            i += 1;
+            allows_regex = scan_template_chunk(
+                src,
+                &mut i,
+                &mut out,
+                &mut brace_depth,
+                &mut tmpl_brace_stack,
+            );
+            continue;
+        }
+        // Braces (with template `${...}` resumption)
+        if b == b'{' {
+            brace_depth += 1;
+            out.push('{');
+            i += 1;
+            allows_regex = true;
+            continue;
+        }
+        if b == b'}' {
+            out.push('}');
+            i += 1;
+            if tmpl_brace_stack.last().copied() == Some(brace_depth) {
+                tmpl_brace_stack.pop();
+                brace_depth = brace_depth.saturating_sub(1);
+                allows_regex = scan_template_chunk(
+                    src,
+                    &mut i,
+                    &mut out,
+                    &mut brace_depth,
+                    &mut tmpl_brace_stack,
+                );
+            } else {
+                brace_depth = brace_depth.saturating_sub(1);
+                allows_regex = false;
+            }
+            continue;
+        }
+        // Identifier / keyword
+        if is_id_start(b) {
+            let after_dot = out.trim_end().ends_with('.');
+            let start = i;
+            i += 1;
+            while i < len && is_id_byte(bytes[i]) {
+                i += 1;
+            }
+            let word = &src[start..i];
+            if word == "import" && !after_dot {
+                let mut j = i;
                 while j < len && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
+                if rewrite_import_meta && j < len && bytes[j] == b'.' {
+                    let mut k = j + 1;
+                    while k < len && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if bytes[k..].starts_with(b"meta")
+                        && (k + 4 == len || !is_id_byte(bytes[k + 4]))
+                    {
+                        out.push_str("__dd_meta");
+                        i = k + 4;
+                        replaced = true;
+                        allows_regex = false;
+                        continue;
+                    }
+                }
                 if j < len && bytes[j] == b'(' {
                     out.push_str("__dd_dyn_import");
-                    i += 6;
-                    prev_ident_char = true;
                     replaced = true;
+                    allows_regex = false;
                     continue;
                 }
             }
+            out.push_str(word);
+            allows_regex = !after_dot
+                && matches!(
+                    word,
+                    "return"
+                        | "throw"
+                        | "case"
+                        | "in"
+                        | "of"
+                        | "instanceof"
+                        | "typeof"
+                        | "void"
+                        | "delete"
+                        | "new"
+                        | "yield"
+                        | "await"
+                        | "else"
+                        | "do"
+                );
+            continue;
         }
+
+        // `++` / `--` can be postfix before `/` (division).
+        if (b == b'+' || b == b'-') && i + 1 < len && bytes[i + 1] == b {
+            out.push(b as char);
+            out.push(b as char);
+            i += 2;
+            allows_regex = false;
+            continue;
+        }
+
         let ch = src[i..].chars().next().unwrap();
         out.push(ch);
-        prev_ident_char = ch.is_ascii_alphanumeric() || ch == '_' || ch == '$';
         i += ch.len_utf8();
+        allows_regex = matches!(
+            ch,
+            '(' | '['
+                | ';'
+                | ','
+                | ':'
+                | '?'
+                | '='
+                | '!'
+                | '&'
+                | '|'
+                | '^'
+                | '~'
+                | '+'
+                | '-'
+                | '*'
+                | '%'
+                | '<'
+                | '>'
+                | '/'
+        );
     }
+    (out, replaced)
+}
+
+/// Rewrites `import.meta` -> `__dd_meta` and `import(` -> `__dd_dyn_import(`
+/// while skipping string literals, template text, regex literals, and JS comments.
+#[cfg(feature = "js-compiler")]
+fn rewrite_import_meta_and_dynamic_import(src: &str) -> String {
+    rewrite_import_expressions(src, true).0
+}
+
+/// Rewrites dynamic `import(` calls inside a classic script to `__dd_dyn_import(`.
+/// Returns `None` when the script contains no dynamic `import(` calls.
+#[cfg(feature = "js-compiler")]
+pub(crate) fn rewrite_script_dynamic_import(src: &str) -> Option<String> {
+    if !src.contains("import") {
+        return None;
+    }
+    let (out, replaced) = rewrite_import_expressions(src, false);
     if replaced { Some(out) } else { None }
 }
 
@@ -1239,4 +1287,28 @@ pub(crate) fn load_module_payload(
             (CompiledPayload::Bytes(bytes), None)
         }
     })
+}
+
+#[cfg(all(test, feature = "js-compiler"))]
+mod tests {
+    use super::{rewrite_import_meta_and_dynamic_import, rewrite_script_dynamic_import};
+
+    #[test]
+    fn rewriter_preserves_nested_and_consecutive_template_literals() {
+        let src = r#"const html = `<div>${a}</div><div>${t.role===`admin`?`<a href="/audit">Audit trail</a>`:``}</div>`; const pair = tag`first``second`;"#;
+        assert_eq!(rewrite_import_meta_and_dynamic_import(src), src);
+    }
+
+    #[test]
+    fn rewriter_handles_imports_in_nested_templates_and_skips_regexes() {
+        let src = r#"const re = /[`'"]import(/g; const u = `${`nested ${import.meta.url}`} ${import("./x.js")}`; const s = `import("./literal.js")`;"#;
+        let expected = r#"const re = /[`'"]import(/g; const u = `${`nested ${__dd_meta.url}`} ${__dd_dyn_import("./x.js")}`; const s = `import("./literal.js")`;"#;
+        assert_eq!(rewrite_import_meta_and_dynamic_import(src), expected);
+        assert_eq!(
+            rewrite_script_dynamic_import(src).as_deref(),
+            Some(
+                r#"const re = /[`'"]import(/g; const u = `${`nested ${import.meta.url}`} ${__dd_dyn_import("./x.js")}`; const s = `import("./literal.js")`;"#
+            )
+        );
+    }
 }
