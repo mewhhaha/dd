@@ -1,6 +1,6 @@
 {
   "name": "@mewhhaha/dd-win32-x64",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Windows x64 dd dev runtime binary",
   "os": ["win32"],
   "cpu": ["x64"],
