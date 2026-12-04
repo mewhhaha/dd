@@ -29,7 +29,7 @@ jobs:
       DD_BENCH_MATRIX_KEY_MODES: "same-shard cross-shard"
       DD_BENCH_MATRIX_MODES: "atomic-write-only-memory-wide atomic-readwrite-memory-wide"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.99.0
@@ -68,7 +68,7 @@ jobs:
     env:
       DD_BENCH_SAMPLES: ${{ inputs.samples || '3' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 2
       - name: Configure benchmark target directory
