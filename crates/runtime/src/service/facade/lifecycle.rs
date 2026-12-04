@@ -222,6 +222,15 @@ impl RuntimeService {
             storage,
         } = config;
         validate_runtime_config(&runtime)?;
+        let wtime_limits = dd_v8::WtimeCompileLimits {
+            max_blocks_per_fn: runtime.wtime_max_blocks_per_fn,
+            max_ir_vals_per_fn: runtime.wtime_max_ir_vals_per_fn,
+            max_val_pool_per_fn: runtime.wtime_max_val_pool_per_fn,
+        };
+        if !wtime_limits.is_empty() {
+            dd_v8::configure_wtime_compile_limits(wtime_limits)
+                .map_err(|error| PlatformError::internal(error.to_string()))?;
+        }
         ensure_v8_flags(&runtime.v8_flags)?;
         if storage.memory_snapshot_cache_max_entries == 0
             || storage.memory_snapshot_cache_max_bytes == 0

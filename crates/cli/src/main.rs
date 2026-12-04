@@ -21,6 +21,14 @@ use deploy::{
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let cli = Cli::parse();
+    let wtime_limits = dd_v8::WtimeCompileLimits {
+        max_blocks_per_fn: cli.wtime_max_blocks_per_fn,
+        max_ir_vals_per_fn: cli.wtime_max_ir_vals_per_fn,
+        max_val_pool_per_fn: cli.wtime_max_val_pool_per_fn,
+    };
+    if !wtime_limits.is_empty() {
+        dd_v8::configure_wtime_compile_limits(wtime_limits).map_err(|error| error.to_string())?;
+    }
     let cli = match cli.command {
         Command::Storage(command) => return storage::run(command).await,
         _ => cli,

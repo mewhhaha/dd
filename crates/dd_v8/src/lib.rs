@@ -30,16 +30,17 @@ pub use ops::{
 pub use platform::{configure_process_allocator, init, set_flags};
 pub use runtime::{
     DetachedPendingOp, HibernatedRuntime, HibernationCompression, JsRuntime, JsValue,
-    PendingIoTicket, RuntimeHandle, RuntimeOptions, WokenRuntime, bundle_source_sha256,
-    has_precompiled_bundle, reclaim_cold_file_backed_pages, reclaim_cold_host_text_pages,
-    reclaim_idle_bootstrap_snapshots, reclaim_process_allocator_pages, register_precompiled_bundle,
-    register_precompiled_bundle_file,
+    PendingIoTicket, RuntimeHandle, RuntimeOptions, WokenRuntime, WtimeCompileLimits,
+    bundle_source_sha256, configure_wtime_compile_limits, has_precompiled_bundle,
+    reclaim_cold_file_backed_pages, reclaim_cold_host_text_pages, reclaim_idle_bootstrap_snapshots,
+    reclaim_process_allocator_pages, register_precompiled_bundle, register_precompiled_bundle_file,
 };
 #[cfg(feature = "external-assets")]
 pub use scriptw_engine::configure_external_native_path;
 pub use scriptw_engine::{
-    HostArgument, HttpRequestArguments, HttpRequestEntry, INTL_DATA_PACK_SHA256,
-    configure_external_intl_data_path, intl_data_pack_sha256,
+    DEFAULT_MAX_SOURCE_CALL_DEPTH, HostArgument, HttpRequestArguments, HttpRequestEntry,
+    INTL_DATA_PACK_SHA256, MAX_CONFIGURABLE_SOURCE_CALL_DEPTH, configure_external_intl_data_path,
+    intl_data_pack_sha256,
 };
 pub use serde_v8::{ToJsBuffer, WireValue};
 pub use state::OpState;

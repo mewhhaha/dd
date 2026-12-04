@@ -176,6 +176,14 @@ export interface DdRuntimeOptions {
   timeoutMs?: number;
   closeTimeoutMs?: number;
   allowCodeGeneration?: boolean;
+  /** Maximum nested JS source-body call depth per isolate (1..=16384, default 1024). */
+  maxCallStackDepth?: number;
+  /** Per-function x86-64 AOT basic-block cap for wtime (default 262144). */
+  wtimeMaxBlocksPerFn?: number;
+  /** Per-function x86-64 AOT SSA IR value cap for wtime (default 1048576). */
+  wtimeMaxIrValsPerFn?: number;
+  /** Per-function x86-64 AOT SSA value-pool cap for wtime (default 2097152). */
+  wtimeMaxValPoolPerFn?: number;
   /** Serves Chrome DevTools for every worker isolate: `true` on
    * 127.0.0.1:9229, or a `"host:port"` (a host name must be loopback). */
   inspect?: DdInspectOption;

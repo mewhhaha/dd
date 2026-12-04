@@ -180,6 +180,15 @@ pub(super) fn validate_runtime_config(config: &RuntimeConfig) -> Result<()> {
             "max_response_body_bytes must be greater than 0",
         ));
     }
+    if config.max_call_stack_depth == 0
+        || config.max_call_stack_depth > dd_v8::MAX_CONFIGURABLE_SOURCE_CALL_DEPTH
+    {
+        return Err(PlatformError::internal(format!(
+            "max_call_stack_depth must be within 1..={}, got {}",
+            dd_v8::MAX_CONFIGURABLE_SOURCE_CALL_DEPTH,
+            config.max_call_stack_depth,
+        )));
+    }
     if config.isolate_startup_timeout.is_zero() {
         return Err(PlatformError::internal(
             "isolate_startup_timeout must be greater than 0",

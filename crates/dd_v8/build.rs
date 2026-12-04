@@ -135,6 +135,9 @@ fn main() {
     println!("cargo:rerun-if-changed=src/foreign.rs");
     println!("cargo:rerun-if-env-changed=DD_SKIP_PRECOMPILE_KERNEL");
     println!("cargo:rerun-if-env-changed=WTIME_TARGET_CPU");
+    println!("cargo:rerun-if-env-changed=WTIME_MAX_BLOCKS_PER_FN");
+    println!("cargo:rerun-if-env-changed=WTIME_MAX_IR_VALS_PER_FN");
+    println!("cargo:rerun-if-env-changed=WTIME_MAX_VAL_POOL_PER_FN");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
     let kernel_src = kernel_source();

@@ -27,18 +27,18 @@ boa_interner = { version = "0.21.1", optional = true }
 boa_parser = { version = "0.21.1", features = ["annex-b"], optional = true }
 bytes.workspace = true
 futures-util.workspace = true
-scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "85d4ae8727e2a8f5f5943549c270cb0e9bb58ead", default-features = false, features = ["native-host-only"] }
-scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "85d4ae8727e2a8f5f5943549c270cb0e9bb58ead", default-features = false }
+scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "988ee1578f5eeb1d0364a2342b775d425abb40ca", default-features = false, features = ["native-host-only"] }
+scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "988ee1578f5eeb1d0364a2342b775d425abb40ca", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.10.9"
 tokio = { workspace = true }
-wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtime.git", rev = "9eea93bb4746916f9ffb086b0973a07f96d6bd3c" }
+wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtime.git", rev = "c994c4b28828c12557ef7d4b96dc9fd8da7b9fc6" }
 zstd.workspace = true
 
 [build-dependencies]
-scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "85d4ae8727e2a8f5f5943549c270cb0e9bb58ead", features = ["native-host-only"] }
-scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "85d4ae8727e2a8f5f5943549c270cb0e9bb58ead" }
-wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtime.git", rev = "9eea93bb4746916f9ffb086b0973a07f96d6bd3c" }
+scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "988ee1578f5eeb1d0364a2342b775d425abb40ca", features = ["native-host-only"] }
+scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "988ee1578f5eeb1d0364a2342b775d425abb40ca" }
+wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtime.git", rev = "c994c4b28828c12557ef7d4b96dc9fd8da7b9fc6" }
 
 [dev-dependencies]

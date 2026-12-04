@@ -438,6 +438,18 @@ function runtimeCommand(options) {
   if (inspect) {
     args.push(inspect);
   }
+  const numericFlags = [
+    ["maxCallStackDepth", "--max-call-stack-depth"],
+    ["wtimeMaxBlocksPerFn", "--wtime-max-blocks-per-fn"],
+    ["wtimeMaxIrValsPerFn", "--wtime-max-ir-vals-per-fn"],
+    ["wtimeMaxValPoolPerFn", "--wtime-max-val-pool-per-fn"],
+  ];
+  for (const [optionName, flag] of numericFlags) {
+    const arg = positiveIntegerFlagArgument(optionName, flag, options[optionName]);
+    if (arg) {
+      args.push(arg);
+    }
+  }
   if (options.binary) {
     return { command: options.binary, args, cwd: options.cwd ?? process.cwd() };
   }
@@ -488,6 +500,16 @@ function inspectArgument(inspect) {
     return `--inspect=${inspect.trim()}`;
   }
   throw new TypeError('dd runtime option inspect must be true or a "host:port" string');
+}
+
+function positiveIntegerFlagArgument(optionName, flag, value) {
+  if (value == null) {
+    return undefined;
+  }
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1) {
+    return `${flag}=${value}`;
+  }
+  throw new TypeError(`dd runtime option ${optionName} must be a positive integer`);
 }
 
 function packagedRuntimeBinary() {

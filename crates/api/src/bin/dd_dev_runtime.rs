@@ -121,10 +121,34 @@ enum CommandResult {
     Shutdown,
 }
 
+fn parse_positive_env_u32(name: &str) -> Result<Option<u32>, String> {
+    let Ok(raw) = std::env::var(name) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u32>()
+        .map(Some)
+        .map_err(|_| format!("invalid {name} value {raw:?}: expected a positive integer"))
+}
+
+fn parse_flag_value<T: std::str::FromStr>(flag: &str, value: Option<&str>) -> Result<T, String> {
+    let raw = value.ok_or_else(|| format!("{flag} requires a value (use {flag}=<N>)"))?;
+    raw.parse::<T>()
+        .map_err(|_| format!("invalid {flag} value {raw:?}: expected a positive integer"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let mut allow_code_generation = false;
     let mut inspect = None;
+    let mut max_call_stack_depth = parse_positive_env_u32("DD_RUNTIME_MAX_CALL_STACK_DEPTH")?;
+    let mut wtime_max_blocks_per_fn = None;
+    let mut wtime_max_ir_vals_per_fn = None;
+    let mut wtime_max_val_pool_per_fn = None;
     for arg in std::env::args().skip(1) {
         let (flag, value) = match arg.split_once('=') {
             Some((flag, value)) => (flag, Some(value)),
@@ -133,6 +157,18 @@ async fn main() -> Result<(), String> {
         match (flag, value) {
             ("--allow-code-generation", None) => allow_code_generation = true,
             ("--stdio", None) => {}
+            ("--max-call-stack-depth", value) => {
+                max_call_stack_depth = Some(parse_flag_value(flag, value)?);
+            }
+            ("--wtime-max-blocks-per-fn", value) => {
+                wtime_max_blocks_per_fn = Some(parse_flag_value(flag, value)?);
+            }
+            ("--wtime-max-ir-vals-per-fn", value) => {
+                wtime_max_ir_vals_per_fn = Some(parse_flag_value(flag, value)?);
+            }
+            ("--wtime-max-val-pool-per-fn", value) => {
+                wtime_max_val_pool_per_fn = Some(parse_flag_value(flag, value)?);
+            }
             ("--inspect" | "--inspect-wait", value) => {
                 inspect = Some(Inspect {
                     address: inspect_address(value.unwrap_or_default())?,
@@ -141,7 +177,7 @@ async fn main() -> Result<(), String> {
             }
             ("--help" | "-h", None) => {
                 eprintln!(
-                    "Usage: dd_dev_runtime --stdio [--allow-code-generation] [--inspect[=[host:]port]] [--inspect-wait[=[host:]port]]\n\nReads deploy/control JSON commands on stdin. Deploy returns a loopback HTTP URL for streaming requests and WebSockets.\n\n--inspect serves Chrome DevTools for every worker isolate (default 127.0.0.1:9229; see chrome://inspect). --inspect-wait also holds each isolate's worker code until a debugger attaches and lets it run."
+                    "Usage: dd_dev_runtime --stdio [--allow-code-generation] [--max-call-stack-depth=<N>] [--wtime-max-blocks-per-fn=<N>] [--wtime-max-ir-vals-per-fn=<N>] [--wtime-max-val-pool-per-fn=<N>] [--inspect[=[host:]port]] [--inspect-wait[=[host:]port]]\n\nReads deploy/control JSON commands on stdin. Deploy returns a loopback HTTP URL for streaming requests and WebSockets.\n\n--inspect serves Chrome DevTools for every worker isolate (default 127.0.0.1:9229; see chrome://inspect). --inspect-wait also holds each isolate's worker code until a debugger attaches and lets it run."
                 );
                 return Ok(());
             }
@@ -180,8 +216,14 @@ async fn main() -> Result<(), String> {
         isolate_startup_timeout: Duration::from_secs(180),
         debug_code_generation: allow_code_generation,
         dev_unscoped_fetch: true,
+        wtime_max_blocks_per_fn,
+        wtime_max_ir_vals_per_fn,
+        wtime_max_val_pool_per_fn,
         ..RuntimeConfig::default()
     };
+    if let Some(depth) = max_call_stack_depth {
+        runtime.max_call_stack_depth = depth;
+    }
     if let Some(inspect) = &inspect {
         runtime.inspector = if inspect.wait {
             InspectorMode::Wait

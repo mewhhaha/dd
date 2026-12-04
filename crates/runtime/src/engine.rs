@@ -108,7 +108,7 @@ fn build_bootstrap_snapshot_sync() -> Result<&'static [u8]> {
 }
 
 /// What a worker's isolate may do beyond the defaults.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub struct IsolatePolicy {
     /// Allow `eval` and `new Function`.
     pub allow_code_generation: bool,
@@ -120,6 +120,20 @@ pub struct IsolatePolicy {
     pub expose_internals: bool,
     /// The most one op argument may copy out of JavaScript.
     pub max_op_argument_bytes: usize,
+    /// Maximum nested JS source-body call depth for this isolate.
+    pub max_call_stack_depth: u32,
+}
+
+impl Default for IsolatePolicy {
+    fn default() -> Self {
+        Self {
+            allow_code_generation: false,
+            unscoped_fetch: false,
+            expose_internals: false,
+            max_op_argument_bytes: 0,
+            max_call_stack_depth: dd_v8::DEFAULT_MAX_SOURCE_CALL_DEPTH,
+        }
+    }
 }
 
 impl IsolatePolicy {
@@ -132,6 +146,7 @@ impl IsolatePolicy {
                 config.max_request_body_bytes,
                 config.max_response_body_bytes,
             ),
+            max_call_stack_depth: config.max_call_stack_depth,
         }
     }
 }
@@ -210,6 +225,7 @@ pub fn wake_runtime_from_hibernation(
             startup_snapshot: Some(startup_snapshot),
             max_heap_bytes,
             max_op_argument_bytes: policy.max_op_argument_bytes,
+            max_call_stack_depth: Some(policy.max_call_stack_depth),
             ext_scripts: &[],
         },
         bytes,
@@ -253,6 +269,7 @@ pub fn wake_runtime_from_hibernation_with_op_state(
             startup_snapshot: Some(startup_snapshot),
             max_heap_bytes,
             max_op_argument_bytes: policy.max_op_argument_bytes,
+            max_call_stack_depth: Some(policy.max_call_stack_depth),
             ext_scripts: &[],
         },
         bytes,
@@ -848,6 +865,7 @@ fn new_runtime(
         startup_snapshot: Some(startup_snapshot),
         max_heap_bytes,
         max_op_argument_bytes: policy.max_op_argument_bytes,
+        max_call_stack_depth: Some(policy.max_call_stack_depth),
         ext_scripts: &[],
     })
     .map_err(runtime_error)?;

@@ -9,6 +9,30 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "URL")]
     pub server: Option<String>,
 
+    /// Per-function x86-64 AOT basic-block cap for wtime (default 262144).
+    #[arg(
+        long = "wtime-max-blocks-per-fn",
+        global = true,
+        env = "WTIME_MAX_BLOCKS_PER_FN"
+    )]
+    pub wtime_max_blocks_per_fn: Option<usize>,
+
+    /// Per-function x86-64 AOT SSA IR value cap for wtime (default 1048576).
+    #[arg(
+        long = "wtime-max-ir-vals-per-fn",
+        global = true,
+        env = "WTIME_MAX_IR_VALS_PER_FN"
+    )]
+    pub wtime_max_ir_vals_per_fn: Option<usize>,
+
+    /// Per-function x86-64 AOT SSA value-pool cap for wtime (default 2097152).
+    #[arg(
+        long = "wtime-max-val-pool-per-fn",
+        global = true,
+        env = "WTIME_MAX_VAL_POOL_PER_FN"
+    )]
+    pub wtime_max_val_pool_per_fn: Option<usize>,
+
     #[command(subcommand)]
     pub command: Command,
 }

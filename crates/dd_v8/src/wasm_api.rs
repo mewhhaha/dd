@@ -50,6 +50,7 @@ fn guest_wasm_engine() -> Result<&'static Engine, Error> {
             config.gc_heap_initial_size(64 * 1024);
             config.memory_reservation(1u64 << 32);
             config.memory_guard_size(32 << 20);
+            crate::runtime::apply_wtime_compile_limits(&mut config).map_err(|e| e.to_string())?;
             Engine::new(&config).map_err(|e| format!("wtime guest wasm engine init failed: {e}"))
         })
         .as_ref()

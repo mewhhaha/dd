@@ -39,6 +39,17 @@ pub struct RuntimeConfig {
     pub max_buffered_websocket_bytes: usize,
     pub max_buffered_websocket_bytes_per_session: usize,
     pub max_isolate_heap_bytes: usize,
+    /// Maximum nested JS source-body call depth per isolate (`1..=16384`).
+    pub max_call_stack_depth: u32,
+    /// Optional per-function x86-64 AOT basic-block cap override for `wtime`
+    /// (`None` falls back to `WTIME_MAX_BLOCKS_PER_FN` or `wtime`'s default).
+    pub wtime_max_blocks_per_fn: Option<usize>,
+    /// Optional per-function x86-64 AOT SSA IR value cap override for `wtime`
+    /// (`None` falls back to `WTIME_MAX_IR_VALS_PER_FN` or `wtime`'s default).
+    pub wtime_max_ir_vals_per_fn: Option<usize>,
+    /// Optional per-function x86-64 AOT SSA value-pool cap override for `wtime`
+    /// (`None` falls back to `WTIME_MAX_VAL_POOL_PER_FN` or `wtime`'s default).
+    pub wtime_max_val_pool_per_fn: Option<usize>,
     pub isolate_startup_timeout: Duration,
     pub idle_ttl: Duration,
     pub scale_tick: Duration,
@@ -95,6 +106,10 @@ impl Default for RuntimeConfig {
             max_buffered_websocket_bytes: 64 * 1024 * 1024,
             max_buffered_websocket_bytes_per_session: 1024 * 1024,
             max_isolate_heap_bytes: 128 * 1024 * 1024,
+            max_call_stack_depth: dd_v8::DEFAULT_MAX_SOURCE_CALL_DEPTH,
+            wtime_max_blocks_per_fn: None,
+            wtime_max_ir_vals_per_fn: None,
+            wtime_max_val_pool_per_fn: None,
             isolate_startup_timeout: Duration::from_secs(5),
             idle_ttl: Duration::from_secs(30),
             scale_tick: Duration::from_secs(1),

@@ -31,7 +31,7 @@ use tracing_subscriber::util::SubscriberInitExt;
 #[command(name = "dd_server")]
 #[command(about = "Single-node dd worker runtime server")]
 #[command(
-    after_help = "Config defaults come from env or built-in defaults.\n\nKey env vars:\n  BIND_PUBLIC_ADDR\n  BIND_PRIVATE_ADDR\n  PUBLIC_BASE_DOMAIN\n  DD_ASSETS_DIR\n  DD_PRIVATE_TOKEN\n  PRIVATE_BEARER_TOKEN\n  DD_ALLOW_INSECURE_PRIVATE_LOOPBACK\n  ALLOW_INSECURE_PRIVATE_LOOPBACK\n  OTEL_EXPORTER_OTLP_ENDPOINT\n  DD_OTEL_ENDPOINT\n  DD_OTEL_COLLECTOR_VERIFIED\n  DD_RUNTIME_MAX_GLOBAL_ISOLATES\n  DD_RUNTIME_MAX_ISOLATES_PER_WORKER\n  DD_RUNTIME_MAX_INFLIGHT_PER_ISOLATE\n  DD_RUNTIME_MIN_ISOLATES_PER_WORKER\n  DD_MEMORY_OUTBOX_MAX_CONCURRENT_SHARDS\n  DD_MEMORY_SNAPSHOT_CACHE_MAX_ENTRIES\n  DD_MEMORY_SNAPSHOT_CACHE_MAX_BYTES"
+    after_help = "Config defaults come from env or built-in defaults.\n\nKey env vars:\n  BIND_PUBLIC_ADDR\n  BIND_PRIVATE_ADDR\n  PUBLIC_BASE_DOMAIN\n  DD_ASSETS_DIR\n  DD_PRIVATE_TOKEN\n  PRIVATE_BEARER_TOKEN\n  DD_ALLOW_INSECURE_PRIVATE_LOOPBACK\n  ALLOW_INSECURE_PRIVATE_LOOPBACK\n  OTEL_EXPORTER_OTLP_ENDPOINT\n  DD_OTEL_ENDPOINT\n  DD_OTEL_COLLECTOR_VERIFIED\n  DD_RUNTIME_MAX_GLOBAL_ISOLATES\n  DD_RUNTIME_MAX_ISOLATES_PER_WORKER\n  DD_RUNTIME_MAX_INFLIGHT_PER_ISOLATE\n  DD_RUNTIME_MIN_ISOLATES_PER_WORKER\n  DD_RUNTIME_MAX_CALL_STACK_DEPTH\n  WTIME_MAX_BLOCKS_PER_FN\n  WTIME_MAX_IR_VALS_PER_FN\n  WTIME_MAX_VAL_POOL_PER_FN\n  DD_MEMORY_OUTBOX_MAX_CONCURRENT_SHARDS\n  DD_MEMORY_SNAPSHOT_CACHE_MAX_ENTRIES\n  DD_MEMORY_SNAPSHOT_CACHE_MAX_BYTES"
 )]
 struct Cli {
     /// Directory containing the companion runtime assets for this server build.
@@ -151,6 +151,25 @@ struct Cli {
         env = "DD_RUNTIME_IO_HIBERNATE_STORAGE"
     )]
     runtime_io_hibernate_storage: Option<String>,
+
+    /// Maximum nested JS source-body call depth per isolate (1..=16384, default 1024).
+    #[arg(
+        long = "runtime-max-call-stack-depth",
+        env = "DD_RUNTIME_MAX_CALL_STACK_DEPTH"
+    )]
+    runtime_max_call_stack_depth: Option<u32>,
+
+    /// Per-function x86-64 AOT basic-block cap for wtime (default 262144).
+    #[arg(long = "wtime-max-blocks-per-fn", env = "WTIME_MAX_BLOCKS_PER_FN")]
+    wtime_max_blocks_per_fn: Option<usize>,
+
+    /// Per-function x86-64 AOT SSA IR value cap for wtime (default 1048576).
+    #[arg(long = "wtime-max-ir-vals-per-fn", env = "WTIME_MAX_IR_VALS_PER_FN")]
+    wtime_max_ir_vals_per_fn: Option<usize>,
+
+    /// Per-function x86-64 AOT SSA value-pool cap for wtime (default 2097152).
+    #[arg(long = "wtime-max-val-pool-per-fn", env = "WTIME_MAX_VAL_POOL_PER_FN")]
+    wtime_max_val_pool_per_fn: Option<usize>,
 }
 
 fn main() -> Result<()> {
@@ -278,6 +297,18 @@ async fn async_main() -> Result<()> {
                 )));
             }
         };
+    }
+    if let Some(depth) = cli.runtime_max_call_stack_depth {
+        server_config.runtime.runtime.max_call_stack_depth = depth;
+    }
+    if let Some(limit) = cli.wtime_max_blocks_per_fn {
+        server_config.runtime.runtime.wtime_max_blocks_per_fn = Some(limit);
+    }
+    if let Some(limit) = cli.wtime_max_ir_vals_per_fn {
+        server_config.runtime.runtime.wtime_max_ir_vals_per_fn = Some(limit);
+    }
+    if let Some(limit) = cli.wtime_max_val_pool_per_fn {
+        server_config.runtime.runtime.wtime_max_val_pool_per_fn = Some(limit);
     }
 
     let result = dd_server::run(server_config).await;
@@ -495,6 +526,14 @@ mod tests {
             "150",
             "--runtime-io-hibernate-storage",
             "disk",
+            "--runtime-max-call-stack-depth",
+            "2048",
+            "--wtime-max-blocks-per-fn",
+            "1048576",
+            "--wtime-max-ir-vals-per-fn",
+            "4194304",
+            "--wtime-max-val-pool-per-fn",
+            "8388608",
         ])
         .expect("runtime flags should parse");
 
@@ -507,6 +546,10 @@ mod tests {
         assert_eq!(cli.memory_snapshot_cache_max_bytes, Some(33_554_432));
         assert_eq!(cli.runtime_io_hibernate_after_ms, Some(150));
         assert_eq!(cli.runtime_io_hibernate_storage.as_deref(), Some("disk"));
+        assert_eq!(cli.runtime_max_call_stack_depth, Some(2048));
+        assert_eq!(cli.wtime_max_blocks_per_fn, Some(1_048_576));
+        assert_eq!(cli.wtime_max_ir_vals_per_fn, Some(4_194_304));
+        assert_eq!(cli.wtime_max_val_pool_per_fn, Some(8_388_608));
     }
 
     #[cfg(feature = "otel")]

@@ -58,6 +58,9 @@ fn precompile_bootstrap_bundle(execute_worker_js: &str) {
     println!("cargo:rerun-if-env-changed=DD_SKIP_PRECOMPILE_BOOTSTRAP");
     println!("cargo:rerun-if-env-changed=DD_EXPORT_ASSETS_DIR");
     println!("cargo:rerun-if-env-changed=WTIME_TARGET_CPU");
+    println!("cargo:rerun-if-env-changed=WTIME_MAX_BLOCKS_PER_FN");
+    println!("cargo:rerun-if-env-changed=WTIME_MAX_IR_VALS_PER_FN");
+    println!("cargo:rerun-if-env-changed=WTIME_MAX_VAL_POOL_PER_FN");
 
     for path in [
         "js/core/00_primordials.js",

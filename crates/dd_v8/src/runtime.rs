@@ -71,9 +71,92 @@ pub struct RuntimeOptions {
     /// The most one op argument may copy into Rust; 0 keeps
     /// [`serde_v8::DEFAULT_MAX_OP_ARGUMENT_BYTES`].
     pub max_op_argument_bytes: usize,
+    /// Maximum nested JS source-body call depth for this isolate (`None` keeps
+    /// [`scriptw_engine::DEFAULT_MAX_SOURCE_CALL_DEPTH`], configurable within
+    /// `1..=scriptw_engine::MAX_CONFIGURABLE_SOURCE_CALL_DEPTH`).
+    pub max_call_stack_depth: Option<u32>,
     /// Pre-registered extension scripts (`(specifier, source)`) AOT-compiled
     /// directly into the snapshot bundle (eliminates runtime `eval` of web APIs).
     pub ext_scripts: &'static [(&'static str, &'static str)],
+}
+
+/// Optional per-function x86-64 AOT compilation limit overrides passed to
+/// `wtime-aot-host` when constructing the process-wide Wasm engines.
+///
+/// Any `None` field falls back to `wtime-aot-host`'s environment variable
+/// (`WTIME_MAX_BLOCKS_PER_FN`, `WTIME_MAX_IR_VALS_PER_FN`,
+/// `WTIME_MAX_VAL_POOL_PER_FN`) or its built-in default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WtimeCompileLimits {
+    pub max_blocks_per_fn: Option<usize>,
+    pub max_ir_vals_per_fn: Option<usize>,
+    pub max_val_pool_per_fn: Option<usize>,
+}
+
+impl WtimeCompileLimits {
+    pub fn is_empty(&self) -> bool {
+        self.max_blocks_per_fn.is_none()
+            && self.max_ir_vals_per_fn.is_none()
+            && self.max_val_pool_per_fn.is_none()
+    }
+}
+
+static WTIME_COMPILE_LIMITS: Mutex<WtimeCompileLimits> = Mutex::new(WtimeCompileLimits {
+    max_blocks_per_fn: None,
+    max_ir_vals_per_fn: None,
+    max_val_pool_per_fn: None,
+});
+
+fn apply_limits_to_config(
+    config: &mut wasmtime::Config,
+    limits: WtimeCompileLimits,
+) -> Result<(), Error> {
+    if let Some(max_blocks) = limits.max_blocks_per_fn {
+        config
+            .max_blocks_per_fn(max_blocks)
+            .map_err(|e| Error::new(format!("invalid wtime max_blocks_per_fn: {e}")))?;
+    }
+    if let Some(max_vals) = limits.max_ir_vals_per_fn {
+        config
+            .max_ir_vals_per_fn(max_vals)
+            .map_err(|e| Error::new(format!("invalid wtime max_ir_vals_per_fn: {e}")))?;
+    }
+    if let Some(max_pool) = limits.max_val_pool_per_fn {
+        config
+            .max_val_pool_per_fn(max_pool)
+            .map_err(|e| Error::new(format!("invalid wtime max_val_pool_per_fn: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Validates and records process-wide `wtime` per-function x86-64 AOT
+/// compilation limits. Must be called before the Wasm engine is initialized
+/// unless the requested limits match the already-active configuration.
+pub fn configure_wtime_compile_limits(limits: WtimeCompileLimits) -> Result<(), Error> {
+    // Validate bounds eagerly even if the engine hasn't been initialized yet.
+    let mut probe = wasmtime::Config::new();
+    apply_limits_to_config(&mut probe, limits)?;
+
+    let mut stored = WTIME_COMPILE_LIMITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if *stored == limits {
+        return Ok(());
+    }
+    if SHARED_ENGINE.get().is_some() {
+        return Err(Error::new(
+            "wtime compile limits cannot be changed after the Wasm engine is initialized",
+        ));
+    }
+    *stored = limits;
+    Ok(())
+}
+
+pub(crate) fn apply_wtime_compile_limits(config: &mut wasmtime::Config) -> Result<(), Error> {
+    let limits = *WTIME_COMPILE_LIMITS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    apply_limits_to_config(config, limits)
 }
 
 /// An opaque handle to a live JavaScript value in a [`JsRuntime`], or a
@@ -461,6 +544,7 @@ pub(crate) fn shared_engine() -> Result<&'static wasmtime::Engine, Error> {
             // Allow unbounded runtimes (e.g. >2 GiB typed-array views plus wire copies)
             // to use the full 8 GiB virtual semi-space reserved by wtime-aot-host.
             config.gc_heap_reservation(8u64 << 30);
+            apply_wtime_compile_limits(&mut config).map_err(|e| e.to_string())?;
             wasmtime::Engine::new(&config).map_err(|e| format!("wtime engine init failed: {e}"))
         })
         .as_ref()
@@ -1351,6 +1435,7 @@ impl JsRuntime {
             startup_snapshot,
             max_heap_bytes,
             max_op_argument_bytes,
+            max_call_stack_depth,
             ext_scripts,
         } = options;
 
@@ -1388,8 +1473,14 @@ impl JsRuntime {
             #[cfg(feature = "js-compiler")]
             let (vm, interrupt) = if ext_scripts.is_empty() {
                 let embedded = base_kernel_runtime()?;
-                let (mut vm, interrupt) =
-                    instantiate_vm(&embedded, &state, max_heap_bytes, false, None)?;
+                let (mut vm, interrupt) = instantiate_vm(
+                    &embedded,
+                    &state,
+                    max_heap_bytes,
+                    max_call_stack_depth,
+                    false,
+                    None,
+                )?;
                 // Mirror V8's SnapshotCreator behavior where globalThis.queueMicrotask
                 // is absent during snapshot construction (ops.op_queue_microtask is used).
                 let n = str_val(&mut vm, "<snapshot-init>")?;
@@ -1419,6 +1510,7 @@ impl JsRuntime {
             &embedded,
             &state,
             max_heap_bytes,
+            max_call_stack_depth,
             run_snapshot_export,
             compiled_snap.as_deref(),
         )?;
@@ -1524,6 +1616,31 @@ impl JsRuntime {
                         .call(&mut vm.store, &vm.exports.set_allow_codegen, None, &[arg]);
             }
         }
+    }
+
+    /// Returns the active maximum nested JS source-body call depth for this
+    /// isolate.
+    pub fn max_call_stack_depth(&mut self) -> Result<u32, Error> {
+        let vm = self
+            .vm
+            .as_mut()
+            .ok_or_else(|| Error::new("no live JavaScript isolate"))?;
+        vm.instance
+            .max_source_call_depth(&mut vm.store)
+            .map_err(|e| Error::new(e.to_string()))
+    }
+
+    /// Updates the maximum nested JS source-body call depth for this isolate
+    /// (in `1..=MAX_CONFIGURABLE_SOURCE_CALL_DEPTH`), returning the previous
+    /// limit.
+    pub fn set_max_call_stack_depth(&mut self, max_depth: u32) -> Result<u32, Error> {
+        let vm = self
+            .vm
+            .as_mut()
+            .ok_or_else(|| Error::new("no live JavaScript isolate"))?;
+        vm.instance
+            .set_max_source_call_depth(&mut vm.store, max_depth)
+            .map_err(|e| Error::new(e.to_string()))
     }
 
     /// Runs a classic script and returns its completion value.
@@ -2745,6 +2862,7 @@ impl JsRuntime {
             startup_snapshot,
             max_heap_bytes,
             max_op_argument_bytes,
+            max_call_stack_depth,
             ext_scripts,
         } = options;
 
@@ -2877,6 +2995,11 @@ impl JsRuntime {
             &embedded_snapshot,
             retained_count,
         )?;
+        if let Some(max_depth) = max_call_stack_depth {
+            vm.instance
+                .set_max_source_call_depth(&mut vm.store, max_depth)
+                .map_err(|e| Error::new(e.to_string()))?;
+        }
         if state.max_op_argument_bytes != captured_max_arg_bytes {
             let budget_v = vm
                 .instance
@@ -3306,6 +3429,7 @@ fn instantiate_vm_and_capture(
         embedded,
         state,
         max_heap_bytes,
+        None,
         true,
         None,
         Some(capture_into),
@@ -3316,6 +3440,7 @@ fn instantiate_vm(
     embedded: &Arc<CompiledProgram>,
     state: &Rc<RuntimeState>,
     max_heap_bytes: usize,
+    max_call_stack_depth: Option<u32>,
     run_snapshot_export: bool,
     compiled_snap: Option<&CompiledSnapshot>,
 ) -> Result<(LiveVm, wasmtime::InterruptHandle), Error> {
@@ -3323,6 +3448,7 @@ fn instantiate_vm(
         embedded,
         state,
         max_heap_bytes,
+        max_call_stack_depth,
         run_snapshot_export,
         compiled_snap,
         None,
@@ -3333,6 +3459,7 @@ fn instantiate_vm_inner(
     embedded: &Arc<CompiledProgram>,
     state: &Rc<RuntimeState>,
     max_heap_bytes: usize,
+    max_call_stack_depth: Option<u32>,
     run_snapshot_export: bool,
     compiled_snap: Option<&CompiledSnapshot>,
     capture_into: Option<&BootstrapHeapSnapshot>,
@@ -3388,6 +3515,11 @@ fn instantiate_vm_inner(
             instance,
             exports,
         };
+        if let Some(max_depth) = max_call_stack_depth {
+            vm.instance
+                .set_max_source_call_depth(&mut vm.store, max_depth)
+                .map_err(|e| Error::new(e.to_string()))?;
+        }
         if state.max_op_argument_bytes != captured_budget {
             let budget_v = vm
                 .instance
@@ -3401,6 +3533,12 @@ fn instantiate_vm_inner(
             let _ = call_js(&mut vm, &dummy_term, &set_budget_fn, &[budget_v])?;
         }
         return Ok((vm, interrupt));
+    }
+
+    if let Some(max_depth) = max_call_stack_depth {
+        instance
+            .set_max_source_call_depth(&mut store, max_depth)
+            .map_err(|e| Error::new(e.to_string()))?;
     }
 
     match instance
@@ -5029,5 +5167,105 @@ mod memory_reclaim_tests {
 
         // Second eviction drops the re-promoted Warm handle immediately (compressed cached).
         assert!(reclaim_idle_bootstrap_snapshots(None));
+    }
+
+    #[cfg(feature = "js-compiler")]
+    #[test]
+    fn max_call_stack_depth_is_configurable_and_enforced() {
+        let mut rt = JsRuntime::new(RuntimeOptions {
+            max_call_stack_depth: Some(32),
+            ..Default::default()
+        })
+        .expect("create runtime with tight call stack depth");
+        assert_eq!(rt.max_call_stack_depth().expect("read depth"), 32);
+
+        rt.execute_script(
+            "recurse.js",
+            "globalThis.recurse = function recurse(n) { return n <= 0 ? 0 : 1 + recurse(n - 1); };",
+        )
+        .expect("define recurse");
+
+        let ok = rt
+            .execute_script("shallow.js", "recurse(10)")
+            .expect("depth 10 should succeed under limit 32");
+        assert_eq!(rt.value_to_string(&ok).expect("to_string"), "10");
+
+        let err = rt
+            .execute_script("overflow.js", "recurse(40)")
+            .expect_err("depth 40 should overflow limit 32");
+        assert!(
+            err.to_string().contains("RangeError")
+                && err.to_string().contains("call stack size exceeded"),
+            "expected RangeError stack overflow, got: {err}"
+        );
+
+        let prev = rt
+            .set_max_call_stack_depth(256)
+            .expect("raise call stack depth to 256");
+        assert_eq!(prev, 32);
+        assert_eq!(rt.max_call_stack_depth().expect("read raised depth"), 256);
+
+        let deep = rt
+            .execute_script("deep.js", "recurse(180)")
+            .expect("depth 180 should succeed after raising limit to 256");
+        assert_eq!(rt.value_to_string(&deep).expect("to_string"), "180");
+
+        assert!(
+            rt.set_max_call_stack_depth(0).is_err(),
+            "depth 0 must be rejected"
+        );
+        assert!(
+            rt.set_max_call_stack_depth(scriptw_engine::MAX_CONFIGURABLE_SOURCE_CALL_DEPTH + 1)
+                .is_err(),
+            "depth above hard ceiling must be rejected"
+        );
+
+        // Verify snapshot-restored instances also honor configured max_call_stack_depth.
+        let mut creator =
+            JsRuntime::new_for_snapshot(RuntimeOptions::default()).expect("create snapshot");
+        creator
+            .execute_script(
+                "snap_recurse.js",
+                "globalThis.snapRecurse = function snapRecurse(n) { return n <= 0 ? 0 : 1 + snapRecurse(n - 1); };",
+            )
+            .expect("record snapRecurse");
+        let blob: &'static [u8] = Box::leak(creator.snapshot().expect("snapshot"));
+        let mut restored = JsRuntime::new(RuntimeOptions {
+            startup_snapshot: Some(blob),
+            max_call_stack_depth: Some(512),
+            ..Default::default()
+        })
+        .expect("restore snapshot with depth 512");
+        assert_eq!(
+            restored
+                .max_call_stack_depth()
+                .expect("read restored depth"),
+            512
+        );
+        let deep_snap = restored
+            .execute_script("deep_snap.js", "snapRecurse(300)")
+            .expect("depth 300 should succeed on snapshot-restored isolate");
+        assert_eq!(
+            restored.value_to_string(&deep_snap).expect("to_string"),
+            "300"
+        );
+    }
+
+    #[test]
+    fn configure_wtime_compile_limits_rejects_out_of_range_values() {
+        let zero = configure_wtime_compile_limits(WtimeCompileLimits {
+            max_blocks_per_fn: Some(0),
+            ..Default::default()
+        });
+        assert!(zero.is_err(), "zero max_blocks_per_fn must fail validation");
+
+        let huge = configure_wtime_compile_limits(WtimeCompileLimits {
+            max_blocks_per_fn: Some(usize::MAX),
+            ..Default::default()
+        });
+        assert!(
+            huge.is_err(),
+            "huge max_blocks_per_fn above hard cap must fail validation"
+        );
     }
 }
