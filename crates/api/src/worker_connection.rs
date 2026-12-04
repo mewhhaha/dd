@@ -334,6 +334,14 @@ impl<F: Future<Output = ()>> Driver<F> {
             .retirement = Some(retirement);
     }
 
+    fn is_finished(&self) -> bool {
+        self.state
+            .lock()
+            .expect("connection mutex poisoned")
+            .future
+            .is_none()
+    }
+
     fn take_future(&self) -> Option<Pin<Box<F>>> {
         self.state
             .lock()
@@ -463,7 +471,12 @@ pub(super) async fn serve<F: Future<Output = ()> + Send + 'static>(
 
         let exit = loop {
             tokio::select! {
-                _ = &mut local => break LocalExit::Finished,
+                res = &mut local => {
+                    if res.is_ok() && driver.is_finished() {
+                        break LocalExit::Finished;
+                    }
+                    break LocalExit::Reoffer;
+                }
                 event = lease.wait_event() => {
                     match event {
                         runtime::worker_http::WorkerLaneEvent::Retired

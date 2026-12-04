@@ -18,11 +18,11 @@ The private listener is an authenticated control plane and must not be exposed d
 
 RustSec vulnerabilities and moderate-or-higher production npm advisories fail CI. Informational RustSec warnings remain visible and are reviewed separately. Dependency exceptions must document reachability, an owner, a review date, and an expiry date. The runtime embeds V8 through `rusty_v8` (the `v8` crate) alone; its web platform layer (`crates/runtime/src/web` and `crates/runtime/js/vendor`) is ported from Deno under the MIT license and maintained here.
 
-The following exceptions were last reviewed on 2026-10-11. CI reads this table, rejects expired exceptions and changed package versions, and refuses review periods longer than 90 days. Renewing an exception requires reassessing its reachability and available fixes.
+The following exceptions were last reviewed on 2026-12-04. CI reads this table, rejects expired exceptions and changed package versions, and refuses review periods longer than 90 days. Renewing an exception requires reassessing its reachability and available fixes.
 
 | Advisory | Package | Reviewed | Expires | Owner |
 | --- | --- | --- | --- | --- |
-| [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) | `rsa 0.10.0-rc.19` | 2026-10-11 | 2026-11-01 | Runtime maintainers |
+| [RUSTSEC-2023-0071](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) | `rsa 0.10.0-rc.19` | 2026-12-04 | 2027-03-01 | Runtime maintainers |
 
 
 **RSA private keys:** Web Crypto exposes RustCrypto RSA private-key operations, including RSA-OAEP decryption in `crates/runtime/src/web/crypto/decrypt.rs`. A worker that exposes these operations to network callers can expose private-key timing information. Worker tenancy rules and request quotas do not remove this risk. Do not expose worker RSA private-key operations as an attacker-accessible service; use an implementation or external service with appropriate timing protections. Platform deployment tokens do not use RSA. As of this review, the [upstream advisory](https://rustsec.org/advisories/RUSTSEC-2023-0071.html) still reports no fixed release, for the latest stable 0.9.10 or the 0.10 release candidates. dd uses `rsa 0.10.0-rc.19` so that Web Crypto sits on one major of the RustCrypto crates; the release candidate carries the same accepted limitation as 0.9. This exception preserves Web Crypto compatibility while accepting that documented limitation; it must be removed when a fix or replacement is available.

@@ -213,26 +213,34 @@ export default {
   },
 };'
 
+run_dd_cli() {
+  if [ -n "${DD_CLI_BIN:-}" ]; then
+    "$DD_CLI_BIN" "$@"
+  elif [ -x "target/debug/cli" ]; then
+    "target/debug/cli" "$@"
+  elif [ -x "target/release/cli" ]; then
+    "target/release/cli" "$@"
+  elif [ -x "target/dist/cli" ]; then
+    "target/dist/cli" "$@"
+  else
+    cargo run --locked --quiet -p cli -- "$@"
+  fi
+}
+
 deploy_persisted_worker() {
-  local payload response
-  payload="$(SMOKE_WORKER_SOURCE="$worker_source" node -e '
-    process.stdout.write(JSON.stringify({
-      name: "persisted",
-      source: process.env.SMOKE_WORKER_SOURCE,
-      config: {
-        public: true,
-        cache: { enabled: true },
-        bindings: [
-          { type: "kv", binding: "SMOKE_KV" },
-          { type: "memory", binding: "SMOKE_MEMORY" },
-        ],
-      },
-    }));
-  ')"
+  local worker_file payload_file response
+  worker_file="${tmp_dir}/persisted.js"
+  payload_file="${tmp_dir}/persisted.deploy.json"
+  printf '%s\n' "$worker_source" >"$worker_file"
+  run_dd_cli package-deploy persisted "$worker_file" \
+    --public \
+    --cache \
+    --kv-binding SMOKE_KV \
+    --memory-binding SMOKE_MEMORY >"$payload_file"
   response="$(curl --fail --silent --show-error \
     --header "authorization: Bearer ${private_token}" \
     --header "content-type: application/json" \
-    --data-binary "$payload" \
+    --data-binary "@${payload_file}" \
     "$(private_url /v1/deploy)")"
   json_get deployment_id <<<"$response"
 }
@@ -290,10 +298,15 @@ assert_deployment_and_token_metadata() {
 
 deploy_with_restored_token() {
   local token="$1"
+  local worker_file payload_file
+  worker_file="${tmp_dir}/token-check.js"
+  payload_file="${tmp_dir}/token-check.deploy.json"
+  printf '%s\n' 'export default { fetch() { return new Response("token-restored"); } };' >"$worker_file"
+  run_dd_cli package-deploy token-check "$worker_file" --public >"$payload_file"
   curl --fail --silent --show-error \
     --header "authorization: Bearer ${token}" \
     --header "content-type: application/json" \
-    --data-binary '{"name":"token-check","source":"export default { fetch() { return new Response(\"token-restored\"); } };","config":{"public":true}}' \
+    --data-binary "@${payload_file}" \
     "$(public_url /v1/deploy)" >/dev/null
 }
 

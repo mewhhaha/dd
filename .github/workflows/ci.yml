@@ -24,8 +24,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: bash scripts/check_public_memory_naming.sh
       - run: cargo fmt --all -- --check
-      - run: cargo check --workspace --all-targets --all-features --locked
-      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Check workspace with all features
+        run: |
+          assets_dir="${RUNNER_TEMP:-target}/ci-assets"
+          mkdir -p "$assets_dir"
+          SCRIPTW_EXPORT_ASSETS_DIR="$assets_dir" \
+          SCRIPTW_INTL_DATA_PATH="$assets_dir/intl-data.pack" \
+          SCRIPTW_RUNTIME_NATIVE_PATH="$assets_dir/scriptw-runtime.so" \
+          DD_EXPORT_ASSETS_DIR="$assets_dir" \
+          cargo check --workspace --all-targets --all-features --locked
+      - name: Clippy workspace with all features
+        run: |
+          assets_dir="${RUNNER_TEMP:-target}/ci-assets"
+          mkdir -p "$assets_dir"
+          SCRIPTW_EXPORT_ASSETS_DIR="$assets_dir" \
+          SCRIPTW_INTL_DATA_PATH="$assets_dir/intl-data.pack" \
+          SCRIPTW_RUNTIME_NATIVE_PATH="$assets_dir/scriptw-runtime.so" \
+          DD_EXPORT_ASSETS_DIR="$assets_dir" \
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
   rust-test:
     runs-on: ubuntu-latest
@@ -100,7 +116,7 @@ jobs:
         with:
           toolchain: 1.99.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked -p dd_server --no-default-features --features websocket --bin dd_dev_runtime
+      - run: cargo build --locked -p dd_server --no-default-features --features websocket,js-compiler,embed-bootstrap --bin dd_dev_runtime
       - run: node scripts/check-dd-vite-lifecycle.mjs
       - run: node scripts/check-dd-vite-reload.mjs
       - run: cargo build --locked -p cli
@@ -167,4 +183,9 @@ jobs:
           load: true
           cache-from: type=gha,scope=dd-server-smoke
           cache-to: type=gha,mode=max,scope=dd-server-smoke
-      - run: bash scripts/smoke_fly_container.sh dd-server-smoke
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --locked -p cli --bin cli
+      - run: DD_CLI_BIN=target/debug/cli bash scripts/smoke_fly_container.sh dd-server-smoke

@@ -55,8 +55,9 @@ check:
   python3 scripts/test-bench-fly-api.py
   just check-js
   cargo fmt --all -- --check
-  cargo check --workspace --all-targets --all-features
-  cargo clippy --workspace --all-targets --all-features -- -D warnings
+  mkdir -p target/ci-assets
+  SCRIPTW_EXPORT_ASSETS_DIR="$PWD/target/ci-assets" SCRIPTW_INTL_DATA_PATH="$PWD/target/ci-assets/intl-data.pack" SCRIPTW_RUNTIME_NATIVE_PATH="$PWD/target/ci-assets/scriptw-runtime.so" DD_EXPORT_ASSETS_DIR="$PWD/target/ci-assets" cargo check --workspace --all-targets --all-features
+  SCRIPTW_EXPORT_ASSETS_DIR="$PWD/target/ci-assets" SCRIPTW_INTL_DATA_PATH="$PWD/target/ci-assets/intl-data.pack" SCRIPTW_RUNTIME_NATIVE_PATH="$PWD/target/ci-assets/scriptw-runtime.so" DD_EXPORT_ASSETS_DIR="$PWD/target/ci-assets" cargo clippy --workspace --all-targets --all-features -- -D warnings
   cargo test --workspace
 
 # Build the full dd_server artifact and write a size report.

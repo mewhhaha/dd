@@ -26,7 +26,8 @@ RUN --mount=type=cache,id=dd-cargo-registry,target=/usr/local/cargo/registry \
   --mount=type=cache,id=dd-cargo-git,target=/usr/local/cargo/git \
   --mount=type=cache,id=dd-cargo-target,target=/workspace/target \
   mkdir -p /workspace/target/dist/assets /out/assets \
-  && SCRIPTW_EXPORT_ASSETS_DIR=/workspace/target/dist/assets \
+  && WTIME_TARGET_CPU=x86-64-v3 \
+     SCRIPTW_EXPORT_ASSETS_DIR=/workspace/target/dist/assets \
      SCRIPTW_INTL_DATA_PATH=/workspace/target/dist/assets/intl-data.pack \
      SCRIPTW_RUNTIME_NATIVE_PATH=/workspace/target/dist/assets/scriptw-runtime.so \
      DD_EXPORT_ASSETS_DIR=/workspace/target/dist/assets \

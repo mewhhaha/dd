@@ -116,6 +116,7 @@ impl WorkerManager {
         {
             let isolate = &mut candidate.pool.isolates[0];
             isolate.startup = IsolateStartup::Ready;
+            isolate.last_used_at = Instant::now();
             self.admission.isolate_ready(&isolate.slot_starting);
             if let Some(ready) = candidate.ready.take()
                 && ready.send(Ok(true)).is_err()
@@ -470,6 +471,9 @@ impl WorkerManager {
         let mut removed_slots = Vec::new();
         let mut skipped_busy = HashSet::new();
         if let Some(pool) = self.get_pool_mut(worker_name, generation) {
+            if !pool.queue.is_empty() {
+                return;
+            }
             loop {
                 let above_minimum = pool.isolates.len() > min_isolates;
                 let candidate = pool
@@ -480,7 +484,7 @@ impl WorkerManager {
                     .filter(|(_, isolate)| {
                         above_minimum || internal_rescue_isolate_ids.contains(&isolate.id)
                     })
-                    .filter(|(_, isolate)| isolate.is_idle())
+                    .filter(|(_, isolate)| isolate.startup.is_ready() && isolate.is_idle())
                     .filter(|(_, isolate)| {
                         now.saturating_duration_since(isolate.effective_last_used_at()) >= idle_ttl
                     })

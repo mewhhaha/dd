@@ -57,6 +57,7 @@ fn precompile_bootstrap_bundle(execute_worker_js: &str) {
     println!("cargo:rerun-if-changed=../dd_v8/src/kernel.mjs");
     println!("cargo:rerun-if-env-changed=DD_SKIP_PRECOMPILE_BOOTSTRAP");
     println!("cargo:rerun-if-env-changed=DD_EXPORT_ASSETS_DIR");
+    println!("cargo:rerun-if-env-changed=WTIME_TARGET_CPU");
 
     for path in [
         "js/core/00_primordials.js",

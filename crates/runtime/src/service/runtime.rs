@@ -975,7 +975,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                                 if !gc_reclaimed_while_idle => IdleTurn::Collect,
                                         };
                                         let mut runtime = parked.unpark();
-                                        if local_isolate.take_actor_turn() {
+                                        if local_isolate.take_isolate_turn() {
                                             if let Some(failure) = local_isolate.take_failure() {
                                                 if let super::local_execution::LocalFailure::Deferred(event) = failure {
                                                     let _ = event_tx.send(event).await;

@@ -24,6 +24,11 @@ pub(super) fn op_encoding_normalize_label(
 }
 
 fn decode(decoder: &mut Decoder, fatal: bool, data: &[u8], last: bool) -> Result<String, OpError> {
+    if data.is_empty() && !last {
+        // Avoid feeding empty non-final chunks to `encoding_rs`, which clears
+        // pending multi-byte lead state in big5/euc-kr/shift_jis (encoding_rs#126).
+        return Ok(String::new());
+    }
     let max_length = decoder
         .max_utf16_buffer_length(data.len())
         .ok_or_else(|| OpError::range_error("Value too large to decode"))?;

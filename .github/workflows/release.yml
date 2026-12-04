@@ -54,7 +54,10 @@ jobs:
         with:
           toolchain: 1.99.0
       - uses: Swatinem/rust-cache@v2
-      - run: >-
+      - name: Build dd_dev_runtime
+        env:
+          WTIME_TARGET_CPU: x86-64-v3
+        run: >-
           cargo build --locked --profile dist
           -p dd_server
           --no-default-features
@@ -97,7 +100,10 @@ jobs:
         with:
           toolchain: 1.99.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked --profile dist -p dd_server --bin dd_server -p cli --bin cli
+      - name: Build Linux platform binaries
+        env:
+          WTIME_TARGET_CPU: x86-64-v3
+        run: cargo build --locked --profile dist -p dd_server --bin dd_server -p cli --bin cli
       - run: target/dist/dd_server --help
       - run: target/dist/cli --help
       - uses: anchore/sbom-action@v0
@@ -138,6 +144,8 @@ jobs:
           toolchain: 1.99.0
       - uses: Swatinem/rust-cache@v2
       - name: Build runtime-only dd_server and companion assets
+        env:
+          WTIME_TARGET_CPU: x86-64-v3
         run: |
           mkdir -p dist-runtime-only/assets
           SCRIPTW_EXPORT_ASSETS_DIR="$PWD/dist-runtime-only/assets" \

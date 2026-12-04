@@ -42,7 +42,7 @@ struct Isolate {
     failure: Cell<Option<LocalFailure>>,
     last_activity: Cell<Option<Instant>>,
     gc_watch: Cell<bool>,
-    awaiting_actor: Cell<bool>,
+    awaiting_isolate: Cell<bool>,
 }
 
 pub(crate) struct LocalReplySlot {
@@ -409,7 +409,7 @@ impl LocalIsolate {
             failure: Cell::new(None),
             last_activity: Cell::new(None),
             gc_watch: Cell::new(false),
-            awaiting_actor: Cell::new(false),
+            awaiting_isolate: Cell::new(false),
         }))
     }
 
@@ -434,8 +434,8 @@ impl LocalIsolate {
             .is_none_or(|last| last.elapsed() >= IDLE_GC_DELAY)
     }
 
-    pub(super) fn take_actor_turn(&self) -> bool {
-        self.0.awaiting_actor.take()
+    pub(super) fn take_isolate_turn(&self) -> bool {
+        self.0.awaiting_isolate.take()
     }
 
     pub(super) fn take_launch_error(&self) -> Option<RuntimeEvent> {
@@ -482,7 +482,7 @@ impl ParkedRuntime {
     ) -> Self {
         if let Some(isolate) = isolate.filter(|_| runtime.pending_io_count() == 0) {
             isolate.0.gc_watch.set(gc_watch);
-            isolate.0.awaiting_actor.set(false);
+            isolate.0.awaiting_isolate.set(false);
             assert!(isolate.0.runtime.replace(Some(runtime)).is_none());
             assert!(IDLE.replace(Some(isolate.clone())).is_none());
             Self {
@@ -527,7 +527,7 @@ pub(super) fn available(worker: &str, generation: u64, id: u64) -> Option<LocalI
                 isolate.worker.as_ref() == worker
                     && isolate.generation == generation
                     && isolate.id == id
-                    && !isolate.awaiting_actor.get()
+                    && !isolate.awaiting_isolate.get()
                     && isolate.runtime.borrow().is_some()
                     && isolate.pending_events.borrow().is_empty()
             })
@@ -547,7 +547,7 @@ pub(super) fn available_direct(
         let inner = &isolate.0;
         if inner.worker.as_ref() == worker
             && inner.generation == generation
-            && !inner.awaiting_actor.get()
+            && !inner.awaiting_isolate.get()
             && inner.runtime.borrow().is_some()
             && inner.pending_events.borrow().is_empty()
         {
@@ -580,7 +580,7 @@ fn run_pending() -> LocalTurn {
     let Some(command) = isolate.command.take() else {
         return LocalTurn::NoReply;
     };
-    // The actor checks shutdown before receiving a command. An already stopped
+    // The isolate loop checks shutdown before receiving a command. An already stopped
     // generation also must not start a command from this reserved front.
     if isolate.shutdown.has_changed().unwrap_or(true) {
         return LocalTurn::NoReply;
@@ -595,7 +595,7 @@ fn run_pending() -> LocalTurn {
             assert!(self.isolate.runtime.replace(self.runtime.take()).is_none());
             DELIVERED.set(None);
             if std::thread::panicking() {
-                self.isolate.awaiting_actor.set(true);
+                self.isolate.awaiting_isolate.set(true);
                 self.isolate.report_failure(PlatformError::internal(
                     "isolate panicked while driving a local HTTP invocation",
                 ));
@@ -682,7 +682,7 @@ fn run_pending() -> LocalTurn {
     isolate
         .last_activity
         .set(Some(delivered_at.unwrap_or_else(Instant::now)));
-    isolate.awaiting_actor.set(must_notify);
+    isolate.awaiting_isolate.set(must_notify);
     drop(lease);
     if must_notify {
         isolate.notified.notify_one();

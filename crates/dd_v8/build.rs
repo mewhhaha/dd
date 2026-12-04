@@ -134,6 +134,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/kernel.mjs");
     println!("cargo:rerun-if-changed=src/foreign.rs");
     println!("cargo:rerun-if-env-changed=DD_SKIP_PRECOMPILE_KERNEL");
+    println!("cargo:rerun-if-env-changed=WTIME_TARGET_CPU");
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set"));
     let kernel_src = kernel_source();

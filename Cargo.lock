@@ -580,7 +580,7 @@ dependencies = [
 [[package]]
 name = "boa_ast"
 version = "0.21.1"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 dependencies = [
  "bitflags",
  "boa_interner",
@@ -634,7 +634,7 @@ dependencies = [
 [[package]]
 name = "boa_parser"
 version = "0.21.1"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 dependencies = [
  "bitflags",
  "boa_ast",
@@ -3629,7 +3629,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 [[package]]
 name = "regress"
 version = "0.10.5"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 dependencies = [
  "hashbrown 0.16.1",
  "memchr",
@@ -3986,7 +3986,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "scriptw-aot-wasm"
 version = "0.1.0"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 dependencies = [
  "icu_calendar",
  "icu_normalizer",
@@ -4004,7 +4004,7 @@ dependencies = [
 [[package]]
 name = "scriptw-engine"
 version = "0.1.0"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 dependencies = [
  "blake3",
  "rayon",
@@ -4023,7 +4023,7 @@ dependencies = [
 [[package]]
 name = "scriptw-front"
 version = "0.1.0"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 dependencies = [
  "boa_ast",
  "boa_interner",
@@ -4033,7 +4033,7 @@ dependencies = [
 [[package]]
 name = "scriptw-intl"
 version = "0.1.0"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 dependencies = [
  "icu_calendar",
  "icu_calendar_data",
@@ -4066,12 +4066,12 @@ dependencies = [
 [[package]]
 name = "scriptw-intl-build-data"
 version = "0.1.0"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 
 [[package]]
 name = "scriptw-intl-collator-data"
 version = "0.1.0"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 dependencies = [
  "icu_collator",
  "icu_collator_data",
@@ -4087,7 +4087,7 @@ dependencies = [
 [[package]]
 name = "scriptw-ir"
 version = "0.1.0"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 dependencies = [
  "boa_ast",
  "boa_interner",
@@ -4105,7 +4105,7 @@ dependencies = [
 [[package]]
 name = "scriptw-runtime"
 version = "0.1.0"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 dependencies = [
  "getrandom 0.3.4",
  "scriptw-intl",
@@ -4116,7 +4116,7 @@ dependencies = [
 [[package]]
 name = "scriptw-runtime-image"
 version = "0.1.0"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 dependencies = [
  "cc",
  "rustix 1.1.5",
@@ -4707,7 +4707,7 @@ dependencies = [
 [[package]]
 name = "timezone_provider"
 version = "0.1.2"
-source = "git+https://github.com/mewhhaha/scriptw.git?rev=3d183af98770742166b5307f24b938ba643ffbfb#3d183af98770742166b5307f24b938ba643ffbfb"
+source = "git+https://github.com/mewhhaha/scriptw.git?rev=96deaeacdeb08e3a43748cf970fe24011254b0ba#96deaeacdeb08e3a43748cf970fe24011254b0ba"
 dependencies = [
  "combine",
  "jiff-tzdb",
@@ -5727,7 +5727,7 @@ dependencies = [
 [[package]]
 name = "wtime-aot"
 version = "0.4.0"
-source = "git+https://github.com/mewhhaha/wtime.git?rev=430ca490f1124674f9b9e675f66dbc2cd1e47d86#430ca490f1124674f9b9e675f66dbc2cd1e47d86"
+source = "git+https://github.com/mewhhaha/wtime.git?rev=9eea93bb4746916f9ffb086b0973a07f96d6bd3c#9eea93bb4746916f9ffb086b0973a07f96d6bd3c"
 dependencies = [
  "sha2 0.10.9",
  "wtime-types",
@@ -5737,7 +5737,7 @@ dependencies = [
 [[package]]
 name = "wtime-aot-host"
 version = "0.4.0"
-source = "git+https://github.com/mewhhaha/wtime.git?rev=430ca490f1124674f9b9e675f66dbc2cd1e47d86#430ca490f1124674f9b9e675f66dbc2cd1e47d86"
+source = "git+https://github.com/mewhhaha/wtime.git?rev=9eea93bb4746916f9ffb086b0973a07f96d6bd3c#9eea93bb4746916f9ffb086b0973a07f96d6bd3c"
 dependencies = [
  "libc",
  "sha2 0.10.9",
@@ -5749,7 +5749,7 @@ dependencies = [
 [[package]]
 name = "wtime-decode"
 version = "0.4.0"
-source = "git+https://github.com/mewhhaha/wtime.git?rev=430ca490f1124674f9b9e675f66dbc2cd1e47d86#430ca490f1124674f9b9e675f66dbc2cd1e47d86"
+source = "git+https://github.com/mewhhaha/wtime.git?rev=9eea93bb4746916f9ffb086b0973a07f96d6bd3c#9eea93bb4746916f9ffb086b0973a07f96d6bd3c"
 dependencies = [
  "wtime-types",
 ]
@@ -5757,12 +5757,12 @@ dependencies = [
 [[package]]
 name = "wtime-types"
 version = "0.4.0"
-source = "git+https://github.com/mewhhaha/wtime.git?rev=430ca490f1124674f9b9e675f66dbc2cd1e47d86#430ca490f1124674f9b9e675f66dbc2cd1e47d86"
+source = "git+https://github.com/mewhhaha/wtime.git?rev=9eea93bb4746916f9ffb086b0973a07f96d6bd3c#9eea93bb4746916f9ffb086b0973a07f96d6bd3c"
 
 [[package]]
 name = "wtime-validate"
 version = "0.4.0"
-source = "git+https://github.com/mewhhaha/wtime.git?rev=430ca490f1124674f9b9e675f66dbc2cd1e47d86#430ca490f1124674f9b9e675f66dbc2cd1e47d86"
+source = "git+https://github.com/mewhhaha/wtime.git?rev=9eea93bb4746916f9ffb086b0973a07f96d6bd3c#9eea93bb4746916f9ffb086b0973a07f96d6bd3c"
 dependencies = [
  "wtime-decode",
  "wtime-types",

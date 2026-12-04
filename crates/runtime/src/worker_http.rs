@@ -109,6 +109,29 @@ pub(crate) struct WorkerLane {
 }
 
 impl WorkerLane {
+    fn retire(self: &Arc<Self>) {
+        let _ = self.retired_tx.send(true);
+        let mut stale = Vec::new();
+        if let Ok(mut map) = self.registry.lock()
+            && let Some(entry) = map.get_mut(&self.worker)
+        {
+            entry.lanes.retain(|weak| match weak.upgrade() {
+                Some(lane) => {
+                    let keep = !Arc::ptr_eq(&lane, self) && !*lane.retired_tx.borrow();
+                    stale.push(lane);
+                    keep
+                }
+                None => false,
+            });
+            let len = entry.lanes.len();
+            entry.topology.send_replace(len);
+            if len == 0 {
+                map.remove(&self.worker);
+            }
+        }
+        drop(stale);
+    }
+
     fn ensure_probe(self: &Arc<Self>, home_executor: &Handle) {
         if self.probe_active.swap(true, Ordering::AcqRel) {
             return;
@@ -165,6 +188,19 @@ impl WorkerLane {
                 }
             }
         });
+    }
+}
+
+/// RAII owner handle held by the isolate thread. Dropping it immediately
+/// retires the lane and wakes all active [`WorkerLaneLease`]s even while
+/// connections still hold strong references to the underlying [`WorkerLane`].
+pub(crate) struct WorkerLaneGuard {
+    lane: Arc<WorkerLane>,
+}
+
+impl Drop for WorkerLaneGuard {
+    fn drop(&mut self) {
+        self.lane.retire();
     }
 }
 
@@ -290,7 +326,7 @@ impl Drop for WorkerLaneLease {
 }
 
 impl WorkerHttpLanes {
-    pub(crate) fn ready(&self, worker: &str) -> Arc<WorkerLane> {
+    pub(crate) fn ready(&self, worker: &str) -> WorkerLaneGuard {
         let worker_arc: Arc<str> = Arc::from(worker);
         let (retired_tx, _) = watch::channel(false);
         let (unhealthy_tx, _) = watch::channel(0u64);
@@ -317,7 +353,7 @@ impl WorkerHttpLanes {
         entry.pending_rebalances = 0;
         let len = entry.lanes.len();
         entry.topology.send_replace(len);
-        lane
+        WorkerLaneGuard { lane }
     }
 
     pub(crate) fn lease(&self, worker: &str) -> Option<WorkerLaneLease> {
@@ -400,7 +436,7 @@ mod tests {
         let mut leases = (0..4)
             .map(|_| lanes.lease("multi-worker").expect("lease on lane 1"))
             .collect::<Vec<_>>();
-        assert_eq!(lane1.active_connections.load(Ordering::Acquire), 4);
+        assert_eq!(lane1.lane.active_connections.load(Ordering::Acquire), 4);
 
         // Second isolate lane joins; exactly 2 connections should claim rebalance.
         let lane2 = lanes.ready("multi-worker");
@@ -411,19 +447,23 @@ mod tests {
             }
         }
         assert_eq!(rebalanced, 2);
-        assert_eq!(lane1.active_connections.load(Ordering::Acquire), 2);
+        assert_eq!(lane1.lane.active_connections.load(Ordering::Acquire), 2);
 
         // Two new leases should both go straight to empty lane 2.
-        let l5 = lanes.lease("multi-worker").expect("lease 5");
+        let mut l5 = lanes.lease("multi-worker").expect("lease 5");
         let l6 = lanes.lease("multi-worker").expect("lease 6");
-        assert!(Arc::ptr_eq(&l5.lane, &lane2));
-        assert!(Arc::ptr_eq(&l6.lane, &lane2));
-        assert_eq!(lane2.active_connections.load(Ordering::Acquire), 2);
+        assert!(Arc::ptr_eq(&l5.lane, &lane2.lane));
+        assert!(Arc::ptr_eq(&l6.lane, &lane2.lane));
+        assert_eq!(lane2.lane.active_connections.load(Ordering::Acquire), 2);
+
+        // Dropping the isolate guard retires the lane immediately even while
+        // leases are still held, waking waiters and preventing new leases.
+        drop(lane2);
+        assert_eq!(l5.wait_event().await, WorkerLaneEvent::Retired);
 
         drop(l5);
         drop(l6);
         drop(leases);
-        assert_eq!(lane1.active_connections.load(Ordering::Acquire), 0);
-        assert_eq!(lane2.active_connections.load(Ordering::Acquire), 0);
+        assert_eq!(lane1.lane.active_connections.load(Ordering::Acquire), 0);
     }
 }

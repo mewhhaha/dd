@@ -4,13 +4,23 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-matches="$(
-  rg -n --hidden -S '\b[a]ctor\b|\b[A]ctor\b|\b[A][C][T][O][R]\b|[a]ctor_|_[a]ctor|[A]ctor[A-Z]|[A][C][T][O][R]_' \
-    . \
-    -g '!target/**' \
-    -g '!.git/**' \
-  || true
-)"
+pattern='\b[a]ctor\b|\b[A]ctor\b|\b[A][C][T][O][R]\b|[a]ctor_|_[a]ctor|[A]ctor[A-Z]|[A][C][T][O][R]_'
+
+if command -v rg >/dev/null 2>&1; then
+  matches="$(
+    rg -n --hidden -S "$pattern" \
+      . \
+      -g '!target/**' \
+      -g '!.git/**' \
+    || true
+  )"
+else
+  matches="$(
+    git grep -n -E "$pattern" -- . ':!target' \
+      | sed 's|^|./|' \
+    || true
+  )"
+fi
 
 if [[ -z "$matches" ]]; then
   exit 0

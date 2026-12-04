@@ -124,12 +124,13 @@ return (() => {
       }
     }
   }
-  function finishDrain(s) {
+  function finishDrain(s, rethrow = false) {
     if (s.closing && !s.total && !s.queue.length) {
       if (s.reader?.queue.first?.desc?.filled % (s.reader?.queue.first?.desc?.unit ?? 1) > 0) {
         const e = error("Incomplete BYOB element");
         fail(s, e);
-        throw e;
+        if (rethrow) throw e;
+        return;
       }
       closeStream(s);
     } else pull(s);
@@ -137,7 +138,7 @@ return (() => {
   function close(s) {
     if (s.phase !== "readable" || s.closing) throw error("Stream cannot close");
     s.closing = true;
-    finishDrain(s);
+    finishDrain(s, true);
   }
   function cancel(s, reason) {
     s.disturbed = true;

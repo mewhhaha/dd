@@ -39,8 +39,8 @@ Options:
   --update                   Rewrite the expectations with this run's results
   --jobs <N>                 Isolates to run at once [default: available cores]
   --timeout-multiplier <X>   Scale the per-file timeouts (10s, 60s for
-                             `timeout=long`) [default: 3 in debug builds,
-                             as wptrunner does, else 1]
+                             `timeout=long` / `idlharness`) [default: 6 in
+                             debug builds, else 1]
   --wpt-dir <DIR>            The WPT checkout [default: $WPT_DIR or .cache/wpt]
   -v, --verbose              Print every file's result and failing subtests
   -h, --help                 Print this help
@@ -48,8 +48,9 @@ Options:
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const LONG_TIMEOUT: Duration = Duration::from_secs(60);
-/// Unoptimized builds run Web Crypto's key generation several times slower.
-const DEFAULT_TIMEOUT_MULTIPLIER: f64 = if cfg!(debug_assertions) { 3.0 } else { 1.0 };
+/// Unoptimized builds run Web Crypto's key generation and large IDL harnesses
+/// several times slower than release builds.
+const DEFAULT_TIMEOUT_MULTIPLIER: f64 = if cfg!(debug_assertions) { 6.0 } else { 1.0 };
 
 struct Args {
     update: bool,
@@ -194,7 +195,7 @@ fn run_suite() -> Result<bool, String> {
         return Err("no tests matched".to_string());
     }
     // Long tests first, so they do not trail at the end.
-    jobs.sort_by_key(|job| (!job.file.meta.long_timeout, job.id()));
+    jobs.sort_by_key(|job| (!is_long_timeout(&job.file), job.id()));
 
     let started = Instant::now();
     warm_up()?;
@@ -329,6 +330,10 @@ fn warm_up() -> Result<(), String> {
         .map_err(|error| format!("could not create a worker isolate: {error}"))
 }
 
+fn is_long_timeout(file: &TestFile) -> bool {
+    file.meta.long_timeout || file.path.contains("idlharness")
+}
+
 fn run_jobs(jobs: &[Job], checkout: &Checkout, args: &Args) -> Vec<Outcome> {
     let next = AtomicUsize::new(0);
     let (sender, receiver) = mpsc::channel();
@@ -346,7 +351,7 @@ fn run_jobs(jobs: &[Job], checkout: &Checkout, args: &Args) -> Vec<Outcome> {
                         let Some(job) = jobs.get(index) else {
                             break;
                         };
-                        let timeout = if job.file.meta.long_timeout {
+                        let timeout = if is_long_timeout(&job.file) {
                             LONG_TIMEOUT
                         } else {
                             TIMEOUT
