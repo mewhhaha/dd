@@ -2210,6 +2210,28 @@ impl JsRuntime {
         !self.terminated.load(Ordering::Acquire)
     }
 
+    /// Drains queued JS microtasks directly when no inspector or Rust async
+    /// work is active. Returns `Ok(true)` if the turn stayed pure-JS (no Rust
+    /// async ops pending before or after draining), or `Ok(false)` when the
+    /// caller should fall back to [`Self::poll_event_loop`].
+    pub fn try_pump_microtasks_local(&mut self, waker: &Waker) -> Result<bool, Error> {
+        if self.terminated.load(Ordering::Acquire) {
+            return Err(Error::terminated());
+        }
+        if self.inspector_handle.get().is_some()
+            || self.state.has_pending_work()
+            || !self.state.pending_meta.borrow().is_empty()
+        {
+            return Ok(false);
+        }
+        self.pump_microtasks()?;
+        if self.state.has_pending_work() || !self.state.pending_meta.borrow().is_empty() {
+            return Ok(false);
+        }
+        self.state.waker.register(waker);
+        Ok(true)
+    }
+
     /// One turn of the event loop: drains JS microtasks, polls settled async ops,
     /// resolves their promises, drains microtasks again, and checks unhandled rejections.
     pub fn poll_event_loop(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
@@ -3968,6 +3990,9 @@ fn register_dd_foreigns(
                     (FastResultType::NumberPair, _) => ForeignValue::NumberPair([-1.0, 0.0]),
                     (FastResultType::Number, Some(FastSyncValue::Number(number))) => {
                         ForeignValue::Number(f64::from(number))
+                    }
+                    (FastResultType::Number, Some(FastSyncValue::F64(number))) => {
+                        ForeignValue::Number(number)
                     }
                     (FastResultType::Bool, Some(FastSyncValue::Bool(value))) => {
                         ForeignValue::Number(if value { 1.0 } else { 0.0 })

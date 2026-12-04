@@ -126,6 +126,7 @@ type InlineResponseFn = fn(&mut OpState, InlineResponse) -> Option<(u64, f64)>;
 pub enum FastSyncValue {
     Text(Vec<u16>),
     Number(u32),
+    F64(f64),
     NumberPair([f64; 2]),
     Bool(bool),
     Null,

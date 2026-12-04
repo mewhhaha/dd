@@ -79,5 +79,6 @@ use mime::*;
 use multipart::*;
 pub(crate) use streams::StreamBuffers;
 use streams::*;
+pub(crate) use url_parse::scan_canonical_http_url_fast;
 use url_parse::*;
 use urlpattern::*;

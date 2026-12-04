@@ -7,41 +7,85 @@ return (() => {
   const parse = core.ops.op_url_parse_search_params;
   const serialize = core.ops.op_url_stringify_search_params;
   const usv = idl.converters.USVString;
-  const list = p.Symbol("query pairs");
-  const raw = p.Symbol("raw query");
+  const indexOf = p.StringPrototypeIndexOf;
+  const startsWith = p.StringPrototypeStartsWith;
+  const slice = p.StringPrototypeSlice;
+  const charCodeAt = p.StringPrototypeCharCodeAt;
+  const uspSelf = p.Symbol("URLSearchParams self");
+  const uspRaw = p.Symbol("raw query");
+  const uspList = p.Symbol("query pairs");
+  const uspOwner = p.Symbol("update URL");
+  const uspOwnerUpdate = p.Symbol("update URL fn");
+  const uspAscii = p.Symbol("ascii query");
   const iterable = p.Symbol("iterable query pairs");
-  const owner = p.Symbol("update URL");
-  const ownerUpdate = p.Symbol("update URL fn");
+  const internalInit = p.Symbol("URLSearchParams internal");
   const one = ["name"];
   const two = ["name", "value"];
+
+  // Scratch slots for bindSearchParams so URLSearchParams constructor stays
+  // single-parameter (preserving URLSearchParams.length === 0 and fast call).
+  let bindQuery = "";
+  let bindOwner = null;
+  let bindUpdate = null;
+  let bindPlain = false;
+  let bindAscii = false;
+
+  function isURLSearchParams(v) {
+    return v !== null && (typeof v === "object" || typeof v === "function") && v[uspSelf] === v;
+  }
+  function assertURLSearchParams(v, name = undefined) {
+    if (v === null || (typeof v !== "object" && typeof v !== "function") || v[uspSelf] !== v) {
+      const err = new p.TypeError(
+        name ? 'Value of "this" must be of type ' + name : "Illegal invocation",
+      );
+      err.code = "ERR_INVALID_THIS";
+      throw err;
+    }
+  }
   function check(self, count, args) {
-    idl.assertBranded(self, URLSearchParams.prototype, "URLSearchParams");
+    assertURLSearchParams(self, "URLSearchParams");
     idl.requiredArguments(count, args.length, "URLSearchParams", args);
   }
   function toUsvFast(value) {
     if (typeof value === "string") {
-      if (value.length === 1 && p.StringPrototypeCharCodeAt(value, 0) < 0xd800) return value;
+      if (value.length === 1 && charCodeAt(value, 0) < 0xd800) return value;
       return p.StringPrototypeToWellFormed(value);
     }
     return usv(value);
   }
   function isPlainQuery(query) {
-    return p.StringPrototypeIndexOf(query, "%") < 0 && p.StringPrototypeIndexOf(query, "+") < 0;
+    return indexOf(query, "%") < 0 && indexOf(query, "+") < 0;
   }
   function ensureList(params) {
-    let pairs = params[list];
+    let pairs = params[uspList];
     if (pairs === null) {
-      pairs = params[raw] ? parseQuery(params[raw]) : [];
-      params[list] = pairs;
-      params[raw] = null;
+      pairs = params[uspRaw] ? parseQuery(params[uspRaw]) : [];
+      params[uspList] = pairs;
+      params[uspRaw] = null;
+      params[uspAscii] = false;
     }
     return pairs;
   }
   function changed(params) {
-    if (params[owner] !== null) {
+    if (params[uspOwner] !== null) {
       const serialized = serialize(ensureList(params));
-      if (params[ownerUpdate] !== null) params[ownerUpdate](params[owner], serialized);
-      else params[owner](serialized);
+      if (params[uspOwnerUpdate] !== null) params[uspOwnerUpdate](params[uspOwner], serialized);
+      else params[uspOwner](serialized);
+    }
+  }
+  function resetSearchParams(params, query, knownPlain = false, knownAscii = false) {
+    if (!query) {
+      params[uspRaw] = "";
+      params[uspList] = null;
+      params[uspAscii] = true;
+    } else if (knownPlain || isPlainQuery(query)) {
+      params[uspRaw] = query;
+      params[uspList] = null;
+      params[uspAscii] = knownAscii;
+    } else {
+      params[uspRaw] = null;
+      params[uspList] = parse(query);
+      params[uspAscii] = false;
     }
   }
   function tupleError() {
@@ -58,16 +102,16 @@ return (() => {
     const len = query.length;
     let start = 0;
     while (start < len) {
-      let end = p.StringPrototypeIndexOf(query, "&", start);
+      let end = indexOf(query, "&", start);
       if (end < 0) end = len;
       if (end > start) {
-        const eq = p.StringPrototypeIndexOf(query, "=", start);
+        const eq = indexOf(query, "=", start);
         if (eq < 0 || eq >= end) {
-          p.ArrayPrototypePush(pairs, [p.StringPrototypeSlice(query, start, end), ""]);
+          p.ArrayPrototypePush(pairs, [slice(query, start, end), ""]);
         } else {
           p.ArrayPrototypePush(pairs, [
-            p.StringPrototypeSlice(query, start, eq),
-            p.StringPrototypeSlice(query, eq + 1, end),
+            slice(query, start, eq),
+            slice(query, eq + 1, end),
           ]);
         }
       }
@@ -79,7 +123,7 @@ return (() => {
     if (input === undefined) return [];
     if (idl.type(input) !== "Object") {
       let query = usv(input);
-      if (query[0] === "?") query = p.StringPrototypeSlice(query, 1);
+      if (query[0] === "?") query = slice(query, 1);
       return query ? parseQuery(query) : [];
     }
     const iterator = input[p.SymbolIterator];
@@ -115,34 +159,56 @@ return (() => {
   }
   class URLSearchParams {
     constructor(input = undefined) {
-      this[idl.brand] = idl.brand;
-      this[owner] = null;
-      this[ownerUpdate] = null;
+      this[uspSelf] = this;
+      if (input === internalInit) {
+        this[uspOwner] = bindOwner;
+        this[uspOwnerUpdate] = bindUpdate;
+        if (!bindQuery) {
+          this[uspRaw] = "";
+          this[uspList] = null;
+          this[uspAscii] = true;
+        } else if (bindPlain || isPlainQuery(bindQuery)) {
+          this[uspRaw] = bindQuery;
+          this[uspList] = null;
+          this[uspAscii] = bindAscii;
+        } else {
+          this[uspRaw] = null;
+          this[uspList] = parse(bindQuery);
+          this[uspAscii] = false;
+        }
+        return;
+      }
+      this[uspOwner] = null;
+      this[uspOwnerUpdate] = null;
       if (input === undefined) {
-        this[raw] = "";
-        this[list] = null;
+        this[uspRaw] = "";
+        this[uspList] = null;
+        this[uspAscii] = true;
       } else if (typeof input === "string") {
         let query = usv(input);
-        if (query.length > 0 && p.StringPrototypeCharCodeAt(query, 0) === 63) {
-          query = p.StringPrototypeSlice(query, 1);
+        if (query.length > 0 && charCodeAt(query, 0) === 63) {
+          query = slice(query, 1);
         }
         if (isPlainQuery(query)) {
-          this[raw] = query;
-          this[list] = null;
+          this[uspRaw] = query;
+          this[uspList] = null;
+          this[uspAscii] = false;
         } else {
-          this[raw] = null;
-          this[list] = parse(query);
+          this[uspRaw] = null;
+          this[uspList] = parse(query);
+          this[uspAscii] = false;
         }
       } else {
-        this[raw] = null;
-        this[list] = initial(input);
+        this[uspRaw] = null;
+        this[uspList] = initial(input);
+        this[uspAscii] = false;
       }
     }
     get [iterable]() {
       return ensureList(this);
     }
     get size() {
-      idl.assertBranded(this, URLSearchParams.prototype);
+      assertURLSearchParams(this);
       return ensureList(this).length;
     }
     append(name, value) {
@@ -155,54 +221,76 @@ return (() => {
       name = usv(name);
       value = usv(value);
       let first = true;
-      this[list] = p.ArrayPrototypeFilter(ensureList(this), (pair) => {
+      this[uspList] = p.ArrayPrototypeFilter(ensureList(this), (pair) => {
         if (pair[0] !== name) return true;
         if (!first) return false;
         pair[1] = value;
         first = false;
         return true;
       });
-      if (first) p.ArrayPrototypePush(this[list], [name, value]);
+      if (first) p.ArrayPrototypePush(this[uspList], [name, value]);
       changed(this);
     }
     delete(name, value = undefined) {
       check(this, arguments.length, one);
       name = usv(name);
       if (value !== undefined) value = usv(value);
-      this[list] = p.ArrayPrototypeFilter(
+      this[uspList] = p.ArrayPrototypeFilter(
         ensureList(this),
         (pair) => pair[0] !== name || (value !== undefined && pair[1] !== value),
       );
       changed(this);
     }
     get(name) {
-      if (arguments.length < 1) check(this, arguments.length, one);
-      else idl.assertBranded(this, URLSearchParams.prototype, "URLSearchParams");
-      const q = this[raw];
+      if (
+        this === null
+        || (typeof this !== "object" && typeof this !== "function")
+        || this[uspSelf] !== this
+      ) {
+        assertURLSearchParams(this, "URLSearchParams");
+      }
+      if (arguments.length < 1) {
+        idl.requiredArguments(arguments.length, 1, "URLSearchParams", one);
+      }
+      const q = this[uspRaw];
       if (q !== null) {
-        const len = q.length;
-        if (len === 0) {
-          toUsvFast(name);
-          return null;
+        if (typeof name !== "string") {
+          name = usv(name);
+        } else if (!this[uspAscii]) {
+          name = toUsvFast(name);
         }
-        name = toUsvFast(name);
+        const len = q.length;
+        if (len === 0) return null;
         const nlen = name.length;
-        if (nlen === 1 && len >= 2 && q[0] === name && q[1] === "=") {
-          const amp = p.StringPrototypeIndexOf(q, "&", 2);
-          return amp < 0 ? p.StringPrototypeSlice(q, 2) : p.StringPrototypeSlice(q, 2, amp);
+        if (nlen === 1) {
+          if (len >= 2 && q[1] === "=" && q[0] === name && name !== "&" && name !== "=") {
+            const amp = indexOf(q, "&", 2);
+            return amp < 0 ? slice(q, 2) : slice(q, 2, amp);
+          }
+        } else if (
+          nlen > 1
+          && len > nlen
+          && q[nlen] === "="
+          && startsWith(q, name)
+          && indexOf(name, "&") < 0
+          && indexOf(name, "=") < 0
+        ) {
+          const vStart = nlen + 1;
+          const amp = indexOf(q, "&", vStart);
+          return amp < 0 ? slice(q, vStart) : slice(q, vStart, amp);
         }
         let start = 0;
         while (start < len) {
-          let end = p.StringPrototypeIndexOf(q, "&", start);
+          let end = indexOf(q, "&", start);
           if (end < 0) end = len;
           if (end > start) {
-            const eq = p.StringPrototypeIndexOf(q, "=", start);
+            const eq = indexOf(q, "=", start);
             const kEnd = eq < 0 || eq >= end ? end : eq;
             if (
               kEnd - start === nlen
-              && (nlen === 0 || p.StringPrototypeStartsWith(q, name, start))
+              && (nlen === 0 || startsWith(q, name, start))
             ) {
-              return kEnd === end ? "" : p.StringPrototypeSlice(q, eq + 1, end);
+              return kEnd === end ? "" : slice(q, eq + 1, end);
             }
           }
           start = end + 1;
@@ -210,7 +298,7 @@ return (() => {
         return null;
       }
       name = toUsvFast(name);
-      const pairs = this[list];
+      const pairs = this[uspList];
       for (let i = 0; i < pairs.length; i++) {
         if (pairs[i][0] === name) return pairs[i][1];
       }
@@ -228,22 +316,40 @@ return (() => {
     }
     has(name, value = undefined) {
       check(this, arguments.length, one);
-      name = toUsvFast(name);
-      const q = this[raw];
+      const q = this[uspRaw];
       if (q !== null && value === undefined) {
+        if (typeof name !== "string") {
+          name = usv(name);
+        } else if (!this[uspAscii]) {
+          name = toUsvFast(name);
+        }
         const len = q.length;
         if (len === 0) return false;
         const nlen = name.length;
+        if (nlen === 1) {
+          if (len >= 2 && q[1] === "=" && q[0] === name && name !== "&" && name !== "=") {
+            return true;
+          }
+        } else if (
+          nlen > 1
+          && len > nlen
+          && q[nlen] === "="
+          && startsWith(q, name)
+          && indexOf(name, "&") < 0
+          && indexOf(name, "=") < 0
+        ) {
+          return true;
+        }
         let start = 0;
         while (start < len) {
-          let end = p.StringPrototypeIndexOf(q, "&", start);
+          let end = indexOf(q, "&", start);
           if (end < 0) end = len;
           if (end > start) {
-            const eq = p.StringPrototypeIndexOf(q, "=", start);
+            const eq = indexOf(q, "=", start);
             const kEnd = eq < 0 || eq >= end ? end : eq;
             if (
               kEnd - start === nlen
-              && (nlen === 0 || p.StringPrototypeStartsWith(q, name, start))
+              && (nlen === 0 || startsWith(q, name, start))
             ) {
               return true;
             }
@@ -252,6 +358,7 @@ return (() => {
         }
         return false;
       }
+      name = toUsvFast(name);
       if (value !== undefined) value = usv(value);
       const pairs = ensureList(this);
       for (let i = 0; i < pairs.length; i++) {
@@ -260,19 +367,19 @@ return (() => {
       return false;
     }
     sort() {
-      idl.assertBranded(this, URLSearchParams.prototype);
+      assertURLSearchParams(this);
       p.ArrayPrototypeSort(ensureList(this), (a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
       changed(this);
     }
     toString() {
-      idl.assertBranded(this, URLSearchParams.prototype);
+      assertURLSearchParams(this);
       return serialize(ensureList(this));
     }
     [p.SymbolFor("nodejs.util.inspect.custom")](_depth, options, inspect) {
       return this[privateCustomInspect](inspect, options);
     }
     [privateCustomInspect](inspect, options) {
-      idl.assertBranded(this, URLSearchParams.prototype);
+      assertURLSearchParams(this);
       if (options?.depth < 0) return "[Object]";
       const pairs = ensureList(this);
       if (!pairs.length) return "URLSearchParams {}";
@@ -286,31 +393,27 @@ return (() => {
         : line;
     }
   }
-  idl.mixinPairIterable("URLSearchParams", URLSearchParams, iterable, 0, 1);
+  idl.mixinPairIterable(
+    "URLSearchParams",
+    URLSearchParams,
+    iterable,
+    0,
+    1,
+    (self) => assertURLSearchParams(self, "URLSearchParams"),
+  );
   idl.configureInterface(URLSearchParams);
   idl.converters.URLSearchParams = idl.createInterfaceConverter(
     "URLSearchParams",
     URLSearchParams.prototype,
+    isURLSearchParams,
   );
-  function resetSearchParams(params, query, knownPlain = false) {
-    if (!query) {
-      params[raw] = "";
-      params[list] = null;
-    } else if (knownPlain || isPlainQuery(query)) {
-      params[raw] = query;
-      params[list] = null;
-    } else {
-      params[raw] = null;
-      params[list] = parse(query);
-    }
-  }
-  function bindSearchParams(query, ownerObj, updateFn = null, knownPlain = false) {
-    const params = p.ObjectCreate(URLSearchParams.prototype);
-    params[idl.brand] = idl.brand;
-    params[owner] = ownerObj;
-    params[ownerUpdate] = updateFn;
-    resetSearchParams(params, query, knownPlain);
-    return params;
+  function bindSearchParams(query, ownerObj, updateFn = null, knownPlain = false, knownAscii = false) {
+    bindQuery = query;
+    bindOwner = ownerObj;
+    bindUpdate = updateFn;
+    bindPlain = knownPlain;
+    bindAscii = knownAscii;
+    return new URLSearchParams(internalInit);
   }
   return {
     URLSearchParams,

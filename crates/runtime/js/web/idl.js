@@ -75,9 +75,9 @@ return (() => {
     value[brand] = brand;
     return value;
   }
-  function createInterfaceConverter(name, proto) {
+  function createInterfaceConverter(name, proto, isBranded = undefined) {
     return (value, prefix, context) => {
-      if (!branded(value, proto))
+      if (!(isBranded ? isBranded(value) : branded(value, proto)))
         throw makeException(p.TypeError, "is not of type " + name, prefix, context);
       return value;
     };
@@ -407,7 +407,7 @@ return (() => {
       throw error;
     }
   }
-  function mixinPairIterable(name, ctor, list, key, value) {
+  function mixinPairIterable(name, ctor, list, key, value, checkBrand = undefined) {
     const cursor = p.Symbol(name + " cursor");
     const proto = p.ObjectCreate(p.ObjectGetPrototypeOf(p.ArrayIteratorPrototype));
     const label = name + " Iterator";
@@ -447,7 +447,8 @@ return (() => {
       value: label,
     });
     function iterator(self, kind) {
-      assertBranded(self, ctor.prototype, name);
+      if (checkBrand) checkBrand(self);
+      else assertBranded(self, ctor.prototype, name);
       const iter = p.ObjectCreate(proto);
       p.ObjectDefineProperty(iter, cursor, { __proto__: null, value: { self, kind, index: 0 } });
       return iter;
@@ -463,7 +464,8 @@ return (() => {
         return iterator(this, 1);
       },
       forEach(fn, self = undefined) {
-        assertBranded(this, ctor.prototype, name);
+        if (checkBrand) checkBrand(this);
+        else assertBranded(this, ctor.prototype, name);
         if (typeof fn !== "function")
           throw makeException(
             p.TypeError,

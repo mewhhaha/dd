@@ -315,20 +315,23 @@ if (typeof _globalThis.console !== "object" || _globalThis.console === null) {
 
 // ---- Proxy tracking (for op_is_proxy / op_proxy_details without firing traps) ----
 const _proxyDetails = new _WeakMap();
-let _hasAnyProxy = false;
+let _hasObjectProxy = false;
+let _hasFunctionProxy = false;
 function _TrackedProxy(target, handler) {
   if (!new.target) {
     throw new _TypeError("Constructor Proxy requires 'new'");
   }
   const p = new _Proxy(target, handler);
-  _hasAnyProxy = true;
+  if (typeof p === "function") _hasFunctionProxy = true;
+  else _hasObjectProxy = true;
   _call(_WeakMapSet, _proxyDetails, p, [target, handler]);
   return p;
 }
 _TrackedProxy.revocable = function revocable(target, handler) {
   const rec = _ProxyRevocable(target, handler);
   const entry = [target, handler];
-  _hasAnyProxy = true;
+  if (typeof rec.proxy === "function") _hasFunctionProxy = true;
+  else _hasObjectProxy = true;
   _call(_WeakMapSet, _proxyDetails, rec.proxy, entry);
   const origRevoke = rec.revoke;
   return {
@@ -424,7 +427,7 @@ function _isRegExp(v) {
 }
 function _isPromise(v) {
   if (typeof v !== "object" || v === null) return false;
-  if (_call(_WeakMapHas, _proxyDetails, v)) return false;
+  if (_hasObjectProxy && _call(_WeakMapHas, _proxyDetails, v)) return false;
   if (_asyncContextFn) return _asyncContextFn(2, v) >= 0;
   try {
     _call(_PromiseThen, v, undefined, () => {});
@@ -434,8 +437,11 @@ function _isPromise(v) {
   }
 }
 function _isProxy(v) {
-  return _hasAnyProxy && (typeof v === "object" || typeof v === "function") && v !== null &&
-    _call(_WeakMapHas, _proxyDetails, v);
+  const t = typeof v;
+  if (t === "object") {
+    return _hasObjectProxy && v !== null && _call(_WeakMapHas, _proxyDetails, v);
+  }
+  return t === "function" && _hasFunctionProxy && _call(_WeakMapHas, _proxyDetails, v);
 }
 function _isNativeError(v) {
   if (typeof v !== "object" || v === null) return false;

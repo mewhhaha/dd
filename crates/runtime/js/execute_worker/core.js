@@ -209,6 +209,7 @@ const {
   op_response_forward,
   op_http_redirect,
   op_http_fetch_close,
+  op_is_promise,
   op_kv_delete,
   op_kv_get,
   op_kv_get_cached,

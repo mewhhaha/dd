@@ -14,6 +14,7 @@ return (() => {
   const slot = p.Symbol("response state");
   const consumedText = p.Symbol("consumed response text");
   const jsonBody = p.Symbol("json response body");
+  const cachedInit = p.Symbol("cached response init");
   const empty = new p.Uint8Array();
   const RECORD = p.ObjectFreeze(p.ObjectCreate(null));
   const defaults = { __proto__: null, status: 200, statusText: "" };
@@ -90,9 +91,10 @@ return (() => {
     return wrap(idl.createBranded(Response), inner, guard, null, null);
   }
   function createCachedPreparedResponse(status, flatHeaders, bodyHandle, nullBody, materialize, cacheHitHandle = 0) {
-    const self = idl.createBranded(Response);
-    self[slot] = new CachedPreparedState(status, flatHeaders, bodyHandle, nullBody, materialize, cacheHitHandle);
-    return self;
+    return new Response(
+      cachedInit,
+      new CachedPreparedState(status, flatHeaders, bodyHandle, nullBody, materialize, cacheHitHandle),
+    );
   }
   function peekCachedPreparedPayload(response) {
     return response[slot];
@@ -280,6 +282,9 @@ return (() => {
         } else {
           initialize(this, null, init, null);
         }
+      } else if (value === cachedInit) {
+        this[brand] = brand;
+        this[slot] = init;
       } else {
         initialize(this, c["BodyInit_DOMString?"](value), init, null);
       }
@@ -354,17 +359,18 @@ return (() => {
       const original = s.materialize ? materializeInner(s) : s.inner;
       if (s.text === consumedText || original?.body?.unusable()) throw new p.TypeError("Body is unusable");
       if (original === null) {
-        const result = idl.createBranded(Response);
-        result[slot] = new ResponseState(
-          null,
-          s.guard,
-          s.text,
-          s.contentType,
-          s.status,
-          s.statusText,
-          s.flatHeaders,
+        return new Response(
+          cachedInit,
+          new ResponseState(
+            null,
+            s.guard,
+            s.text,
+            s.contentType,
+            s.status,
+            s.statusText,
+            s.flatHeaders,
+          ),
         );
-        return result;
       }
       const inner = newInnerResponse(original.status, original.statusMessage);
       inner.type = original.type;

@@ -243,15 +243,20 @@ const createMemoryAtomicState = (
   ensureSocketRuntime,
 ) => ObjectFreeze(new MemoryAtomicState(entry, txn, ensureSocketRuntime));
 
-const memoryIdBrand = Symbol("dd memory id");
-const memoryIdKeySlot = Symbol("dd memory id key");
+const memoryIdSlot = Symbol("dd memory id");
+
+const MemoryIdState = record(function MemoryIdState(owner, binding, key) {
+  this.owner = owner;
+  this.binding = binding;
+  this.key = key;
+  this.stub = null;
+});
 
 class MemoryId {
   constructor(bindingName, memoryKey) {
     this.__dd_memory_key = memoryKey;
     this.__dd_memory_binding = bindingName;
-    this[memoryIdBrand] = bindingName;
-    this[memoryIdKeySlot] = memoryKey;
+    this[memoryIdSlot] = new MemoryIdState(this, bindingName, memoryKey);
   }
   toString() {
     return this.__dd_memory_key;

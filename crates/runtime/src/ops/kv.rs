@@ -16,7 +16,7 @@ pub(crate) struct KvListItem {
     encoding: String,
 }
 
-const KV_L1_SLOTS: usize = 128;
+const KV_L1_SETS: usize = 256;
 const KV_L1_MAX_VALUE_BYTES: usize = 16 * 1024;
 
 enum KvLocalValue {
@@ -36,16 +36,17 @@ struct KvLocalEntry {
     value: KvLocalValue,
 }
 
-/// Per-isolate epoch-validated direct-mapped L1 cache for hot KV reads.
+/// Per-isolate epoch-validated 2-way set-associative L1 cache for hot KV reads.
 /// Lazily allocated on first hit so workers that do not touch KV pay zero bytes.
 #[derive(Default)]
 pub(crate) struct KvLocalL1 {
-    slots: Option<Box<[Option<KvLocalEntry>; KV_L1_SLOTS]>>,
+    sets: Option<Box<[[Option<KvLocalEntry>; 2]; KV_L1_SETS]>>,
+    next_way: u8,
 }
 
 impl KvLocalL1 {
     #[inline]
-    fn slot_index(binding: &str, key: &str) -> usize {
+    fn set_index(binding: &str, key: &str) -> usize {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for part in [binding.as_bytes(), key.as_bytes()] {
             for &byte in part {
@@ -55,21 +56,22 @@ impl KvLocalL1 {
             h ^= 0xff;
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        ((h ^ (h >> 32)) as usize) & (KV_L1_SLOTS - 1)
+        ((h ^ (h >> 32)) as usize) & (KV_L1_SETS - 1)
     }
 
     #[inline]
     fn lookup(&self, store: &KvStore, binding: &str, key: &str) -> Option<&KvLocalValue> {
-        let slots = self.slots.as_ref()?;
-        let entry = slots[Self::slot_index(binding, key)].as_ref()?;
-        if entry.binding.as_ref() == binding
-            && entry.key.as_ref() == key
-            && store.cache_shard_epoch(entry.shard) == entry.epoch
-        {
-            Some(&entry.value)
-        } else {
-            None
+        let sets = self.sets.as_ref()?;
+        let set = &sets[Self::set_index(binding, key)];
+        for entry in set.iter().flatten() {
+            if entry.binding.as_ref() == binding && entry.key.as_ref() == key {
+                if store.cache_shard_epoch(entry.shard) == entry.epoch {
+                    return Some(&entry.value);
+                }
+                return None;
+            }
         }
+        None
     }
 
     fn insert(
@@ -98,17 +100,28 @@ impl KvLocalL1 {
                 }
             }
         };
-        let slot = Self::slot_index(binding, key);
-        let slots = self
-            .slots
-            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
-        slots[slot] = Some(KvLocalEntry {
+        let sets = self
+            .sets
+            .get_or_insert_with(|| Box::new(std::array::from_fn(|_| [None, None])));
+        let set = &mut sets[Self::set_index(binding, key)];
+        let new_entry = KvLocalEntry {
             shard,
             epoch,
             binding: binding.into(),
             key: key.into(),
             value: local,
-        });
+        };
+        for slot in set.iter_mut() {
+            if slot.as_ref().is_none_or(|existing| {
+                existing.binding.as_ref() == binding && existing.key.as_ref() == key
+            }) {
+                *slot = Some(new_entry);
+                return;
+            }
+        }
+        let way = usize::from(self.next_way & 1);
+        self.next_way ^= 1;
+        set[way] = Some(new_entry);
     }
 }
 

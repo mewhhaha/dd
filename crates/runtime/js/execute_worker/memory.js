@@ -11,22 +11,28 @@ const readFastFromHandle = (readHandle, key) => {
 
 const READ_TXN_SCOPE = ObjectFreeze({ __proto__: null });
 const AsyncFunctionCtor = (async () => {}).constructor;
+const readViewSelfSlot = Symbol("dd memory read view self");
 const readViewHandleSlot = Symbol("dd memory read view handle");
 const MEMORY_NAMESPACE_CACHE_LIMIT = 512;
 const memoryStubIds = new SafeWeakMap();
 const memoryStubSockets = new SafeWeakMap();
 
 function MemoryReadView(readHandle) {
+  this[readViewSelfSlot] = this;
   this[readViewHandleSlot] = readHandle;
   this.get = memoryReadViewGet;
   this.list = memoryReadViewList;
 }
 
 function memoryReadViewGet(key) {
-  const handle = this?.[readViewHandleSlot];
-  if (handle === undefined) {
+  if (
+    this === null
+    || (typeof this !== "object" && typeof this !== "function")
+    || this[readViewSelfSlot] !== this
+  ) {
     throw new TypeError("Illegal invocation");
   }
+  const handle = this[readViewHandleSlot];
   if (handle === 0) {
     throw new Error("memory snapshot is outside its synchronous callback");
   }
@@ -34,10 +40,14 @@ function memoryReadViewGet(key) {
 }
 
 function memoryReadViewList(options = undefined) {
-  const handle = this?.[readViewHandleSlot];
-  if (handle === undefined) {
+  if (
+    this === null
+    || (typeof this !== "object" && typeof this !== "function")
+    || this[readViewSelfSlot] !== this
+  ) {
     throw new TypeError("Illegal invocation");
   }
+  const handle = this[readViewHandleSlot];
   if (handle === 0) {
     throw new Error("memory snapshot is outside its synchronous callback");
   }
@@ -82,33 +92,49 @@ const commitMemoryTxnAsync = async (entry, batchHandle, leaseHandle, value) => {
   return value;
 };
 
+const memoryStubSelfSlot = Symbol("dd memory stub self");
+const memoryStubNamespaceSlot = Symbol("dd memory stub namespace");
+const memoryStubKeySlot = Symbol("dd memory stub key");
+
+const assertMemoryStub = (self) => {
+  if (
+    self === null
+    || (typeof self !== "object" && typeof self !== "function")
+    || self[memoryStubSelfSlot] !== self
+  ) {
+    throw new TypeError("Illegal invocation");
+  }
+};
+
 class MemoryStub {
-  #namespace;
-  #memoryKey;
   constructor(namespace, memoryKey) {
-    this.#namespace = namespace;
-    this.#memoryKey = memoryKey;
+    this[memoryStubSelfSlot] = this;
+    this[memoryStubNamespaceSlot] = namespace;
+    this[memoryStubKeySlot] = memoryKey;
     this.binding = namespace;
   }
   get id() {
+    assertMemoryStub(this);
     let id = memoryStubIds.get(this);
     if (id === undefined) {
-      id = createMemoryId(this.#namespace, this.#memoryKey);
+      id = createMemoryId(this[memoryStubNamespaceSlot], this[memoryStubKeySlot]);
       memoryStubIds.set(this, id);
     }
     return id;
   }
   get sockets() {
+    assertMemoryStub(this);
     let sockets = memoryStubSockets.get(this);
     if (sockets === undefined) {
-      sockets = createMemoryStubSocketApi(this.#namespace, this.#memoryKey);
+      sockets = createMemoryStubSocketApi(this[memoryStubNamespaceSlot], this[memoryStubKeySlot]);
       memoryStubSockets.set(this, sockets);
     }
     return sockets;
   }
   read(callback) {
-    const namespace = this.#namespace;
-    const memoryKey = this.#memoryKey;
+    assertMemoryStub(this);
+    const namespace = this[memoryStubNamespaceSlot];
+    const memoryKey = this[memoryStubKeySlot];
     const current = currentRequestContext();
     if (current.memoryTxnScope) {
       throw new Error("memory reads and atomic transactions cannot be nested");
@@ -159,8 +185,9 @@ class MemoryStub {
     });
   }
   atomic(callback, options = undefined) {
-    const namespace = this.#namespace;
-    const memoryKey = this.#memoryKey;
+    assertMemoryStub(this);
+    const namespace = this[memoryStubNamespaceSlot];
+    const memoryKey = this[memoryStubKeySlot];
     if (currentRequestContext().memoryTxnScope) {
       throw new Error("memory atomic transactions cannot be nested");
     }
@@ -358,14 +385,19 @@ const createMemoryNamespace = (bindingName) => {
     },
     get(id) {
       if (id && typeof id === "object") {
-        const branded = id[memoryIdBrand];
-        if (branded !== undefined) {
-          if (branded !== bindingName) {
+        const state = id[memoryIdSlot];
+        if (state !== undefined && state.owner === id) {
+          if (state.binding !== bindingName) {
             throw new Error(
-              `memory id belongs to namespace ${branded}, not ${bindingName}`,
+              `memory id belongs to namespace ${state.binding}, not ${bindingName}`,
             );
           }
-          return getOrCreateStub(id[memoryIdKeySlot]);
+          let stub = state.stub;
+          if (stub === null) {
+            stub = getOrCreateStub(state.key);
+            state.stub = stub;
+          }
+          return stub;
         }
         if ("__dd_memory_binding" in id) {
           const binding = id.__dd_memory_binding;

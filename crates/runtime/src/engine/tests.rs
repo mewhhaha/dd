@@ -1611,6 +1611,64 @@ fn fast_response_headers_and_url_search_params_preserve_webidl_semantics() {
               if (encoded.searchParams.get("k") !== "a b c" || encoded.hash !== "#frag") {
                 throw new Error("encoded/hash URL mismatch");
               }
+
+              // 4. Packed URL components, URL.length / URLSearchParams.length, and private-field branding
+              if (URL.length !== 1 || URLSearchParams.length !== 0) {
+                throw new Error("ctor length mismatch: " + URL.length + "," + URLSearchParams.length);
+              }
+              const full = new URL("https://api-1.example.com:8443/v1/items?a&b=1&key=val#top");
+              if (full.protocol !== "https:" || full.hostname !== "api-1.example.com"
+                  || full.port !== "8443" || full.host !== "api-1.example.com:8443"
+                  || full.origin !== "https://api-1.example.com:8443"
+                  || full.pathname !== "/v1/items" || full.search !== "?a&b=1&key=val"
+                  || full.hash !== "#top" || full.username !== "" || full.password !== "") {
+                throw new Error("packed URL component mismatch");
+              }
+              if (full.searchParams.get("a&b") !== null || full.searchParams.has("a&b")
+                  || full.searchParams.get("a") !== "" || full.searchParams.get("b") !== "1"
+                  || full.searchParams.get("key") !== "val"
+                  || full.searchParams.get("\uD800") !== null) {
+                throw new Error("URLSearchParams delimiter/surrogate mismatch");
+              }
+              const eqVal = new URL("http://127.0.0.1:8080/q?a=b=c");
+              if (eqVal.searchParams.get("a=b") !== null || eqVal.searchParams.get("a") !== "b=c") {
+                throw new Error("URLSearchParams '=' in key mismatch");
+              }
+              const emptyUsp = new URL("http://127.0.0.1/empty").searchParams;
+              let symNameThrew = false;
+              try { emptyUsp.get(Symbol("x")); } catch (e) { symNameThrew = e instanceof TypeError; }
+              if (!symNameThrew) throw new Error("empty URLSearchParams.get(Symbol) did not throw");
+
+              // Private-field branding must reject non-instances and Object.create(usp)
+              const derivedUsp = Object.create(full.searchParams);
+              for (const invoke of [
+                () => URLSearchParams.prototype.get.call({}, "a"),
+                () => URLSearchParams.prototype.get.call(derivedUsp, "a"),
+                () => URLSearchParams.prototype.has.call(derivedUsp, "a"),
+                () => URLSearchParams.prototype.entries.call(derivedUsp),
+                () => URLSearchParams.prototype.forEach.call(derivedUsp, () => {}),
+                () => Object.getOwnPropertyDescriptor(URLSearchParams.prototype, "size").get.call(derivedUsp),
+                () => Object.getOwnPropertyDescriptor(URL.prototype, "href").get.call({}),
+                () => Object.getOwnPropertyDescriptor(URL.prototype, "href").set.call({}, "http://example.com/"),
+                () => new Response(derivedUsp),
+              ]) {
+                let threw = false;
+                try { invoke(); } catch (e) { threw = e instanceof TypeError; }
+                if (!threw) throw new Error("brand check did not throw TypeError");
+              }
+
+              // URL.parse / URL.canParse / href setter reset
+              if (!URL.canParse("http://127.0.0.1:8080/ok?k=1") || URL.canParse("not a url")) {
+                throw new Error("URL.canParse mismatch");
+              }
+              const parsed = URL.parse("http://127.0.0.1:8080/ok?k=1");
+              if (!parsed || parsed.pathname !== "/ok" || parsed.searchParams.get("k") !== "1") {
+                throw new Error("URL.parse mismatch");
+              }
+              parsed.href = "https://example.org/next?k=2";
+              if (parsed.pathname !== "/next" || parsed.searchParams.get("k") !== "2") {
+                throw new Error("URL.href setter reset mismatch");
+              }
               return "ok";
             })()"##,
         )

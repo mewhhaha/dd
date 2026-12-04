@@ -1090,7 +1090,7 @@ const executeWorker = (
       && typeof outcome.then === "function"
     ) {
       trackInflightRequest(requestContext);
-      const promise = core.isPromise(outcome) ? outcome : PromiseResolve(outcome);
+      const promise = op_is_promise(outcome) ? outcome : PromiseResolve(outcome);
       PromisePrototypeThen(
         promise,
         (response) => completeSettledResponse(requestContext, response),

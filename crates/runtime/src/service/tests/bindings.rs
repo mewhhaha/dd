@@ -166,3 +166,76 @@ fn extract_bindings_rejects_duplicate_service_name() {
     });
     assert!(result.is_err());
 }
+
+#[tokio::test]
+#[serial]
+async fn memory_id_and_read_view_preserve_encapsulation() {
+    let service = test_service(RuntimeConfig::default()).await;
+    service
+        .deploy_with_config(
+            "memory-encapsulation".to_string(),
+            r#"
+export default {
+  async fetch(_request, env) {
+    const id = env.ROOM.idFromName("r1");
+    if (!Object.isFrozen(id)) throw new Error("MemoryId must be frozen");
+    const ctorKeys = Object.getOwnPropertyNames(id.constructor).sort().join(",");
+    if (ctorKeys !== "length,name,prototype") {
+      throw new Error("unexpected MemoryId ctor properties: " + ctorKeys);
+    }
+    const stub1 = env.ROOM.get(id);
+    const stub2 = env.ROOM.get(id);
+    if (stub1 !== stub2) throw new Error("cached stub identity mismatch");
+
+    let crossNsThrew = false;
+    try { env.OTHER.get(id); } catch (e) { crossNsThrew = /namespace ROOM, not OTHER/.test(String(e)); }
+    if (!crossNsThrew) throw new Error("cross-namespace get did not throw");
+
+    await stub1.atomic((tx) => tx.put("k", "v"));
+
+    let leakedView;
+    const readRes = await stub1.read((snap) => {
+      leakedView = snap;
+      const keys = Object.keys(snap).sort().join(",");
+      if (keys !== "get,list") throw new Error("unexpected read view keys: " + keys);
+      let detachedThrew = false;
+      try { const g = snap.get; g("k"); } catch (e) { detachedThrew = e instanceof TypeError; }
+      if (!detachedThrew) throw new Error("detached get did not throw TypeError");
+      let derivedThrew = false;
+      try { Object.create(snap).get("k"); } catch (e) { derivedThrew = e instanceof TypeError; }
+      if (!derivedThrew) throw new Error("derived read view did not throw TypeError");
+      return snap.get("k");
+    });
+    if (readRes !== "v") throw new Error("read mismatch: " + readRes);
+
+    let expiredThrew = false;
+    try { leakedView.get("k"); } catch (e) { expiredThrew = /outside its synchronous callback/.test(String(e)); }
+    if (!expiredThrew) throw new Error("post-callback read did not throw");
+
+    return new Response("ok");
+  },
+};
+"#
+            .to_string(),
+            DeployConfig {
+                bindings: vec![
+                    DeployBinding::Memory {
+                        binding: "ROOM".to_string(),
+                    },
+                    DeployBinding::Memory {
+                        binding: "OTHER".to_string(),
+                    },
+                ],
+                ..DeployConfig::default()
+            },
+        )
+        .await
+        .expect("deploy should succeed");
+
+    let output = service
+        .invoke("memory-encapsulation".to_string(), test_invocation())
+        .await
+        .expect("invoke should succeed");
+    assert_eq!(output.status, 200);
+    assert_eq!(output.body.as_slice(), b"ok");
+}

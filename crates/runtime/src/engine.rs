@@ -583,18 +583,28 @@ pub fn dispatch_worker_request(
     let mut http_url = seen_url;
     if memory_call.is_none() {
         if !seen_url {
-            let url = Url::parse(&request.url)
-                .map_err(|_| PlatformError::runtime(format!("Invalid URL: '{}'", request.url)))?;
-            http_url = matches!(url.scheme(), "http" | "https");
-            remember_url = cache_enabled
-                && url.as_str().len() <= 512
-                && http_url
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none();
-            request.url = url.into();
-            remember_url &= request.url.capacity() <= 1024;
+            if let Some(parts) = crate::web::scan_canonical_http_url_fast(&request.url) {
+                http_url = true;
+                remember_url = cache_enabled
+                    && request.url.len() <= 512
+                    && parts.p3 == parts.p4
+                    && parts.p4 == request.url.len()
+                    && request.url.capacity() <= 1024;
+            } else {
+                let url = Url::parse(&request.url).map_err(|_| {
+                    PlatformError::runtime(format!("Invalid URL: '{}'", request.url))
+                })?;
+                http_url = matches!(url.scheme(), "http" | "https");
+                remember_url = cache_enabled
+                    && url.as_str().len() <= 512
+                    && http_url
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none();
+                request.url = url.into();
+                remember_url &= request.url.capacity() <= 1024;
+            }
         }
         if !seen_headers {
             crate::web::normalize_headers(&mut request.headers)
@@ -812,6 +822,11 @@ pub fn abort_worker_request_handle(
 }
 
 pub fn pump_event_loop_once(runtime: &mut JsRuntime, waker: &Waker) -> Result<()> {
+    match runtime.try_pump_microtasks_local(waker) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(error) => return Err(runtime_error(error)),
+    }
     let mut cx = Context::from_waker(waker);
     match runtime.poll_event_loop(&mut cx) {
         Poll::Ready(Ok(())) | Poll::Pending => Ok(()),
