@@ -2,18 +2,57 @@ return (() => {
   const { core, primordials: p } = __bootstrap;
   const idl = core.loadExtScript("ext:web/idl.js");
   const { privateCustomInspect } = core.loadExtScript("ext:web/console.js");
-  const { op_normalize_headers, op_sorted_headers } = core.ops;
+  const { op_sorted_headers } = core.ops;
   const lower = p.StringPrototypeToLowerCase;
+  const charCodeAt = p.StringPrototypeCharCodeAt;
+  const slice = p.StringPrototypeSlice;
+  const regexTest = p.RegExpPrototypeTest;
   const slots = p.Symbol("header list");
   const sorted = new p.SafeWeakMap();
   const guard = p.Symbol("header guard");
   const iterable = p.Symbol("iterable headers");
   const byte = idl.converters.ByteString;
-  const token = /^[!#$%&'*+.\^_`|~0-9a-zA-Z-]+$/;
+
+  // Native compiled regexes match Rust `web::mime::token` and
+  // `web::headers::normalize_headers` without per-character JS loops.
+  const TOKEN_RE = /^[!#$%&'*+.\^_`|~0-9a-zA-Z-]+$/;
+  const UPPER_RE = /[A-Z]/;
+  const NON_BYTE_RE = /[^\x00-\xff]/;
+  const INVALID_STATUS_TEXT_RE = /[^\t\x20-\x7e\x80-\xff]/;
+  const CLEAN_VALUE_RE = /^[\x21-\x7e\x80-\xff](?:[\t\x20-\x7e\x80-\xff]*[\x21-\x7e\x80-\xff])?$/;
+
+  function isAsciiStatusText(str) {
+    return str === "" || !regexTest(INVALID_STATUS_TEXT_RE, str);
+  }
+
+  // Matches Rust `web::headers::normalize_headers` value trimming & validation.
+  function normalizeValue(value) {
+    if (value === "" || regexTest(CLEAN_VALUE_RE, value)) return value;
+    const len = value.length;
+    let start = 0;
+    while (start < len) {
+      const c = charCodeAt(value, start);
+      if (c === 32 || c === 9 || c === 10 || c === 13) start++;
+      else break;
+    }
+    let end = len;
+    while (end > start) {
+      const c = charCodeAt(value, end - 1);
+      if (c === 32 || c === 9 || c === 10 || c === 13) end--;
+      else break;
+    }
+    for (let i = start; i < end; i++) {
+      const c = charCodeAt(value, i);
+      if (c === 0 || c === 10 || c === 13 || c > 255) {
+        throw new p.TypeError('Invalid header value: "' + value + '"');
+      }
+    }
+    return start === 0 && end === len ? value : slice(value, start, end);
+  }
 
   function nameOf(value) {
     const name = byte(value);
-    if (!p.RegExpPrototypeTest(token, name))
+    if (!regexTest(TOKEN_RE, name))
       throw new p.TypeError('Invalid header name: "' + name + '"');
     return name;
   }
@@ -53,7 +92,158 @@ return (() => {
     return pairs;
   }
   function normalize(pairs) {
-    return op_normalize_headers(pairs) ?? pairs;
+    let spellings = null;
+    for (let i = 0; i < pairs.length; i++) {
+      const pair = pairs[i];
+      const name = pair[0];
+      if (!regexTest(TOKEN_RE, name)) {
+        throw new p.TypeError('Invalid header name: "' + name + '"');
+      }
+      const value = pair[1];
+      const trimmed = normalizeValue(value);
+      if (trimmed !== value) {
+        pair[1] = trimmed;
+      }
+      const hasUpper = regexTest(UPPER_RE, name);
+      if (hasUpper && spellings === null) {
+        spellings = new p.SafeMap();
+        for (let j = 0; j < i; j++) {
+          const prevName = pairs[j][0];
+          const prevKey = lower(prevName);
+          if (!spellings.has(prevKey)) spellings.set(prevKey, prevName);
+        }
+      }
+      if (spellings !== null) {
+        const key = hasUpper ? lower(name) : name;
+        const first = spellings.get(key);
+        if (first === undefined) {
+          spellings.set(key, name);
+        } else if (first !== name) {
+          pair[0] = first;
+        }
+      }
+    }
+    return pairs;
+  }
+
+  const TEXT_HEADER_FLAT = "content-type\0text/plain;charset=UTF-8";
+  const JSON_HEADER_FLAT = "content-type\0application/json";
+  const HTML_HEADER_FLAT = "content-type\0text/html; charset=utf-8";
+  let lastFlatHadContentType = false;
+  function getLastFlatHadContentType() {
+    return lastFlatHadContentType;
+  }
+
+  // Fast WebIDL record<ByteString, ByteString> + HTTP header validation for
+  // plain non-Proxy header objects, returning a `\0`-delimited flat string
+  // (or `undefined` when full WebIDL conversion is needed).
+  function tryNormalizePlainHeadersRecord(obj) {
+    const keys = p.ReflectOwnKeys(obj);
+    const len = keys.length;
+    if (len === 0) {
+      lastFlatHadContentType = false;
+      return "";
+    }
+    if (len === 1) {
+      const name = keys[0];
+      if (!p.ObjectPrototypePropertyIsEnumerable(obj, name)) {
+        lastFlatHadContentType = false;
+        return "";
+      }
+      if (name === "content-type") {
+        const rawVal = obj[name];
+        if (rawVal === "text/html; charset=utf-8") {
+          lastFlatHadContentType = true;
+          return HTML_HEADER_FLAT;
+        }
+        if (rawVal === "application/json") {
+          lastFlatHadContentType = true;
+          return JSON_HEADER_FLAT;
+        }
+        if (rawVal === "text/plain;charset=UTF-8") {
+          lastFlatHadContentType = true;
+          return TEXT_HEADER_FLAT;
+        }
+        const value = typeof rawVal === "string"
+          ? (regexTest(NON_BYTE_RE, rawVal) ? byte(rawVal) : rawVal)
+          : byte(rawVal);
+        const trimmed = normalizeValue(value);
+        lastFlatHadContentType = true;
+        if (trimmed === "text/html; charset=utf-8") return HTML_HEADER_FLAT;
+        if (trimmed === "text/plain;charset=UTF-8") return TEXT_HEADER_FLAT;
+        if (trimmed === "application/json") return JSON_HEADER_FLAT;
+        return "content-type\0" + trimmed;
+      }
+      if (typeof name !== "string" || regexTest(NON_BYTE_RE, name)) return undefined;
+      const rawVal = obj[name];
+      const value = typeof rawVal === "string"
+        ? (regexTest(NON_BYTE_RE, rawVal) ? byte(rawVal) : rawVal)
+        : byte(rawVal);
+      if (!regexTest(TOKEN_RE, name)) {
+        throw new p.TypeError('Invalid header name: "' + name + '"');
+      }
+      const trimmed = normalizeValue(value);
+      const isCt = name.length === 12 && lower(name) === "content-type";
+      lastFlatHadContentType = isCt;
+      if (isCt) {
+        if (trimmed === "text/html; charset=utf-8") return HTML_HEADER_FLAT;
+        if (trimmed === "text/plain;charset=UTF-8") return TEXT_HEADER_FLAT;
+        if (trimmed === "application/json") return JSON_HEADER_FLAT;
+      }
+      return name + "\0" + trimmed;
+    }
+    // Preserve exact WebIDL evaluation order: convert all keys & values before
+    // throwing header token/value errors.
+    const names = [];
+    const values = [];
+    for (let i = 0; i < len; i++) {
+      const name = keys[i];
+      if (!p.ObjectPrototypePropertyIsEnumerable(obj, name)) continue;
+      if (typeof name !== "string" || regexTest(NON_BYTE_RE, name)) byte(name);
+      const rawVal = obj[name];
+      const value = typeof rawVal === "string"
+        ? (regexTest(NON_BYTE_RE, rawVal) ? byte(rawVal) : rawVal)
+        : byte(rawVal);
+      p.ArrayPrototypePush(names, name);
+      p.ArrayPrototypePush(values, value);
+    }
+    let out = "";
+    let hasCt = false;
+    for (let i = 0; i < names.length; i++) {
+      const name = names[i];
+      if (!regexTest(TOKEN_RE, name)) {
+        throw new p.TypeError('Invalid header name: "' + name + '"');
+      }
+      const trimmed = normalizeValue(values[i]);
+      if (!hasCt && (name === "content-type"
+          || (name.length === 12 && lower(name) === "content-type"))) {
+        hasCt = true;
+      }
+      if (i > 0) out += "\0";
+      out += name + "\0" + trimmed;
+    }
+    lastFlatHadContentType = hasCt;
+    return out;
+  }
+
+  function appendFlatHeaders(list, flat) {
+    if (!flat) return;
+    const pairs = [];
+    let pos = 0;
+    const len = flat.length;
+    while (pos < len) {
+      const sep1 = p.StringPrototypeIndexOf(flat, "\0", pos);
+      if (sep1 < 0) break;
+      const name = slice(flat, pos, sep1);
+      const sep2 = p.StringPrototypeIndexOf(flat, "\0", sep1 + 1);
+      if (sep2 < 0) {
+        p.ArrayPrototypePush(pairs, [name, slice(flat, sep1 + 1)]);
+        break;
+      }
+      p.ArrayPrototypePush(pairs, [name, slice(flat, sep1 + 1, sep2)]);
+      pos = sep2 + 1;
+    }
+    appendPairs(list, pairs);
   }
   function appendHeader(list, pair) {
     sorted.delete(list);
@@ -197,12 +387,16 @@ return (() => {
       p.ObjectGetOwnPropertyDescriptor(Headers.prototype, iterable).get,
     ),
     appendConvertedHeaders,
+    appendFlatHeaders,
     appendHeader,
     fillHeaders,
     fillHeaderList,
     getHeader,
+    getLastFlatHadContentType,
     headersFromHeaderList,
     headerListFromHeaders: (value) => value[slots],
     guardFromHeaders: (value) => value[guard],
+    isAsciiStatusText,
+    tryNormalizePlainHeadersRecord,
   };
 })();

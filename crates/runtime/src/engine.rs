@@ -297,6 +297,8 @@ pub fn transfer_hibernated_host_state(
     move_if_present::<crate::ops::HttpResponseBodies>(&mut src, &mut dst);
     move_if_present::<crate::ops::HttpPreparedBodies>(&mut src, &mut dst);
     move_if_present::<crate::ops::HttpPreparedHeaders>(&mut src, &mut dst);
+    move_if_present::<crate::ops::PreparedCacheHits>(&mut src, &mut dst);
+    move_if_present::<crate::ops::FrozenClockBoundary>(&mut src, &mut dst);
     move_if_present::<crate::ops::RequestInvocationHandles>(&mut src, &mut dst);
     move_if_present::<crate::ops::WorkerDeploymentHandles>(&mut src, &mut dst);
     move_if_present::<crate::ops::RequestBodyStreams>(&mut src, &mut dst);
@@ -312,6 +314,7 @@ pub fn transfer_hibernated_host_state(
     move_if_present::<crate::ops::MemoryByteHandles>(&mut src, &mut dst);
     move_if_present::<crate::ops::MemoryBatchHandles>(&mut src, &mut dst);
     move_if_present::<crate::ops::MemoryReadHandles>(&mut src, &mut dst);
+    move_if_present::<crate::ops::ActiveFastMemoryRead>(&mut src, &mut dst);
     move_if_present::<crate::ops::MemoryHandlesTouched>(&mut src, &mut dst);
     move_if_present::<crate::ops::ServiceFetchAborts>(&mut src, &mut dst);
     move_if_present::<crate::ops::UnscopedFetch>(&mut src, &mut dst);

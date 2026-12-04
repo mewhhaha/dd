@@ -16,6 +16,7 @@ fn kernel_source() -> String {
     let imports = foreign::DIRECT_OPS
         .iter()
         .map(|(name, _)| *name)
+        .chain(foreign::FAST_OPS.iter().map(|(name, _, _)| *name))
         .collect::<Vec<_>>()
         .join(", ");
     let mut dispatch = String::new();
@@ -67,6 +68,62 @@ fn kernel_source() -> String {
         }
         writeln!(dispatch, "  }}\n}}").unwrap();
     }
+    dispatch.push_str("\nfunction _makeFastSyncOp(id, shape) {\n  switch (shape) {\n");
+    for (shape, &(name, types, result)) in foreign::FAST_OPS.iter().enumerate() {
+        use foreign::FastResultType;
+        let args = (0..types.len())
+            .map(|i| format!("a{i}"))
+            .collect::<Vec<_>>();
+        let args_list = args.join(", ");
+        let mut checks = String::new();
+        for (arg, ty) in args.iter().zip(types) {
+            match ty {
+                ForeignValueType::Number => {
+                    write!(checks, "typeof {arg} !== 'number' || ").unwrap()
+                }
+                ForeignValueType::StringUtf16 => {
+                    write!(checks, "typeof {arg} !== 'string' || ").unwrap()
+                }
+                ForeignValueType::Bytes => unreachable!("borrowed ops use numbers and strings"),
+            }
+        }
+        writeln!(dispatch, "    case {shape}: return ({args_list}) => {{").unwrap();
+        let fallback = match result {
+            FastResultType::Text => "false",
+            FastResultType::Bool => "undefined",
+            _ => "-1",
+        };
+        if !checks.is_empty() {
+            writeln!(
+                dispatch,
+                "      if ({}) return {fallback};",
+                checks.trim_end_matches(" || ")
+            )
+            .unwrap();
+        }
+        let suffix = if args.is_empty() {
+            String::new()
+        } else {
+            format!(", {args_list}")
+        };
+        if result == FastResultType::Text {
+            writeln!(dispatch, "      const result = {name}(id{suffix});").unwrap();
+            dispatch.push_str(
+                r#"      if (result === "\ud800") return false;
+      if (result === "\ud801") return null;
+      if (result === "\ud802") return undefined;
+      return result;
+"#,
+            );
+        } else if result == FastResultType::Bool {
+            writeln!(dispatch, "      const result = {name}(id{suffix});").unwrap();
+            dispatch.push_str("      return result < 0 ? undefined : result === 1;\n");
+        } else {
+            writeln!(dispatch, "      return {name}(id{suffix});").unwrap();
+        }
+        dispatch.push_str("    };\n");
+    }
+    dispatch.push_str("  }\n}\n");
     include_str!("src/kernel.mjs")
         .replace("/* direct op imports */", &format!("{imports},"))
         .replace("/* direct op dispatch */", &dispatch)

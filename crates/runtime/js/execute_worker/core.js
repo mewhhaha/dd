@@ -102,6 +102,7 @@ const {
   StringPrototypeToUpperCase,
   StringPrototypeToWellFormed,
   StringPrototypeTrim,
+  Symbol,
   TypeError,
   TypedArrayPrototypeGetBuffer,
   TypedArrayPrototypeGetByteLength,
@@ -157,6 +158,7 @@ const {
   appendHeaderPairs,
   asyncContext,
   consoleWarn,
+  defaultHtmlResponseHeader,
   defaultJsonResponseHeader,
   defaultTextResponseHeader,
   fromHostRequest,
@@ -165,7 +167,9 @@ const {
   takeStaticRequest,
   getDefaultJsonResponseHeaderPairs,
   getDefaultTextResponseHeaderPairs,
+  getLastDefaultResponseFlatHeaders,
   getLastDefaultResponseKind,
+  getLastDefaultResponseStatus,
   getResponseHeaderPairs,
   getResponseStatus,
   headerPairs,
@@ -178,6 +182,8 @@ const {
   blobFetchResponse,
   record,
   setTime,
+  setRequestStartTime,
+  markFrozenClockPending,
   syncTimeBoundary: syncFrozenTime,
   syncTimeBoundaryNow: syncFrozenTimeNow,
   tryPeekCachedPreparedResponse,
@@ -249,6 +255,7 @@ const {
   op_response_complete_inline,
   op_try_response_complete_stream_inline,
   op_try_response_complete_prepared_inline,
+  op_try_response_complete_cache_hit_done,
   op_response_complete_inline_bytes,
   op_response_fail,
   op_response_start,
@@ -423,8 +430,12 @@ const currentRequestContext = (required = true) => {
   return current;
 };
 
-const activeRequestContextHandle = () => {
-  const handle = toHandle(currentRequestContext().requestContextHandle);
+const activeRequestContextHandle = (context = currentRequestContext()) => {
+  const raw = context.requestContextHandle;
+  if (typeof raw === "number" && raw > 0) {
+    return raw;
+  }
+  const handle = toHandle(raw);
   if (handle <= 0) {
     throw new Error("request context handle is unavailable");
   }
@@ -435,7 +446,7 @@ const activeRequestContextHandle = () => {
 // tagged with and whether the cache should bypass stale entries. Both read
 // as empty outside a request.
 dd.runtimeRequestId = () => currentRequestContext(false)?.requestId ?? "";
-dd.runtimeRequestContextHandle = activeRequestContextHandle;
+dd.runtimeRequestContextHandle = () => activeRequestContextHandle();
 dd.cacheBypassStale = () => currentRequestContext(false)?.cacheBypassStale === true;
 
 const memoryScopedScopeHandle = (entry) => {
@@ -559,7 +570,7 @@ const kvGetSlow = async (bindingName, normalizedKey) => {
   try {
     value = await pending;
   } finally {
-    syncFrozenTimeNow();
+    syncFrozenTime();
   }
   return value === null
     ? null
@@ -568,16 +579,24 @@ const kvGetSlow = async (bindingName, normalizedKey) => {
       : decodeStoredValue(value.encoding, value.value_handle, "kv get");
 };
 
+const getCachedKvFast = op_kv_get_cached.fast;
+
 const createKvBinding = (bindingName) => ObjectFreeze({
   get(key) {
     let normalizedKey;
     try {
-      normalizedKey = String(key);
+      normalizedKey = typeof key === "string" ? key : String(key);
     } catch (error) {
       return PromiseReject(error);
     }
     let cached;
     try {
+      const fast = getCachedKvFast(bindingName, normalizedKey);
+      if (fast === undefined) return kvGetSlow(bindingName, normalizedKey);
+      if (fast !== false) {
+        markFrozenClockPending();
+        return PromiseResolve(fast);
+      }
       cached = op_kv_get_cached(bindingName, normalizedKey);
     } catch (error) {
       return PromiseReject(error);
@@ -629,7 +648,7 @@ const createKvBinding = (bindingName) => ObjectFreeze({
     try {
       await pending;
     } finally {
-      syncFrozenTimeNow();
+      syncFrozenTime();
     }
   },
   async delete(key) {
@@ -637,7 +656,7 @@ const createKvBinding = (bindingName) => ObjectFreeze({
     try {
       await pending;
     } finally {
-      syncFrozenTimeNow();
+      syncFrozenTime();
     }
   },
   async list(options = {}) {
@@ -651,7 +670,7 @@ const createKvBinding = (bindingName) => ObjectFreeze({
     try {
       entries = await pending;
     } finally {
-      syncFrozenTimeNow();
+      syncFrozenTime();
     }
     const list = [];
     for (let i = 0; i < entries.length; i++) {

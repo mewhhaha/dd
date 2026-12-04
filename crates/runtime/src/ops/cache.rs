@@ -21,8 +21,9 @@ struct CacheLocalEntry {
     method: Box<str>,
     url: Box<str>,
     status: u16,
-    flat_headers: Box<str>,
-    body: Box<[u8]>,
+    flat_headers: Rc<str>,
+    headers: Arc<[(String, String)]>,
+    body: Bytes,
 }
 
 /// Per-isolate epoch-validated direct-mapped L1 cache for Vary-free Cache API
@@ -90,7 +91,7 @@ impl CacheLocalL1 {
         url: &str,
         status: u16,
         flat_headers: &str,
-        body: &[u8],
+        body: &Bytes,
     ) {
         if body.len() > CACHE_L1_MAX_BODY_BYTES {
             return;
@@ -109,9 +110,179 @@ impl CacheLocalL1 {
             url: url.into(),
             status,
             flat_headers: flat_headers.into(),
-            body: body.into(),
+            headers: Arc::from(crate::web::sorted_headers(split_cache_headers(
+                flat_headers,
+            ))),
+            // Detach `Bytes` buffer so reads never bounce cross-core refcounts.
+            body: Bytes::copy_from_slice(body),
         });
     }
+}
+
+fn split_cache_headers(flat: &str) -> Vec<(String, String)> {
+    let mut headers = Vec::new();
+    if !flat.is_empty() {
+        let mut fields = flat.split('\0');
+        while let (Some(name), Some(value)) = (fields.next(), fields.next()) {
+            headers.push((name.to_owned(), value.to_owned()));
+        }
+    }
+    headers
+}
+
+pub(super) struct PreparedCacheHit {
+    status: u16,
+    flat_headers: Rc<str>,
+    headers: Option<Arc<[(String, String)]>>,
+    body: Bytes,
+    reservation: PreparedBodyReservation,
+    head: bool,
+    pub(super) consumed: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct PreparedCacheHits {
+    slots: Vec<Option<PreparedCacheHit>>,
+    free: Vec<u32>,
+}
+
+impl PreparedCacheHit {
+    pub(super) fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub(super) fn headers_arc(&self) -> Option<Arc<[(String, String)]>> {
+        self.headers.clone()
+    }
+
+    pub(super) fn body(&self) -> &Bytes {
+        &self.body
+    }
+
+    pub(super) fn consume(&mut self) {
+        self.reservation.release(self.body.len());
+        self.headers = None;
+        self.body = Bytes::new();
+        self.consumed = true;
+    }
+}
+
+impl PreparedCacheHits {
+    fn insert(&mut self, hit: PreparedCacheHit) -> Option<u32> {
+        if let Some(handle) = self.free.pop() {
+            let slot = self.slots.get_mut((handle - 1) as usize)?;
+            *slot = Some(hit);
+            return Some(handle);
+        }
+        let next = u32::try_from(self.slots.len() + 1).ok()?;
+        self.slots.push(Some(hit));
+        Some(next)
+    }
+
+    pub(super) fn get_mut(&mut self, handle: u32) -> Option<&mut PreparedCacheHit> {
+        let index = usize::try_from(handle.checked_sub(1)?).ok()?;
+        self.slots.get_mut(index)?.as_mut()
+    }
+
+    fn remove(&mut self, handle: u32) -> Option<PreparedCacheHit> {
+        let index = usize::try_from(handle.checked_sub(1)?).ok()?;
+        let hit = self.slots.get_mut(index)?.take()?;
+        self.free.push(handle);
+        Some(hit)
+    }
+}
+
+/// Consult only the epoch-validated Vary-free L1. All other cases go
+/// through the same full request and revalidation path as before.
+pub(super) fn cache_match_fast(
+    state: &mut OpState,
+    cache_name: &str,
+    method: &str,
+    url: &str,
+    headers_handle: u32,
+    _bypass_stale: u32,
+) -> Option<FastSyncValue> {
+    if headers_handle != 0 {
+        return None;
+    }
+    let method = CacheLocalL1::normalize_method(method)?;
+    let entry = state.borrow::<CacheLocalL1>().lookup(
+        state.borrow::<CacheStore>(),
+        cache_name.trim(),
+        method,
+        url,
+    )?;
+    let time = current_time_boundary();
+    if time.now_ms as i64 > entry.expires_at_ms {
+        return None;
+    }
+    let head = method == "HEAD";
+    let null_body = head || matches!(entry.status, 101 | 204 | 205 | 304);
+    let body = if null_body {
+        Bytes::new()
+    } else {
+        entry.body.clone()
+    };
+    // Account for response metadata until the guest's finalizer runs, even
+    // after direct delivery has handed the body to the HTTP writer.
+    let retained = body.len() + std::mem::size_of::<(u32, PreparedCacheHit)>();
+    let reservation = state
+        .borrow::<HttpPreparedBodies>()
+        .reserve(retained)
+        .ok()?;
+    let hit = PreparedCacheHit {
+        status: entry.status,
+        flat_headers: Rc::clone(&entry.flat_headers),
+        headers: Some(Arc::clone(&entry.headers)),
+        body,
+        reservation,
+        head,
+        consumed: false,
+    };
+    let handle = state.try_borrow_mut::<PreparedCacheHits>()?.insert(hit)?;
+    record_frozen_clock(state, time);
+    Some(FastSyncValue::Number(handle))
+}
+
+#[derive(Serialize)]
+pub(crate) struct MaterializedCacheHit {
+    status: u16,
+    flat_headers: String,
+    body_handle: u32,
+    head: bool,
+    consumed: bool,
+}
+
+pub(crate) fn op_cache_hit_materialize(
+    state: &mut OpState,
+    handle: u32,
+) -> std::result::Result<MaterializedCacheHit, OpError> {
+    let hit = state
+        .try_borrow_mut::<PreparedCacheHits>()
+        .and_then(|hits| hits.remove(handle))
+        .ok_or_else(|| OpError::new("prepared cache hit is unavailable"))?;
+    drop(hit.reservation);
+    let body_handle = state
+        .borrow_mut::<HttpPreparedBodies>()
+        .try_insert(hit.body)?;
+    Ok(MaterializedCacheHit {
+        status: hit.status,
+        flat_headers: hit.flat_headers.to_string(),
+        body_handle,
+        head: hit.head,
+        consumed: hit.consumed,
+    })
+}
+
+pub(crate) fn op_cache_hit_drop(state: &mut OpState, handle: u32) {
+    if let Some(hits) = state.try_borrow_mut::<PreparedCacheHits>() {
+        hits.remove(handle);
+    }
+}
+
+pub(super) fn cache_hit_drop_fast(state: &mut OpState, handle: u32) -> Option<FastSyncValue> {
+    op_cache_hit_drop(state, handle);
+    Some(FastSyncValue::Number(1))
 }
 
 /// Synchronous hot-cache probe for `caches.*.match()`:
@@ -154,7 +325,7 @@ pub(crate) fn op_cache_match_hot(
                         return None;
                     };
                     let mut bodies = state.borrow::<HttpPreparedBodies>().clone();
-                    let body_handle = bodies.try_insert(Bytes::copy_from_slice(&entry.body));
+                    let body_handle = bodies.try_insert(entry.body.clone());
                     Some(
                         (
                             entry.status,

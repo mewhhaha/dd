@@ -112,6 +112,54 @@ impl KvLocalL1 {
     }
 }
 
+pub(super) fn kv_get_cached_fast(
+    state: &mut OpState,
+    binding: &str,
+    key: &str,
+) -> Option<FastSyncValue> {
+    let store = state.borrow::<KvStore>();
+    let started = store.profile_enabled().then(Instant::now);
+    let local = state.borrow::<KvLocalL1>().lookup(store, binding, key);
+    let (value, time) = if let Some(local) = local {
+        let time = current_time_boundary();
+        let value = match local {
+            KvLocalValue::Missing => FastSyncValue::Null,
+            KvLocalValue::Utf8(text) => FastSyncValue::text(text),
+            KvLocalValue::Binary { .. } => return None,
+        };
+        (value, time)
+    } else {
+        let worker = &state.borrow::<WorkerCacheNamespace>().0;
+        let Some((cached, shard, epoch)) = store.try_get_cached_with_epoch(worker, binding, key)
+        else {
+            return Some(FastSyncValue::Undefined);
+        };
+        if let Some(epoch) = epoch {
+            state
+                .borrow_mut::<KvLocalL1>()
+                .insert(shard, epoch, binding, key, cached.as_ref());
+        }
+        let time = current_time_boundary();
+        let value = match cached {
+            None => FastSyncValue::Null,
+            Some(value) if value.encoding == "utf8" => {
+                FastSyncValue::text(std::str::from_utf8(&value.value).ok()?)
+            }
+            Some(_) => return None,
+        };
+        (value, time)
+    };
+    record_frozen_clock(state, time);
+    if let Some(started) = started {
+        state.borrow::<KvStore>().record_profile(
+            KvProfileMetricKind::OpGetValue,
+            started.elapsed().as_micros() as u64,
+            1,
+        );
+    }
+    Some(value)
+}
+
 /// Synchronous RAM-cache probe for `KV.get` returning a single zero-JSON
 /// tagged string with the frozen clock boundary attached:
 /// - `""` on cache miss (caller falls back to async `op_kv_get`)

@@ -24,8 +24,8 @@ pub use error::Error;
 pub use inspector::{InspectorHandle, InspectorSession};
 pub use modules::{ModuleCode, ModuleId, ModuleLoader, ModuleSource, ModuleType, NoModules};
 pub use ops::{
-    AsyncOp, FromV8, InlineResponse, InlineResponseHeaders, JsBuffer, OpDecl, OpError,
-    OpErrorClass, OpResult, RawBuffer, SyncOp,
+    AsyncOp, FastSyncOp, FastSyncValue, FromV8, InlineResponse, InlineResponseHeaders, JsBuffer,
+    OpDecl, OpError, OpErrorClass, OpResult, RawBuffer, SyncOp,
 };
 pub use platform::{configure_process_allocator, init, set_flags};
 pub use runtime::{

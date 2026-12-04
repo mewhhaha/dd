@@ -7,6 +7,7 @@ return (() => {
   const B = core.loadExtScript("ext:web/body.js");
   const { privateCustomInspect, inspectFields } = core.loadExtScript("ext:web/console.js");
   const c = idl.converters;
+  const isProxy = core.ops.op_is_proxy;
   const brand = idl.brand;
   const body = p.Symbol("response body");
   const mime = p.Symbol("response MIME");
@@ -16,34 +17,39 @@ return (() => {
   const empty = new p.Uint8Array();
   const RECORD = p.ObjectFreeze(p.ObjectCreate(null));
   const defaults = { __proto__: null, status: 200, statusText: "" };
-  function CachedPreparedPayload(status, flatHeaders, bodyHandle, nullBody, materialize) {
+  function ResponseState(inner, guard, text, contentType, status, statusText, flatHeaders) {
+    this.inner = inner;
+    this.guard = guard;
+    this.headers = null;
+    this.text = text;
+    this.contentType = contentType;
     this.status = status;
+    this.statusText = statusText;
     this.flatHeaders = flatHeaders;
-    this.bodyHandle = bodyHandle;
-    this.nullBody = nullBody;
-    this.consumed = false;
-    this.materialize = materialize;
   }
-  CachedPreparedPayload.prototype = RECORD;
-  function CachedPreparedState(status, flatHeaders, bodyHandle, nullBody, materialize) {
+  ResponseState.prototype = RECORD;
+  function CachedPreparedState(status, flatHeaders, bodyHandle, nullBody, materialize, cacheHitHandle = 0) {
     this.inner = null;
     this.guard = "response";
     this.headers = null;
     this.text = null;
     this.contentType = null;
-    this.cached = new CachedPreparedPayload(
-      status,
-      flatHeaders,
-      bodyHandle,
-      nullBody,
-      materialize,
-    );
+    this.status = status;
+    this.statusText = "";
+    this.flatHeaders = flatHeaders;
+    this.bodyHandle = bodyHandle;
+    this.nullBody = nullBody;
+    this.consumed = false;
+    this.materialize = materialize;
+    this.cacheHitHandle = cacheHitHandle;
   }
   CachedPreparedState.prototype = RECORD;
   const textType = "text/plain;charset=UTF-8";
   const jsonType = "application/json";
+  const htmlType = "text/html; charset=utf-8";
   const textHeader = "content-type\0text/plain;charset=UTF-8";
   const jsonHeader = "content-type\0application/json";
+  const htmlHeader = "content-type\0text/html; charset=utf-8";
   const initOf = idl.createDictionaryConverter("ResponseInit", [
     { key: "headers", converter: c.HeadersInit },
     { key: "status", converter: c["unsigned short"], defaultValue: 200 },
@@ -69,29 +75,48 @@ return (() => {
   }
   function wrap(self, inner, guard, text, contentType) {
     self[brand] = brand;
-    self[slot] = { __proto__: null, inner, guard, headers: null, text, contentType };
+    self[slot] = new ResponseState(
+      inner,
+      guard,
+      text,
+      contentType,
+      inner !== null ? inner.status : 200,
+      inner !== null ? inner.statusMessage : "",
+      null,
+    );
     return self;
   }
   function fromInnerResponse(inner, guard) {
     return wrap(idl.createBranded(Response), inner, guard, null, null);
   }
-  function createCachedPreparedResponse(status, flatHeaders, bodyHandle, nullBody, materialize) {
+  function createCachedPreparedResponse(status, flatHeaders, bodyHandle, nullBody, materialize, cacheHitHandle = 0) {
     const self = idl.createBranded(Response);
-    self[slot] = new CachedPreparedState(status, flatHeaders, bodyHandle, nullBody, materialize);
+    self[slot] = new CachedPreparedState(status, flatHeaders, bodyHandle, nullBody, materialize, cacheHitHandle);
     return self;
   }
   function peekCachedPreparedPayload(response) {
-    return response[slot].cached;
+    return response[slot];
   }
   // Buffered default text only needs its string and inferred content type
   // until a caller asks for mutable headers or an actual body.
   function materializeInner(s) {
-    if (s.inner === null && s.cached !== undefined && s.cached !== null) {
-      const cached = s.cached;
-      s.cached = null;
-      s.inner = cached.materialize(cached);
+    if (s.inner === null) {
+      if (s.materialize !== undefined && s.materialize !== null) {
+        const materialize = s.materialize;
+        s.materialize = null;
+        s.inner = materialize(s);
+        s.cacheHitHandle = 0;
+        s.bodyHandle = 0;
+      } else {
+        const inner = newInnerResponse(s.status, s.statusText);
+        if (s.flatHeaders) {
+          H.appendFlatHeaders(inner.headerList, s.flatHeaders);
+          s.flatHeaders = null;
+        }
+        s.inner = inner;
+      }
     }
-    return (s.inner ??= newInnerResponse());
+    return s.inner;
   }
   function content(s) {
     const inner = materializeInner(s);
@@ -111,16 +136,14 @@ return (() => {
     }
     return list;
   }
-  function initialize(self, value, init, type) {
-    const options = init == null ? defaults : initOf(init);
-    const status = options.status;
+  function initializeWithFields(self, value, convertedHeaders, status, statusText, type) {
     if (status !== 101 && (status < 200 || status > 599))
       throw new p.RangeError("Response status must be 101 or between 200 and 599");
-    if (options.statusText !== "" && p.RegExpPrototypeTest(/[^\t\x20-\x7e\x80-\xff]/, options.statusText))
+    if (statusText !== "" && !H.isAsciiStatusText(statusText))
       throw new p.TypeError("Invalid response status text");
-    const inner = newInnerResponse(status, options.statusText);
+    const inner = newInnerResponse(status, statusText);
     wrap(self, inner, "response", null, null);
-    if (options.headers !== undefined) H.appendConvertedHeaders(inner.headerList, options.headers);
+    if (convertedHeaders !== undefined) H.appendConvertedHeaders(inner.headerList, convertedHeaders);
     if (value !== null) {
       if (nullBodyStatus(status))
         throw new p.TypeError("Response with null body status cannot have body");
@@ -132,7 +155,7 @@ return (() => {
         inner.body = result.body;
         type ??= result.contentType;
       }
-      if (options.headers === undefined && (type === textType || type === jsonType)) {
+      if (convertedHeaders === undefined && (type === textType || type === jsonType)) {
         self[slot].contentType = type;
       } else if (
         type !== null &&
@@ -142,18 +165,121 @@ return (() => {
     }
     return self;
   }
+  function initializePlainInit(self, value, init, defaultType) {
+    const rawHeaders = init.headers;
+    let flat = null;
+    let hasCt = false;
+    if (rawHeaders !== undefined) {
+      if (
+        typeof rawHeaders === "object"
+        && rawHeaders !== null
+        && rawHeaders[p.SymbolIterator] === undefined
+        && !isProxy(rawHeaders)
+      ) {
+        flat = H.tryNormalizePlainHeadersRecord(rawHeaders);
+        if (flat !== undefined) {
+          hasCt = H.getLastFlatHadContentType();
+        }
+      } else {
+        flat = undefined;
+      }
+      if (flat === undefined) {
+        const convertedHeaders = c.HeadersInit(rawHeaders, undefined, "'headers' of 'ResponseInit'");
+        const rawStatus = init.status;
+        const status = rawStatus === undefined
+          ? 200
+          : c["unsigned short"](rawStatus, undefined, "'status' of 'ResponseInit'");
+        const rawStatusText = init.statusText;
+        const statusText = rawStatusText === undefined
+          ? ""
+          : c.ByteString(rawStatusText, undefined, "'statusText' of 'ResponseInit'");
+        return initializeWithFields(self, value, convertedHeaders, status, statusText, defaultType);
+      }
+    }
+    const rawStatus = init.status;
+    const status = rawStatus === undefined
+      ? 200
+      : (typeof rawStatus === "number" && (rawStatus & 0xffff) === rawStatus
+        ? rawStatus
+        : c["unsigned short"](rawStatus, undefined, "'status' of 'ResponseInit'"));
+    const rawStatusText = init.statusText;
+    const statusText = rawStatusText === undefined
+      ? ""
+      : (typeof rawStatusText === "string" && H.isAsciiStatusText(rawStatusText)
+        ? rawStatusText
+        : c.ByteString(rawStatusText, undefined, "'statusText' of 'ResponseInit'"));
+    if (status !== 101 && (status < 200 || status > 599))
+      throw new p.RangeError("Response status must be 101 or between 200 and 599");
+    if (statusText !== "" && !H.isAsciiStatusText(statusText))
+      throw new p.TypeError("Invalid response status text");
+    let ct = null;
+    if (value !== null) {
+      if (nullBodyStatus(status))
+        throw new p.TypeError("Response with null body status cannot have body");
+      const inferred = defaultType ?? textType;
+      if (flat === null || flat === "") {
+        ct = inferred;
+        flat = null;
+      } else if (flat === htmlHeader) {
+        ct = htmlType;
+        flat = null;
+      } else if (flat === textHeader) {
+        ct = textType;
+        flat = null;
+      } else if (flat === jsonHeader) {
+        ct = jsonType;
+        flat = null;
+      } else if (!hasCt) {
+        flat = flat + "\0" + (inferred === jsonType ? jsonHeader : textHeader);
+      }
+    } else if (flat === null) {
+      flat = "";
+    } else if (flat === htmlHeader) {
+      ct = htmlType;
+      flat = null;
+    } else if (flat === textHeader) {
+      ct = textType;
+      flat = null;
+    } else if (flat === jsonHeader) {
+      ct = jsonType;
+      flat = null;
+    }
+    self[brand] = brand;
+    self[slot] = new ResponseState(null, "response", value, ct, status, statusText, flat);
+    return self;
+  }
+  function initialize(self, value, init, type) {
+    const options = init == null ? defaults : initOf(init);
+    return initializeWithFields(self, value, options.headers, options.status, options.statusText, type);
+  }
   class Response {
     constructor(value = null, init = undefined) {
-      if (typeof value === "string" && (init == null || init === jsonBody)) {
-        this[brand] = brand;
-        this[slot] = {
-          __proto__: null,
-          inner: null,
-          guard: "response",
-          headers: null,
-          text: value,
-          contentType: init === jsonBody ? jsonType : textType,
-        };
+      if (typeof value === "string") {
+        if (init == null || init === jsonBody) {
+          this[brand] = brand;
+          this[slot] = new ResponseState(
+            null,
+            "response",
+            value,
+            init === jsonBody ? jsonType : textType,
+            200,
+            "",
+            null,
+          );
+        } else if (typeof init === "object" && !isProxy(init)) {
+          initializePlainInit(this, value, init, null);
+        } else {
+          initialize(this, value, init, null);
+        }
+      } else if (value === null) {
+        if (init == null) {
+          this[brand] = brand;
+          this[slot] = new ResponseState(null, "response", null, null, 200, "", "");
+        } else if (typeof init === "object" && !isProxy(init)) {
+          initializePlainInit(this, null, init, null);
+        } else {
+          initialize(this, null, init, null);
+        }
       } else {
         initialize(this, c["BodyInit_DOMString?"](value), init, null);
       }
@@ -178,11 +304,14 @@ return (() => {
       const text = p.JSONStringify(data);
       if (text === undefined) throw new p.TypeError("Value is not JSON serializable");
       if (init == null) return new Response(text, jsonBody);
+      if (typeof init === "object" && !isProxy(init)) {
+        return initializePlainInit(idl.createBranded(Response), text, init, jsonType);
+      }
       return initialize(idl.createBranded(Response), text, init, jsonType);
     }
     get [mime]() {
       const s = this[slot];
-      const header = s.contentType ?? H.getHeader(materializeInner(s).headerList, "content-type");
+      const header = s.contentType ?? H.getHeader(headerList(s), "content-type");
       return header === null ? null : core.ops.op_body_mime(header);
     }
     get [body]() {
@@ -203,15 +332,18 @@ return (() => {
     }
     get status() {
       const s = state(this);
-      return s.inner !== null ? s.inner.status : s.cached ? s.cached.status : 200;
+      if (s.cacheHitHandle > 0) return materializeInner(s).status;
+      return s.inner !== null ? s.inner.status : s.status;
     }
     get ok() {
       const s = state(this);
-      const n = s.inner !== null ? s.inner.status : s.cached ? s.cached.status : 200;
+      if (s.cacheHitHandle > 0) materializeInner(s);
+      const n = s.inner !== null ? s.inner.status : s.status;
       return n >= 200 && n < 300;
     }
     get statusText() {
-      return state(this).inner?.statusMessage ?? "";
+      const s = state(this);
+      return s.inner !== null ? s.inner.statusMessage : s.statusText;
     }
     get headers() {
       const s = state(this);
@@ -219,9 +351,21 @@ return (() => {
     }
     clone() {
       const s = state(this);
-      const original = s.cached ? materializeInner(s) : s.inner;
+      const original = s.materialize ? materializeInner(s) : s.inner;
       if (s.text === consumedText || original?.body?.unusable()) throw new p.TypeError("Body is unusable");
-      if (original === null) return wrap(idl.createBranded(Response), null, s.guard, s.text, s.contentType);
+      if (original === null) {
+        const result = idl.createBranded(Response);
+        result[slot] = new ResponseState(
+          null,
+          s.guard,
+          s.text,
+          s.contentType,
+          s.status,
+          s.statusText,
+          s.flatHeaders,
+        );
+        return result;
+      }
       const inner = newInnerResponse(original.status, original.statusMessage);
       inner.type = original.type;
       inner.headerList = p.ArrayPrototypeMap(original.headerList, (pair) => [pair[0], pair[1]]);
@@ -263,20 +407,26 @@ return (() => {
   const cachedStateWitness = typeof borrowResponseState === "function"
     ? new CachedPreparedState(200, "", 0, false, null) : undefined;
   let lastDefaultResponseKind = 0;
+  let lastDefaultResponseStatus = 200;
+  let lastDefaultResponseFlatHeaders = null;
   function getLastDefaultResponseKind() {
     return lastDefaultResponseKind;
+  }
+  function getLastDefaultResponseStatus() {
+    return lastDefaultResponseStatus;
+  }
+  function getLastDefaultResponseFlatHeaders() {
+    return lastDefaultResponseFlatHeaders;
   }
   function tryPeekCachedPreparedResponse(response) {
     if (cachedStateWitness === undefined) return undefined;
     const s = borrowResponseState(
       4, response, responsePrototype, brand, slot, cachedStateWitness,
     );
-    if (s === undefined || s.inner !== null) return undefined;
-    const cached = s.cached;
-    if (cached === null || cached.consumed || cached.nullBody || nullBodyStatus(cached.status)) {
+    if (s === undefined || s.inner !== null || s.materialize === null || s.consumed || s.nullBody || nullBodyStatus(s.status)) {
       return undefined;
     }
-    return cached;
+    return s;
   }
   function tryTakeDefaultResponseText(response, requirePlainOutcome = false) {
     if (textStateWitness === undefined) return undefined;
@@ -287,22 +437,36 @@ return (() => {
     );
     if (s === undefined || s.inner !== null) return undefined;
     const ct = s.contentType;
+    const flat = s.flatHeaders;
     let kind;
     if (ct === textType) kind = 0;
     else if (ct === jsonType) kind = 1;
+    else if (ct === htmlType) kind = 2;
+    else if (ct === null && flat === "") kind = 3;
+    else if (ct === null && typeof flat === "string") kind = -1;
     else return undefined;
-    const text = s.text;
-    if (typeof text !== "string") return undefined;
-    s.text = consumedText;
+    const raw = s.text;
+    let text;
+    if (typeof raw === "string") {
+      text = raw;
+      s.text = consumedText;
+    } else if (raw === null) {
+      text = "";
+    } else {
+      return undefined;
+    }
     lastDefaultResponseKind = kind;
+    lastDefaultResponseStatus = s.status;
+    lastDefaultResponseFlatHeaders = flat;
     return text;
   }
   function getResponseHeaderPairs(response, inline = false) {
     const s = response[slot];
-    if (inline) {
+    if (inline && s.inner === null) {
       if (s.contentType === textType) return textHeader;
       if (s.contentType === jsonType) return jsonHeader;
-      if (s.cached) return s.cached.flatHeaders;
+      if (s.contentType === htmlType) return htmlHeader;
+      if (s.flatHeaders !== null && !(s.cacheHitHandle > 0)) return s.flatHeaders;
     }
     // Capture the list at response settlement. The native HTTP sink sorts and
     // combines it as part of the existing response call.
@@ -310,15 +474,16 @@ return (() => {
   }
   function getDefaultTextResponseHeaderPairs() {
     // The usual array operations preserve prototype and species effects.
-    return p.ArrayPrototypeSlice(headerList({ __proto__: null, inner: null, contentType: textType }));
+    return p.ArrayPrototypeSlice(headerList(new ResponseState(null, "response", null, textType, 200, "", null)));
   }
   function getDefaultJsonResponseHeaderPairs() {
-    return p.ArrayPrototypeSlice(headerList({ __proto__: null, inner: null, contentType: jsonType }));
+    return p.ArrayPrototypeSlice(headerList(new ResponseState(null, "response", null, jsonType, 200, "", null)));
   }
   // Dispatch uses the same brand check as the captured public getter.
   function getResponseStatus(response) {
     const s = state(response);
-    return s.inner !== null ? s.inner.status : s.cached ? s.cached.status : 200;
+    if (s.cacheHitHandle > 0) return materializeInner(s).status;
+    return s.inner !== null ? s.inner.status : s.status;
   }
   function tryTakeStaticResponseBody(response) {
     const s = response[slot];
@@ -328,10 +493,12 @@ return (() => {
       s.text = consumedText;
       return text;
     }
-    if (s.cached) {
-      if (s.cached.nullBody || nullBodyStatus(s.cached.status)) return null;
+    if (s.cacheHitHandle > 0) materializeInner(s);
+    if (s.materialize) {
+      if (s.nullBody || nullBodyStatus(s.status)) return null;
       return undefined;
     }
+    if (s.inner === null) return null;
     const inner = s.inner.body;
     if (inner === null) return null;
     return inner.takeStatic();
@@ -341,11 +508,14 @@ return (() => {
     createCachedPreparedResponse,
     defaultTextResponseHeader: textHeader,
     defaultJsonResponseHeader: jsonHeader,
+    defaultHtmlResponseHeader: htmlHeader,
     newInnerResponse,
     fromInnerResponse,
     getDefaultTextResponseHeaderPairs,
     getDefaultJsonResponseHeaderPairs,
+    getLastDefaultResponseFlatHeaders,
     getLastDefaultResponseKind,
+    getLastDefaultResponseStatus,
     getResponseHeaderPairs,
     getResponseStatus,
     peekCachedPreparedPayload,

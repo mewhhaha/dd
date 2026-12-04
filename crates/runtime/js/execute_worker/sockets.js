@@ -243,17 +243,22 @@ const createMemoryAtomicState = (
   ensureSocketRuntime,
 ) => ObjectFreeze(new MemoryAtomicState(entry, txn, ensureSocketRuntime));
 
+const memoryIdBrand = Symbol("dd memory id");
+const memoryIdKeySlot = Symbol("dd memory id key");
+
 class MemoryId {
   constructor(bindingName, memoryKey) {
     this.__dd_memory_key = memoryKey;
     this.__dd_memory_binding = bindingName;
+    this[memoryIdBrand] = bindingName;
+    this[memoryIdKeySlot] = memoryKey;
   }
   toString() {
     return this.__dd_memory_key;
   }
 }
 
-const createMemoryId = (bindingName, memoryKey) => new MemoryId(bindingName, memoryKey);
+const createMemoryId = (bindingName, memoryKey) => ObjectFreeze(new MemoryId(bindingName, memoryKey));
 
 const ensureMemoryEntry = (binding, memoryKey) => {
   const current = currentRequestContext(false)?.memoryEntry;

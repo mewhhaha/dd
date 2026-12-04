@@ -26,24 +26,38 @@ impl<T> Default for HandleTable<T> {
 
 impl<T> HandleTable<T> {
     pub(crate) fn insert(&mut self, value: T) -> u32 {
+        self.insert_skipping(value, 0)
+    }
+
+    fn insert_skipping(&mut self, value: T, reserved: u32) -> u32 {
+        if self.slot.is_none() && self.values.is_empty() {
+            self.advance(reserved);
+            self.slot = Some((self.next, value));
+            return self.next;
+        }
         let handle = loop {
-            self.next = self.next.wrapping_add(1);
-            if self.next != 0
-                && self.slot.as_ref().is_none_or(|(key, _)| *key != self.next)
+            self.advance(reserved);
+            if self.slot.as_ref().is_none_or(|(key, _)| *key != self.next)
                 && !self.values.contains_key(&self.next)
             {
                 break self.next;
             }
         };
-        if self.slot.is_none() && self.values.is_empty() {
-            self.slot = Some((handle, value));
-            return handle;
-        }
         if let Some((key, existing)) = self.slot.take() {
             self.values.insert(key, existing);
         }
         self.values.insert(handle, value);
         handle
+    }
+
+    #[inline]
+    fn advance(&mut self, reserved: u32) {
+        loop {
+            self.next = self.next.wrapping_add(1);
+            if self.next != 0 && self.next != reserved {
+                return;
+            }
+        }
     }
 
     pub(crate) fn get(&self, handle: u32) -> Option<&T> {
@@ -102,6 +116,7 @@ pub(crate) trait OwnedHandle {
     const NAME: &'static str;
     /// What the limit counts, after the number in its error.
     const UNIT: &'static str = "active handles";
+    const RESERVED_HANDLE: u32 = 0;
 
     /// The request context handle the value belongs to.
     fn owner(&self) -> u32;
@@ -143,7 +158,7 @@ impl<T: OwnedHandle> OwnedHandleTable<T> {
                 T::UNIT
             )));
         }
-        let handle = self.handles.insert(value);
+        let handle = self.handles.insert_skipping(value, T::RESERVED_HANDLE);
         if self.usage.is_empty() {
             match self.usage_slot {
                 None => {

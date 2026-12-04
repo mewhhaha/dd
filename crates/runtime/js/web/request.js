@@ -299,6 +299,21 @@ return (() => {
     }
     return wrap(defaults(url, normalized, headers?.length ? headers : undefined, makeBody, makeSignal));
   }
+  function tryPeekFastCacheRequest(request) {
+    if (urlStateWitness === undefined) return undefined;
+    const s = borrowUrlState(4, request, requestPrototype, brand, slot, urlStateWitness);
+    if (s === undefined || (s.method !== "GET" && s.method !== "HEAD")) return undefined;
+    if (s.encodedHeaders !== null && s.headers == null) {
+      return p.StringPrototypeIncludes(s.encodedHeaders, "cache-control") ? undefined : s;
+    }
+    const list = s.list;
+    if (list === null) return undefined;
+    for (let i = 0; i < list.length; i++) {
+      if (p.StringPrototypeToLowerCase(list[i][0]) === "cache-control") return undefined;
+    }
+    return s;
+  }
+
   function takeStaticRequest(request) {
     const inner = bodyOf(state(request));
     if (!inner) return null;
@@ -309,6 +324,7 @@ return (() => {
     takeStaticRequest,
     fromHostRequest,
     peekRequestProjection,
+    tryPeekFastCacheRequest,
     requestBlob: (request) => state(request).blob,
   };
 })();

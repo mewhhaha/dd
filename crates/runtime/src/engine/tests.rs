@@ -1495,3 +1495,128 @@ fn worker_fetch_hibernates_and_resumes_across_real_http_io() {
         );
     });
 }
+
+#[test]
+#[serial]
+fn fast_response_headers_and_url_search_params_preserve_webidl_semantics() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let snapshot = runtime
+        .block_on(build_bootstrap_snapshot())
+        .expect("bootstrap snapshot should build");
+    let mut js_runtime = new_runtime_from_snapshot(snapshot, false, ModuleRegistry::default())
+        .expect("bootstrap runtime should load");
+
+    let value = js_runtime
+        .execute_script(
+            "<dd:fast-paths>",
+            r##"(async () => {
+              // 1. Fast plain ResponseInit paths: HTML, 204, 404, custom headers, Response.json
+              const html = new Response("<p>hi</p>", {
+                headers: { "content-type": "text/html; charset=utf-8" },
+              });
+              const htmlClone = html.clone();
+              if (html.status !== 200 || !html.ok || html.headers.get("content-type") !== "text/html; charset=utf-8") {
+                throw new Error("html response mismatch");
+              }
+              if ((await html.text()) !== "<p>hi</p>" || (await htmlClone.text()) !== "<p>hi</p>") {
+                throw new Error("html clone body mismatch");
+              }
+
+              const noContent = new Response(null, { status: 204 });
+              if (noContent.status !== 204 || noContent.bodyUsed || [...noContent.headers].length !== 0) {
+                throw new Error("204 mismatch");
+              }
+
+              const notFound = new Response("missing", { status: 404, statusText: "Nope" });
+              if (notFound.status !== 404 || notFound.ok || notFound.statusText !== "Nope"
+                  || notFound.headers.get("content-type") !== "text/plain;charset=UTF-8") {
+                throw new Error("404 mismatch");
+              }
+
+              const multi = new Response("ok", { headers: { "X-A": " 1 ", "x-a": "2" } });
+              if (multi.headers.get("x-a") !== "1, 2" || multi.headers.get("content-type") !== "text/plain;charset=UTF-8") {
+                throw new Error("multi-header mismatch: " + multi.headers.get("x-a"));
+              }
+
+              const jsonResp = Response.json({ n: 7 }, { status: 201, headers: { "x-custom": "\tval " } });
+              if (jsonResp.status !== 201 || jsonResp.headers.get("x-custom") !== "val"
+                  || jsonResp.headers.get("content-type") !== "application/json"
+                  || (await jsonResp.text()) !== '{"n":7}') {
+                throw new Error("Response.json init mismatch");
+              }
+
+              // 2. WebIDL dictionary evaluation order and single-getter invocation on fallback
+              const order = [];
+              const rFallback = new Response("ok", {
+                get headers() { order.push("headers"); return new Headers({ "x-from": "headers" }); },
+                get status() { order.push("status"); return 202; },
+                get statusText() { order.push("statusText"); return "Accepted"; },
+              });
+              if (order.join(",") !== "headers,status,statusText" || rFallback.status !== 202
+                  || rFallback.headers.get("x-from") !== "headers") {
+                throw new Error("WebIDL getter order mismatch: " + order.join(","));
+              }
+
+              // Proxy init and Proxy headers must still run traps
+              const traps = [];
+              const proxied = new Response("p", new Proxy({ status: 201 }, {
+                get(target, prop, recv) { traps.push(String(prop)); return Reflect.get(target, prop, recv); },
+              }));
+              if (proxied.status !== 201 || traps.join(",") !== "headers,status,statusText") {
+                throw new Error("Proxy init mismatch: " + traps.join(","));
+              }
+
+              // Enumerable Symbol header key must throw TypeError
+              let symThrew = false;
+              try {
+                new Response("x", { headers: { [Symbol("k")]: "v" } });
+              } catch (e) {
+                symThrew = e instanceof TypeError;
+              }
+              if (!symThrew) throw new Error("Symbol header key did not throw TypeError");
+
+              // Invalid header name / value must throw TypeError
+              for (const bad of [{ "bad name": "1" }, { "x-a": "a\nb" }, { "x-a": "a\0b" }]) {
+                let threw = false;
+                try { new Response("x", { headers: bad }); } catch (e) { threw = e instanceof TypeError; }
+                if (!threw) throw new Error("invalid header did not throw");
+              }
+
+              // 3. Sharded URL prefix cache + lazy URLSearchParams
+              for (let i = 0; i < 6; i++) {
+                const u = new URL("http://example.com/items?k=" + i + "&tag=v" + i);
+                if (u.pathname !== "/items" || u.searchParams.get("k") !== String(i)
+                    || u.searchParams.get("tag") !== "v" + i || !u.searchParams.has("k")
+                    || u.searchParams.has("missing") || u.searchParams.size !== 2) {
+                  throw new Error("sharded URL mismatch at " + i);
+                }
+                if (JSON.stringify([...u.searchParams]) !== JSON.stringify([["k", String(i)], ["tag", "v" + i]])) {
+                  throw new Error("URLSearchParams iteration mismatch");
+                }
+                u.searchParams.set("k", "next");
+                if (u.href !== "http://example.com/items?k=next&tag=v" + i) {
+                  throw new Error("URLSearchParams mutation sync mismatch: " + u.href);
+                }
+              }
+
+              // Edge URLs must fall back cleanly to Rust parser
+              const trailingQ = new URL("http://example.com/items?");
+              if (trailingQ.search !== "" || trailingQ.href !== "http://example.com/items?") {
+                throw new Error("trailing ? mismatch");
+              }
+              const encoded = new URL("http://example.com/items?k=a+b%20c#frag");
+              if (encoded.searchParams.get("k") !== "a b c" || encoded.hash !== "#frag") {
+                throw new Error("encoded/hash URL mismatch");
+              }
+              return "ok";
+            })()"##,
+        )
+        .expect("script should execute");
+    let resolved = runtime
+        .block_on(js_runtime.resolve(value))
+        .expect("script promise should resolve");
+    assert_eq!(string(&mut js_runtime, resolved), "ok");
+}

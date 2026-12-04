@@ -223,6 +223,7 @@ pub(super) fn complete_buffered_inline(
         headers,
         body,
         finish_wait_until,
+        ..
     } = response;
     let mut skip_wait_until_event = false;
     if let Some(context) = active_request_context_for_completion(state, completion_handle) {
@@ -319,6 +320,7 @@ pub(crate) fn op_response_complete_inline(
             headers: InlineResponseHeaders::Custom(headers),
             body: body.into_bytes(),
             finish_wait_until,
+            done_only: false,
         },
     )
 }
@@ -412,6 +414,86 @@ pub(crate) fn op_try_response_complete_prepared_inline(
     Some((time.now_ms, time.perf_ms))
 }
 
+pub(crate) fn op_try_response_complete_cache_hit_done(
+    state: &mut OpState,
+    completion_handle: u32,
+    request_context_handle: u32,
+    memory_scope_handle: u32,
+    cache_hit_handle: u32,
+    finish: u32,
+) -> bool {
+    let Some(context) = active_request_context_for_completion(state, completion_handle) else {
+        return false;
+    };
+    if request_context_handle != context.request_context_handle {
+        return false;
+    }
+    let Some(hit) = state
+        .try_borrow_mut::<PreparedCacheHits>()
+        .and_then(|hits| hits.get_mut(cache_hit_handle))
+    else {
+        return false;
+    };
+    if hit.consumed {
+        return false;
+    }
+    let status = hit.status();
+    let shared_headers = hit.headers_arc();
+    let body = hit.body().clone();
+    let permit = if body.is_empty() {
+        None
+    } else {
+        let Some(permit) = try_admit_complete_body_permit(state, body.len()) else {
+            return false;
+        };
+        Some(permit)
+    };
+    let Some(reply) = take_direct_reply(state, completion_handle, context.wait_until_count > 0)
+    else {
+        return false;
+    };
+    state
+        .borrow_mut::<PreparedCacheHits>()
+        .get_mut(cache_hit_handle)
+        .expect("cache hit stays live during completion")
+        .consume();
+    let finished_at = Instant::now();
+    if finish == 0 {
+        record_frozen_clock(state, current_time_boundary_at(finished_at));
+    }
+    reply.complete_inline_shared(status, shared_headers, body, permit, finished_at);
+    if context.wait_until_count == 0 {
+        clear_memory_handles(state, context.request_context_handle);
+    }
+    if finish != 0 {
+        if memory_scope_handle > 0 {
+            clear_memory_request_scope(state, memory_scope_handle);
+        }
+        clear_request_secret_context(state, request_context_handle);
+    }
+    true
+}
+
+pub(super) fn try_response_complete_cache_hit_fast(
+    state: &mut OpState,
+    completion_handle: u32,
+    request_context_handle: u32,
+    memory_scope_handle: u32,
+    cache_hit_handle: u32,
+    finish: u32,
+) -> Option<FastSyncValue> {
+    Some(FastSyncValue::Bool(
+        op_try_response_complete_cache_hit_done(
+            state,
+            completion_handle,
+            request_context_handle,
+            memory_scope_handle,
+            cache_hit_handle,
+            finish,
+        ),
+    ))
+}
+
 /// Send a static text response in one call when the stream has room for it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn op_try_response_complete_stream_inline(
@@ -434,6 +516,7 @@ pub(crate) fn op_try_response_complete_stream_inline(
             headers: InlineResponseHeaders::Custom(headers),
             body: body.into_bytes(),
             finish_wait_until,
+            done_only: false,
         },
     )
 }
@@ -450,6 +533,7 @@ pub(super) fn try_complete_stream_inline(
         headers,
         body,
         finish_wait_until,
+        done_only,
     } = response;
     let context = active_request_context_for_completion(state, completion_handle)?;
     let (body, body_permit) = if body.is_empty() {
@@ -505,6 +589,9 @@ pub(super) fn try_complete_stream_inline(
             clear_request_secret_context(state, request_context_handle);
         }
     }
+    if done_only {
+        return Some((0, 0.0));
+    }
     let time = current_time_boundary_at(finished_at);
     Some((time.now_ms, time.perf_ms))
 }
@@ -530,6 +617,7 @@ pub(crate) fn op_response_complete_inline_bytes(
             headers: InlineResponseHeaders::Custom(headers),
             body: body.into_vec(),
             finish_wait_until,
+            done_only: false,
         },
     )
 }
@@ -668,17 +756,21 @@ pub(crate) fn op_response_start(
 }
 
 fn try_admit_complete_body(state: &OpState, body: Vec<u8>) -> Option<(Bytes, ResponseBytePermit)> {
+    let permit = try_admit_complete_body_permit(state, body.len())?;
+    Some((Bytes::from(body), permit))
+}
+
+fn try_admit_complete_body_permit(state: &OpState, len: usize) -> Option<ResponseBytePermit> {
     let limits = state.borrow::<RuntimeExecutionLimits>();
-    if body.is_empty()
-        || body.len()
+    if len == 0
+        || len
             > limits
                 .max_response_body_bytes
                 .min(response_chunk_limit(limits))
     {
         return None;
     }
-    let permit = try_acquire_response_byte_permit(state, body.len())?;
-    Some((Bytes::from(body), permit))
+    try_acquire_response_byte_permit(state, len)
 }
 
 fn try_admit_response_chunk(state: &OpState, body: Vec<u8>) -> Option<Bytes> {

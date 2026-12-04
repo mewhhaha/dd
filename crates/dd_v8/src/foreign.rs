@@ -57,6 +57,56 @@ pub(crate) const DIRECT_OPS: &[(&str, &[ForeignValueType])] = &[
     ),
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FastResultType {
+    Number,
+    Bool,
+    NumberPair,
+    Text,
+}
+
+impl FastResultType {
+    pub(crate) fn abi(self) -> ResultType {
+        match self {
+            Self::Number | Self::Bool => ResultType::Number,
+            Self::NumberPair => ResultType::NumberPair,
+            Self::Text => ResultType::StringUtf16,
+        }
+    }
+}
+
+/// Borrowed sync imports. The op ID precedes the arguments in each shape.
+pub(crate) const FAST_OPS: &[(&str, &[ForeignValueType], FastResultType)] = &[
+    ("call_sync_fast_0", &[], FastResultType::NumberPair),
+    (
+        "call_sync_fast_str2",
+        &[StringUtf16, StringUtf16],
+        FastResultType::Text,
+    ),
+    (
+        "call_sync_fast_u32_str2",
+        &[Number, StringUtf16, StringUtf16],
+        FastResultType::Number,
+    ),
+    (
+        "call_sync_fast_u32_str",
+        &[Number, StringUtf16],
+        FastResultType::Text,
+    ),
+    ("call_sync_fast_u32", &[Number], FastResultType::Number),
+    (
+        "call_sync_fast_str3_u32_2",
+        &[StringUtf16, StringUtf16, StringUtf16, Number, Number],
+        FastResultType::Number,
+    ),
+    (
+        "call_sync_fast_u32_5",
+        &[Number, Number, Number, Number, Number],
+        FastResultType::Bool,
+    ),
+    ("call_sync_fast_str", &[StringUtf16], FastResultType::Text),
+];
+
 pub(crate) fn registry() -> Result<ForeignModuleRegistry, ForeignDeclarationError> {
     use ForeignValueType::Bytes;
 
@@ -86,6 +136,19 @@ pub(crate) fn registry() -> Result<ForeignModuleRegistry, ForeignDeclarationErro
                 Number,
             ],
             ResultType::NumberPair,
+        ),
+        (
+            "call_sync_resp_inline_done",
+            &[
+                Number,
+                Number,
+                Number,
+                Number,
+                Number,
+                StringUtf16,
+                StringUtf16,
+            ],
+            ResultType::Number,
         ),
         (
             "call_sync_resp_inline_bytes",
@@ -157,6 +220,18 @@ pub(crate) fn registry() -> Result<ForeignModuleRegistry, ForeignDeclarationErro
             name,
             params,
             ResultType::StringUtf16,
+        )?);
+    }
+    for &(name, args, result) in FAST_OPS {
+        let params = std::iter::once(Number)
+            .chain(args.iter().copied())
+            .collect();
+        functions.push(ForeignFunctionDeclaration::new(
+            name,
+            "dd",
+            name,
+            params,
+            result.abi(),
         )?);
     }
     ForeignModuleRegistry::new(vec![ForeignModuleDeclaration::new("dd:host", functions)?])

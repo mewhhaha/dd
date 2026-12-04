@@ -222,6 +222,9 @@ impl RuntimeService {
                 .headers
                 .push(("content-type".to_owned(), content_type.to_owned()));
         }
+        if let Some(shared) = output.shared_headers.take() {
+            output.headers.extend(shared.iter().cloned());
+        }
         Ok(output)
     }
 

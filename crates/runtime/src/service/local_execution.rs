@@ -726,6 +726,7 @@ mod local_reply_slot_tests {
         WorkerStreamOutput {
             status,
             headers: Vec::new(),
+            shared_headers: None,
             known_content_type: Some("text/plain;charset=UTF-8"),
             body: WorkerStreamBody::completed_admitted(Bytes::from_static(b"ok"), None),
         }

@@ -37,6 +37,7 @@
   const primordials = {};
 
   const {
+    construct: ReflectConstruct,
     defineProperty: ReflectDefineProperty,
     getOwnPropertyDescriptor: ReflectGetOwnPropertyDescriptor,
     ownKeys: ReflectOwnKeys,
@@ -190,6 +191,8 @@
 
   primordials.DatePrototypeGetTime = uncurryThis(Date.prototype.getTime);
   primordials.DatePrototypeToISOString = uncurryThis(Date.prototype.toISOString);
+  primordials.DatePrototypeToString = uncurryThis(Date.prototype.toString);
+  primordials.ReflectConstruct = ReflectConstruct;
 
   primordials.FunctionPrototypeApply = uncurryThis(Function.prototype.apply);
   primordials.FunctionPrototypeBind = uncurryThis(Function.prototype.bind);

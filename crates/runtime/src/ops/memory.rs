@@ -82,6 +82,14 @@ pub(in crate::ops) fn mark_memory_handles_touched(state: &mut OpState) {
 
 /// Drops every memory handle a request holds.
 pub(crate) fn clear_memory_handles(state: &mut OpState, request_context_handle: u32) {
+    if let Some(active) = state.try_borrow_mut::<ActiveFastMemoryRead>()
+        && active
+            .0
+            .as_ref()
+            .is_some_and(|read| read.request_context_handle == request_context_handle)
+    {
+        active.0 = None;
+    }
     if state
         .try_borrow::<MemoryHandlesTouched>()
         .is_some_and(|touched| !touched.0)

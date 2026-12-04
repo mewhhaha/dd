@@ -8,7 +8,7 @@ use crate::memory::{
 use crate::service::MemoryExecutionCall;
 use bytes::Bytes;
 use common::{PlatformError, Result, WorkerInvocation, WorkerOutput};
-use dd_v8::{JsBuffer, OpDecl, OpError, OpState, op_async, op_sync};
+use dd_v8::{FastSyncOp, FastSyncValue, JsBuffer, OpDecl, OpError, OpState, op_async, op_sync};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -44,8 +44,8 @@ mod request_types;
 #[path = "ops/response.rs"]
 mod response_ops;
 
-pub(crate) use self::cache_ops::CacheLocalL1;
 use self::cache_ops::*;
+pub(crate) use self::cache_ops::{CacheLocalL1, PreparedCacheHits};
 pub(crate) use self::console_ops::WorkerConsoleSink;
 pub use self::console_ops::{WorkerConsoleLevel, WorkerConsoleLine};
 use self::console_ops::{op_console_inspect, op_console_table, op_console_write};
@@ -257,6 +257,25 @@ pub(crate) fn current_time_boundary_at(now: Instant) -> TimeBoundary {
     TimeBoundary { now_ms, perf_ms }
 }
 
+#[derive(Default)]
+pub(crate) struct FrozenClockBoundary(Option<TimeBoundary>);
+
+fn record_frozen_clock(state: &mut OpState, boundary: TimeBoundary) {
+    if let Some(slot) = state.try_borrow_mut::<FrozenClockBoundary>() {
+        slot.0 = Some(boundary);
+    }
+}
+
+fn op_time_take_frozen(state: &mut OpState) -> Option<(u64, f64)> {
+    let time = state.try_borrow_mut::<FrozenClockBoundary>()?.0.take()?;
+    Some((time.now_ms, time.perf_ms))
+}
+
+fn time_take_frozen_fast(state: &mut OpState) -> Option<FastSyncValue> {
+    let (wall, perf) = op_time_take_frozen(state)?;
+    Some(FastSyncValue::NumberPair([wall as f64, perf]))
+}
+
 async fn op_time_sleep(_state: Rc<RefCell<OpState>>, millis: u32) {
     tokio::time::sleep(Duration::from_millis(u64::from(millis))).await;
 }
@@ -279,6 +298,7 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_sync!(op_console_table),
         op_async!(op_time_sleep),
         op_sync!(op_time_now),
+        op_sync!(op_time_take_frozen).with_fast_sync(FastSyncOp::NumberPair(time_take_frozen_fast)),
         op_sync!(op_worker_deployment_take),
         op_sync!(op_request_invocation_take),
         OpDecl::async_byte_read("op_request_body_read", op_request_body_read),
@@ -324,12 +344,16 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_sync!(op_http_response_close),
         op_async!(op_service_binding_fetch),
         op_sync!(op_service_binding_abort),
-        op_sync!(op_cache_match_hot),
+        op_sync!(op_cache_match_hot).with_fast_sync(FastSyncOp::Str3U32x2(cache_match_fast)),
+        op_sync!(op_cache_hit_materialize),
+        op_sync!(op_cache_hit_drop).with_fast_sync(FastSyncOp::U32(cache_hit_drop_fast)),
+        op_sync!(op_try_response_complete_cache_hit_done)
+            .with_fast_sync(FastSyncOp::U32x5(try_response_complete_cache_hit_fast)),
         op_async!(op_cache_match),
         op_async!(op_cache_put),
         op_async!(op_cache_delete),
         op_sync!(op_cache_revalidate),
-        op_sync!(op_kv_get_cached),
+        op_sync!(op_kv_get_cached).with_fast_sync(FastSyncOp::Str2(kv_get_cached_fast)),
         op_async!(op_kv_get),
         op_async!(op_kv_put),
         op_async!(op_kv_put_bytes),
@@ -343,12 +367,13 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_async!(op_memory_atomic_begin),
         op_sync!(op_memory_request_scope_close),
         op_sync!(op_memory_bytes_take),
-        op_sync!(op_memory_read_begin_cached),
+        op_sync!(op_memory_read_begin_cached)
+            .with_fast_sync(FastSyncOp::U32Str2(memory_read_begin_fast)),
         op_async!(op_memory_read_begin),
-        op_sync!(op_memory_read_get_fast),
+        op_sync!(op_memory_read_get_fast).with_fast_sync(FastSyncOp::U32Str(memory_read_get_fast)),
         op_sync!(op_memory_read_get),
         op_sync!(op_memory_read_list),
-        op_sync!(op_memory_read_close),
+        op_sync!(op_memory_read_close).with_fast_sync(FastSyncOp::U32(memory_read_close_fast)),
         op_async!(op_memory_batch_begin),
         op_sync!(op_memory_batch_get_fast),
         op_sync!(op_memory_batch_get),

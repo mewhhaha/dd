@@ -437,7 +437,10 @@ fn has_open_memory_transaction(runtime: &dd_v8::JsRuntime) -> bool {
     let command_open = op_state
         .try_borrow::<crate::ops::MemoryCommandHandles>()
         .is_some_and(|handles| !handles.is_empty());
-    batch_open || read_open || command_open
+    let fast_read_open = op_state
+        .try_borrow::<crate::ops::ActiveFastMemoryRead>()
+        .is_some_and(|read| read.0.is_some());
+    batch_open || read_open || fast_read_open || command_open
 }
 
 async fn store_hibernated_image(
@@ -706,6 +709,8 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             op_state.put(crate::ops::MemoryByteHandles::default());
                             op_state.put(crate::ops::MemoryBatchHandles::default());
                             op_state.put(crate::ops::MemoryReadHandles::default());
+                            op_state.put(crate::ops::ActiveFastMemoryRead::default());
+                            op_state.put(crate::ops::FrozenClockBoundary::default());
                             op_state.put(crate::ops::MemoryHandlesTouched::default());
                             op_state.put(crate::ops::MemoryRequestScopes::default());
                             op_state.put(crate::ops::ActiveRequestContextHandles::default());
@@ -715,6 +720,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             op_state.put(isolate_request_context);
                             op_state.put(crate::ops::KvLocalL1::default());
                             op_state.put(crate::ops::CacheLocalL1::default());
+                            op_state.put(crate::ops::PreparedCacheHits::default());
                             op_state.put(crate::ops::MemoryLocalL1::new(isolate_id as usize));
                             op_state.put(execution_limits.clone());
                             op_state.put(crate::ops::ServiceFetchAborts::default());

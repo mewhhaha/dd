@@ -193,7 +193,7 @@ const runMemoryTxnWithBatch = async (
       if (closeLeaseHandle > 0 && current.memoryRequestScopeHandle === closeLeaseHandle) {
         current.memoryRequestScopeHandle = 0;
       }
-      syncFrozenTimeNow();
+      syncFrozenTime();
       throw error;
     }
     if (closeLeaseHandle > 0 && current.memoryRequestScopeHandle === closeLeaseHandle) {
@@ -227,7 +227,7 @@ const executeMemoryTransaction = async (
   try {
     beginRes = await beginPending;
   } catch (error) {
-    syncFrozenTimeNow();
+    syncFrozenTime();
     if (isMemoryStorageFailure(error)) {
       return await failMemoryEntry(entry, error);
     }
@@ -404,12 +404,27 @@ let workerDeployment = null;
 
 // The requests still running, by request context handle, for
 // dd.abortWorkerRequestHandle.
+let inflightRequest;
 const inflightRequests = new SafeMap();
+let pendingWaitUntilCount = 0;
+let activeCacheBypassStaleCount = 0;
+
+dd.cacheBypassStale = () => (activeCacheBypassStaleCount > 0 || pendingWaitUntilCount > 0)
+  && currentRequestContext(false)?.cacheBypassStale === true;
+
+const setStartTimeForRequest = (nowMs, perfMs) => {
+  if (inflightRequest === undefined && inflightRequests.size === 0 && pendingWaitUntilCount === 0) {
+    setRequestStartTime(nowMs, perfMs);
+  } else {
+    setTime(nowMs, perfMs);
+  }
+};
 
 // Abort commands run on this isolate after the current guest call returns.
 const trackInflightRequest = (requestContext) => {
   if (!requestContext.inflight && requestContext.requestContextHandle > 0) {
-    inflightRequests.set(requestContext.requestContextHandle, requestContext);
+    if (inflightRequest === undefined) inflightRequest = requestContext;
+    else inflightRequests.set(requestContext.requestContextHandle, requestContext);
     requestContext.inflight = true;
   }
 };
@@ -423,8 +438,13 @@ const cleanupRequestResources = (requestContext) => {
     } catch {
     }
   }
+  if (requestContext.bypassTracked) {
+    requestContext.bypassTracked = false;
+    activeCacheBypassStaleCount -= 1;
+  }
   if (requestContext.inflight) {
-    inflightRequests.delete(requestContext.requestContextHandle);
+    if (inflightRequest === requestContext) inflightRequest = undefined;
+    else inflightRequests.delete(requestContext.requestContextHandle);
     requestContext.inflight = false;
   }
 };
@@ -434,9 +454,12 @@ const finishWaitUntilWork = (requestContext) => {
     emitWaitUntilDone(requestContext);
     return;
   }
-  PromisePrototypeThen(waitForWaitUntils(requestContext), () => {
+  pendingWaitUntilCount += 1;
+  const done = () => {
+    pendingWaitUntilCount -= 1;
     emitWaitUntilDone(requestContext);
-  });
+  };
+  PromisePrototypeThen(waitForWaitUntils(requestContext), done, done);
 };
 
 const failRequestOutcome = (requestContext, error) => {
@@ -611,6 +634,8 @@ const completeStreamOrAsyncResponse = async (
 };
 
 const tryCompleteFlatText = op_try_response_complete_stream_inline.tryFlatText;
+const tryCompleteFlatTextDone = op_try_response_complete_stream_inline.tryFlatTextDone;
+const tryCompleteCacheHit = op_try_response_complete_cache_hit_done.fast;
 const tryCompleteKnownDone = op_try_response_complete_stream_inline.tryKnownDone;
 
 // Completes a settled worker response, using the zero-stream inline path for
@@ -642,39 +667,75 @@ const flattenResponseHeaders = (headers) => {
   return out;
 };
 
-const completeSettledResponse = (requestContext, response, provenDefaultText, provenKind = 0) => {
+const completeSettledResponse = (
+  requestContext,
+  response,
+  provenDefaultText,
+  provenKind = 0,
+  provenStatus = 200,
+  provenFlatHeaders = null,
+) => {
   try {
     let staticBody = provenDefaultText;
-    let headers = provenKind === 1 ? defaultJsonResponseHeader : defaultTextResponseHeader;
-    let status = 200;
+    let headers = provenKind === 1
+      ? defaultJsonResponseHeader
+      : provenKind === 2
+        ? defaultHtmlResponseHeader
+        : provenKind === 3
+          ? ""
+          : provenKind === -1
+            ? provenFlatHeaders
+            : defaultTextResponseHeader;
+    let status = provenStatus;
     let isWebSocketAcceptResponse = false;
     if (provenDefaultText === undefined) {
       if (requestContext.streamResponse) {
         staticBody = tryTakeDefaultResponseText(response);
-        if (staticBody !== undefined && getLastDefaultResponseKind() === 1) {
-          headers = defaultJsonResponseHeader;
+        if (staticBody !== undefined) {
+          const kind = getLastDefaultResponseKind();
+          status = getLastDefaultResponseStatus();
+          headers = kind === 1
+            ? defaultJsonResponseHeader
+            : kind === 2
+              ? defaultHtmlResponseHeader
+              : kind === 3
+                ? ""
+                : kind === -1
+                  ? getLastDefaultResponseFlatHeaders()
+                  : defaultTextResponseHeader;
         } else if (
-          staticBody === undefined
-          && requestContext.requestBodyStreamHandle === 0
+          requestContext.requestBodyStreamHandle === 0
           && requestContext.method !== "HEAD"
           && !isRequestAborted(requestContext)
         ) {
           const cached = tryPeekCachedPreparedResponse(response);
           if (cached !== undefined) {
             const finish = requestContext.rootContext.waitUntilPromises === null;
-            const time = op_try_response_complete_prepared_inline(
-              requestContext.completionHandle,
-              requestContext.requestContextHandle,
-              requestContext.memoryRequestScopeHandle,
-              cached.status,
-              cached.bodyHandle,
-              finish ? 1 : 0,
-              cached.flatHeaders,
-            );
-            if (time !== null) {
+            const hitHandle = cached.cacheHitHandle;
+            let time = null;
+            let delivered;
+            if (hitHandle > 0) {
+              const fast = tryCompleteCacheHit(
+                requestContext.completionHandle, requestContext.requestContextHandle,
+                requestContext.memoryRequestScopeHandle, hitHandle, finish ? 1 : 0,
+              );
+              delivered = fast ?? op_try_response_complete_cache_hit_done(
+                requestContext.completionHandle, requestContext.requestContextHandle,
+                requestContext.memoryRequestScopeHandle, hitHandle, finish ? 1 : 0,
+              );
+              if (delivered && !finish) markFrozenClockPending();
+            } else {
+              time = op_try_response_complete_prepared_inline(
+                requestContext.completionHandle, requestContext.requestContextHandle,
+                requestContext.memoryRequestScopeHandle, cached.status, cached.bodyHandle,
+                finish ? 1 : 0, cached.flatHeaders,
+              );
+              delivered = time !== null;
+            }
+            if (delivered) {
               consumeCachedPreparedResponse(cached);
               cleanupRequestResources(requestContext);
-              setTime(time[0], time[1]);
+              if (time !== null) setTime(time[0], time[1]);
               if (finish) {
                 requestContext.memoryRequestScopeHandle = 0;
                 requestContext.requestContextHandle = 0;
@@ -726,23 +787,39 @@ const completeSettledResponse = (requestContext, response, provenDefaultText, pr
       const length = text ? body.length : byteLength(body);
       if (length <= 64 * 1024 && (!length || !isRequestAborted(requestContext))) {
         const finish = requestContext.rootContext.waitUntilPromises === null;
-        if (
-          finish
-          && text
-          && (headers === defaultTextResponseHeader || headers === defaultJsonResponseHeader)
-          && tryCompleteKnownDone(
-            requestContext.completionHandle,
-            requestContext.requestContextHandle,
-            requestContext.memoryRequestScopeHandle,
-            status,
-            headers === defaultTextResponseHeader ? 0 : 1,
-            body,
-          )
-        ) {
-          cleanupRequestResources(requestContext);
-          requestContext.memoryRequestScopeHandle = 0;
-          requestContext.requestContextHandle = 0;
-          return;
+        if (finish && text && typeof headers === "string") {
+          const known = headers === defaultTextResponseHeader
+            ? 0
+            : headers === defaultJsonResponseHeader
+              ? 1
+              : headers === defaultHtmlResponseHeader
+                ? 2
+                : headers === ""
+                  ? 3
+                  : -1;
+          const completedDone = known >= 0
+            ? tryCompleteKnownDone(
+                requestContext.completionHandle,
+                requestContext.requestContextHandle,
+                requestContext.memoryRequestScopeHandle,
+                status,
+                known,
+                body,
+              )
+            : tryCompleteFlatTextDone(
+                requestContext.completionHandle,
+                requestContext.requestContextHandle,
+                requestContext.memoryRequestScopeHandle,
+                status,
+                headers,
+                body,
+              );
+          if (completedDone) {
+            cleanupRequestResources(requestContext);
+            requestContext.memoryRequestScopeHandle = 0;
+            requestContext.requestContextHandle = 0;
+            return;
+          }
         }
         const complete = text && typeof headers === "string"
           ? tryCompleteFlatText : op_try_response_complete_stream_inline;
@@ -923,6 +1000,10 @@ const executeWorker = (
   if (worker === undefined) {
     throw new Error("Worker is not installed");
   }
+  if (requestContext.cacheBypassStale) {
+    activeCacheBypassStaleCount += 1;
+    requestContext.bypassTracked = true;
+  }
   const previous = asyncContext.enterWorkerRequest(requestContext);
   try {
     const env = worker === installedWorker
@@ -965,6 +1046,8 @@ const executeWorker = (
       const text = tryTakeDefaultResponseText(outcome, true);
       if (text !== undefined) {
         const kind = getLastDefaultResponseKind();
+        const status = getLastDefaultResponseStatus();
+        const flatHeaders = kind === -1 ? getLastDefaultResponseFlatHeaders() : null;
         if (
           requestContext.rootContext.waitUntilPromises === null
           && requestContext.requestBodyStreamHandle === 0
@@ -972,19 +1055,32 @@ const executeWorker = (
           && requestContext.method !== "HEAD"
           && text.length <= 64 * 1024
           && (!text.length || !isRequestAborted(requestContext))
-          && tryCompleteKnownDone(
-            requestContext.completionHandle,
-            requestContext.requestContextHandle,
-            0,
-            200,
-            kind,
-            text,
-          )
+          && (kind >= 0
+            ? tryCompleteKnownDone(
+                requestContext.completionHandle,
+                requestContext.requestContextHandle,
+                0,
+                status,
+                kind,
+                text,
+              )
+            : tryCompleteFlatTextDone(
+                requestContext.completionHandle,
+                requestContext.requestContextHandle,
+                0,
+                status,
+                flatHeaders,
+                text,
+              ))
         ) {
+          if (requestContext.bypassTracked) {
+            requestContext.bypassTracked = false;
+            activeCacheBypassStaleCount -= 1;
+          }
           requestContext.requestContextHandle = 0;
           return;
         }
-        completeSettledResponse(requestContext, undefined, text, kind);
+        completeSettledResponse(requestContext, undefined, text, kind, status, flatHeaders);
         return;
       }
     }
@@ -1048,7 +1144,7 @@ dd.executeWorkerHandle = (requestHandle) => {
   if (descriptor === null || descriptor === undefined) {
     throw new Error(`Request handle ${requestHandle} is unavailable`);
   }
-  setTime(descriptor[14], descriptor[15]);
+  setStartTimeForRequest(descriptor[14], descriptor[15]);
   const bodyHandle = descriptor[6];
   const body = bodyHandle > 0 ? fromBlobRef(op_blob_take_http_body(bodyHandle), "") : null;
   executeWorker(new RequestContext(
@@ -1075,7 +1171,7 @@ dd.executeWorkerDirect = (
   method,
   headers,
 ) => {
-  setTime(nowMs, perfMs);
+  setStartTimeForRequest(nowMs, perfMs);
   const normalizedMethod = method ?? DIRECT_METHODS[methodCode];
   executeWorker(new RequestContext(
     requestId, null, requestContextHandle, completionHandle, memoryRequestScopeHandle,
@@ -1106,7 +1202,7 @@ dd.executeWorkerPacked = (
   inputRequestId,
   headers,
 ) => {
-  setTime(nowMs, perfMs);
+  setStartTimeForRequest(nowMs, perfMs);
   const method = DIRECT_METHODS[methodCode];
   executeWorker(new RequestContext(
     requestId, null, requestContextHandle, completionHandle, 0, 0,
@@ -1166,7 +1262,8 @@ dd.abortWorkerRequestHandle = (requestContextHandle) => {
   if (handle === 0) {
     return false;
   }
-  const inflight = inflightRequests.get(handle);
+  const inflight = inflightRequest?.requestContextHandle === handle
+    ? inflightRequest : inflightRequests.get(handle);
   if (!inflight) {
     return false;
   }

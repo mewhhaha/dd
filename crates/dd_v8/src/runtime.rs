@@ -1243,6 +1243,50 @@ fn js_string_literal(s: &str) -> String {
     out
 }
 
+// Host arguments arrive as borrowed UTF-16 slices. Short keys decode on
+// the stack. The handler borrows UTF-8 for the duration of a single call.
+struct FastOpText {
+    bytes: [u8; 256],
+    len: usize,
+    owned: Option<String>,
+}
+
+impl FastOpText {
+    fn decode(units: &[u16]) -> Option<Self> {
+        let mut text = Self {
+            bytes: [0; 256],
+            len: 0,
+            owned: None,
+        };
+        let mut units_read = 0;
+        text.len = 0;
+        if units.len() <= text.bytes.len() {
+            for ch in char::decode_utf16(units.iter().copied()) {
+                let ch = ch.ok()?;
+                let end = text.len + ch.len_utf8();
+                let Some(dest) = text.bytes.get_mut(text.len..end) else {
+                    break;
+                };
+                ch.encode_utf8(dest);
+                text.len = end;
+                units_read += ch.len_utf16();
+            }
+            if units_read == units.len() {
+                return Some(text);
+            }
+        }
+        text.owned = Some(utf16_to_string_strict(units)?);
+        Some(text)
+    }
+
+    fn as_str(&self) -> &str {
+        self.owned.as_deref().unwrap_or_else(|| {
+            // SAFETY: decode only writes complete UTF-8 code points.
+            unsafe { std::str::from_utf8_unchecked(&self.bytes[..self.len]) }
+        })
+    }
+}
+
 fn build_op_specs_json(ops: &[OpDecl]) -> String {
     let mut out = String::from("[");
     for (i, op) in ops.iter().enumerate() {
@@ -1262,6 +1306,10 @@ fn build_op_specs_json(ops: &[OpDecl]) -> String {
         out.push_str(&js_string_literal(op.name));
         out.push(',');
         out.push_str(&kind.to_string());
+        if let Some(handler) = op.fast_sync {
+            out.push(',');
+            out.push_str(&handler.shape().to_string());
+        }
         out.push(']');
     }
     out.push(']');
@@ -3833,16 +3881,121 @@ fn register_dd_foreigns(
             .map_err(|error| Error::new(format!("register_foreign {name}: {error}")))?;
     }
 
+    for (shape, &(name, types, result_type)) in crate::foreign::FAST_OPS.iter().enumerate() {
+        embedded
+            .register_foreign_borrowed(linker, "dd", name, move |caller, args| {
+                use crate::foreign::FastResultType;
+                use crate::ops::{FastSyncOp, FastSyncValue};
+
+                let result = (|| {
+                    let ptr = caller.data().user_data::<StatePtr>()?.0;
+                    // SAFETY: Foreign calls run synchronously in the owning runtime.
+                    let state = unsafe { &*ptr };
+                    let op = state.ops.get(args.number(0).ok()? as usize)?.fast_sync?;
+                    if op.shape() != shape {
+                        return None;
+                    }
+                    let mut budget = state
+                        .max_op_argument_bytes
+                        .checked_sub(types.len() * serde_v8::VALUE_COST)?;
+                    let mut transfer_budget = state.max_op_argument_bytes;
+                    let number = |i| {
+                        let value = args.number(i).ok()?;
+                        let integer = value as u32;
+                        (f64::from(integer) == value && !value.is_sign_negative())
+                            .then_some(integer)
+                    };
+                    let mut string = |i| {
+                        let text = args
+                            .with_utf16(caller, i, |units| {
+                                transfer_budget =
+                                    transfer_budget.checked_sub(units.len().checked_mul(2)?)?;
+                                FastOpText::decode(units)
+                            })
+                            .ok()??;
+                        budget = budget.checked_sub(text.as_str().len())?;
+                        Some(text)
+                    };
+                    let mut state = state.op_state.borrow_mut();
+                    match op {
+                        FastSyncOp::NumberPair(op) => op(&mut state),
+                        FastSyncOp::Str2(op) => {
+                            op(&mut state, string(1)?.as_str(), string(2)?.as_str())
+                        }
+                        FastSyncOp::U32Str2(op) => op(
+                            &mut state,
+                            number(1)?,
+                            string(2)?.as_str(),
+                            string(3)?.as_str(),
+                        ),
+                        FastSyncOp::U32Str(op) => op(&mut state, number(1)?, string(2)?.as_str()),
+                        FastSyncOp::U32(op) => op(&mut state, number(1)?),
+                        FastSyncOp::Str3U32x2(op) => op(
+                            &mut state,
+                            string(1)?.as_str(),
+                            string(2)?.as_str(),
+                            string(3)?.as_str(),
+                            number(4)?,
+                            number(5)?,
+                        ),
+                        FastSyncOp::U32x5(op) => op(
+                            &mut state,
+                            number(1)?,
+                            number(2)?,
+                            number(3)?,
+                            number(4)?,
+                            number(5)?,
+                        ),
+                        FastSyncOp::Str(op) => op(&mut state, string(1)?.as_str()),
+                    }
+                })();
+                // Scriptw imports have fixed result types. Lone surrogates
+                // cannot collide with results from Rust UTF-8 strings.
+                Ok(match (result_type, result) {
+                    (FastResultType::Text, Some(FastSyncValue::Text(text))) => {
+                        ForeignValue::StringUtf16(text)
+                    }
+                    (FastResultType::Text, Some(FastSyncValue::Null)) => {
+                        ForeignValue::StringUtf16(vec![0xd801])
+                    }
+                    (FastResultType::Text, Some(FastSyncValue::Undefined)) => {
+                        ForeignValue::StringUtf16(vec![0xd802])
+                    }
+                    (FastResultType::Text, _) => ForeignValue::StringUtf16(vec![0xd800]),
+                    (FastResultType::NumberPair, Some(FastSyncValue::NumberPair(pair))) => {
+                        ForeignValue::NumberPair(pair)
+                    }
+                    (FastResultType::NumberPair, _) => ForeignValue::NumberPair([-1.0, 0.0]),
+                    (FastResultType::Number, Some(FastSyncValue::Number(number))) => {
+                        ForeignValue::Number(f64::from(number))
+                    }
+                    (FastResultType::Bool, Some(FastSyncValue::Bool(value))) => {
+                        ForeignValue::Number(if value { 1.0 } else { 0.0 })
+                    }
+                    _ => ForeignValue::Number(-1.0),
+                })
+            })
+            .map_err(|error| Error::new(format!("register_foreign {name}: {error}")))?;
+    }
+
     #[derive(Clone, Copy)]
     enum InlineResponseMode {
         Text,
+        TextDone,
         Bytes,
         KnownText,
         KnownTextDone,
     }
 
+    #[derive(Clone, Copy)]
+    enum KnownHeader {
+        ContentType(&'static str),
+        Empty,
+    }
+
     for (name, mode) in [
         ("call_sync_resp_inline", InlineResponseMode::Text),
+        ("call_sync_resp_inline_done", InlineResponseMode::TextDone),
         ("call_sync_resp_inline_bytes", InlineResponseMode::Bytes),
         (
             "call_sync_resp_inline_known_text",
@@ -3855,7 +4008,10 @@ fn register_dd_foreigns(
     ] {
         embedded
             .register_foreign_borrowed(linker, "dd", name, move |caller, args| {
-                let done_only = matches!(mode, InlineResponseMode::KnownTextDone);
+                let done_only = matches!(
+                    mode,
+                    InlineResponseMode::KnownTextDone | InlineResponseMode::TextDone
+                );
                 let fallback = || {
                     if done_only {
                         ForeignValue::Number(-1.0)
@@ -3910,9 +4066,13 @@ fn register_dd_foreigns(
                 let known_header = if known_text {
                     let code = args.number(5)?;
                     if code == 0.0 {
-                        Some("text/plain;charset=UTF-8")
+                        Some(KnownHeader::ContentType("text/plain;charset=UTF-8"))
                     } else if code == 1.0 {
-                        Some("application/json")
+                        Some(KnownHeader::ContentType("application/json"))
+                    } else if code == 2.0 {
+                        Some(KnownHeader::ContentType("text/html; charset=utf-8"))
+                    } else if code == 3.0 {
+                        Some(KnownHeader::Empty)
                     } else {
                         return Ok(fallback());
                     }
@@ -3921,10 +4081,12 @@ fn register_dd_foreigns(
                 };
                 // Charge the same UTF-16 transfer size including the
                 // separator, before allocating host buffers.
-                let header_size = if let Some(value) = known_header {
-                    (CONTENT_TYPE.len() + 1 + value.len()) * 2
-                } else {
-                    args.utf16_len(&*caller, 5)?.saturating_mul(2)
+                let header_size = match known_header {
+                    Some(KnownHeader::ContentType(value)) => {
+                        (CONTENT_TYPE.len() + 1 + value.len()) * 2
+                    }
+                    Some(KnownHeader::Empty) => 0,
+                    None => args.utf16_len(&*caller, 5)?.saturating_mul(2),
                 };
                 let body_size = if binary {
                     args.bytes_len(&*caller, 6)?
@@ -3935,14 +4097,22 @@ fn register_dd_foreigns(
                     return Ok(fallback());
                 }
 
-                let headers = if let Some(value) = known_header {
-                    let budget = 10 * serde_v8::VALUE_COST + CONTENT_TYPE.len() + value.len();
-                    if budget > state.max_op_argument_bytes {
-                        return Ok(fallback());
+                let headers = match known_header {
+                    Some(KnownHeader::ContentType(value)) => {
+                        let budget = 10 * serde_v8::VALUE_COST + CONTENT_TYPE.len() + value.len();
+                        if budget > state.max_op_argument_bytes {
+                            return Ok(fallback());
+                        }
+                        Some((InlineResponseHeaders::KnownContentType(value), budget))
                     }
-                    Some((InlineResponseHeaders::KnownContentType(value), budget))
-                } else {
-                    args.with_utf16(caller, 5, |flat| {
+                    Some(KnownHeader::Empty) => {
+                        let budget = 7 * serde_v8::VALUE_COST;
+                        if budget > state.max_op_argument_bytes {
+                            return Ok(fallback());
+                        }
+                        Some((InlineResponseHeaders::Custom(Vec::new()), budget))
+                    }
+                    None => args.with_utf16(caller, 5, |flat| {
                         let mut headers = Vec::new();
                         let mut budget = 7 * serde_v8::VALUE_COST;
                         if flat.is_empty() {
@@ -3963,7 +4133,7 @@ fn register_dd_foreigns(
                             headers.push((name, value));
                         }
                         Some((InlineResponseHeaders::Custom(headers), budget))
-                    })?
+                    })?,
                 };
                 let Some((headers, budget)) = headers else {
                     return Ok(fallback());
@@ -3990,6 +4160,7 @@ fn register_dd_foreigns(
                     headers,
                     body,
                     finish_wait_until: done_only || args.number(7)? != 0.0,
+                    done_only,
                 };
                 // Negative wall-clock sentinels carry the two existing handoffs.
                 let completed = complete(&mut state.op_state.borrow_mut(), response);

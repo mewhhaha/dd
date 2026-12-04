@@ -1,6 +1,6 @@
 //! WHATWG URL bindings. A parsed record is owned by the guest and survives a store snapshot.
 
-use dd_v8::{JsBuffer, OpError, OpState};
+use dd_v8::{FastSyncValue, JsBuffer, OpError, OpState};
 use serde::Serialize;
 use url::{Url, form_urlencoded, quirks};
 
@@ -35,6 +35,43 @@ impl From<Url> for UrlRecord {
             href: url.into(),
         }
     }
+}
+
+/// Fast borrowed parse for canonical ASCII `http(s)` URLs without userinfo or
+/// empty query/fragment delimiters. Returns 5 UTF-16 slice offsets into `input`
+/// (`[proto_end, hostname_end, host_end, path_end, search_end]`), avoiding JSON
+/// serialization and eager allocation of unused URL components.
+pub(super) fn url_parse_fast(_state: &mut OpState, input: &str) -> Option<FastSyncValue> {
+    if input.len() > 4096 || !input.is_ascii() {
+        return None;
+    }
+    let url = Url::parse(input).ok()?;
+    if url.as_str() != input
+        || !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query() == Some("")
+        || url.fragment() == Some("")
+    {
+        return None;
+    }
+    let proto_end = url.scheme().len() + 1;
+    let host_start = proto_end + 2;
+    let hostname_end = host_start + quirks::hostname(&url).len();
+    let host_end = host_start + quirks::host(&url).len();
+    let path_end = host_end + quirks::pathname(&url).len();
+    let search_end = path_end + quirks::search(&url).len();
+    let hash_len = quirks::hash(&url).len();
+    if search_end + hash_len != input.len() {
+        return None;
+    }
+    Some(FastSyncValue::Text(vec![
+        proto_end as u16,
+        hostname_end as u16,
+        host_end as u16,
+        path_end as u16,
+        search_end as u16,
+    ]))
 }
 
 /// Modes 0 and 1 parse absolute and relative URLs. The other modes update a component.

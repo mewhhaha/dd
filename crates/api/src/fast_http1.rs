@@ -860,7 +860,13 @@ async fn write_worker_response(
         write_buf.extend_from_slice(content_type.as_bytes());
         write_buf.extend_from_slice(b"\r\n");
     }
-    let saw_date = if output.headers.is_empty() {
+    let saw_date = if let Some(shared) = output.shared_headers.as_deref() {
+        if shared.is_empty() {
+            false
+        } else {
+            write_safe_worker_headers(write_buf, shared)
+        }
+    } else if output.headers.is_empty() {
         false
     } else {
         write_safe_worker_headers(write_buf, &output.headers)
@@ -876,15 +882,7 @@ async fn write_worker_response(
             push_usize_ascii(write_buf, bytes.len());
             write_buf.extend_from_slice(b"\r\n");
         }
-        if !saw_date {
-            write_buf.extend_from_slice(b"date: ");
-            write_buf.extend_from_slice(&cached_http_date());
-            write_buf.extend_from_slice(b"\r\n");
-        }
-        if close_after {
-            write_buf.extend_from_slice(b"connection: close\r\n");
-        }
-        write_buf.extend_from_slice(b"\r\n");
+        finish_response_head(write_buf, saw_date, close_after);
 
         if body_forbidden || bytes.is_empty() {
             write_all_with_timeout(stream, write_buf).await
@@ -898,15 +896,7 @@ async fn write_worker_response(
         if !body_forbidden {
             write_buf.extend_from_slice(b"transfer-encoding: chunked\r\n");
         }
-        if !saw_date {
-            write_buf.extend_from_slice(b"date: ");
-            write_buf.extend_from_slice(&cached_http_date());
-            write_buf.extend_from_slice(b"\r\n");
-        }
-        if close_after {
-            write_buf.extend_from_slice(b"connection: close\r\n");
-        }
-        write_buf.extend_from_slice(b"\r\n");
+        finish_response_head(write_buf, saw_date, close_after);
         write_all_with_timeout(stream, write_buf).await?;
 
         if !body_forbidden {
@@ -931,6 +921,20 @@ async fn write_worker_response(
         }
         Ok(())
     }
+}
+
+#[inline]
+fn finish_response_head(out: &mut Vec<u8>, saw_date: bool, close_after: bool) {
+    if !saw_date {
+        out.extend_from_slice(b"date: ");
+        out.extend_from_slice(&cached_http_date());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(if close_after {
+        b"connection: close\r\n\r\n"
+    } else {
+        b"\r\n"
+    });
 }
 
 async fn write_error_response(

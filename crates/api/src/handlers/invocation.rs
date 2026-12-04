@@ -1359,6 +1359,11 @@ pub(crate) fn build_tracked_worker_stream_response(
             HeaderValue::from_static(content_type),
         );
     }
+    if let Some(shared) = worker_response.shared_headers
+        && !shared.is_empty()
+    {
+        append_safe_worker_headers(response.headers_mut(), shared.to_vec());
+    }
     if !worker_response.headers.is_empty() {
         append_safe_worker_headers(response.headers_mut(), worker_response.headers);
     }
@@ -1399,6 +1404,11 @@ fn build_worker_stream_response(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static(content_type),
         );
+    }
+    if let Some(shared) = worker_response.shared_headers
+        && !shared.is_empty()
+    {
+        append_safe_worker_headers(response.headers_mut(), shared.to_vec());
     }
     if !worker_response.headers.is_empty() {
         append_safe_worker_headers(response.headers_mut(), worker_response.headers);

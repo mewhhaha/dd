@@ -110,6 +110,7 @@ impl WorkerManager {
                 .send(Ok(WorkerStreamOutput {
                     status,
                     headers,
+                    shared_headers: None,
                     known_content_type: None,
                     body: WorkerStreamBody::new(body, completed),
                 }))
@@ -384,6 +385,7 @@ impl WorkerManager {
                         output: WorkerStreamOutput {
                             status: output.status,
                             headers: output.headers,
+                            shared_headers: None,
                             known_content_type,
                             body: WorkerStreamBody::completed_admitted(body, body_permit),
                         },

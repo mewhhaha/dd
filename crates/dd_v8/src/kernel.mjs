@@ -7,6 +7,7 @@ import {
   start_async_str,
   /* direct op imports */
   call_sync_resp_inline,
+  call_sync_resp_inline_done,
   call_sync_resp_inline_bytes,
   call_sync_resp_inline_known_text,
   call_sync_resp_inline_known_text_done,
@@ -314,17 +315,20 @@ if (typeof _globalThis.console !== "object" || _globalThis.console === null) {
 
 // ---- Proxy tracking (for op_is_proxy / op_proxy_details without firing traps) ----
 const _proxyDetails = new _WeakMap();
+let _hasAnyProxy = false;
 function _TrackedProxy(target, handler) {
   if (!new.target) {
     throw new _TypeError("Constructor Proxy requires 'new'");
   }
   const p = new _Proxy(target, handler);
+  _hasAnyProxy = true;
   _call(_WeakMapSet, _proxyDetails, p, [target, handler]);
   return p;
 }
 _TrackedProxy.revocable = function revocable(target, handler) {
   const rec = _ProxyRevocable(target, handler);
   const entry = [target, handler];
+  _hasAnyProxy = true;
   _call(_WeakMapSet, _proxyDetails, rec.proxy, entry);
   const origRevoke = rec.revoke;
   return {
@@ -430,7 +434,7 @@ function _isPromise(v) {
   }
 }
 function _isProxy(v) {
-  return (typeof v === "object" || typeof v === "function") && v !== null &&
+  return _hasAnyProxy && (typeof v === "object" || typeof v === "function") && v !== null &&
     _call(_WeakMapHas, _proxyDetails, v);
 }
 function _isNativeError(v) {
@@ -2549,7 +2553,9 @@ function _makeSyncOp(opId, name) {
         __proto__: null,
         value(comp, reqCtx, memScope, status, flat, body, finish) {
           const known = flat === "content-type\0text/plain;charset=UTF-8" ? 0
-            : flat === "content-type\0application/json" ? 1 : -1;
+            : flat === "content-type\0application/json" ? 1
+            : flat === "content-type\0text/html; charset=utf-8" ? 2
+            : flat === "" ? 3 : -1;
           if (known >= 0 && typeof body === "string") {
             // The typed import needs Numbers. The host decoder checks their
             // signed range and charges the same argument budget it will consume.
@@ -2566,6 +2572,17 @@ function _makeSyncOp(opId, name) {
           }
           const result = call_sync_resp_inline(opId, comp, reqCtx, memScope, status, flat, body, finish ? 1 : 0);
           return result[0] >= 0 ? result : null;
+        },
+      });
+      _ObjectDefineProperty(fn, "tryFlatTextDone", {
+        __proto__: null,
+        value(comp, reqCtx, memScope, status, flat, body) {
+          if (typeof body !== "string" || typeof flat !== "string"
+              || !_isI32(comp) || !_isI32(reqCtx) || !_isI32(memScope) || !_isI32(status)
+              || (flat.length + body.length) * 2 > _maxOpArgBytes) {
+            return false;
+          }
+          return call_sync_resp_inline_done(opId, comp, reqCtx, memScope, status, flat, body) >= 0;
         },
       });
       _ObjectDefineProperty(fn, "tryKnownDone", {
@@ -2778,7 +2795,11 @@ export function __dd_init_ops(opSpecsJson, maxArgBytes, asyncContextFn) {
     } else if (kind === 3) {
       obj[name] = _makeRawBufferOp(i, name);
     } else {
-      obj[name] = _makeSyncOp(i, name);
+      const op = _makeSyncOp(i, name);
+      if (spec.length > 2) {
+        _ObjectDefineProperty(op, "fast", { __proto__: null, value: _makeFastSyncOp(i, spec[2]) });
+      }
+      obj[name] = op;
     }
   }
   // Bootstrap can use the native continuation slot directly when both

@@ -11,6 +11,59 @@ pub(in crate::ops) fn op_memory_read_begin_cached(
     binding: String,
     key: String,
 ) -> std::result::Result<(u32, u64, f64), OpError> {
+    let Some(snapshot) = cached_memory_read(state, request_context_handle, &binding, &key)? else {
+        return Ok((0, 0, 0.0));
+    };
+    let handle = state
+        .borrow_mut::<MemoryReadHandles>()
+        .insert(
+            MemoryReadHandle {
+                request_context_handle,
+                snapshot,
+            },
+            MEMORY_MAX_READ_HANDLES_PER_REQUEST,
+        )
+        .map_err(js_error)?;
+    super::mark_memory_handles_touched(state);
+    let time = current_time_boundary();
+    Ok((handle, time.now_ms, time.perf_ms))
+}
+
+pub(in crate::ops) fn memory_read_begin_fast(
+    state: &mut OpState,
+    request_context_handle: u32,
+    binding: &str,
+    key: &str,
+) -> Option<FastSyncValue> {
+    if state
+        .try_borrow::<ActiveFastMemoryRead>()
+        .is_none_or(|read| read.0.is_some())
+        || state
+            .try_borrow::<MemoryReadHandles>()
+            .is_none_or(|handles| {
+                handles.usage(request_context_handle) >= MEMORY_MAX_READ_HANDLES_PER_REQUEST
+            })
+    {
+        return None;
+    }
+    let Some(snapshot) = cached_memory_read(state, request_context_handle, binding, key).ok()?
+    else {
+        return Some(FastSyncValue::Number(0));
+    };
+    state.borrow_mut::<ActiveFastMemoryRead>().0 = Some(MemoryReadHandle {
+        request_context_handle,
+        snapshot,
+    });
+    record_frozen_clock(state, current_time_boundary());
+    Some(FastSyncValue::Number(FAST_MEMORY_READ_HANDLE))
+}
+
+fn cached_memory_read(
+    state: &mut OpState,
+    request_context_handle: u32,
+    binding: &str,
+    key: &str,
+) -> std::result::Result<Option<MemoryReadSnapshot>, OpError> {
     if binding.is_empty() || key.is_empty() || binding.len() + key.len() > 1024 {
         return Err(js_error(PlatformError::bad_request(
             "memory read requires binding and key within 1024 bytes",
@@ -32,7 +85,7 @@ pub(in crate::ops) fn op_memory_read_begin_cached(
     let l1_hit = {
         let store = state.borrow::<MemoryStore>();
         state.try_borrow::<MemoryLocalL1>().and_then(|l1| {
-            let (snapshot, limits_valid) = l1.lookup(store, &binding, &key)?;
+            let (snapshot, limits_valid) = l1.lookup(store, binding, key)?;
             store.record_local_snapshot_hit(l1.isolate_slot());
             Some((MemoryReadSnapshot::Local(snapshot), limits_valid))
         })
@@ -43,17 +96,17 @@ pub(in crate::ops) fn op_memory_read_begin_cached(
     } else {
         let namespace = {
             let worker = &state.borrow::<WorkerCacheNamespace>().0;
-            crate::memory::worker_namespace(worker, &binding)
+            crate::memory::worker_namespace(worker, binding)
         };
         let hit_slot = state
             .try_borrow::<MemoryLocalL1>()
             .map_or(0, MemoryLocalL1::isolate_slot);
         let cached = state
             .borrow::<MemoryStore>()
-            .try_cached_snapshot_with_epoch(&namespace, &key, hit_slot)
+            .try_cached_snapshot_with_epoch(&namespace, key, hit_slot)
             .map_err(|error| OpError::custom(MEMORY_STORAGE_FAILURE, error.to_string()))?;
         let Some(cached) = cached else {
-            return Ok((0, 0, 0.0));
+            return Ok(None);
         };
         let limits_valid = cached.limits_valid;
         let read_snapshot = if let Some(epoch) = cached.l1_epoch
@@ -61,8 +114,8 @@ pub(in crate::ops) fn op_memory_read_begin_cached(
             && let Some(local) = l1.insert(
                 cached.shard,
                 epoch,
-                &binding,
-                &key,
+                binding,
+                key,
                 &cached.snapshot,
                 limits_valid,
             ) {
@@ -82,19 +135,7 @@ pub(in crate::ops) fn op_memory_read_begin_cached(
     if !limits_valid {
         snapshot.validate_limits().map_err(js_error)?;
     }
-    let handle = state
-        .borrow_mut::<MemoryReadHandles>()
-        .insert(
-            MemoryReadHandle {
-                request_context_handle,
-                snapshot,
-            },
-            MEMORY_MAX_READ_HANDLES_PER_REQUEST,
-        )
-        .map_err(js_error)?;
-    super::mark_memory_handles_touched(state);
-    let time = current_time_boundary();
-    Ok((handle, time.now_ms, time.perf_ms))
+    Ok(Some(snapshot))
 }
 
 /// Opens a read handle on the entry's committed snapshot.
@@ -190,7 +231,21 @@ pub(in crate::ops) async fn op_memory_read_begin(
 }
 
 pub(in crate::ops) fn op_memory_read_close(state: &mut OpState, read_handle: u32) {
-    state.borrow_mut::<MemoryReadHandles>().remove(read_handle);
+    if read_handle == FAST_MEMORY_READ_HANDLE {
+        if let Some(active) = state.try_borrow_mut::<ActiveFastMemoryRead>() {
+            active.0 = None;
+        }
+    } else {
+        state.borrow_mut::<MemoryReadHandles>().remove(read_handle);
+    }
+}
+
+pub(in crate::ops) fn memory_read_close_fast(
+    state: &mut OpState,
+    read_handle: u32,
+) -> Option<FastSyncValue> {
+    op_memory_read_close(state, read_handle);
+    Some(FastSyncValue::Number(1))
 }
 
 pub(super) fn memory_snapshot_record(
@@ -213,10 +268,36 @@ pub(super) fn memory_read_handle(
     state: &OpState,
     read_handle: u32,
 ) -> std::result::Result<&MemoryReadHandle, OpError> {
-    state
-        .borrow::<MemoryReadHandles>()
-        .get(read_handle)
-        .ok_or_else(|| OpError::new("memory read handle is invalid"))
+    let handle = if read_handle == FAST_MEMORY_READ_HANDLE {
+        state
+            .try_borrow::<ActiveFastMemoryRead>()
+            .and_then(|active| active.0.as_ref())
+    } else {
+        state.borrow::<MemoryReadHandles>().get(read_handle)
+    };
+    handle.ok_or_else(|| OpError::new("memory read handle is invalid"))
+}
+
+pub(in crate::ops) fn memory_read_get_fast(
+    state: &mut OpState,
+    read_handle: u32,
+    key: &str,
+) -> Option<FastSyncValue> {
+    let read = memory_read_handle(state, read_handle).ok()?;
+    let entries = &read.snapshot.entries;
+    let Ok(index) = entries.binary_search_by(|entry| entry.key.as_str().cmp(key)) else {
+        return Some(FastSyncValue::Null);
+    };
+    let entry = &entries[index];
+    Some(if entry.deleted {
+        FastSyncValue::Null
+    } else if entry.encoding == "utf8"
+        && let Ok(text) = std::str::from_utf8(&entry.value)
+    {
+        FastSyncValue::text(text)
+    } else {
+        FastSyncValue::Undefined
+    })
 }
 
 /// Zero-JSON tagged string fast path for reading a key from an open snapshot:

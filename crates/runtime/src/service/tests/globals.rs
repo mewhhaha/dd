@@ -201,3 +201,64 @@ async fn async_context_store_survives_promise_boundaries_and_nested_runs() {
         "missing:missing"
     );
 }
+
+#[tokio::test]
+#[serial]
+async fn cached_kv_freezes_time_at_lookup_before_synchronous_compute() {
+    let service = test_service(test_pool_config(1, 1, 1)).await;
+    let worker = "cached-kv-frozen-time";
+    service
+        .deploy_with_config(
+            worker.to_owned(),
+            r#"
+export default {
+  async fetch(_request, env) {
+    await env.KV.put("key", "hot");
+    await env.KV.get("key");
+    const hostClock = __dd_internals.core.ops.op_time_now;
+    const before = hostClock();
+    const pending = env.KV.get("key");
+    const after = hostClock();
+    let elapsed;
+    do {
+      // Read the host clock only as the test oracle. It does not update the
+      // worker's frozen clock or yield control to the event loop.
+      elapsed = hostClock().perf_ms - after.perf_ms;
+    } while (elapsed < 20);
+    const date = +new Date();
+    const wall = Date.now();
+    const perf = performance.now();
+    return Response.json({
+      value: await pending,
+      stable: date === wall && wall === Date.now() && perf === performance.now(),
+      wallAtLookup: before.now_ms <= wall && wall <= after.now_ms,
+      perfAtLookup: before.perf_ms <= perf && perf <= after.perf_ms,
+    });
+  },
+};
+"#
+            .to_owned(),
+            DeployConfig {
+                bindings: vec![DeployBinding::Kv {
+                    binding: "KV".to_owned(),
+                }],
+                ..DeployConfig::default()
+            },
+        )
+        .await
+        .expect("deploy cached clock worker");
+    let output = service
+        .invoke(worker.to_owned(), test_invocation())
+        .await
+        .expect("invoke cached clock worker");
+    let payload: Value = serde_json::from_slice(&output.body).expect("clock result");
+    assert_eq!(
+        payload,
+        serde_json::json!({
+            "value": "hot",
+            "stable": true,
+            "wallAtLookup": true,
+            "perfAtLookup": true,
+        })
+    );
+}

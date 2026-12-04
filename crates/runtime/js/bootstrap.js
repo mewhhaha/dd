@@ -14,6 +14,7 @@ const {
   Boolean,
   Date,
   DateNow,
+  DatePrototypeToString,
   Error,
   FunctionPrototypeBind,
   MapPrototypeForEach,
@@ -29,7 +30,9 @@ const {
   PromisePrototypeThen,
   PromiseReject,
   PromiseResolve,
+  Proxy,
   ReflectApply,
+  ReflectConstruct,
   SafeMap,
   String,
   StringPrototypeIndexOf,
@@ -104,6 +107,8 @@ const {
 } = dd.webPrimordials;
 const {
   cachedPreparedResponse,
+  cacheHitResponse,
+  tryPeekFastCacheRequest,
   claimNativeStream,
   headerPairs,
   preparedBodyResponse,
@@ -128,6 +133,7 @@ const {
   op_http_headers_take,
   op_request_body_close,
   op_time_now,
+  op_time_take_frozen,
   op_time_sleep,
 } = core.ops;
 
@@ -208,13 +214,42 @@ const RuntimeTransformStream = requireRuntimeFunction("TransformStream", Transfo
 
 let frozenNowMs = DateNow();
 let frozenPerfMs = 0;
+let frozenClockPending = false;
+const takeFrozenTime = op_time_take_frozen.fast;
+
+function markFrozenClockPending() {
+  frozenClockPending = true;
+}
+
+function pullFrozenClock() {
+  const time = takeFrozenTime();
+  frozenClockPending = false;
+  if (time[0] >= 0) setFrozenTime(time[0], time[1]);
+}
+
+function frozenDateNow() {
+  if (frozenClockPending) pullFrozenClock();
+  return frozenNowMs;
+}
+
+function frozenPerformanceNow() {
+  if (frozenClockPending) pullFrozenClock();
+  return frozenPerfMs;
+}
 
 function ensureAbortGlobals() {
   define("AbortSignal", AbortSignal);
   define("AbortController", AbortController);
 }
 
+function setRequestStartTime(nowMs, perfMs) {
+  frozenClockPending = false;
+  setFrozenTime(nowMs, perfMs);
+}
+
 function setFrozenTime(nowMs, perfMs) {
+  if (frozenClockPending) pullFrozenClock();
+  frozenClockPending = false;
   // Both the host and the request bootstrap call this at every I/O boundary.
   if (perfMs === undefined) perfMs = nowMs;
   const nextNowMs = typeof nowMs === "number" ? nowMs : Number(nowMs);
@@ -236,15 +271,26 @@ ObjectDefineProperty(setFrozenTime, "length", { __proto__: null, value: 1 });
 // monotonic start, so the time origin is the wall time at that start, which
 // keeps timeOrigin + now() equal to Date.now() as the clock moves.
 function ensureFrozenTimeGlobals() {
-  Date.now = () => frozenNowMs;
+  Date.now = frozenDateNow;
+  const FrozenDate = new Proxy(Date, {
+    __proto__: null,
+    construct(target, args, newTarget) {
+      return ReflectConstruct(target, args.length === 0 ? [frozenDateNow()] : args, newTarget);
+    },
+    apply() {
+      return DatePrototypeToString(new Date(frozenDateNow()));
+    },
+  });
+  ObjectDefineProperty(Date.prototype, "constructor", { __proto__: null, value: FrozenDate });
+  define("Date", FrozenDate);
 
   if (globalThis.performance === undefined) {
     define("performance", performance);
   }
-  globalThis.performance.now = () => frozenPerfMs;
+  globalThis.performance.now = frozenPerformanceNow;
   ObjectDefineProperty(globalThis.performance, "timeOrigin", {
     __proto__: null,
-    get: () => frozenNowMs - frozenPerfMs,
+    get: () => frozenDateNow() - frozenPerfMs,
     enumerable: true,
     configurable: true,
   });
@@ -256,8 +302,13 @@ function applyTimeBoundary(boundary) {
   setFrozenTime(boundary.now_ms, boundary.perf_ms);
 }
 
-function syncFrozenTimeBoundary() {
+function advanceFrozenTimeBoundary() {
   applyTimeBoundary(op_time_now());
+}
+
+function syncFrozenTimeBoundary() {
+  if (frozenClockPending) pullFrozenClock();
+  else advanceFrozenTimeBoundary();
 }
 
 function ensureTimerGlobals() {
@@ -290,7 +341,7 @@ function ensureTimerGlobals() {
     while (remaining > 0) {
       const step = MathMin(remaining, 0x7fffffff);
       await op_time_sleep(step);
-      await syncFrozenTimeBoundary();
+      await advanceFrozenTimeBoundary();
       remaining -= step;
     }
   };
@@ -494,7 +545,7 @@ function ensureConsoleGlobal() {
   const { createConsole } = core.loadExtScript("ext:web/console.js");
   const console = createConsole(
     (level, message, indent) => op_console_write(level, message, indent, dd.runtimeRequestId()),
-    () => frozenPerfMs,
+    frozenPerformanceNow,
     (table, indent) => op_console_table(table, indent, dd.runtimeRequestId()),
   );
   if (inspectorConsole !== null && typeof inspectorConsole === "object") {
@@ -628,7 +679,7 @@ function buildHotCacheResponse(encoded, cacheName, method, url, requestHeaders) 
     try {
       handle = requestHeaders && requestHeaders.length > 0 ? op_http_headers_store(requestHeaders) : 0;
       op_cache_revalidate(cacheName, method, url, handle);
-      syncFrozenTimeBoundary();
+      advanceFrozenTimeBoundary();
     } catch (error) {
       if (handle) op_http_headers_take(handle);
       if (bodyHandle > 0) op_http_body_drop(bodyHandle);
@@ -639,6 +690,8 @@ function buildHotCacheResponse(encoded, cacheName, method, url, requestHeaders) 
   return cachedPreparedResponse(status, flatHeaders, bodyHandle, method === "HEAD");
 }
 
+const matchHotCache = op_cache_match_hot.fast;
+
 class Cache {
   constructor(name = "default") {
     this.name = String(name || "default");
@@ -646,11 +699,16 @@ class Cache {
 
   match(request, _options = undefined) {
     const bypass = dd.cacheBypassStale() ? 1 : 0;
-    if (typeof request === "string") {
+    const isString = typeof request === "string";
+    const peek = isString ? undefined : tryPeekFastCacheRequest(request);
+    if (isString || peek !== undefined) {
+      const method = isString ? "GET" : peek.method;
+      const url = isString ? request : peek.url;
       try {
-        const hot = op_cache_match_hot(this.name, "GET", request, 0, bypass);
-        if (hot.length > 0 && hot[0] === "H") {
-          return PromiseResolve(buildHotCacheResponse(hot, this.name, "GET", request, null));
+        const handle = matchHotCache(this.name, method, url, 0, bypass);
+        if (handle > 0) {
+          markFrozenClockPending();
+          return PromiseResolve(cacheHitResponse(handle));
         }
       } catch (error) {
         return PromiseReject(error);
@@ -686,7 +744,7 @@ class Cache {
       if (inputHandle) op_http_headers_take(inputHandle);
       throw error;
     } finally {
-      syncFrozenTimeBoundary();
+      advanceFrozenTimeBoundary();
     }
 
     if (result === null) {
@@ -698,7 +756,7 @@ class Cache {
       try {
         handle = requestHeaders.length > 0 ? op_http_headers_store(requestHeaders) : 0;
         op_cache_revalidate(this.name, method, url, handle);
-        syncFrozenTimeBoundary();
+        advanceFrozenTimeBoundary();
       } catch (error) {
         if (handle) op_http_headers_take(handle);
         op_http_headers_take(result.headers_handle);
@@ -742,7 +800,7 @@ class Cache {
       if (responseHeadersHandle) op_http_headers_take(responseHeadersHandle);
       throw error;
     } finally {
-      syncFrozenTimeBoundary();
+      advanceFrozenTimeBoundary();
     }
   }
 
@@ -760,7 +818,7 @@ class Cache {
       if (inputHandle) op_http_headers_take(inputHandle);
       throw error;
     } finally {
-      syncFrozenTimeBoundary();
+      advanceFrozenTimeBoundary();
     }
   }
 }
@@ -836,8 +894,10 @@ define("CountQueuingStrategy", CountQueuingStrategy);
 define("fetch", fetch);
 define("caches", new CacheStorage());
 dd.setTime = setFrozenTime;
-dd.frozenPerfNow = () => frozenPerfMs;
-dd.syncTimeBoundary = syncFrozenTimeBoundary;
+dd.setRequestStartTime = setRequestStartTime;
+dd.frozenPerfNow = frozenPerformanceNow;
+dd.markFrozenClockPending = markFrozenClockPending;
+dd.syncTimeBoundary = advanceFrozenTimeBoundary;
 dd.syncTimeBoundaryNow = syncFrozenTimeBoundary;
 dd.RECORD = RECORD;
 dd.record = record;

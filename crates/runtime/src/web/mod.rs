@@ -1,6 +1,6 @@
 //! Worker Web API bindings and their native operations.
 
-use dd_v8::{OpDecl, op_sync};
+use dd_v8::{FastSyncOp, OpDecl, op_sync};
 
 mod blob;
 mod crypto;
@@ -26,7 +26,7 @@ include!("scripts.rs");
 pub(crate) fn ops() -> Vec<OpDecl> {
     vec![
         OpDecl::builtin_js("op_load_ext_script"),
-        op_sync!(op_url_record),
+        op_sync!(op_url_record).with_fast_sync(FastSyncOp::Str(url_parse_fast)),
         op_sync!(op_request_url),
         op_sync!(op_request_method),
         op_sync!(op_url_parse_search_params),

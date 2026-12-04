@@ -76,6 +76,11 @@ impl std::ops::Deref for MemoryReadSnapshot {
     }
 }
 
+pub(crate) const FAST_MEMORY_READ_HANDLE: u32 = u32::MAX;
+
+#[derive(Default)]
+pub(crate) struct ActiveFastMemoryRead(pub(crate) Option<MemoryReadHandle>);
+
 pub(crate) type MemoryReadHandles = OwnedHandleTable<MemoryReadHandle>;
 
 pub(crate) struct MemoryReadHandle {
@@ -83,7 +88,7 @@ pub(crate) struct MemoryReadHandle {
     pub(crate) snapshot: MemoryReadSnapshot,
 }
 
-const MEMORY_L1_SETS: usize = 256;
+const MEMORY_L1_SETS: usize = 512;
 const MEMORY_L1_MAX_ENTRY_BYTES: usize = 16 * 1024;
 
 struct MemoryLocalEntry {
@@ -221,6 +226,7 @@ impl MemoryLocalL1 {
 }
 
 impl OwnedHandle for MemoryReadHandle {
+    const RESERVED_HANDLE: u32 = FAST_MEMORY_READ_HANDLE;
     const NAME: &'static str = "memory read handles";
 
     fn owner(&self) -> u32 {

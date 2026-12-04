@@ -116,13 +116,69 @@ pub struct InlineResponse {
     pub headers: InlineResponseHeaders,
     pub body: Vec<u8>,
     pub finish_wait_until: bool,
+    pub done_only: bool,
 }
 
 type InlineResponseFn = fn(&mut OpState, InlineResponse) -> Option<(u64, f64)>;
 
+/// Result of a borrowed sync handler. Returning `None` lets the caller use
+/// the regular op with its normal argument decoding and error handling.
+pub enum FastSyncValue {
+    Text(Vec<u16>),
+    Number(u32),
+    NumberPair([f64; 2]),
+    Bool(bool),
+    Null,
+    Undefined,
+}
+
+impl FastSyncValue {
+    pub fn text(text: &str) -> Self {
+        let units = if text.is_ascii() {
+            text.bytes().map(u16::from).collect()
+        } else {
+            let mut units = Vec::with_capacity(text.len());
+            units.extend(text.encode_utf16());
+            units
+        };
+        Self::Text(units)
+    }
+}
+
+type FastResult = Option<FastSyncValue>;
+
+/// Borrowed sync signatures supported by the host ABI.
+#[derive(Clone, Copy)]
+pub enum FastSyncOp {
+    NumberPair(fn(&mut OpState) -> FastResult),
+    Str2(fn(&mut OpState, &str, &str) -> FastResult),
+    U32Str2(fn(&mut OpState, u32, &str, &str) -> FastResult),
+    U32Str(fn(&mut OpState, u32, &str) -> FastResult),
+    U32(fn(&mut OpState, u32) -> FastResult),
+    Str3U32x2(fn(&mut OpState, &str, &str, &str, u32, u32) -> FastResult),
+    U32x5(fn(&mut OpState, u32, u32, u32, u32, u32) -> FastResult),
+    Str(fn(&mut OpState, &str) -> FastResult),
+}
+
+impl FastSyncOp {
+    pub(crate) fn shape(self) -> usize {
+        match self {
+            Self::NumberPair(_) => 0,
+            Self::Str2(_) => 1,
+            Self::U32Str2(_) => 2,
+            Self::U32Str(_) => 3,
+            Self::U32(_) => 4,
+            Self::Str3U32x2(_) => 5,
+            Self::U32x5(_) => 6,
+            Self::Str(_) => 7,
+        }
+    }
+}
+
 pub struct OpDecl {
     pub(crate) name: &'static str,
     pub(crate) kind: OpKind,
+    pub(crate) fast_sync: Option<FastSyncOp>,
     pub(crate) inline_response: Option<InlineResponseFn>,
     pub(crate) defer_byte_result: bool,
 }
@@ -132,6 +188,7 @@ impl OpDecl {
         Self {
             name,
             kind: OpKind::Sync(op.into_handler(name)),
+            fast_sync: None,
             inline_response: None,
             defer_byte_result: false,
         }
@@ -141,6 +198,7 @@ impl OpDecl {
         Self {
             name,
             kind: OpKind::Async(op.into_handler(name)),
+            fast_sync: None,
             inline_response: None,
             defer_byte_result: false,
         }
@@ -166,6 +224,7 @@ impl OpDecl {
         Self {
             name,
             kind: OpKind::Async(Box::new(handler)),
+            fast_sync: None,
             inline_response: None,
             defer_byte_result: true,
         }
@@ -182,6 +241,7 @@ impl OpDecl {
         Self {
             name,
             kind: OpKind::BuiltinJs,
+            fast_sync: None,
             inline_response: None,
             defer_byte_result: false,
         }
@@ -202,9 +262,16 @@ impl OpDecl {
             kind: OpKind::RawBuffer(Box::new(move |state, buf| {
                 op(&mut state.borrow_mut(), buf).into_wire()
             })),
+            fast_sync: None,
             inline_response: None,
             defer_byte_result: false,
         }
+    }
+
+    pub fn with_fast_sync(mut self, handler: FastSyncOp) -> Self {
+        assert!(matches!(self.kind, OpKind::Sync(_)));
+        self.fast_sync = Some(handler);
+        self
     }
 
     pub fn name(&self) -> &'static str {

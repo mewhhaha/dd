@@ -114,3 +114,56 @@ async fn named_caches_share_global_capacity_budget() {
     assert_eq!(String::from_utf8(b1.body).expect("utf8"), "B:1");
     assert_eq!(String::from_utf8(a2.body).expect("utf8"), "A:2");
 }
+
+#[tokio::test]
+#[serial]
+async fn hot_cache_request_keeps_headers_lazy_and_materializes_escaped_response() {
+    let service = test_service(test_pool_config(1, 1, 1)).await;
+    let worker = "cache-hot-request";
+    service
+        .deploy(
+            worker.to_owned(),
+            r#"
+let saved;
+export default {
+  async fetch(request) {
+    const cache = caches.default;
+    const key = "https://example.com/cached";
+    if (request.url.endsWith("/seed")) {
+      await cache.put(key, new Response("cached", {
+        status: 201,
+        headers: { "cache-control": "max-age=3600", "x-test": "present" },
+      }));
+      await (await cache.match(key)).text();
+      return new Response("seeded");
+    }
+    if (request.url.endsWith("/hold")) {
+      saved = await cache.match(new Request(key));
+      const hit = __dd_internals.dd.tryPeekCachedPreparedResponse(saved);
+      const bypass = await cache.match(new Request(key, {
+        headers: { "cache-control": "no-cache" },
+      }));
+      return Response.json({ prepared: hit?.cacheHitHandle > 0, bypass: bypass === undefined });
+    }
+    const copy = saved.clone();
+    return Response.json([saved.status, copy.headers.get("x-test"), await copy.text()]);
+  },
+};
+"#
+            .to_owned(),
+        )
+        .await
+        .expect("deploy hot cache worker");
+    for (path, expected) in [
+        ("/seed", "seeded"),
+        ("/hold", r#"{"prepared":true,"bypass":true}"#),
+        ("/inspect", r#"[201,"present","cached"]"#),
+    ] {
+        let response = service
+            .invoke(worker.to_owned(), test_invocation_with_path(path, path))
+            .await
+            .expect("invoke hot cache worker");
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, expected.as_bytes());
+    }
+}

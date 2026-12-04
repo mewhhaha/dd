@@ -368,6 +368,7 @@ impl LocalDirectReply {
             output: WorkerStreamOutput {
                 status: output.status,
                 headers: output.headers,
+                shared_headers: None,
                 known_content_type,
                 body: WorkerStreamBody::completed_admitted(body, body_permit),
             },

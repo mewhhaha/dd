@@ -291,7 +291,7 @@ const addMemoryBatchMutation = (txn, key, value, encoding, deleted) => {
   );
 };
 
-const memoryStorageKey = (key) => StringPrototypeToWellFormed(String(key));
+const memoryStorageKey = (key) => StringPrototypeToWellFormed(typeof key === "string" ? key : String(key));
 
 const compareMemoryKeys = (left, right) => {
   const order = StringPrototypeLocaleCompare(left, right);

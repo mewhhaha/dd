@@ -1,54 +1,69 @@
+const beginMemoryReadFast = op_memory_read_begin_cached.fast;
+const getMemoryReadFast = op_memory_read_get_fast.fast;
+const closeMemoryReadFast = op_memory_read_close.fast;
+
 const readFastFromHandle = (readHandle, key) => {
-  const fast = op_memory_read_get_fast(readHandle, key);
-  if (fast[0] === "T") {
-    return StringPrototypeSlice(fast, 1);
-  }
-  if (fast[0] === "N") {
-    return null;
-  }
-  return decodeMemoryStorageValue(op_memory_read_get(readHandle, key));
+  const rawKey = typeof key === "string" ? key : String(key);
+  const value = getMemoryReadFast(readHandle, rawKey);
+  if (value !== undefined && value !== false) return value;
+  return decodeMemoryStorageValue(op_memory_read_get(readHandle, StringPrototypeToWellFormed(rawKey)));
 };
 
-const runMemoryReadWithHandle = (namespace, memoryKey, readHandle, callback) => {
-  let active = true;
-  const snapshot = {
-    get(key) {
-      if (!active) {
-        throw new Error("memory snapshot is outside its synchronous callback");
-      }
-      return readFastFromHandle(readHandle, memoryStorageKey(key));
-    },
-    list(options = undefined) {
-      if (!active) {
-        throw new Error("memory snapshot is outside its synchronous callback");
-      }
-      const prefix = memoryStorageKey(options?.prefix ?? "");
-      const limit = memoryListLimit(options);
-      return listMemoryEntries(
-        op_memory_read_list(readHandle, prefix),
-        limit,
-        (k) => readFastFromHandle(readHandle, k),
-      );
-    },
-  };
-  const current = currentRequestContext();
+const READ_TXN_SCOPE = ObjectFreeze({ __proto__: null });
+const AsyncFunctionCtor = (async () => {}).constructor;
+const readViewHandleSlot = Symbol("dd memory read view handle");
+const MEMORY_NAMESPACE_CACHE_LIMIT = 512;
+const memoryStubIds = new SafeWeakMap();
+const memoryStubSockets = new SafeWeakMap();
+
+function MemoryReadView(readHandle) {
+  this[readViewHandleSlot] = readHandle;
+  this.get = memoryReadViewGet;
+  this.list = memoryReadViewList;
+}
+
+function memoryReadViewGet(key) {
+  const handle = this?.[readViewHandleSlot];
+  if (handle === undefined) {
+    throw new TypeError("Illegal invocation");
+  }
+  if (handle === 0) {
+    throw new Error("memory snapshot is outside its synchronous callback");
+  }
+  return readFastFromHandle(handle, key);
+}
+
+function memoryReadViewList(options = undefined) {
+  const handle = this?.[readViewHandleSlot];
+  if (handle === undefined) {
+    throw new TypeError("Illegal invocation");
+  }
+  if (handle === 0) {
+    throw new Error("memory snapshot is outside its synchronous callback");
+  }
+  const prefix = memoryStorageKey(options?.prefix ?? "");
+  const limit = memoryListLimit(options);
+  return listMemoryEntries(op_memory_read_list(handle, prefix), limit, (key) => readFastFromHandle(handle, key));
+}
+
+const runMemoryReadWithHandle = (current, readHandle, callback) => {
+  const snapshot = new MemoryReadView(readHandle);
   const previousScope = current.memoryTxnScope;
   try {
     let value;
-    current.memoryTxnScope = new MemoryTxnScope(namespace, memoryKey, snapshot);
+    current.memoryTxnScope = READ_TXN_SCOPE;
     try {
       value = callback(snapshot);
     } finally {
       current.memoryTxnScope = previousScope;
-      active = false;
+      snapshot[readViewHandleSlot] = 0;
     }
     if (value != null && (typeof value === "object" || typeof value === "function") && typeof value.then === "function") {
       throw new Error("stub.read callback must be synchronous");
     }
     return value;
   } finally {
-    active = false;
-    op_memory_read_close(readHandle);
+    if (closeMemoryReadFast(readHandle) < 0) op_memory_read_close(readHandle);
   }
 };
 
@@ -57,7 +72,7 @@ const commitMemoryTxnAsync = async (entry, batchHandle, leaseHandle, value) => {
   try {
     applyRes = await op_memory_batch_apply_and_close(batchHandle, leaseHandle);
   } catch (error) {
-    syncFrozenTimeNow();
+    syncFrozenTime();
     throw error;
   }
   setTime(applyRes[3], applyRes[4]);
@@ -70,56 +85,63 @@ const commitMemoryTxnAsync = async (entry, batchHandle, leaseHandle, value) => {
 class MemoryStub {
   #namespace;
   #memoryKey;
-  #id;
-  #sockets;
   constructor(namespace, memoryKey) {
     this.#namespace = namespace;
     this.#memoryKey = memoryKey;
-    this.#id = null;
-    this.#sockets = null;
     this.binding = namespace;
   }
   get id() {
-    if (this.#id === null) {
-      this.#id = createMemoryId(this.#namespace, this.#memoryKey);
+    let id = memoryStubIds.get(this);
+    if (id === undefined) {
+      id = createMemoryId(this.#namespace, this.#memoryKey);
+      memoryStubIds.set(this, id);
     }
-    return this.#id;
+    return id;
   }
   get sockets() {
-    if (this.#sockets === null) {
-      this.#sockets = createMemoryStubSocketApi(this.#namespace, this.#memoryKey);
+    let sockets = memoryStubSockets.get(this);
+    if (sockets === undefined) {
+      sockets = createMemoryStubSocketApi(this.#namespace, this.#memoryKey);
+      memoryStubSockets.set(this, sockets);
     }
-    return this.#sockets;
+    return sockets;
   }
   read(callback) {
     const namespace = this.#namespace;
     const memoryKey = this.#memoryKey;
-    if (currentRequestContext().memoryTxnScope) {
+    const current = currentRequestContext();
+    if (current.memoryTxnScope) {
       throw new Error("memory reads and atomic transactions cannot be nested");
     }
-    if (typeof callback !== "function" || callback.constructor?.name === "AsyncFunction") {
+    if (typeof callback !== "function" || callback.constructor === AsyncFunctionCtor) {
       throw new Error("memory read requires a synchronous callback");
     }
-    let cached;
+    let cachedHandle;
+    const contextHandle = activeRequestContextHandle(current);
     try {
-      cached = op_memory_read_begin_cached(activeRequestContextHandle(), namespace, memoryKey);
+      cachedHandle = beginMemoryReadFast(contextHandle, namespace, memoryKey);
+      if (cachedHandle < 0) {
+        const cached = op_memory_read_begin_cached(contextHandle, namespace, memoryKey);
+        cachedHandle = cached[0];
+        if (cachedHandle > 0) setTime(cached[1], cached[2]);
+      } else if (cachedHandle > 0) {
+        markFrozenClockPending();
+      }
     } catch (error) {
       if (isMemoryStorageFailure(error)) {
-        const context = copyRequestContext(currentRequestContext());
+        const context = copyRequestContext(current);
         return asyncContext.run(context, async () => await failMemoryEntry(ensureMemoryEntry(namespace, memoryKey), error));
       }
       return PromiseReject(error);
     }
-    const cachedHandle = cached[0];
     if (cachedHandle > 0) {
-      setTime(cached[1], cached[2]);
       try {
-        return PromiseResolve(runMemoryReadWithHandle(namespace, memoryKey, cachedHandle, callback));
+        return PromiseResolve(runMemoryReadWithHandle(current, cachedHandle, callback));
       } catch (error) {
         return PromiseReject(error);
       }
     }
-    const context = copyRequestContext(currentRequestContext());
+    const context = copyRequestContext(current);
     return asyncContext.run(context, async () => {
       let readHandle;
       try {
@@ -132,8 +154,8 @@ class MemoryStub {
         }
         throw error;
       }
-      syncFrozenTimeNow();
-      return runMemoryReadWithHandle(namespace, memoryKey, readHandle, callback);
+      syncFrozenTime();
+      return runMemoryReadWithHandle(context, readHandle, callback);
     });
   }
   atomic(callback, options = undefined) {
@@ -298,29 +320,67 @@ const memoryIdKey = (id) => {
   return "";
 };
 
-const createMemoryNamespace = (bindingName) => ObjectFreeze({
-  idFromName(name) {
-    const key = StringPrototypeTrim(String(name ?? ""));
-    if (!key) {
-      throw new Error("memory idFromName requires a non-empty name");
+const createMemoryNamespace = (bindingName) => {
+  const idCache = new SafeMap();
+  const stubCache = new SafeMap();
+  const getOrCreateStub = (memoryKey) => {
+    let stub = stubCache.get(memoryKey);
+    if (stub === undefined) {
+      stub = createMemoryStub(bindingName, memoryKey);
+      if (stubCache.size >= MEMORY_NAMESPACE_CACHE_LIMIT) {
+        stubCache.clear();
+      }
+      stubCache.set(memoryKey, stub);
     }
-    return createMemoryId(bindingName, key);
-  },
-  get(id) {
-    if (
-      id
-      && typeof id === "object"
-      && "__dd_memory_binding" in id
-      && String(id.__dd_memory_binding) !== bindingName
-    ) {
-      throw new Error(
-        `memory id belongs to namespace ${String(id.__dd_memory_binding)}, not ${bindingName}`,
-      );
-    }
-    const memoryKey = StringPrototypeTrim(memoryIdKey(id));
-    if (!memoryKey) {
-      throw new Error("memory namespace get() requires a valid memory id");
-    }
-    return createMemoryStub(bindingName, memoryKey);
-  },
-});
+    return stub;
+  };
+  return ObjectFreeze({
+    idFromName(name) {
+      if (typeof name === "string") {
+        const cached = idCache.get(name);
+        if (cached !== undefined) {
+          return cached;
+        }
+      }
+      const key = StringPrototypeTrim(typeof name === "string" ? name : String(name ?? ""));
+      if (!key) {
+        throw new Error("memory idFromName requires a non-empty name");
+      }
+      let id = idCache.get(key);
+      if (id === undefined) {
+        id = createMemoryId(bindingName, key);
+        if (idCache.size >= MEMORY_NAMESPACE_CACHE_LIMIT) {
+          idCache.clear();
+        }
+        idCache.set(key, id);
+      }
+      return id;
+    },
+    get(id) {
+      if (id && typeof id === "object") {
+        const branded = id[memoryIdBrand];
+        if (branded !== undefined) {
+          if (branded !== bindingName) {
+            throw new Error(
+              `memory id belongs to namespace ${branded}, not ${bindingName}`,
+            );
+          }
+          return getOrCreateStub(id[memoryIdKeySlot]);
+        }
+        if ("__dd_memory_binding" in id) {
+          const binding = id.__dd_memory_binding;
+          if ((typeof binding === "string" ? binding : String(binding)) !== bindingName) {
+            throw new Error(
+              `memory id belongs to namespace ${String(id.__dd_memory_binding)}, not ${bindingName}`,
+            );
+          }
+        }
+      }
+      const memoryKey = StringPrototypeTrim(memoryIdKey(id));
+      if (!memoryKey) {
+        throw new Error("memory namespace get() requires a valid memory id");
+      }
+      return getOrCreateStub(memoryKey);
+    },
+  });
+};

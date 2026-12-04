@@ -334,6 +334,7 @@ pub struct WorkerDebugRequest {
 pub struct WorkerStreamOutput {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    pub shared_headers: Option<Arc<[(String, String)]>>,
     pub known_content_type: Option<&'static str>,
     pub body: WorkerStreamBody,
 }

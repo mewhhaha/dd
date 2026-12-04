@@ -212,6 +212,40 @@ impl PreparedBody {
     }
 }
 
+/// Retains space in the same budget as prepared bodies while the bytes
+/// wait behind a different handle type.
+pub(crate) struct PreparedBodyReservation {
+    bodies: Rc<RefCell<PreparedBodiesInner>>,
+    len: usize,
+}
+
+impl PreparedBodyReservation {
+    pub(crate) fn release(&mut self, len: usize) {
+        self.len -= len;
+        self.bodies.borrow_mut().retained_bytes -= len;
+    }
+}
+
+impl Drop for PreparedBodyReservation {
+    fn drop(&mut self) {
+        self.bodies.borrow_mut().retained_bytes -= self.len;
+    }
+}
+
+impl PreparedBodiesInner {
+    fn charge(&mut self, len: usize) -> std::result::Result<(), OpError> {
+        let next = self.retained_bytes.saturating_add(len);
+        if self.max_retained_bytes != 0 && next > self.max_retained_bytes {
+            return Err(OpError::range_error(format!(
+                "prepared body storage exceeded isolate heap limit ({} bytes)",
+                self.max_retained_bytes
+            )));
+        }
+        self.retained_bytes = next;
+        Ok(())
+    }
+}
+
 /// Bodies passed between ops by handle. An empty body takes no entry: it is
 /// handle 0. Retains an aggregate per-isolate byte budget so unread host-backed
 /// responses cannot grow past the isolate heap limit.
@@ -245,19 +279,23 @@ impl HttpPreparedBodies {
         self.insert(PreparedBody::from_vec(body))
     }
 
+    pub(crate) fn reserve(
+        &self,
+        len: usize,
+    ) -> std::result::Result<PreparedBodyReservation, OpError> {
+        self.bodies.borrow_mut().charge(len)?;
+        Ok(PreparedBodyReservation {
+            bodies: Rc::clone(&self.bodies),
+            len,
+        })
+    }
+
     pub(crate) fn insert(&mut self, body: PreparedBody) -> std::result::Result<u32, OpError> {
         if body.bytes.is_empty() {
             return Ok(0);
         }
         let mut inner = self.bodies.borrow_mut();
-        let next = inner.retained_bytes.saturating_add(body.bytes.len());
-        if inner.max_retained_bytes != 0 && next > inner.max_retained_bytes {
-            return Err(OpError::range_error(format!(
-                "prepared body storage exceeded isolate heap limit ({} bytes)",
-                inner.max_retained_bytes
-            )));
-        }
-        inner.retained_bytes = next;
+        inner.charge(body.bytes.len())?;
         Ok(inner.handles.insert(body))
     }
 

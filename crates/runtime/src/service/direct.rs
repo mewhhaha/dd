@@ -274,7 +274,42 @@ impl DirectReplyHandle {
         let output = WorkerStreamOutput {
             status,
             headers,
+            shared_headers: None,
             known_content_type,
+            body: WorkerStreamBody::completed_admitted(body, body_permit),
+        };
+        let delivered = ready.send_local_sync(Ok(output)).is_ok();
+        if delivered {
+            local_execution::mark_delivered(finished_at);
+        }
+        delivered
+    }
+
+    pub(crate) fn complete_inline_shared(
+        mut self,
+        status: u16,
+        shared_headers: Option<Arc<[(String, String)]>>,
+        body: Bytes,
+        body_permit: Option<ResponseBytePermit>,
+        finished_at: Instant,
+    ) -> bool {
+        self.disarmed = true;
+        self.isolate.finish_direct(finished_at);
+        let Some(ready) = self.ready.take() else {
+            return false;
+        };
+        if finished_at.saturating_duration_since(self.dispatched_at) >= self.wall_timeout {
+            let _ = ready.send(Err(PlatformError::runtime(format!(
+                "request exceeded wall-time limit of {}ms; isolate retired",
+                self.wall_timeout.as_millis()
+            ))));
+            return false;
+        }
+        let output = WorkerStreamOutput {
+            status,
+            headers: Vec::new(),
+            shared_headers,
+            known_content_type: None,
             body: WorkerStreamBody::completed_admitted(body, body_permit),
         };
         let delivered = ready.send_local_sync(Ok(output)).is_ok();
@@ -300,6 +335,7 @@ impl DirectReplyHandle {
         let stream_output = WorkerStreamOutput {
             status: output.status,
             headers: output.headers,
+            shared_headers: None,
             known_content_type: None,
             body: WorkerStreamBody::completed_admitted(Bytes::from(output.body), None),
         };
@@ -496,27 +532,23 @@ impl DirectRequestReplies {
             }
             return expired;
         }
-        let mut to_remove = Vec::new();
-        for (&completion_handle, entry) in &mut self.entries {
-            if let Some(reply) = entry.reply.as_ref()
-                && now.saturating_duration_since(reply.dispatched_at()) >= reply.wall_timeout()
-            {
-                let err = PlatformError::runtime(format!(
-                    "request exceeded wall-time limit of {}ms; isolate retired",
-                    reply.wall_timeout().as_millis()
-                ));
-                if let Some(reply) = entry.reply.take() {
-                    reply.fail(err.clone());
-                }
-                expired.push((entry.request_context_handle, err));
-                if entry.wait_until_isolate.is_none() {
-                    to_remove.push(completion_handle);
-                }
+        self.entries.retain(|_, entry| {
+            let Some(reply) = entry.reply.as_ref() else {
+                return true;
+            };
+            if now.saturating_duration_since(reply.dispatched_at()) < reply.wall_timeout() {
+                return true;
             }
-        }
-        for key in to_remove {
-            self.entries.remove(&key);
-        }
+            let err = PlatformError::runtime(format!(
+                "request exceeded wall-time limit of {}ms; isolate retired",
+                reply.wall_timeout().as_millis()
+            ));
+            if let Some(reply) = entry.reply.take() {
+                reply.fail(err.clone());
+            }
+            expired.push((entry.request_context_handle, err));
+            entry.wait_until_isolate.is_some()
+        });
         self.maybe_demote_to_slot();
         expired
     }

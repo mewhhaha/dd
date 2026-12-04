@@ -90,15 +90,18 @@ const { URL, URLSearchParams } = core.loadExtScript("ext:web/url.js");
 const { performance } = core.loadExtScript("ext:web/performance.js");
 const { Headers, iterableHeaders } = core.loadExtScript("ext:web/headers.js");
 const { FormData } = core.loadExtScript("ext:web/form_data.js");
-const { fromHostRequest, peekRequestProjection, requestBlob, Request, takeStaticRequest } = core.loadExtScript("ext:web/request.js");
+const { fromHostRequest, peekRequestProjection, requestBlob, Request, takeStaticRequest, tryPeekFastCacheRequest } = core.loadExtScript("ext:web/request.js");
 const {
   createCachedPreparedResponse,
+  defaultHtmlResponseHeader,
   defaultJsonResponseHeader,
   defaultTextResponseHeader,
   fromInnerResponse,
   getDefaultJsonResponseHeaderPairs,
   getDefaultTextResponseHeaderPairs,
+  getLastDefaultResponseFlatHeaders,
   getLastDefaultResponseKind,
+  getLastDefaultResponseStatus,
   getResponseHeaderPairs,
   getResponseStatus,
   newInnerResponse,
@@ -111,6 +114,8 @@ const {
 } = core.loadExtScript("ext:web/response.js");
 const { InnerBody } = core.loadExtScript("ext:web/body.js");
 const {
+  op_cache_hit_drop,
+  op_cache_hit_materialize,
   op_http_body_drop,
   op_http_body_take_async,
   op_http_fetch_unscoped,
@@ -384,6 +389,36 @@ function cachedPreparedResponse(status, flatHeaders, bodyHandle, nullBody = fals
   return response;
 }
 
+// Keep the handle as long as a worker can observe this Response, even
+// when it saves the Response across requests. Rust transfers the table
+// with OpState during hibernation.
+const dropCacheHitFast = op_cache_hit_drop.fast;
+const preparedCacheHits = new primordials.SafeFinalizationRegistry((id) => {
+  if (dropCacheHitFast(id) < 0) op_cache_hit_drop(id);
+});
+
+function materializeCacheHit(cached) {
+  const hit = op_cache_hit_materialize(cached.cacheHitHandle);
+  preparedCacheHits.unregister(cached);
+  const inner = newInnerResponse(hit.status, "");
+  inner.headerList = decodeFlatHeaders(hit.flat_headers);
+  if (!hit.head && !nullBodyStatus(hit.status)) {
+    if (hit.consumed) {
+      inner.body = new InnerBody({ body: new Uint8Array(), consumed: true });
+    } else {
+      inner.body = hit.body_handle > 0 ? createPreparedInnerBody(hit.body_handle) : new InnerBody();
+    }
+  }
+  return inner;
+}
+
+function cacheHitResponse(handle) {
+  const response = createCachedPreparedResponse(200, "", 0, false, materializeCacheHit, handle);
+  const payload = peekCachedPreparedPayload(response);
+  preparedCacheHits.register(payload, handle, payload);
+  return response;
+}
+
 function consumeCachedPreparedResponse(payload) {
   if (payload.bodyHandle > 0) {
     payload.bodyHandle = 0;
@@ -601,12 +636,16 @@ dd.tryTakePreparedNativeStream = tryTakePreparedNativeStream;
 dd.fromBlobRef = fromBlobRef;
 dd.takeStaticRequest = takeStaticRequest;
 dd.fromHostRequest = fromHostRequest;
+dd.tryPeekFastCacheRequest = tryPeekFastCacheRequest;
 dd.peekRequestProjection = peekRequestProjection;
 dd.defaultTextResponseHeader = defaultTextResponseHeader;
 dd.defaultJsonResponseHeader = defaultJsonResponseHeader;
+dd.defaultHtmlResponseHeader = defaultHtmlResponseHeader;
 dd.getDefaultTextResponseHeaderPairs = getDefaultTextResponseHeaderPairs;
 dd.getDefaultJsonResponseHeaderPairs = getDefaultJsonResponseHeaderPairs;
+dd.getLastDefaultResponseFlatHeaders = getLastDefaultResponseFlatHeaders;
 dd.getLastDefaultResponseKind = getLastDefaultResponseKind;
+dd.getLastDefaultResponseStatus = getLastDefaultResponseStatus;
 dd.getResponseHeaderPairs = getResponseHeaderPairs;
 dd.getResponseStatus = getResponseStatus;
 dd.tryPeekCachedPreparedResponse = tryPeekCachedPreparedResponse;
@@ -617,6 +656,7 @@ dd.appendHeaderPairs = appendHeaderPairs;
 dd.blobFetchResponse = blobFetchResponse;
 dd.hostFetchResponse = hostFetchResponse;
 dd.cachedPreparedResponse = cachedPreparedResponse;
+dd.cacheHitResponse = cacheHitResponse;
 dd.consumeCachedPreparedResponse = consumeCachedPreparedResponse;
 dd.preparedBodyResponse = preparedBodyResponse;
 dd.unscopedFetch = unscopedFetch;
