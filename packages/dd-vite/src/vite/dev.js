@@ -39,6 +39,10 @@ export function viteRequestForFile(file, root) {
   return `/@fs/${normalizedFile}`;
 }
 
+export function optimizeDepsEntryForFile(file, root) {
+  return toVitePath(isAbsolute(String(file)) ? String(file) : resolve(root, String(file)));
+}
+
 export function viteDevServerOrigins(viteServer) {
   const origins = new Set();
   for (const url of viteDevServerUrlCandidates(viteServer)) {

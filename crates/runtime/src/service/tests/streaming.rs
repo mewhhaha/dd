@@ -969,3 +969,162 @@ async fn blob_url_reads_are_local_to_the_creating_isolate() {
     let result = service.invoke("blob-reader".into(), request).await.unwrap();
     assert_eq!(result.body, b"TypeError");
 }
+
+#[tokio::test]
+async fn packed_post_bodies_handle_inline_utf8_empty_bom_binary_and_large_payloads() {
+    let service = test_service(RuntimeConfig::default()).await;
+    service
+        .deploy(
+            "post-echo".into(),
+            r#"
+        export default {
+          async fetch(request) {
+            const url = new URL(request.url);
+            if (url.pathname === "/json") {
+              const copy = request.clone();
+              const data = await request.json();
+              const rawBytes = await copy.bytes();
+              return Response.json({ data, byteLen: rawBytes.byteLength });
+            }
+            if (url.pathname === "/text-and-bytes") {
+              const copy = request.clone();
+              const text = await request.text();
+              const bytes = Array.from(await copy.bytes());
+              return Response.json({ text, bytes });
+            }
+            if (url.pathname === "/empty") {
+              return Response.json({ hasBody: request.body !== null, text: await request.text() });
+            }
+            if (url.pathname === "/stream") {
+              const reader = request.body.getReader();
+              let total = 0;
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                total += value.byteLength;
+              }
+              return Response.json({ total });
+            }
+            return new Response("not found", { status: 404 });
+          }
+        };
+    "#
+            .into(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Small UTF-8 JSON body (inline fast path) + clone + bytes()
+    let json_payload = "{\"id\":42,\"name\":\"café\"}".as_bytes().to_vec();
+    let res = service
+        .invoke(
+            "post-echo".into(),
+            WorkerInvocation {
+                method: "POST".into(),
+                url: "http://post-echo.test/json".into(),
+                body: json_payload.clone(),
+                ..test_invocation()
+            },
+        )
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!(parsed["data"]["id"], 42);
+    assert_eq!(parsed["data"]["name"], "café");
+    assert_eq!(parsed["byteLen"], json_payload.len());
+
+    // 2. Empty POST body
+    let res = service
+        .invoke(
+            "post-echo".into(),
+            WorkerInvocation {
+                method: "POST".into(),
+                url: "http://post-echo.test/empty".into(),
+                body: Vec::new(),
+                ..test_invocation()
+            },
+        )
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!(parsed["hasBody"], false);
+    assert_eq!(parsed["text"], "");
+
+    // 3. UTF-8 BOM body: text() strips BOM while bytes() preserves exact bytes
+    let bom_body = b"\xEF\xBB\xBFhello".to_vec();
+    let res = service
+        .invoke(
+            "post-echo".into(),
+            WorkerInvocation {
+                method: "POST".into(),
+                url: "http://post-echo.test/text-and-bytes".into(),
+                body: bom_body.clone(),
+                ..test_invocation()
+            },
+        )
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!(parsed["text"], "hello");
+    assert_eq!(parsed["bytes"].as_array().unwrap().len(), bom_body.len());
+
+    // 4. Invalid UTF-8 binary body (falls back to prepared bytes handle)
+    let bin_body = vec![0xff, 0xfe, 0x00, 0x80];
+    let res = service
+        .invoke(
+            "post-echo".into(),
+            WorkerInvocation {
+                method: "POST".into(),
+                url: "http://post-echo.test/text-and-bytes".into(),
+                body: bin_body.clone(),
+                ..test_invocation()
+            },
+        )
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!(
+        parsed["bytes"].as_array().unwrap(),
+        &vec![
+            serde_json::json!(255),
+            serde_json::json!(254),
+            serde_json::json!(0),
+            serde_json::json!(128)
+        ]
+    );
+
+    // 5. Large (> 16 KiB) UTF-8 body + ReadableStream consumption on inline UTF-8 body
+    let large_body = "x".repeat(24 * 1024).into_bytes();
+    let res = service
+        .invoke(
+            "post-echo".into(),
+            WorkerInvocation {
+                method: "POST".into(),
+                url: "http://post-echo.test/stream".into(),
+                body: large_body.clone(),
+                ..test_invocation()
+            },
+        )
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!(parsed["total"], large_body.len());
+
+    let small_stream_body = "hello-stream-body".as_bytes().to_vec();
+    let res = service
+        .invoke(
+            "post-echo".into(),
+            WorkerInvocation {
+                method: "POST".into(),
+                url: "http://post-echo.test/stream".into(),
+                body: small_stream_body.clone(),
+                ..test_invocation()
+            },
+        )
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!(parsed["total"], small_stream_body.len());
+
+    service.shutdown().await.unwrap();
+}

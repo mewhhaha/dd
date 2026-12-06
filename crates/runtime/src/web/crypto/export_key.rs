@@ -138,11 +138,10 @@ fn export_key_rsa(
                     // It MUST have ASN.1 type NULL.
                     parameters: Some(asn1::AnyRef::from(asn1::Null)),
                 },
-                subject_public_key: BitString::from_bytes(subject_public_key).unwrap(),
+                subject_public_key: BitString::from_bytes(subject_public_key)?,
             };
 
-            // Infallible because we know the public key is valid.
-            let spki_der = key_info.to_der().unwrap();
+            let spki_der = key_info.to_der()?;
             Ok(ExportKeyResult::Spki(spki_der.into()))
         }
         ExportKeyFormat::Pkcs8 => {
@@ -278,10 +277,10 @@ fn export_key_ec(
             // the SPKI structure
             let key_info = spki::SubjectPublicKeyInfo {
                 algorithm: alg_id,
-                subject_public_key: BitString::from_bytes(&subject_public_key).unwrap(),
+                subject_public_key: BitString::from_bytes(&subject_public_key)?,
             };
 
-            let spki_der = key_info.to_der().unwrap();
+            let spki_der = key_info.to_der()?;
 
             Ok(ExportKeyResult::Spki(spki_der.into()))
         }

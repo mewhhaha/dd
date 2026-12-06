@@ -477,6 +477,7 @@ impl RuntimeCommand {
             | Self::Undeploy { worker_name, .. }
             | Self::Cancel { worker_name, .. }
             | Self::ScaleUpHint { worker_name, .. }
+            | Self::PairCoLocatedCallee { worker_name }
             | Self::CapacityAvailable { worker_name }
             | Self::ReclaimIdle { worker_name, .. }
             | Self::Stats { worker_name, .. }
@@ -1027,6 +1028,7 @@ impl RuntimeCommand {
             }
             Self::Cancel { .. }
             | Self::ScaleUpHint { .. }
+            | Self::PairCoLocatedCallee { .. }
             | Self::CapacityAvailable { .. }
             | Self::ReclaimIdle { .. }
             | Self::DiscardStagedDeployment { .. } => {}

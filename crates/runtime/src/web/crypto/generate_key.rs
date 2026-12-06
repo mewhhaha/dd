@@ -36,6 +36,8 @@ pub enum GenerateKeyError {
     FailedKeyGeneration,
     #[error("Unsupported algorithm")]
     UnsupportedAlgorithm,
+    #[error(transparent)]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 #[derive(Deserialize)]
@@ -71,7 +73,7 @@ pub async fn op_crypto_generate_key(
         GenerateKeyOptions::Aes { length } => generate_key_aes(length),
         GenerateKeyOptions::Hmac { hash, length } => generate_key_hmac(hash, length),
     };
-    let buf = spawn_blocking(fun).await.unwrap()?;
+    let buf = spawn_blocking(fun).await??;
     Ok(buf.into())
 }
 
@@ -187,7 +189,8 @@ impl From<GenerateKeyError> for OpError {
             | GenerateKeyError::FailedRSAKeyGeneration
             | GenerateKeyError::FailedECKeyGeneration
             | GenerateKeyError::FailedKeyGeneration
-            | GenerateKeyError::UnsupportedAlgorithm => operation_error(error.to_string()),
+            | GenerateKeyError::UnsupportedAlgorithm
+            | GenerateKeyError::TaskJoin(..) => operation_error(error.to_string()),
         }
     }
 }

@@ -25,13 +25,30 @@ Isolates multiplex onto a bounded pool of OS executor threads (`available_parall
 clamped to 2–8) rather than spawning one OS thread per isolate. Each worker owns a
 scheduler task and its deployment generations. Invocations route directly to warm
 isolates via a lock-free `DirectPool` when capacity is available, falling back to the
-worker's bounded mailbox. Service-binding authorization is checked by the caller's
-worker before forwarding directly or through an internal lane. Reserved internal
-capacity lets service calls progress when public requests occupy regular capacity. A
-single worker can use up to `available_parallelism` isolates (minimum two) while the
-default global regular budget scales to `8 × available_parallelism` (clamped 32–128)
-so many tenants stay warm simultaneously without thread explosion. Isolates start
-lazily by default (and prewarm on deploy when global capacity allows).
+worker's bounded mailbox. Scale-up hints apply busy-streak hysteresis (`prev_inflight >= 2`
+or 3 consecutive busy dispatches) and an oversubscription guard once live isolates across
+tenants saturate host CPU cores, preventing transient multi-tenant bursts from duplicating
+isolates unnecessarily. Small UTF-8 `POST`/`PUT`/`PATCH` request bodies (`<= 16 KiB`,
+non-BOM) pass inline into the packed HTTP entry through a borrowed fast-sync op without
+touching `HttpPreparedBodies`.
+
+Service-binding authorization is checked by the caller's worker before forwarding directly
+or through an internal lane. JavaScript callers and their JavaScript service-binding
+targets co-locate onto the same executor thread for zero-hop thread-local deferred
+dispatch, and when a caller scales onto additional cores under concurrency, warm JS
+service-binding callees pair alongside it on those same cores. Reserved internal capacity
+lets service calls progress when public requests occupy regular capacity. A single worker
+can use up to `available_parallelism` isolates (minimum two) while the default global
+regular budget scales to `8 × available_parallelism` (clamped 32–128) so many tenants stay
+warm simultaneously without thread explosion. Isolates start lazily by default (and
+prewarm on deploy when global capacity allows).
+
+Idle isolates run a post-activity GC pass (500 ms idle) and then transparently hibernate
+into compact zstd-compressed heap snapshots after 5 seconds idle by default
+(`--runtime-idle-hibernate-after-ms` / `DD_RUNTIME_IDLE_HIBERNATE_AFTER_MS`, configurable
+to `0` to disable; storage controlled by `--runtime-io-hibernate-storage=memory|disk`),
+releasing live Wasm stores and GC heaps while preserving full JavaScript heap state across
+wakes.
 
 Pure Wasm requests arm a scheduler timer at dispatch so compute-bound guests
 can be interrupted at the request deadline, independently of the scaling tick.
@@ -94,6 +111,7 @@ a read deadline; a full budget rejects new requests with `503`.
 | Live memory key and entry metadata per entity | 4 MiB |
 | Isolate heap | 128 MiB |
 | Startup timeout | 5 seconds |
+| Idle isolate hibernation delay (after idle GC) | 5 seconds (`DD_RUNTIME_IDLE_HIBERNATE_AFTER_MS`) |
 | Request wall timeout | 30 seconds |
 | Background work deadline after response completion | Request wall timeout |
 | Queue wait timeout | 30 seconds |

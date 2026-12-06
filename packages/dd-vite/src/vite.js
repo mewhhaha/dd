@@ -50,6 +50,7 @@ import {
   normalizeHotReloadMode,
   normalizeMount,
   nodeRequestToWorkerRequest,
+  optimizeDepsEntryForFile,
   clientDisconnected,
   patchViteResolvedUrls,
   rewriteViteDevServerUrls,
@@ -651,7 +652,7 @@ export function ddVitePlugin(options = {}) {
       throw new Error(`ddVitePlugin worker "${worker.name}" requires an entry for production builds`);
     }
     const environmentBase = ddEnvironmentBaseOptions({
-      optimizeDepsEntries: entry ? [viteRequestForFile(entry, rootHint ?? process.cwd())] : [],
+      optimizeDepsEntries: entry ? [optimizeDepsEntryForFile(entry, rootHint ?? process.cwd())] : [],
     });
     const output = {
       entryFileNames: workerDeploymentFiles(worker).workerFile,
@@ -894,7 +895,7 @@ export function ddVitePlugin(options = {}) {
           entry: worker.entry,
           config: worker.config,
           optimizeDepsEntries: worker.entry
-            ? [viteRequestForFile(worker.entry, resolveFrameworkRoot())]
+            ? [optimizeDepsEntryForFile(worker.entry, resolveFrameworkRoot())]
             : [],
         }, async (request) => {
           await ensureDeployed();
@@ -2035,7 +2036,7 @@ async function __ddViteImportDev(config) {
   installDevFetchBridge();
 
   let activeWorker;
-  await activateWorker();
+  let activationPromise;
 
   async function activateWorker() {
     const entry = await load(config.entryEnvironment, config.entryId, undefined);
@@ -2047,11 +2048,25 @@ async function __ddViteImportDev(config) {
     return worker;
   }
 
+  function ensureActivated() {
+    if (activeWorker !== undefined) {
+      return Promise.resolve(activeWorker);
+    }
+    if (activationPromise === undefined) {
+      activationPromise = activateWorker().finally(() => {
+        activationPromise = undefined;
+      });
+    }
+    return activationPromise;
+  }
+
   async function invalidateModules() {
     records.clear();
     aliases.clear();
     cache.clear();
-    await activateWorker();
+    activeWorker = undefined;
+    activationPromise = undefined;
+    await ensureActivated();
   }
 
   function isInvalidateRequest(request) {
@@ -2077,14 +2092,30 @@ async function __ddViteImportDev(config) {
             await invalidateModules();
             return new Response(null, { status: 204 });
           }
-          return activeWorker.fetch(request, ...args);
+          const worker = await ensureActivated();
+          return worker.fetch(request, ...args);
+        };
+      }
+      if (property === "wake") {
+        if (activeWorker !== undefined && typeof activeWorker.wake !== "function") {
+          return undefined;
+        }
+        return async (...args) => {
+          installDevFetchBridge();
+          const worker = await ensureActivated();
+          if (typeof worker.wake !== "function") {
+            throw new Error("worker does not define wake(event, env)");
+          }
+          return worker.wake(...args);
         };
       }
       const value = activeWorker?.[property];
       return typeof value === "function" ? value.bind(activeWorker) : value;
     },
     has(_target, property) {
-      return property === "fetch" || property in (activeWorker ?? {});
+      return property === "fetch"
+        || (property === "wake" && (activeWorker === undefined || typeof activeWorker.wake === "function"))
+        || property in (activeWorker ?? {});
     },
     ownKeys() {
       return Reflect.ownKeys(activeWorker ?? {});

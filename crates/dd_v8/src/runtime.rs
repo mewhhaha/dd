@@ -498,7 +498,7 @@ impl BootstrapHeapSnapshot {
     }
 }
 
-const MAX_WARM_WORKER_SNAPSHOTS: usize = 8;
+const MAX_WARM_WORKER_SNAPSHOTS: usize = 4;
 
 static WORKER_SNAPSHOTS: LazyLock<Mutex<Vec<std::sync::Weak<WorkerHeapSnapshotInner>>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
@@ -631,20 +631,40 @@ struct CompiledSnapshot {
     heap_snapshot: Arc<BootstrapHeapSnapshot>,
 }
 
+static DEV_FAST_COMPILATION: AtomicBool = AtomicBool::new(false);
+
+/// Opts this process's `wtime` engine into `NativeCompilationPolicy::Fast`
+/// (single-pass register allocator, `OptLevel::None`) before engine
+/// initialization — intended for `dd_dev_runtime` / Vite HMR where compiling
+/// multi-megabyte pre-bundled dev modules quickly matters more than peak AOT
+/// codegen. Production `dd_server` stays on `NativeCompilationPolicy::Speed`.
+pub fn configure_dev_fast_compilation(enabled: bool) {
+    DEV_FAST_COMPILATION.store(enabled, Ordering::Release);
+}
+
 pub(crate) fn shared_engine() -> Result<&'static wasmtime::Engine, Error> {
     platform::init();
     SHARED_ENGINE
         .get_or_init(|| {
             let mut config = wasmtime::Config::new();
+            let fast_dev = DEV_FAST_COMPILATION.load(Ordering::Acquire);
+            let policy = if fast_dev {
+                NativeCompilationPolicy::Fast
+            } else {
+                NativeCompilationPolicy::default()
+            };
             configure_wasm_runtime(
                 &mut config,
-                NativeCompilationPolicy::default(),
+                policy,
                 scriptw_engine::CompilationJobs::current(),
             );
-            // Compile user workers and precompiled bootstrap bundles at `OptLevel::Speed`;
-            // `wtime-aot-host` decouples `OptLevel` from deserialization compatibility so
-            // `scriptw-runtime-image`'s `SizeOptimized` native `R` still loads directly.
-            config.cranelift_opt_level(wasmtime::OptLevel::Speed);
+            // Compile production workers and precompiled bootstrap bundles at
+            // `OptLevel::Speed`; `wtime-aot-host` decouples `OptLevel` from
+            // deserialization compatibility so `scriptw-runtime-image`'s
+            // `SizeOptimized` native `R` still loads directly.
+            if !fast_dev {
+                config.cranelift_opt_level(wasmtime::OptLevel::Speed);
+            }
             // Keep per-isolate semi-space footprint tight (grows automatically on demand
             // up to the 8 GiB virtual reservation and shrinks back after transient bursts).
             config.gc_heap_initial_size(1 << 20);
@@ -4432,6 +4452,7 @@ fn register_dd_foreigns(
                             number(5)?,
                         ),
                         FastSyncOp::Str(op) => op(&mut state, string(1)?.as_str()),
+                        FastSyncOp::Text0(op) => op(&mut state),
                     }
                 })();
                 // Scriptw imports have fixed result types. Lone surrogates

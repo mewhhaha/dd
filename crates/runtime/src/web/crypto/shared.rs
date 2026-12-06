@@ -160,8 +160,7 @@ impl V8RawKeyData {
                     .map_err(|_| SharedError::ExpectedValidPrivateECKey)?;
                 Ok(signing_key.public_key().to_sec1_point(false))
             }
-            // Should never reach here.
-            V8RawKeyData::Secret(_) => unreachable!(),
+            V8RawKeyData::Secret(_) => Err(SharedError::ExpectedPublicKey),
         }
     }
 
@@ -175,8 +174,7 @@ impl V8RawKeyData {
                     .map_err(|_| SharedError::ExpectedValidPrivateECKey)?;
                 Ok(signing_key.public_key().to_sec1_point(false))
             }
-            // Should never reach here.
-            V8RawKeyData::Secret(_) => unreachable!(),
+            V8RawKeyData::Secret(_) => Err(SharedError::ExpectedPublicKey),
         }
     }
 
@@ -191,8 +189,7 @@ impl V8RawKeyData {
                     .map_err(|_| SharedError::ExpectedValidPrivateECKey)?;
                 Ok(signing_key.public_key().to_sec1_point(false))
             }
-            // Should never reach here.
-            V8RawKeyData::Secret(_) => unreachable!(),
+            V8RawKeyData::Secret(_) => Err(SharedError::ExpectedPublicKey),
         }
     }
 

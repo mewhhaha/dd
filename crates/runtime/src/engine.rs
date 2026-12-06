@@ -476,8 +476,29 @@ pub async fn load_worker_source(runtime: &mut JsRuntime, source: &WorkerSource) 
         .borrow::<ModuleRegistry>()
         .clone();
     let source_text = worker_source_text(source, &module_registry)?;
+    // Synchronous in-memory AOT precompilation pays off for small raw-source
+    // production workers (e.g. <= 64 KiB) that scale across multiple isolates,
+    // while large dev/framework bundles (e.g. 394 KiB Effect.ts in
+    // `dd_dev_runtime` or multi-module raw uploads) should start immediately
+    // via `load_worker` instead of blocking deploy on full AOT compilation.
+    const AUTO_PRECOMPILE_MAX_SOURCE_BYTES: usize = 64 * 1024;
     #[cfg(feature = "js-compiler")]
-    if !runtime.has_inspector() {
+    let auto_precompile_eligible = {
+        let is_dev_runtime = runtime
+            .op_state()
+            .borrow()
+            .has::<crate::ops::UnscopedFetch>();
+        let total_source_bytes = match source {
+            WorkerSource::Inline(code) => code.len(),
+            WorkerSource::Module { graph_id, .. } => module_registry.graph_total_bytes(graph_id),
+            WorkerSource::Wasm(_) | WorkerSource::PrecompiledWorker(_) => usize::MAX,
+        };
+        !runtime.has_inspector()
+            && !is_dev_runtime
+            && total_source_bytes <= AUTO_PRECOMPILE_MAX_SOURCE_BYTES
+    };
+    #[cfg(feature = "js-compiler")]
+    if auto_precompile_eligible {
         use sha2::{Digest, Sha256};
 
         let mut hasher = Sha256::new();
@@ -778,20 +799,30 @@ pub fn dispatch_worker_request(
         }
     }
 
+    const MAX_INLINE_PACKED_REQUEST_TEXT_BYTES: usize = 16 * 1024;
     let mut packed_body_handle = 0u32;
+    let mut packed_body_text: Option<String> = None;
     if can_direct_dispatch && !request.body.is_empty() {
-        let mut state = op_state.borrow_mut();
-        let handle = state
-            .borrow_mut::<crate::ops::HttpPreparedBodies>()
-            .try_insert_owned(mem::take(&mut request.body))
-            .map_err(|error| PlatformError::runtime(error.to_string()))?;
-        if handle <= MAX_PACKED_BODY_HANDLE {
-            packed_body_handle = handle;
-        } else if let Some(bytes) = state
-            .borrow_mut::<crate::ops::HttpPreparedBodies>()
-            .take(handle)
+        if request.body.len() <= MAX_INLINE_PACKED_REQUEST_TEXT_BYTES
+            && !request.body.starts_with(&[0xEF, 0xBB, 0xBF])
+            && std::str::from_utf8(&request.body).is_ok()
         {
-            request.body = Vec::from(bytes);
+            packed_body_text =
+                Some(String::from_utf8(mem::take(&mut request.body)).expect("validated utf-8"));
+        } else {
+            let mut state = op_state.borrow_mut();
+            let handle = state
+                .borrow_mut::<crate::ops::HttpPreparedBodies>()
+                .try_insert_owned(mem::take(&mut request.body))
+                .map_err(|error| PlatformError::runtime(error.to_string()))?;
+            if handle <= MAX_PACKED_BODY_HANDLE {
+                packed_body_handle = handle;
+            } else if let Some(bytes) = state
+                .borrow_mut::<crate::ops::HttpPreparedBodies>()
+                .take(handle)
+            {
+                request.body = Vec::from(bytes);
+            }
         }
     }
 
@@ -836,11 +867,12 @@ pub fn dispatch_worker_request(
         let project_request_url = http_url
             && request_body_stream_handle == 0
             && packed_body_handle == 0
+            && packed_body_text.is_none()
             && matches!(method_code, Some(0 | 2));
         let packed_flags = u32::from(stream_response)
             | (u32::from(cache_bypass_stale) << 1)
             | (u32::from(project_request_url) << 2);
-        let flags = packed_flags | (packed_body_handle << 3);
+        let mut flags = packed_flags | (packed_body_handle << 3);
         let headers = match (guest_headers.is_none() && !request.headers.is_empty())
             .then(|| serde_json::to_string(&request.headers))
             .transpose()
@@ -910,15 +942,18 @@ pub fn dispatch_worker_request(
                 Ok(max_response_body_bytes),
                 Ok(max_request_body_bytes),
             ) => {
-                if packed_body_handle > 0 {
+                let staged_pending = packed_body_text.is_some() || packed_body_handle > 0;
+                if staged_pending {
                     let mut state = op_state.borrow_mut();
                     if !state.has::<crate::ops::PendingPackedRequestBody>() {
                         state.put(crate::ops::PendingPackedRequestBody::default());
                     }
-                    state
-                        .borrow::<crate::ops::PendingPackedRequestBody>()
-                        .0
-                        .set(packed_body_handle);
+                    let slot = state.borrow::<crate::ops::PendingPackedRequestBody>();
+                    if let Some(text) = packed_body_text.take() {
+                        slot.set_text(text);
+                    } else if packed_body_handle > 0 {
+                        slot.set_handle(packed_body_handle);
+                    }
                 }
                 let call_result = runtime.try_call_http_request_entry(
                     entry,
@@ -937,26 +972,31 @@ pub fn dispatch_worker_request(
                         perf_ms: time.perf_ms,
                     },
                 );
-                let leftover = if packed_body_handle > 0 {
+                let leftover = if staged_pending {
                     op_state
                         .borrow()
                         .try_borrow::<crate::ops::PendingPackedRequestBody>()
-                        .map(|slot| slot.0.replace(0))
-                        .unwrap_or(0)
+                        .map(|slot| slot.take_slot())
+                        .unwrap_or_default()
                 } else {
-                    0
+                    crate::ops::PendingPackedRequestBodySlot::Empty
                 };
                 match call_result {
                     Ok(true) => {
-                        if leftover > 0 {
-                            cleanup_packed_body(&op_state, leftover);
+                        if let crate::ops::PendingPackedRequestBodySlot::Handle(handle) = leftover {
+                            cleanup_packed_body(&op_state, handle);
                         }
                         true
                     }
-                    Ok(false) => false,
+                    Ok(false) => {
+                        if let crate::ops::PendingPackedRequestBodySlot::Text(text) = leftover {
+                            packed_body_text = Some(text);
+                        }
+                        false
+                    }
                     Err(error) => {
-                        if leftover > 0 {
-                            cleanup_packed_body(&op_state, leftover);
+                        if let crate::ops::PendingPackedRequestBodySlot::Handle(handle) = leftover {
+                            cleanup_packed_body(&op_state, handle);
                         }
                         return Err(runtime_error(error));
                     }
@@ -964,8 +1004,25 @@ pub fn dispatch_worker_request(
             }
             _ => false,
         };
-        if !used_packed
-            && let Err(error) = runtime
+        if !used_packed {
+            if let Some(text) = packed_body_text.take() {
+                let mut state = op_state.borrow_mut();
+                let handle = state
+                    .borrow_mut::<crate::ops::HttpPreparedBodies>()
+                    .try_insert_owned(text.into_bytes())
+                    .map_err(|error| PlatformError::runtime(error.to_string()))?;
+                if handle > MAX_PACKED_BODY_HANDLE {
+                    state
+                        .borrow_mut::<crate::ops::HttpPreparedBodies>()
+                        .take(handle);
+                    return Err(PlatformError::runtime(
+                        "prepared request body handle overflow",
+                    ));
+                }
+                packed_body_handle = handle;
+                flags = packed_flags | (packed_body_handle << 3);
+            }
+            if let Err(error) = runtime
                 .call_function_with_host_arguments(
                     &direct,
                     &[
@@ -991,9 +1048,10 @@ pub fn dispatch_worker_request(
                     ],
                 )
                 .map_err(runtime_error)
-        {
-            cleanup_packed_body(&op_state, packed_body_handle);
-            return Err(error);
+            {
+                cleanup_packed_body(&op_state, packed_body_handle);
+                return Err(error);
+            }
         }
         // A first observation retains only the already-validated host data. A
         // repeated value earns a guest root; unique inputs use ordinary copying.

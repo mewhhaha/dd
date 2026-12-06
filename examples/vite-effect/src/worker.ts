@@ -1,4 +1,5 @@
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { Router, type IRequest } from "itty-router";
 import { AuthClient, frontendLayer } from "./auth-client";
 import { internalError, notFound, type AppError } from "./errors";

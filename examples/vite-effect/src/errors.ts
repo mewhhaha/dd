@@ -1,4 +1,4 @@
-import { Data } from "effect";
+import * as Data from "effect/Data";
 
 export class BadRequest extends Data.TaggedError("BadRequest")<{ readonly message: string }> {
   readonly status = 400;

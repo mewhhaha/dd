@@ -2,7 +2,8 @@ import {
   type AuthenticationResponseJSON,
   type RegistrationResponseJSON,
 } from "@simplewebauthn/server";
-import { Effect, Schema } from "effect";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { badRequest, forbidden, unauthorized, type AppError } from "./errors";
 import { expireSessionCookie, jsonResponse, redirectResponse, requestJson, serializeSessionCookie } from "./http";
 import { type RequestContext } from "./runtime";

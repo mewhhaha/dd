@@ -430,17 +430,63 @@ impl Drop for ResponseRead {
         }
     }
 }
-/// Per-isolate pending request body handle staged immediately before
-/// `execute_worker_packed` so buffered POST/PUT/PATCH requests can use the
-/// packed HTTP entry without widening its 3-bit flags field.
+/// Per-isolate pending request body staged immediately before
+/// `execute_worker_packed` so buffered POST/PUT/PATCH requests can pass small
+/// UTF-8 bodies inline via a borrowed fast sync op (skipping
+/// `HttpPreparedBodies` insert/take/drop) or fall back to a prepared handle.
 #[derive(Default)]
-pub(crate) struct PendingPackedRequestBody(pub(crate) std::cell::Cell<u32>);
+pub(crate) enum PendingPackedRequestBodySlot {
+    #[default]
+    Empty,
+    Text(String),
+    Handle(u32),
+}
+
+#[derive(Default)]
+pub(crate) struct PendingPackedRequestBody(pub(crate) RefCell<PendingPackedRequestBodySlot>);
+
+impl PendingPackedRequestBody {
+    pub(crate) fn set_text(&self, text: String) {
+        *self.0.borrow_mut() = PendingPackedRequestBodySlot::Text(text);
+    }
+
+    pub(crate) fn set_handle(&self, handle: u32) {
+        *self.0.borrow_mut() = PendingPackedRequestBodySlot::Handle(handle);
+    }
+
+    pub(crate) fn take_slot(&self) -> PendingPackedRequestBodySlot {
+        std::mem::take(&mut *self.0.borrow_mut())
+    }
+}
+
+pub(crate) fn take_pending_request_body_fast(state: &mut OpState) -> Option<dd_v8::FastSyncValue> {
+    let Some(slot) = state.try_borrow::<PendingPackedRequestBody>() else {
+        return Some(dd_v8::FastSyncValue::Null);
+    };
+    let mut guard = slot.0.borrow_mut();
+    match &mut *guard {
+        PendingPackedRequestBodySlot::Empty => Some(dd_v8::FastSyncValue::Null),
+        PendingPackedRequestBodySlot::Text(text) => {
+            let owned = std::mem::take(text);
+            *guard = PendingPackedRequestBodySlot::Empty;
+            Some(dd_v8::FastSyncValue::text(&owned))
+        }
+        PendingPackedRequestBodySlot::Handle(_) => Some(dd_v8::FastSyncValue::Undefined),
+    }
+}
 
 pub(crate) fn op_take_pending_request_body(state: &mut OpState) -> u32 {
-    state
-        .try_borrow::<PendingPackedRequestBody>()
-        .map(|slot| slot.0.replace(0))
-        .unwrap_or(0)
+    let Some(slot) = state.try_borrow::<PendingPackedRequestBody>() else {
+        return 0;
+    };
+    let mut guard = slot.0.borrow_mut();
+    match *guard {
+        PendingPackedRequestBodySlot::Handle(handle) => {
+            *guard = PendingPackedRequestBodySlot::Empty;
+            handle
+        }
+        _ => 0,
+    }
 }
 
 /// The response to a host fetch, whatever its status. Its body is read

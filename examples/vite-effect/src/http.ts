@@ -1,4 +1,4 @@
-import { Effect } from "effect";
+import * as Effect from "effect/Effect";
 import { badRequest, type AppError } from "./errors";
 import { currentRequest, type RequestContext } from "./runtime";
 

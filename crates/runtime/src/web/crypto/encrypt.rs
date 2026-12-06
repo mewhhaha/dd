@@ -103,6 +103,8 @@ pub enum EncryptError {
     TooMuchData,
     #[error("Encryption failed")]
     Failed,
+    #[error(transparent)]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 pub async fn op_crypto_encrypt(
@@ -132,7 +134,7 @@ pub async fn op_crypto_encrypt(
             key_length,
         } => encrypt_aes_ctr(key, key_length, &counter, ctr_length, &data),
     };
-    let buf = spawn_blocking(fun).await.unwrap()?;
+    let buf = spawn_blocking(fun).await??;
     Ok(buf.into())
 }
 
@@ -383,9 +385,10 @@ impl From<EncryptError> for OpError {
             EncryptError::InvalidLength
             | EncryptError::InvalidIvLength
             | EncryptError::InvalidCounterLength => OpError::type_error(error.to_string()),
-            EncryptError::InvalidKeyOrIv | EncryptError::TooMuchData | EncryptError::Failed => {
-                operation_error(error.to_string())
-            }
+            EncryptError::InvalidKeyOrIv
+            | EncryptError::TooMuchData
+            | EncryptError::Failed
+            | EncryptError::TaskJoin(..) => operation_error(error.to_string()),
             EncryptError::UnsupportedOcbNonce => not_supported_error(error.to_string()),
         }
     }

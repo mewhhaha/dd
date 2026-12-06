@@ -3,7 +3,6 @@ return (() => {
   const { core, primordials: p } = __bootstrap;
   const ops = core.ops;
   const idl = core.loadExtScript("ext:web/idl.js");
-  const { TransformStream } = core.loadExtScript("ext:web/streams.js");
   const { privateCustomInspect, inspectFields } = core.loadExtScript("ext:web/console.js");
   const shared = { __proto__: null, allowShared: true };
   const empty = new p.Uint8Array(0);
@@ -134,6 +133,7 @@ return (() => {
     #decoder;
     #transform;
     constructor(label = "utf-8", options = undefined) {
+      const { TransformStream } = core.loadExtScript("ext:web/streams.js");
       const decoder = (this.#decoder = new TextDecoder(label, options));
       this.#transform = new TransformStream({
         transform(chunk, controller) {
@@ -171,6 +171,7 @@ return (() => {
   class TextEncoderStream {
     #transform;
     constructor() {
+      const { TransformStream } = core.loadExtScript("ext:web/streams.js");
       let pending = "";
       this.#transform = new TransformStream({
         transform(chunk, controller) {

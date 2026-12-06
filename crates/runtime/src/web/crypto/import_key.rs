@@ -240,7 +240,7 @@ fn import_key_rsa_jwk(key_data: KeyData) -> Result<ImportKeyResult, ImportKeyErr
                 public_exponent,
             })
         }
-        _ => unreachable!(),
+        _ => Err(ImportKeyError::General(SharedError::UnsupportedFormat)),
     }
 }
 
@@ -564,7 +564,7 @@ fn import_key_ec_jwk(
                 raw_data: RustRawKeyData::Private(pkcs8_der.as_bytes().to_vec().into()),
             })
         }
-        _ => unreachable!(),
+        _ => Err(ImportKeyError::General(SharedError::UnsupportedFormat)),
     }
 }
 

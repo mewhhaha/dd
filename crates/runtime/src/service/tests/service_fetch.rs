@@ -831,3 +831,101 @@ export default {async fetch() {
     assert_eq!(probe["same"], true);
     service.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+#[serial]
+async fn service_binding_callee_pairs_alongside_scaling_caller() {
+    let service = test_service(RuntimeConfig {
+        min_isolates: 0,
+        max_isolates_per_worker: 4,
+        max_global_isolates: 16,
+        max_inflight_per_isolate: 8,
+        idle_ttl: Duration::from_secs(30),
+        ..RuntimeConfig::default()
+    })
+    .await;
+
+    service
+        .deploy(
+            "pair-backend".into(),
+            "export default { fetch(req) { return new Response('ok:' + new URL(req.url).pathname); } };"
+                .into(),
+        )
+        .await
+        .unwrap();
+    service
+        .deploy_with_config(
+            "pair-front".into(),
+            r#"export default {
+                async fetch(req, env) {
+                    const res = await env.BACKEND.fetch("http://backend/ping");
+                    const text = await res.text();
+                    return new Response("front:" + text);
+                }
+            };"#
+            .into(),
+            DeployConfig {
+                bindings: vec![DeployBinding::Service {
+                    binding: "BACKEND".into(),
+                    service: "pair-backend".into(),
+                }],
+                ..DeployConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Warm both workers with 1 isolate each.
+    let first = service
+        .invoke("pair-front".into(), test_invocation_with_path("/", "warm"))
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8(first.body).unwrap(), "front:ok:/ping");
+
+    // Drive concurrent service-binding traffic so pair-front scales up and
+    // proactively pairs pair-backend across cores.
+    let mut handles = Vec::new();
+    for round in 0..8 {
+        for client in 0..8 {
+            let svc = service.clone();
+            handles.push(tokio::spawn(async move {
+                let out = svc
+                    .invoke(
+                        "pair-front".into(),
+                        test_invocation_with_path("/go", &format!("pair-{round}-{client}")),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(String::from_utf8(out.body).unwrap(), "front:ok:/ping");
+            }));
+        }
+    }
+    for handle in handles {
+        handle.await.unwrap();
+    }
+
+    let front_stats = service.stats("pair-front".into()).await.unwrap();
+    assert!(
+        front_stats.isolates_total >= 2,
+        "expected pair-front to scale up under concurrency, got {:?}",
+        front_stats
+    );
+    poll_until(
+        Duration::from_secs(2),
+        Duration::from_millis(10),
+        || async {
+            service
+                .stats("pair-backend".into())
+                .await
+                .unwrap()
+                .isolates_total
+                >= 2
+        },
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("expected pair-backend to pair alongside scaling caller");
+    });
+
+    service.shutdown().await.unwrap();
+}

@@ -222,6 +222,9 @@ impl RuntimeService {
             storage,
         } = config;
         validate_runtime_config(&runtime)?;
+        if runtime.dev_unscoped_fetch {
+            dd_v8::configure_dev_fast_compilation(true);
+        }
         let wtime_limits = dd_v8::WtimeCompileLimits {
             max_blocks_per_fn: runtime.wtime_max_blocks_per_fn,
             max_ir_vals_per_fn: runtime.wtime_max_ir_vals_per_fn,

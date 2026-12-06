@@ -31,10 +31,10 @@ pub use platform::{configure_process_allocator, init, set_flags};
 pub use runtime::{
     DetachedPendingOp, HibernatedRuntime, HibernationCompression, JsRuntime, JsValue,
     PendingIoTicket, RuntimeHandle, RuntimeOptions, WokenRuntime, WorkerHeapSnapshot,
-    WtimeCompileLimits, bundle_source_sha256, configure_wtime_compile_limits,
-    has_precompiled_bundle, reclaim_cold_file_backed_pages, reclaim_cold_host_text_pages,
-    reclaim_idle_bootstrap_snapshots, reclaim_process_allocator_pages, register_precompiled_bundle,
-    register_precompiled_bundle_file,
+    WtimeCompileLimits, bundle_source_sha256, configure_dev_fast_compilation,
+    configure_wtime_compile_limits, has_precompiled_bundle, reclaim_cold_file_backed_pages,
+    reclaim_cold_host_text_pages, reclaim_idle_bootstrap_snapshots,
+    reclaim_process_allocator_pages, register_precompiled_bundle, register_precompiled_bundle_file,
 };
 #[cfg(feature = "external-assets")]
 pub use scriptw_engine::configure_external_native_path;

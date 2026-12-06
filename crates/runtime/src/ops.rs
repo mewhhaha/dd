@@ -64,8 +64,8 @@ pub(crate) use self::console_ops::WorkerConsoleSink;
 pub use self::console_ops::{WorkerConsoleLevel, WorkerConsoleLine};
 use self::console_ops::{op_console_inspect, op_console_table, op_console_write};
 pub(crate) use self::handles::{HandleTable, OwnedHandle, OwnedHandleTable};
-pub(crate) use self::http_ops::PendingPackedRequestBody;
 use self::http_ops::*;
+pub(crate) use self::http_ops::{PendingPackedRequestBody, PendingPackedRequestBodySlot};
 mod upload;
 pub(crate) use self::http_ops::{
     HttpResponseBodies, PreparedFetches, SharedEgressPool, UnscopedFetch,
@@ -343,7 +343,8 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_async!(op_http_body_from_native),
         op_sync!(op_http_body_take),
         op_sync!(op_http_body_take_text),
-        op_sync!(op_take_pending_request_body),
+        op_sync!(op_take_pending_request_body)
+            .with_fast_sync(FastSyncOp::Text0(take_pending_request_body_fast)),
         OpDecl::async_byte_read("op_http_body_take_async", op_http_body_take_async),
         op_sync!(op_http_headers_store),
         op_sync!(op_http_headers_take),

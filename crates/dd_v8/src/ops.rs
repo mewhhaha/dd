@@ -159,6 +159,7 @@ pub enum FastSyncOp {
     Str3U32x2(fn(&mut OpState, &str, &str, &str, u32, u32) -> FastResult),
     U32x5(fn(&mut OpState, u32, u32, u32, u32, u32) -> FastResult),
     Str(fn(&mut OpState, &str) -> FastResult),
+    Text0(fn(&mut OpState) -> FastResult),
 }
 
 impl FastSyncOp {
@@ -172,6 +173,7 @@ impl FastSyncOp {
             Self::Str3U32x2(_) => 5,
             Self::U32x5(_) => 6,
             Self::Str(_) => 7,
+            Self::Text0(_) => 8,
         }
     }
 }

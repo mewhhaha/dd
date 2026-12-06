@@ -1,4 +1,6 @@
-import { Context, Effect, Layer } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { internalError, type AppError } from "./errors";
 import { currentRequest, type RequestContext } from "./runtime";
 import type { AppEnv, ServiceBinding } from "./types";

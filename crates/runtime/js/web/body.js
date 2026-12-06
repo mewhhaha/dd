@@ -174,6 +174,7 @@ return (() => {
         })();
       }
       const raw = value.body;
+      if (value.cleanUtf8) return raw;
       return typeof raw === "string"
         ? c.USVString(raw[0] === "\ufeff" ? p.StringPrototypeSlice(raw, 1) : raw)
         : core.ops.op_encoding_decode_utf8(raw, false);
@@ -211,10 +212,12 @@ return (() => {
         }
       } else {
         const source = value.body;
-        other = staticData(
-          proxy || typeof source === "string" ? source : copyBytes(source),
-          value.consumed,
-        );
+        other = value.cleanUtf8
+          ? { body: source, consumed: value.consumed, cleanUtf8: true }
+          : staticData(
+            proxy || typeof source === "string" ? source : copyBytes(source),
+            value.consumed,
+          );
         if (proxy) value.consumed = true;
       }
       const result = new InnerBody(other);
@@ -314,15 +317,35 @@ return (() => {
         S.readableStreamClose(empty);
         return empty;
       },
+      text() {
+        try {
+          const inner = get(this);
+          if (!inner) return p.PromiseResolve("");
+          const result = inner.consumeText();
+          return typeof result === "string"
+            ? p.PromiseResolve(result)
+            : p.PromiseResolve(result);
+        } catch (error) {
+          return p.PromiseReject(error);
+        }
+      },
+      json() {
+        try {
+          const inner = get(this);
+          if (!inner) return p.PromiseReject(new p.SyntaxError("Unexpected end of JSON input"));
+          const result = inner.consumeText();
+          return typeof result === "string"
+            ? p.PromiseResolve(p.JSONParse(result))
+            : p.PromisePrototypeThen(p.PromiseResolve(result), (decoded) => p.JSONParse(decoded));
+        } catch (error) {
+          return p.PromiseReject(error);
+        }
+      },
     };
-    for (const kind of ["text", "json", "bytes", "arrayBuffer", "blob", "formData"]) {
+    for (const kind of ["bytes", "arrayBuffer", "blob", "formData"]) {
       methods[kind] = {
         [kind]: async function () {
           const inner = get(this);
-          if (kind === "text" || kind === "json") {
-            const decoded = inner ? await inner.consumeText() : "";
-            return kind === "json" ? p.JSONParse(decoded) : decoded;
-          }
           const value = inner ? await inner.consume() : new p.Uint8Array();
           if (kind === "bytes") return bytes(value);
           if (kind === "arrayBuffer") return p.TypedArrayPrototypeGetBuffer(bytes(value));
@@ -376,5 +399,10 @@ return (() => {
     body.source = value;
     return body;
   }
-  return { InnerBody, mixinBody, extractBody, fromOwnedBytes, fromString };
+  function fromUtf8String(value) {
+    const body = new InnerBody({ body: value, consumed: false, cleanUtf8: true });
+    body.source = value;
+    return body;
+  }
+  return { InnerBody, mixinBody, extractBody, fromOwnedBytes, fromString, fromUtf8String };
 })();

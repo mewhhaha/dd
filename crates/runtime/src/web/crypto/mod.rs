@@ -561,7 +561,7 @@ pub async fn op_crypto_derive_bits(
                                     .into_option()
                                     .ok_or(CryptoError::DecodePrivateKey)?
                             }
-                            _ => unreachable!(),
+                            KeyType::Secret => return Err(CryptoError::InvalidKeyFormat),
                         };
 
                         let shared_secret = p256::elliptic_curve::ecdh::diffie_hellman(
@@ -588,7 +588,7 @@ pub async fn op_crypto_derive_bits(
                                     .into_option()
                                     .ok_or(CryptoError::DecodePrivateKey)?
                             }
-                            _ => unreachable!(),
+                            KeyType::Secret => return Err(CryptoError::InvalidKeyFormat),
                         };
 
                         let shared_secret = p384::elliptic_curve::ecdh::diffie_hellman(
@@ -637,7 +637,7 @@ fn read_rsa_public_key(key_data: KeyData) -> Result<RsaPublicKey, CryptoError> {
     let public_key = match key_data.r#type {
         KeyType::Private => RsaPrivateKey::from_pkcs1_der(&key_data.data)?.to_public_key(),
         KeyType::Public => RsaPublicKey::from_pkcs1_der(&key_data.data)?,
-        KeyType::Secret => unreachable!("unexpected KeyType::Secret"),
+        KeyType::Secret => return Err(CryptoError::InvalidKeyFormat),
     };
     Ok(public_key)
 }

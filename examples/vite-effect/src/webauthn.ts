@@ -12,7 +12,9 @@ import {
   type WebAuthnCredential,
 } from "@simplewebauthn/server";
 import { COSEALG } from "@simplewebauthn/server/helpers";
-import { Context, Effect, Layer } from "effect";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { internalError, unauthorized, type AppError } from "./errors";
 import { RequestContext } from "./runtime";
 import type { PasskeyCredential, User } from "./types";

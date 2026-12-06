@@ -109,6 +109,8 @@ pub enum DecryptError {
     UnsupportedOcbNonce,
     #[error("{0}")]
     Rsa(rsa::Error),
+    #[error(transparent)]
+    TaskJoin(#[from] tokio::task::JoinError),
 }
 
 pub async fn op_crypto_decrypt(
@@ -138,7 +140,7 @@ pub async fn op_crypto_decrypt(
             tag_length,
         } => decrypt_aes_ocb(key, length, tag_length, iv, additional_data, &data),
     };
-    let buf = spawn_blocking(fun).await.unwrap()?;
+    let buf = spawn_blocking(fun).await??;
     Ok(buf.into())
 }
 
@@ -204,7 +206,7 @@ fn decrypt_aes_cbc(
                 .decrypt_padded_vec::<Pkcs7>(data)
                 .map_err(|_| DecryptError::Failed)?
         }
-        _ => unreachable!(),
+        _ => return Err(DecryptError::InvalidLength),
     };
 
     // 6.
@@ -427,7 +429,8 @@ impl From<DecryptError> for OpError {
             DecryptError::Failed
             | DecryptError::InvalidKeyOrIv
             | DecryptError::TooMuchData
-            | DecryptError::Rsa(..) => operation_error(error.to_string()),
+            | DecryptError::Rsa(..)
+            | DecryptError::TaskJoin(..) => operation_error(error.to_string()),
             DecryptError::UnsupportedOcbNonce => not_supported_error(error.to_string()),
         }
     }

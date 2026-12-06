@@ -13,6 +13,7 @@ const {
   ObjectDefineProperty,
   ObjectFreeze,
   ObjectPrototypeIsPrototypeOf,
+  ReflectApply,
   ReflectGetOwnPropertyDescriptor,
   ReflectOwnKeys,
   StringPrototypeIndexOf,
@@ -43,13 +44,6 @@ function loadStructuredClone() {
     loadedStructuredClone = core.loadExtScript("ext:web/structured_clone.js").structuredClone;
   }
   return loadedStructuredClone;
-}
-let loadedEncodingRuntime = null;
-function loadEncodingRuntime() {
-  if (loadedEncodingRuntime === null) {
-    loadedEncodingRuntime = core.loadExtScript("ext:web/encoding.js");
-  }
-  return loadedEncodingRuntime;
 }
 let loadedBlobRuntime = null;
 function loadBlobRuntime() {
@@ -112,26 +106,32 @@ for (let i = 0; i < domExceptionErrors.length; i++) {
   );
 }
 const { URL, URLSearchParams } = core.loadExtScript("ext:web/url.js");
-for (const methodName of ["createObjectURL", "revokeObjectURL"]) {
-  ObjectDefineProperty(URL, methodName, {
-    __proto__: null,
-    get() {
-      loadBlobRuntime();
-      return URL[methodName];
-    },
-    set(value) {
-      ObjectDefineProperty(URL, methodName, {
-        __proto__: null,
-        value,
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    },
-    enumerable: true,
-    configurable: true,
-  });
-}
+ObjectDefineProperty(URL, "createObjectURL", {
+  __proto__: null,
+  value: function createObjectURL(blob) {
+    loadBlobRuntime();
+    return ReflectApply(URL.createObjectURL, this, arguments);
+  },
+  writable: true,
+  enumerable: true,
+  configurable: true,
+});
+ObjectDefineProperty(URL, "revokeObjectURL", {
+  __proto__: null,
+  value: function revokeObjectURL(url) {
+    loadBlobRuntime();
+    return ReflectApply(URL.revokeObjectURL, this, arguments);
+  },
+  writable: true,
+  enumerable: true,
+  configurable: true,
+});
+const {
+  TextDecoder,
+  TextDecoderStream,
+  TextEncoder,
+  TextEncoderStream,
+} = core.loadExtScript("ext:web/encoding.js");
 const { performance } = core.loadExtScript("ext:web/performance.js");
 const { Headers, iterableHeaders } = core.loadExtScript("ext:web/headers.js");
 const { fromHostRequest, peekRequestProjection, requestBlob, Request, takeStaticRequest, tryPeekFastCacheRequest } = core.loadExtScript("ext:web/request.js");
@@ -684,6 +684,10 @@ const ddRuntime = {
   PromiseRejectionEvent,
   Request,
   Response,
+  TextDecoder,
+  TextDecoderStream,
+  TextEncoder,
+  TextEncoderStream,
   URL,
   URLSearchParams,
   fetch,
@@ -708,10 +712,6 @@ defineLazyWeb("structuredClone", () => loadStructuredClone());
 defineLazyWeb("Blob", () => loadBlobRuntime().Blob);
 defineLazyWeb("File", () => loadBlobRuntime().File);
 defineLazyWeb("FormData", () => loadFormDataRuntime().FormData);
-defineLazyWeb("TextDecoder", () => loadEncodingRuntime().TextDecoder);
-defineLazyWeb("TextDecoderStream", () => loadEncodingRuntime().TextDecoderStream);
-defineLazyWeb("TextEncoder", () => loadEncodingRuntime().TextEncoder);
-defineLazyWeb("TextEncoderStream", () => loadEncodingRuntime().TextEncoderStream);
 defineLazyWeb("ByteLengthQueuingStrategy", () => loadStreamsRuntime().ByteLengthQueuingStrategy);
 defineLazyWeb("CountQueuingStrategy", () => loadStreamsRuntime().CountQueuingStrategy);
 defineLazyWeb("ReadableByteStreamController", () => loadStreamsRuntime().ReadableByteStreamController);

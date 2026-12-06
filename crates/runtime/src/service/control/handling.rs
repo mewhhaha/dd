@@ -310,6 +310,10 @@ impl WorkerManager {
                 self.handle_scale_up_hint(&worker_name, generation, event_tx);
                 true
             }
+            RuntimeCommand::PairCoLocatedCallee { worker_name } => {
+                self.handle_pair_co_located_callee(&worker_name, event_tx);
+                true
+            }
             RuntimeCommand::CapacityAvailable { .. } => {
                 self.process_scale_up_requests(event_tx);
                 if self.regular_isolate_slots_used() < self.config.max_global_isolates {
@@ -506,6 +510,7 @@ impl WorkerManager {
             } => {
                 self.mark_isolate_ready(&worker_name, generation, isolate_id);
                 self.ensure_min_isolates(&worker_name, generation, event_tx);
+                self.try_pair_with_js_callers(&worker_name, generation, event_tx);
                 self.dispatch_pool(&worker_name, generation, event_tx);
             }
             RuntimeEvent::IsolateHibernated {

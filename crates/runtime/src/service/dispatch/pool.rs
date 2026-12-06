@@ -270,11 +270,20 @@ impl WorkerManager {
                 .map(usize::from)
                 .unwrap_or(2)
                 .max(2);
-            let min_inflight_to_scale = if global_used >= host_parallelism {
-                4
+            let has_js_service_bindings = self
+                .workers
+                .get(worker_name)
+                .and_then(|entry| entry.pools.get(&generation))
+                .is_some_and(|pool| {
+                    !matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
+                        && !pool.deployment_config.service_bindings.is_empty()
+                });
+            let oversubscribed = if has_js_service_bindings {
+                self.executor_pool.occupied_slot_count() >= host_parallelism
             } else {
-                2
+                global_used >= host_parallelism
             };
+            let min_inflight_to_scale = if oversubscribed { 4 } else { 2 };
             let should_hint_scale_up = global_used < self.config.max_global_isolates
                 && self
                     .get_pool_mut(worker_name, generation)
@@ -305,13 +314,17 @@ impl WorkerManager {
                                 all_busy && has_excess_concurrency
                             }
                     });
-            if should_hint_scale_up {
-                let _ = self.spawn_isolate(
-                    worker_name,
-                    generation,
-                    event_tx.clone(),
-                    IsolateSpawnPolicy::WithinGlobalBudget,
-                );
+            if should_hint_scale_up
+                && self
+                    .spawn_isolate(
+                        worker_name,
+                        generation,
+                        event_tx.clone(),
+                        IsolateSpawnPolicy::WithinGlobalBudget,
+                    )
+                    .is_ok()
+            {
+                self.pair_co_located_service_callees(worker_name, generation);
             }
         }
     }
@@ -384,7 +397,19 @@ impl WorkerManager {
             .map(usize::from)
             .unwrap_or(2)
             .max(2);
-        let oversubscribed = global_used >= host_parallelism;
+        let has_js_service_bindings = self
+            .workers
+            .get(worker_name)
+            .and_then(|entry| entry.pools.get(&generation))
+            .is_some_and(|pool| {
+                !matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
+                    && !pool.deployment_config.service_bindings.is_empty()
+            });
+        let oversubscribed = if has_js_service_bindings {
+            self.executor_pool.occupied_slot_count() >= host_parallelism
+        } else {
+            global_used >= host_parallelism
+        };
         let max_isolates = self.config.max_isolates_per_worker;
         let should_spawn = self
             .workers
@@ -427,12 +452,129 @@ impl WorkerManager {
                     event_tx.clone(),
                     IsolateSpawnPolicy::WithinGlobalBudget,
                 )
-                .is_err()
+                .is_ok()
             {
+                self.pair_co_located_service_callees(worker_name, generation);
+            } else {
                 clear_hint(&self.direct_pool);
             }
         } else {
+            self.pair_co_located_service_callees(worker_name, generation);
             clear_hint(&self.direct_pool);
+        }
+    }
+
+    /// When a JS caller scales onto additional executor cores under concurrency,
+    /// notify each service-binding callee's own `WorkerManager` so warm JS
+    /// callees proactively pair onto those same cores for zero-hop local
+    /// dispatch instead of fanning cross-thread into a single callee isolate.
+    fn pair_co_located_service_callees(&self, caller_name: &str, caller_generation: u64) {
+        let Some(targets) = self
+            .workers
+            .get(caller_name)
+            .and_then(|entry| entry.pools.get(&caller_generation))
+            .and_then(|pool| {
+                if pool.retired_at.is_some()
+                    || matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
+                    || pool.deployment_config.service_bindings.is_empty()
+                {
+                    return None;
+                }
+                let caller_regular_count = pool
+                    .isolates
+                    .iter()
+                    .filter(|isolate| !isolate.internal_rescue)
+                    .count();
+                if caller_regular_count < 2 {
+                    return None;
+                }
+                let mut targets = Vec::new();
+                for binding in &pool.deployment_config.service_bindings {
+                    if binding.service != caller_name && !targets.contains(&binding.service) {
+                        targets.push(binding.service.clone());
+                    }
+                }
+                (!targets.is_empty()).then_some(targets)
+            })
+        else {
+            return;
+        };
+
+        for callee_name in targets {
+            let _ = self
+                .runtime_fast_sender
+                .try_send(RuntimeCommand::PairCoLocatedCallee {
+                    worker_name: callee_name,
+                });
+        }
+    }
+
+    pub(crate) fn handle_pair_co_located_callee(
+        &mut self,
+        worker_name: &str,
+        event_tx: &RuntimeEventSender,
+    ) {
+        let Some(generation) = self
+            .workers
+            .get(worker_name)
+            .map(|entry| entry.current_generation)
+        else {
+            return;
+        };
+        self.try_pair_with_js_callers(worker_name, generation, event_tx);
+    }
+
+    /// Spawns one additional isolate for a warm JS callee when an executor
+    /// thread hosts a live JS service-binding caller without a co-located
+    /// isolate of this worker. Chained from `IsolateReady` so rapid caller
+    /// scale-up catches up cleanly across cores without ever exceeding budgets.
+    pub(crate) fn try_pair_with_js_callers(
+        &mut self,
+        worker_name: &str,
+        generation: u64,
+        event_tx: &RuntimeEventSender,
+    ) {
+        if self.regular_isolate_slots_used() >= self.config.max_global_isolates {
+            return;
+        }
+        let host_parallelism = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2)
+            .max(2);
+        let max_isolates = self.config.max_isolates_per_worker.min(host_parallelism);
+        let should_pair = self.workers.get(worker_name).is_some_and(|entry| {
+            if entry.current_generation != generation {
+                return false;
+            }
+            let Some(pool) = entry.pools.get(&generation) else {
+                return false;
+            };
+            if pool.retired_at.is_some()
+                || pool.has_starting_isolate()
+                || matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
+            {
+                return false;
+            }
+            let callee_regular_count = pool
+                .isolates
+                .iter()
+                .filter(|isolate| !isolate.internal_rescue)
+                .count();
+            callee_regular_count >= 1
+                && callee_regular_count < max_isolates
+                && self.executor_pool.has_any_unpaired_js_caller(worker_name)
+        });
+        if should_pair
+            && self
+                .spawn_isolate(
+                    worker_name,
+                    generation,
+                    event_tx.clone(),
+                    IsolateSpawnPolicy::WithinGlobalBudget,
+                )
+                .is_ok()
+        {
+            self.pair_co_located_service_callees(worker_name, generation);
         }
     }
 
@@ -488,38 +630,12 @@ impl WorkerManager {
         let mut co_locate_with = Vec::new();
         if !matches!(pool.source, crate::ops::WorkerSource::Wasm(_)) {
             for binding in &pool.deployment_config.service_bindings {
-                let target_is_wasm = self
-                    .workers
-                    .get(&binding.service)
-                    .and_then(|entry| entry.pools.get(&entry.current_generation))
-                    .is_some_and(|p| matches!(p.source, crate::ops::WorkerSource::Wasm(_)));
-                if !target_is_wasm {
-                    let target: Arc<str> = Arc::from(binding.service.as_str());
-                    if !co_locate_with.contains(&target) {
-                        co_locate_with.push(target);
-                    }
-                }
-            }
-            for (other_name, entry) in &self.workers {
-                if other_name == &pool.worker_name {
+                if binding.service == pool.worker_name {
                     continue;
                 }
-                let Some(other_pool) = entry.pools.get(&entry.current_generation) else {
-                    continue;
-                };
-                if matches!(other_pool.source, crate::ops::WorkerSource::Wasm(_)) {
-                    continue;
-                }
-                if other_pool
-                    .deployment_config
-                    .service_bindings
-                    .iter()
-                    .any(|b| b.service == pool.worker_name)
-                {
-                    let peer: Arc<str> = Arc::from(other_name.as_str());
-                    if !co_locate_with.contains(&peer) {
-                        co_locate_with.push(peer);
-                    }
+                let target: Arc<str> = Arc::from(binding.service.as_str());
+                if !co_locate_with.contains(&target) {
+                    co_locate_with.push(target);
                 }
             }
         }
@@ -629,6 +745,7 @@ impl WorkerManager {
             };
             match self.spawn_isolate(&worker_name, generation, event_tx.clone(), spawn_policy) {
                 Ok(()) => {
+                    self.pair_co_located_service_callees(&worker_name, generation);
                     self.dispatch_pool(&worker_name, generation, event_tx);
                     if self.pool_needs_scale_up(&worker_name, generation) {
                         self.request_scale_up(&worker_name, generation);

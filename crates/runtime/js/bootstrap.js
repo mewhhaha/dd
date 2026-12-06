@@ -33,6 +33,7 @@ const {
   Proxy,
   ReflectApply,
   ReflectConstruct,
+  ReflectGetOwnPropertyDescriptor,
   SafeMap,
   String,
   StringPrototypeIndexOf,
@@ -63,6 +64,10 @@ const {
   PromiseRejectionEvent,
   Request,
   Response,
+  TextDecoder,
+  TextDecoderStream,
+  TextEncoder,
+  TextEncoderStream,
   URL,
   URLSearchParams,
   fetch,
@@ -170,6 +175,43 @@ const defineLazy = (name, load) => {
     enumerable: false,
     configurable: true,
   });
+};
+
+// Materializes every interface in a lazy module group as a WebIDL data
+// property the first time any member of the group is accessed, while skipping
+// any member that user code has already overwritten on globalThis.
+const defineLazyGroup = (names, loadGroup) => {
+  const getters = new SafeMap();
+  let materialized = false;
+  const materialize = () => {
+    if (materialized) return;
+    materialized = true;
+    const mod = loadGroup();
+    for (let i = 0; i < names.length; i++) {
+      const member = names[i];
+      const desc = ReflectGetOwnPropertyDescriptor(globalThis, member);
+      if (desc && desc.get === getters.get(member)) {
+        define(member, mod[member]);
+      }
+    }
+  };
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    const getter = function () {
+      materialize();
+      return globalThis[name];
+    };
+    getters.set(name, getter);
+    ObjectDefineProperty(globalThis, name, {
+      __proto__: null,
+      get: getter,
+      set(value) {
+        define(name, value);
+      },
+      enumerable: false,
+      configurable: true,
+    });
+  }
 };
 
 const requireRuntimeFunction = (name, value) => {
@@ -373,10 +415,10 @@ function ensureTimerGlobals() {
 }
 
 function ensureEncodingGlobals() {
-  defineLazy("TextEncoder", () => dd.web.TextEncoder);
-  defineLazy("TextDecoder", () => dd.web.TextDecoder);
-  defineLazy("TextEncoderStream", () => dd.web.TextEncoderStream);
-  defineLazy("TextDecoderStream", () => dd.web.TextDecoderStream);
+  define("TextEncoder", TextEncoder);
+  define("TextDecoder", TextDecoder);
+  define("TextEncoderStream", TextEncoderStream);
+  define("TextDecoderStream", TextDecoderStream);
 
   // HTML's forgiving base64 (the encoding ops implement it). Both throw an
   // InvalidCharacterError DOMException for input they cannot take.
@@ -396,7 +438,9 @@ function ensureEncodingGlobals() {
 }
 
 function ensureStructuredCloneGlobal() {
-  defineLazy("structuredClone", () => dd.web.structuredClone);
+  define("structuredClone", function structuredClone(value, options = undefined) {
+    return ReflectApply(dd.web.structuredClone, this, arguments);
+  });
 }
 
 // The request a continuation belongs to, and the stores of AsyncLocalStorage
@@ -550,9 +594,7 @@ function ensureConsoleGlobal() {
 }
 
 function ensureCryptoGlobals() {
-  defineLazy("Crypto", () => dd.web.Crypto);
-  defineLazy("CryptoKey", () => dd.web.CryptoKey);
-  defineLazy("SubtleCrypto", () => dd.web.SubtleCrypto);
+  defineLazyGroup(["Crypto", "CryptoKey", "SubtleCrypto"], () => dd.web);
   ObjectDefineProperty(globalThis, "crypto", {
     __proto__: null,
     get() {
@@ -852,24 +894,25 @@ define("Response", RuntimeResponse);
 define("URL", RuntimeURL);
 define("URLSearchParams", RuntimeURLSearchParams);
 defineLazy("URLPattern", () => dd.web.URLPattern);
-defineLazy("Blob", () => dd.web.Blob);
-defineLazy("File", () => dd.web.File);
+defineLazyGroup(["Blob", "File"], () => dd.web);
 defineLazy("FormData", () => dd.web.FormData);
-defineLazy("WritableStream", () => dd.web.WritableStream);
-defineLazy("TransformStream", () => dd.web.TransformStream);
 define("Cache", Cache);
 define("CacheStorage", CacheStorage);
-defineLazy("ReadableStream", () => dd.web.ReadableStream);
-defineLazy("ReadableStreamDefaultReader", () => dd.web.ReadableStreamDefaultReader);
-defineLazy("ReadableStreamBYOBReader", () => dd.web.ReadableStreamBYOBReader);
-defineLazy("ReadableStreamBYOBRequest", () => dd.web.ReadableStreamBYOBRequest);
-defineLazy("ReadableStreamDefaultController", () => dd.web.ReadableStreamDefaultController);
-defineLazy("ReadableByteStreamController", () => dd.web.ReadableByteStreamController);
-defineLazy("WritableStreamDefaultWriter", () => dd.web.WritableStreamDefaultWriter);
-defineLazy("WritableStreamDefaultController", () => dd.web.WritableStreamDefaultController);
-defineLazy("TransformStreamDefaultController", () => dd.web.TransformStreamDefaultController);
-defineLazy("ByteLengthQueuingStrategy", () => dd.web.ByteLengthQueuingStrategy);
-defineLazy("CountQueuingStrategy", () => dd.web.CountQueuingStrategy);
+defineLazyGroup([
+  "ReadableStream",
+  "ReadableStreamDefaultReader",
+  "ReadableStreamBYOBReader",
+  "ReadableStreamBYOBRequest",
+  "ReadableStreamDefaultController",
+  "ReadableByteStreamController",
+  "WritableStream",
+  "WritableStreamDefaultWriter",
+  "WritableStreamDefaultController",
+  "TransformStream",
+  "TransformStreamDefaultController",
+  "ByteLengthQueuingStrategy",
+  "CountQueuingStrategy",
+], () => dd.web);
 define("fetch", fetch);
 define("caches", new CacheStorage());
 const mathObj = globalThis.Math;

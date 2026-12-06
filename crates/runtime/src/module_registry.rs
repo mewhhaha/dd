@@ -238,6 +238,23 @@ impl ModuleRegistry {
         })
     }
 
+    #[cfg(feature = "js-compiler")]
+    pub(crate) fn graph_total_bytes(&self, graph_id: &str) -> usize {
+        let graphs = self
+            .graphs
+            .lock()
+            .expect("module graph registry mutex poisoned");
+        graphs
+            .get(graph_id)
+            .map(|graph| {
+                graph
+                    .modules
+                    .values()
+                    .fold(0usize, |acc, module| acc.saturating_add(module.code.len()))
+            })
+            .unwrap_or(0)
+    }
+
     pub(crate) fn module(&self, graph_id: &str, module_path: &str) -> Option<RuntimeModule> {
         let graphs = self
             .graphs

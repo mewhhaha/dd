@@ -121,11 +121,13 @@ return (() => {
     if (s.makeBody) {
       const raw = s.makeBody;
       s.makeBody = null;
-      s.body = typeof raw === "function"
-        ? B.extractBody(raw()).body
-        : p.ObjectPrototypeIsPrototypeOf(B.InnerBody.prototype, raw)
-          ? raw
-          : B.fromOwnedBytes(raw);
+      s.body = typeof raw === "string"
+        ? B.fromUtf8String(raw)
+        : typeof raw === "function"
+          ? B.extractBody(raw()).body
+          : p.ObjectPrototypeIsPrototypeOf(B.InnerBody.prototype, raw)
+            ? raw
+            : B.fromOwnedBytes(raw);
     }
     return s.body;
   }

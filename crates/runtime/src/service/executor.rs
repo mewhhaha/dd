@@ -71,6 +71,11 @@ impl ExecutorSlot {
 
 struct ExecutorPoolState {
     slots: Vec<ExecutorSlot>,
+    /// Reverse JS service-binding peer counts: `callee -> (caller -> live_caller_isolates)`.
+    /// Maintained across per-worker `WorkerManager` tasks so a callee spawning on
+    /// its own scheduler still discovers its JS callers and co-locates onto their
+    /// exact executor slots.
+    js_reverse_peers: HashMap<Arc<str>, HashMap<Arc<str>, usize>>,
     rr_cursor: usize,
     shutting_down: bool,
 }
@@ -85,6 +90,7 @@ pub(super) struct IsolateExecutorGuard {
     slot_idx: usize,
     worker: Arc<str>,
     is_js: bool,
+    reverse_peer_keys: Vec<Arc<str>>,
 }
 
 impl Drop for IsolateExecutorGuard {
@@ -113,6 +119,23 @@ impl Drop for IsolateExecutorGuard {
                 }
             }
         }
+        for peer in &self.reverse_peer_keys {
+            let remove_peer = if let Some(callers) = state.js_reverse_peers.get_mut(peer) {
+                if let Some(count) = callers.get_mut(&self.worker) {
+                    if *count <= 1 {
+                        callers.remove(&self.worker);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+                callers.is_empty()
+            } else {
+                false
+            };
+            if remove_peer {
+                state.js_reverse_peers.remove(peer);
+            }
+        }
     }
 }
 
@@ -123,6 +146,7 @@ impl IsolateExecutorPool {
         Self {
             state: Arc::new(Mutex::new(ExecutorPoolState {
                 slots,
+                js_reverse_peers: HashMap::new(),
                 rr_cursor: 0,
                 shutting_down: false,
             })),
@@ -176,6 +200,11 @@ impl IsolateExecutorPool {
         Fut: Future<Output = ()> + 'static,
     {
         let worker_arc: Arc<str> = Arc::from(worker);
+        let reverse_peer_keys: Vec<Arc<str>> = if is_js {
+            co_locate_with.to_vec()
+        } else {
+            Vec::new()
+        };
         let (slot_idx, sender) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.shutting_down {
@@ -205,6 +234,14 @@ impl IsolateExecutorPool {
                 .sender
                 .clone()
                 .expect("executor slot sender must exist");
+            for peer in &reverse_peer_keys {
+                *state
+                    .js_reverse_peers
+                    .entry(Arc::clone(peer))
+                    .or_default()
+                    .entry(Arc::clone(&worker_arc))
+                    .or_insert(0) += 1;
+            }
             (slot_idx, sender)
         };
 
@@ -213,12 +250,39 @@ impl IsolateExecutorPool {
             slot_idx,
             worker: worker_arc,
             is_js,
+            reverse_peer_keys,
         };
         let task: LocalSpawnFn = Box::new(move || Box::pin(build_future(guard)));
         if sender.send(task).is_err() {
             return Err(PlatformError::internal("isolate executor thread exited"));
         }
         Ok(())
+    }
+
+    /// Number of executor threads currently hosting at least one live isolate.
+    pub(super) fn occupied_slot_count(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state
+            .slots
+            .iter()
+            .filter(|slot| slot.active_isolates > 0)
+            .count()
+    }
+
+    /// Returns `true` if any active executor thread hosts a JS isolate of a
+    /// service-binding caller targeting `worker` without also hosting `worker`.
+    pub(super) fn has_any_unpaired_js_caller(&self, worker: &str) -> bool {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(callers) = state.js_reverse_peers.get(worker) else {
+            return false;
+        };
+        state.slots.iter().any(|slot| {
+            slot.sender.is_some()
+                && !slot.worker_counts.contains_key(worker)
+                && callers
+                    .keys()
+                    .any(|caller| slot.js_worker_counts.get(caller).copied().unwrap_or(0) > 0)
+        })
     }
 
     /// Closes all executor queues and joins every spawned OS executor thread.
@@ -252,12 +316,15 @@ fn select_slot(
     let start = state.rr_cursor % len;
     state.rr_cursor = state.rr_cursor.wrapping_add(1);
 
-    // 0. For JS workers with JS service-binding peers, prefer pairing onto an
-    //    executor slot that already hosts a peer JS isolate and does not yet host
-    //    this worker. This lets caller#k and callee#k share a core for zero-hop
-    //    local dispatch while scaling linearly across cores under concurrency.
-    //    Pure-Wasm workers never register in `js_worker_counts` and never co-locate.
-    if is_js && !co_locate_with.is_empty() {
+    // 0. For JS workers with JS service-binding peers (either outbound targets
+    //    in `co_locate_with` or inbound callers tracked in `js_reverse_peers`),
+    //    prefer pairing onto an executor slot that already hosts a peer JS
+    //    isolate and does not yet host this worker. This lets caller#k and
+    //    callee#k share a core for zero-hop local dispatch while scaling
+    //    linearly across cores under concurrency. Pure-Wasm workers never
+    //    register in `js_worker_counts` and never co-locate.
+    let reverse_callers = is_js.then(|| state.js_reverse_peers.get(worker)).flatten();
+    if is_js && (!co_locate_with.is_empty() || reverse_callers.is_some()) {
         let mut best_peer: Option<(usize, usize)> = None;
         for offset in 0..len {
             let idx = (start + offset) % len;
@@ -265,10 +332,15 @@ fn select_slot(
             if slot.sender.is_none() || slot.worker_counts.contains_key(worker) {
                 continue;
             }
-            let has_js_peer = co_locate_with
+            let has_forward_peer = co_locate_with
                 .iter()
                 .any(|peer| slot.js_worker_counts.get(peer).copied().unwrap_or(0) > 0);
-            if has_js_peer {
+            let has_reverse_peer = reverse_callers.is_some_and(|callers| {
+                callers
+                    .keys()
+                    .any(|caller| slot.js_worker_counts.get(caller).copied().unwrap_or(0) > 0)
+            });
+            if has_forward_peer || has_reverse_peer {
                 let load = slot.active_isolates;
                 if best_peer.is_none_or(|(_, best_load)| load < best_load) {
                     best_peer = Some((idx, load));

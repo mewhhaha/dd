@@ -70,6 +70,9 @@ pub(crate) enum RuntimeCommand {
         worker_name: String,
         generation: u64,
     },
+    PairCoLocatedCallee {
+        worker_name: String,
+    },
     CapacityAvailable {
         worker_name: String,
     },

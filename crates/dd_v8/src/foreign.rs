@@ -105,6 +105,7 @@ pub(crate) const FAST_OPS: &[(&str, &[ForeignValueType], FastResultType)] = &[
         FastResultType::Bool,
     ),
     ("call_sync_fast_str", &[StringUtf16], FastResultType::Number),
+    ("call_sync_fast_0_text", &[], FastResultType::Text),
 ];
 
 pub(crate) fn registry() -> Result<ForeignModuleRegistry, ForeignDeclarationError> {

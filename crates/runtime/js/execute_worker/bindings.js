@@ -1127,6 +1127,8 @@ const executeWorker = (
       let requestBody;
       if (streamHandle > 0) {
         requestBody = () => createRequestBodyStream(streamHandle);
+      } else if (typeof body === "string") {
+        requestBody = body;
       } else if (typeof body === "number" && body > 0) {
         requestContext.packedBodyHandle = body;
         requestBody = createManagedPreparedInnerBody(requestContext);
@@ -1311,9 +1313,11 @@ dd.configurePackedDefaultText = (enabled) => {
   packedDefaultTextEnabled = enabled === true;
 };
 
+const takePendingRequestBodyFast = op_take_pending_request_body.fast;
+
 // DD calls this entry for a buffered or bodyless request with a known method
-// and no memory scope. Body-capable methods read any staged body handle from
-// the per-isolate side slot without widening the 3-bit packed flags field.
+// and no memory scope. Body-capable methods read small UTF-8 bodies inline via
+// the borrowed fast op or fall back to a staged prepared body handle.
 dd.executeWorkerPacked = (
   requestId,
   requestContextHandle,
@@ -1330,13 +1334,20 @@ dd.executeWorkerPacked = (
 ) => {
   setStartTimeForRequest(nowMs, perfMs);
   const method = DIRECT_METHODS[methodCode];
-  const bodyHandle = methodCode !== 0 && methodCode !== 2
-    ? op_take_pending_request_body()
-    : 0;
+  let body = null;
+  if (methodCode !== 0 && methodCode !== 2) {
+    const fast = takePendingRequestBodyFast();
+    if (typeof fast === "string") {
+      body = fast;
+    } else if (fast === undefined || fast === false) {
+      const handle = op_take_pending_request_body();
+      if (handle > 0) body = handle;
+    }
+  }
   executeWorker(new RequestContext(
     requestId, null, requestContextHandle, completionHandle, 0, 0,
     maxRequestBodyBytes, (flags & 2) !== 0, method, maxResponseBodyBytes, (flags & 1) !== 0,
-  ), url, headers ?? EMPTY_HEADERS, inputRequestId ?? requestId, bodyHandle > 0 ? bodyHandle : null, null,
+  ), url, headers ?? EMPTY_HEADERS, inputRequestId ?? requestId, body, null,
   method !== undefined, (flags & 4) !== 0, packedDefaultTextEnabled);
 };
 

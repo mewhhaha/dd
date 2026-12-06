@@ -1630,9 +1630,10 @@ function _scSerialize(value, hostObjects, _transferred, forStorage, errorCallbac
       if (_isNativeError(v)) {
         w.u8(SC_ERROR);
         writeStr16(typeof v.name === "string" ? v.name : "Error");
-        writeStr16(typeof v.message === "string" ? v.message : "");
+        const hasMsg = _ObjectHasOwn(v, "message");
+        writeStr16(hasMsg && typeof v.message === "string" ? v.message : "");
         const hasCause = _ObjectHasOwn(v, "cause");
-        w.u8(hasCause ? 1 : 0);
+        w.u8((hasCause ? 1 : 0) | (hasMsg ? 0 : 2));
         if (hasCause) writeVal(v.cause, depth + 1);
         return;
       }
@@ -1897,9 +1898,11 @@ function _scDeserialize(bufArg, hostObjects, _transferred, deserializers, _forSt
         case SC_ERROR: {
           const name = str16();
           const msg = str16();
-          const hasCause = u8();
+          const flags = u8();
+          const hasCause = (flags & 1) !== 0;
+          const noOwnMsg = (flags & 2) !== 0;
           const Ctor = _ERR_CTORS[name] || _Error;
-          const err = new Ctor(msg);
+          const err = noOwnMsg ? new Ctor() : new Ctor(msg);
           if (!_ERR_CTORS[name]) err.name = name;
           objects[objects.length] = err;
           if (hasCause) {
@@ -1941,7 +1944,7 @@ function _scDeserialize(bufArg, hostObjects, _transferred, deserializers, _forSt
           if (off > abLen) throw new _RangeError("could not deserialize value");
           let view;
           try {
-            if (lengthTracking && abResizable && off + len > abLen) {
+            if (lengthTracking && abResizable) {
               if (kindName === "DataView") {
                 view = new Ctor(ab, off);
               } else {
