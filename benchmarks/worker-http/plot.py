@@ -17,8 +17,9 @@ def main():
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     rounds = json.loads(args.results.read_text())["rounds_by_runtime"]
-    names = ["dd", "workerd", "celld"]
-    colors = ["#196b60", "#536b91", "#aa612e"]
+    palette = {"dd": "#196b60", "workerd": "#536b91", "celld": "#aa612e"}
+    names = [name for name in ("dd", "workerd", "celld") if name in rounds]
+    colors = [palette[name] for name in names]
 
     def warm(path, metric):
         return [median(r["routes"][path][metric] for r in rounds[name]) for name in names]
@@ -36,7 +37,7 @@ def main():
     ]
     plt.rcParams.update({"font.family": "DejaVu Sans", "svg.fonttype": "none",
                          "svg.hashsalt": "dd-worker-http", "text.color": "#1c2b35"})
-    fig, axes = plt.subplots(3, 2, figsize=(8, 5.75))
+    fig, axes = plt.subplots(3, 2, figsize=(8, 4.9 if len(names) == 2 else 5.75))
     fig.subplots_adjust(left=0.115, right=0.982, top=0.938, bottom=0.06, wspace=0.24, hspace=0.88)
     for i, row in enumerate(rows):
         for j, (title, values) in enumerate(row):
@@ -44,10 +45,10 @@ def main():
             # Corresponding text and JSON percentiles use identical scales.
             maximum = max(max(v) for _, v in row) if i < 2 else max(values)
             ax.set_xlim(0, maximum * 1.24)
-            ax.set_ylim(2.5, -0.5)
-            ax.barh(range(3), values, height=0.52, color=colors)
+            ax.set_ylim(len(names) - 0.5, -0.5)
+            ax.barh(range(len(names)), values, height=0.52, color=colors)
             ax.set_title(title, loc="left", fontsize=12, fontweight="bold", pad=7)
-            ax.set_yticks(range(3), names if j == 0 else [""] * 3)
+            ax.set_yticks(range(len(names)), names if j == 0 else [""] * len(names))
             ax.tick_params(axis="y", length=0, pad=7, labelsize=10)
             ax.xaxis.set_major_locator(MaxNLocator(nbins=4))
             ax.tick_params(axis="x", length=0, labelsize=8, colors="#536478")

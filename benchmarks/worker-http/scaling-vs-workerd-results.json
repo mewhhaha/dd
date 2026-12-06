@@ -1,0 +1,356 @@
+{
+  "rounds": 3,
+  "workers": 48,
+  "medians": {
+    "dd": {
+      "post_echo_seq": {
+        "p50_us": 115.1,
+        "p95_us": 178.7,
+        "rps": 7981.8
+      },
+      "post_echo_c8": {
+        "p50_us": 679.5,
+        "p95_us": 1671.8,
+        "p99_us": 2287.5,
+        "rps": 9815.1,
+        "elapsed_ms": 203.8
+      },
+      "svc_binding_seq": {
+        "p50_us": 171.1,
+        "p95_us": 257.0,
+        "rps": 5351.4
+      },
+      "svc_binding_c8": {
+        "p50_us": 609.6,
+        "p95_us": 1565.9,
+        "p99_us": 3393.5,
+        "rps": 9645.5,
+        "elapsed_ms": 124.4
+      },
+      "io_egress_c32": {
+        "p50_us": 15822.8,
+        "p95_us": 25841.2,
+        "p99_us": 27893.9,
+        "rps": 1765.0,
+        "elapsed_ms": 181.3
+      },
+      "multi_48_c8": {
+        "p50_us": 566.3,
+        "p95_us": 2136.9,
+        "p99_us": 11732.0,
+        "rps": 8764.0,
+        "elapsed_ms": 73.0,
+        "active_pss_mib": 397.96,
+        "idle_pss_mib": 398.02,
+        "threads": 20
+      }
+    },
+    "workerd": {
+      "post_echo_seq": {
+        "p50_us": 121.3,
+        "p95_us": 182.5,
+        "rps": 7108.2
+      },
+      "post_echo_c8": {
+        "p50_us": 655.4,
+        "p95_us": 1632.1,
+        "p99_us": 2300.2,
+        "rps": 10075.1,
+        "elapsed_ms": 198.5
+      },
+      "svc_binding_seq": {
+        "p50_us": 130.1,
+        "p95_us": 222.0,
+        "rps": 6390.1
+      },
+      "svc_binding_c8": {
+        "p50_us": 494.6,
+        "p95_us": 1416.6,
+        "p99_us": 2277.4,
+        "rps": 12368.2,
+        "elapsed_ms": 97.0
+      },
+      "io_egress_c32": {
+        "p50_us": 15592.7,
+        "p95_us": 32763.3,
+        "p99_us": 34412.5,
+        "rps": 1760.8,
+        "elapsed_ms": 181.7
+      },
+      "multi_48_c8": {
+        "p50_us": 454.5,
+        "p95_us": 1476.8,
+        "p99_us": 8726.4,
+        "rps": 6768.2,
+        "elapsed_ms": 94.6,
+        "active_pss_mib": 162.04,
+        "idle_pss_mib": 162.04,
+        "threads": 17
+      }
+    }
+  },
+  "rounds_by_runtime": {
+    "dd": [
+      {
+        "post_echo_seq": {
+          "p50_us": 142.3,
+          "p95_us": 190.6,
+          "rps": 6708.7
+        },
+        "post_echo_c8": {
+          "p50_us": 679.2,
+          "p95_us": 1485.4,
+          "p99_us": 2088.8,
+          "rps": 9749.6,
+          "elapsed_ms": 205.1
+        },
+        "svc_binding_seq": {
+          "p50_us": 171.1,
+          "p95_us": 257.0,
+          "rps": 5351.4
+        },
+        "svc_binding_c8": {
+          "p50_us": 461.7,
+          "p95_us": 1434.2,
+          "p99_us": 2747.2,
+          "rps": 9914.6,
+          "elapsed_ms": 121.0
+        },
+        "io_egress_c32": {
+          "p50_us": 15639.2,
+          "p95_us": 21927.2,
+          "p99_us": 26660.8,
+          "rps": 1765.0,
+          "elapsed_ms": 181.3
+        },
+        "multi_48_c8": {
+          "p50_us": 554.5,
+          "p95_us": 2319.0,
+          "p99_us": 14830.7,
+          "rps": 7982.0,
+          "elapsed_ms": 80.2,
+          "active_pss_mib": 436.54,
+          "idle_pss_mib": 414.91,
+          "threads": 20
+        }
+      },
+      {
+        "post_echo_seq": {
+          "p50_us": 91.7,
+          "p95_us": 178.7,
+          "rps": 8255.5
+        },
+        "post_echo_c8": {
+          "p50_us": 695.4,
+          "p95_us": 1671.8,
+          "p99_us": 2287.5,
+          "rps": 9836.4,
+          "elapsed_ms": 203.3
+        },
+        "svc_binding_seq": {
+          "p50_us": 167.9,
+          "p95_us": 224.4,
+          "rps": 5748.4
+        },
+        "svc_binding_c8": {
+          "p50_us": 620.4,
+          "p95_us": 1736.2,
+          "p99_us": 4513.8,
+          "rps": 9133.5,
+          "elapsed_ms": 131.4
+        },
+        "io_egress_c32": {
+          "p50_us": 15895.4,
+          "p95_us": 25841.2,
+          "p99_us": 27893.9,
+          "rps": 1781.1,
+          "elapsed_ms": 179.7
+        },
+        "multi_48_c8": {
+          "p50_us": 566.3,
+          "p95_us": 1590.3,
+          "p99_us": 11732.0,
+          "rps": 9515.3,
+          "elapsed_ms": 67.3,
+          "active_pss_mib": 326.07,
+          "idle_pss_mib": 325.24,
+          "threads": 20
+        }
+      },
+      {
+        "post_echo_seq": {
+          "p50_us": 115.1,
+          "p95_us": 168.1,
+          "rps": 7981.8
+        },
+        "post_echo_c8": {
+          "p50_us": 679.5,
+          "p95_us": 1744.0,
+          "p99_us": 2558.5,
+          "rps": 9815.1,
+          "elapsed_ms": 203.8
+        },
+        "svc_binding_seq": {
+          "p50_us": 195.1,
+          "p95_us": 327.5,
+          "rps": 4610.3
+        },
+        "svc_binding_c8": {
+          "p50_us": 609.6,
+          "p95_us": 1565.9,
+          "p99_us": 3393.5,
+          "rps": 9645.5,
+          "elapsed_ms": 124.4
+        },
+        "io_egress_c32": {
+          "p50_us": 15822.8,
+          "p95_us": 32088.2,
+          "p99_us": 34858.3,
+          "rps": 1721.8,
+          "elapsed_ms": 185.9
+        },
+        "multi_48_c8": {
+          "p50_us": 607.6,
+          "p95_us": 2136.9,
+          "p99_us": 8886.1,
+          "rps": 8764.0,
+          "elapsed_ms": 73.0,
+          "active_pss_mib": 397.96,
+          "idle_pss_mib": 398.02,
+          "threads": 20
+        }
+      }
+    ],
+    "workerd": [
+      {
+        "post_echo_seq": {
+          "p50_us": 125.0,
+          "p95_us": 198.1,
+          "rps": 6868.1
+        },
+        "post_echo_c8": {
+          "p50_us": 655.4,
+          "p95_us": 1632.1,
+          "p99_us": 2347.0,
+          "rps": 10075.1,
+          "elapsed_ms": 198.5
+        },
+        "svc_binding_seq": {
+          "p50_us": 130.1,
+          "p95_us": 222.0,
+          "rps": 6254.8
+        },
+        "svc_binding_c8": {
+          "p50_us": 494.6,
+          "p95_us": 1370.9,
+          "p99_us": 2277.4,
+          "rps": 12966.2,
+          "elapsed_ms": 92.5
+        },
+        "io_egress_c32": {
+          "p50_us": 15592.7,
+          "p95_us": 45288.2,
+          "p99_us": 47094.5,
+          "rps": 1627.7,
+          "elapsed_ms": 196.6
+        },
+        "multi_48_c8": {
+          "p50_us": 454.5,
+          "p95_us": 1441.3,
+          "p99_us": 8726.4,
+          "rps": 5987.1,
+          "elapsed_ms": 106.9,
+          "active_pss_mib": 162.04,
+          "idle_pss_mib": 162.04,
+          "threads": 17
+        }
+      },
+      {
+        "post_echo_seq": {
+          "p50_us": 121.3,
+          "p95_us": 182.5,
+          "rps": 7108.2
+        },
+        "post_echo_c8": {
+          "p50_us": 664.3,
+          "p95_us": 1673.2,
+          "p99_us": 2300.2,
+          "rps": 9837.9,
+          "elapsed_ms": 203.3
+        },
+        "svc_binding_seq": {
+          "p50_us": 110.8,
+          "p95_us": 449.9,
+          "rps": 6632.4
+        },
+        "svc_binding_c8": {
+          "p50_us": 490.8,
+          "p95_us": 1416.6,
+          "p99_us": 2162.9,
+          "rps": 12368.2,
+          "elapsed_ms": 97.0
+        },
+        "io_egress_c32": {
+          "p50_us": 15644.3,
+          "p95_us": 30453.4,
+          "p99_us": 32260.6,
+          "rps": 1760.8,
+          "elapsed_ms": 181.7
+        },
+        "multi_48_c8": {
+          "p50_us": 469.9,
+          "p95_us": 1593.2,
+          "p99_us": 8448.9,
+          "rps": 6972.9,
+          "elapsed_ms": 91.8,
+          "active_pss_mib": 165.0,
+          "idle_pss_mib": 165.0,
+          "threads": 17
+        }
+      },
+      {
+        "post_echo_seq": {
+          "p50_us": 96.7,
+          "p95_us": 167.8,
+          "rps": 8376.6
+        },
+        "post_echo_c8": {
+          "p50_us": 571.7,
+          "p95_us": 1490.1,
+          "p99_us": 2227.9,
+          "rps": 11286.5,
+          "elapsed_ms": 177.2
+        },
+        "svc_binding_seq": {
+          "p50_us": 138.5,
+          "p95_us": 201.1,
+          "rps": 6390.1
+        },
+        "svc_binding_c8": {
+          "p50_us": 548.5,
+          "p95_us": 1455.7,
+          "p99_us": 2381.3,
+          "rps": 11260.0,
+          "elapsed_ms": 106.6
+        },
+        "io_egress_c32": {
+          "p50_us": 15461.7,
+          "p95_us": 32763.3,
+          "p99_us": 34412.5,
+          "rps": 1766.6,
+          "elapsed_ms": 181.1
+        },
+        "multi_48_c8": {
+          "p50_us": 430.6,
+          "p95_us": 1476.8,
+          "p99_us": 14653.5,
+          "rps": 6768.2,
+          "elapsed_ms": 94.6,
+          "active_pss_mib": 160.28,
+          "idle_pss_mib": 160.28,
+          "threads": 17
+        }
+      }
+    ]
+  }
+}

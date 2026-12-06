@@ -29,11 +29,15 @@ See the [worker examples](examples/), [architecture](docs/architecture.md), [Vit
 
 ## Benchmarks
 
-Eight runs of the same JavaScript worker on a Ryzen 7 7800X3D, with one local HTTP request in flight. Lower is better. The first request starts after the server is ready. Idle memory covers the server and its children.
+Eight rotated rounds of the same JavaScript worker on an AMD Ryzen 7 7800X3D (`taskset -c 4-7`, `dist` profile, default settings), comparing `dd` against `workerd 2026-11-27`. First request is timed after deployment and TCP readiness on a fresh connection; idle PSS covers the server process tree 250 ms after the last connection closes.
 
-![Worker HTTP benchmark. Median text and JSON latency in microseconds for dd is 41 and 56, for workerd 51 and 66, and for celld 60 and 81. First request is 0.66, 0.55 and 0.67 ms, and idle memory is 26.5, 38.6 and 116.5 MiB.](benchmarks/worker-http/comparison.svg)
+![dd vs workerd benchmark. Warm /text median is 56.9 µs for dd vs 81.5 µs for workerd (1.43x faster, -65% server CPU, +40% req/s), /json median is 79.9 vs 80.3 µs (-30% server CPU, -6% p95), first text request is 0.63 vs 0.67 ms, and idle PSS is 25.7 vs 69.0 MiB.](benchmarks/worker-http/dd-vs-workerd.svg)
 
-The chart uses the December 2, 2026 run of dd `9e76e93` (`dist` profile, default settings; Scriptw `ed39e661`, wtime `2c02abad`), workerd 2026-11-23 and celld v0.6.3 (`dev --no-watch`). Separate runs also measured the runtime-only `dist-small` profile (24 MiB `dd_server` binary + 63 MiB companion assets; 0.54 ms first request, 29.9 MiB idle PSS), multi-client concurrency, and typed HTTP transfers. [dd vs workerd chart](benchmarks/worker-http/dd-vs-workerd.svg) · [Method and measurements](benchmarks/worker-http/)
+A 3-round rotated scaling and concurrency suite (`taskset -c 4-11`, `dist` profile, default settings) compares `dd` against `workerd 2026-11-27` across 48 distinct workers (`c=8`), `POST /echo` JSON bodies, worker-to-worker service bindings, and 32-client I/O egress against a 15 ms origin:
+
+![dd vs workerd scaling and concurrency benchmark. Across 48 distinct workers at c=8, dd reaches 8.76k req/s (1.29x RPS); POST /echo beats workerd sequentially (115 vs 121 µs p50, 7.98k vs 7.11k req/s) and tracks within 3% RPS at c=8 (9.82k vs 10.08k req/s, 2.29 vs 2.30 ms p99); I/O egress c=32 cuts p95 by 21% (25.8 vs 32.8 ms) and matches RPS (1,765 vs 1,761 req/s); workerd leads on same-event-loop service bindings and 48-worker resident RAM.](benchmarks/worker-http/scaling-vs-workerd.svg)
+
+[Compact HTTP chart](benchmarks/worker-http/comparison.svg) · [dd baseline-to-current scaling chart](benchmarks/worker-http/scaling.svg) · [Method and measurements](benchmarks/worker-http/)
 
 ## Prior art
 

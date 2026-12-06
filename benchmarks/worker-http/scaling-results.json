@@ -1,0 +1,789 @@
+{
+  "rounds": 3,
+  "workers": 48,
+  "baseline_rev": "8f14807",
+  "medians": {
+    "baseline": {
+      "single_boot_ms": 10.74,
+      "get_text_seq": {
+        "p50_us": 57.5,
+        "p95_us": 95.7,
+        "rps": 14635.5
+      },
+      "get_json_seq": {
+        "p50_us": 79.7,
+        "p95_us": 151.3,
+        "rps": 9060.2
+      },
+      "post_echo_seq": {
+        "p50_us": 405.0,
+        "p95_us": 958.7,
+        "rps": 2186.6
+      },
+      "post_echo_c8": {
+        "p50_us": 953.7,
+        "p95_us": 2234.1,
+        "p99_us": 2876.5,
+        "rps": 7071.7,
+        "elapsed_ms": 282.8
+      },
+      "svc_binding_seq": {
+        "p50_us": 491.7,
+        "p95_us": 1134.2,
+        "rps": 1743.4
+      },
+      "svc_binding_c8": {
+        "p50_us": 1659.5,
+        "p95_us": 3503.2,
+        "p99_us": 7762.9,
+        "rps": 4035.6,
+        "elapsed_ms": 297.4
+      },
+      "single_idle": {
+        "pss_mib": 107.11,
+        "threads": 21,
+        "cpu_sec": 2.28
+      },
+      "multi_default": {
+        "deploy_ms": 953.3,
+        "churn": {
+          "p50_us": 4208.8,
+          "p95_us": 7593.4,
+          "p99_us": 9355.9,
+          "rps": 1689.9,
+          "elapsed_ms": 303.0
+        },
+        "active_pss_mib": 99.65,
+        "threads": 20,
+        "idle_cpu_2s_ms": 0.0,
+        "idle_pss_mib": 90.41,
+        "restore_boot_ms": 848.1
+      },
+      "multi_cap8": {
+        "deploy_ms": 886.9,
+        "churn": {
+          "p50_us": 4536.7,
+          "p95_us": 8209.8,
+          "p99_us": 10264.8,
+          "rps": 1561.6,
+          "elapsed_ms": 327.9
+        },
+        "active_pss_mib": 99.9,
+        "threads": 20,
+        "idle_cpu_2s_ms": 0.0,
+        "idle_pss_mib": 90.92,
+        "restore_boot_ms": 848.9
+      },
+      "heavy_init_churn_cap2": {
+        "p50_us": 27386.7,
+        "p95_us": 53387.3,
+        "p99_us": 55294.8,
+        "rps": 127.1,
+        "elapsed_ms": 377.5
+      },
+      "io_c32_default": {
+        "p50_us": 16147.4,
+        "p95_us": 41301.5,
+        "p99_us": 46113.9,
+        "rps": 1529.2,
+        "elapsed_ms": 209.3,
+        "pss_mib": 111.25,
+        "threads": 20
+      },
+      "io_c32_1iso": {
+        "p50_us": 127011.8,
+        "p95_us": 137006.6,
+        "p99_us": 153529.3,
+        "rps": 244.0,
+        "elapsed_ms": 1311.7,
+        "pss_mib": 59.28,
+        "threads": 13
+      }
+    },
+    "current": {
+      "single_boot_ms": 10.65,
+      "get_text_seq": {
+        "p50_us": 66.9,
+        "p95_us": 127.4,
+        "rps": 12208.8
+      },
+      "get_json_seq": {
+        "p50_us": 101.7,
+        "p95_us": 184.7,
+        "rps": 8065.0
+      },
+      "post_echo_seq": {
+        "p50_us": 119.7,
+        "p95_us": 199.8,
+        "rps": 7150.1
+      },
+      "post_echo_c8": {
+        "p50_us": 688.7,
+        "p95_us": 1608.7,
+        "p99_us": 2194.7,
+        "rps": 9976.5,
+        "elapsed_ms": 200.5
+      },
+      "svc_binding_seq": {
+        "p50_us": 199.4,
+        "p95_us": 516.8,
+        "rps": 4313.3
+      },
+      "svc_binding_c8": {
+        "p50_us": 562.8,
+        "p95_us": 1799.9,
+        "p99_us": 3716.0,
+        "rps": 8077.9,
+        "elapsed_ms": 148.6
+      },
+      "single_idle": {
+        "pss_mib": 101.41,
+        "threads": 20,
+        "cpu_sec": 1.0
+      },
+      "multi_default": {
+        "deploy_ms": 685.9,
+        "churn": {
+          "p50_us": 606.2,
+          "p95_us": 1944.5,
+          "p99_us": 3169.0,
+          "rps": 9222.4,
+          "elapsed_ms": 55.5
+        },
+        "active_pss_mib": 378.52,
+        "threads": 20,
+        "idle_cpu_2s_ms": 20.0,
+        "idle_pss_mib": 345.24,
+        "restore_boot_ms": 200.1
+      },
+      "multi_cap8": {
+        "deploy_ms": 651.4,
+        "churn": {
+          "p50_us": 4531.9,
+          "p95_us": 6588.2,
+          "p99_us": 8006.2,
+          "rps": 1711.8,
+          "elapsed_ms": 299.1
+        },
+        "active_pss_mib": 91.42,
+        "threads": 20,
+        "idle_cpu_2s_ms": 0.0,
+        "idle_pss_mib": 85.25,
+        "restore_boot_ms": 194.4
+      },
+      "heavy_init_churn_cap2": {
+        "p50_us": 3420.3,
+        "p95_us": 5192.5,
+        "p99_us": 6956.0,
+        "rps": 1046.5,
+        "elapsed_ms": 45.9
+      },
+      "io_c32_default": {
+        "p50_us": 15733.0,
+        "p95_us": 32242.2,
+        "p99_us": 37739.6,
+        "rps": 1662.0,
+        "elapsed_ms": 192.5,
+        "pss_mib": 91.46,
+        "threads": 20
+      },
+      "io_c32_1iso": {
+        "p50_us": 15979.5,
+        "p95_us": 42275.8,
+        "p99_us": 43805.7,
+        "rps": 1578.9,
+        "elapsed_ms": 202.7,
+        "pss_mib": 58.52,
+        "threads": 13
+      }
+    }
+  },
+  "rounds_by_build": {
+    "baseline": [
+      {
+        "single_boot_ms": 68.36,
+        "get_text_seq": {
+          "p50_us": 51.5,
+          "p95_us": 88.6,
+          "rps": 16905.9
+        },
+        "get_json_seq": {
+          "p50_us": 79.7,
+          "p95_us": 151.3,
+          "rps": 9060.2
+        },
+        "post_echo_seq": {
+          "p50_us": 405.0,
+          "p95_us": 958.7,
+          "rps": 2186.6
+        },
+        "post_echo_c8": {
+          "p50_us": 953.7,
+          "p95_us": 2324.6,
+          "p99_us": 3136.2,
+          "rps": 6883.4,
+          "elapsed_ms": 290.6
+        },
+        "svc_binding_seq": {
+          "p50_us": 510.5,
+          "p95_us": 1134.2,
+          "rps": 1704.1
+        },
+        "svc_binding_c8": {
+          "p50_us": 1659.5,
+          "p95_us": 3587.7,
+          "p99_us": 7762.9,
+          "rps": 3986.6,
+          "elapsed_ms": 301.0
+        },
+        "single_idle": {
+          "pss_mib": 107.11,
+          "threads": 21,
+          "cpu_sec": 2.4
+        },
+        "multi_default": {
+          "deploy_ms": 1811.3,
+          "churn": {
+            "p50_us": 4400.8,
+            "p95_us": 8105.3,
+            "p99_us": 14444.6,
+            "rps": 1588.5,
+            "elapsed_ms": 322.3
+          },
+          "active_pss_mib": 111.73,
+          "threads": 20,
+          "idle_cpu_2s_ms": 0.0,
+          "idle_pss_mib": 103.65,
+          "restore_boot_ms": 812.3
+        },
+        "multi_cap8": {
+          "deploy_ms": 885.5,
+          "churn": {
+            "p50_us": 4536.7,
+            "p95_us": 8268.7,
+            "p99_us": 10222.2,
+            "rps": 1547.7,
+            "elapsed_ms": 330.8
+          },
+          "active_pss_mib": 100.8,
+          "threads": 20,
+          "idle_cpu_2s_ms": 10.0,
+          "idle_pss_mib": 90.9,
+          "restore_boot_ms": 837.7
+        },
+        "heavy_init_churn_cap2": {
+          "p50_us": 28578.6,
+          "p95_us": 80944.3,
+          "p99_us": 109922.8,
+          "rps": 116.5,
+          "elapsed_ms": 412.0
+        },
+        "io_c32_default": {
+          "p50_us": 16116.9,
+          "p95_us": 35094.0,
+          "p99_us": 45026.5,
+          "rps": 1429.2,
+          "elapsed_ms": 223.9,
+          "pss_mib": 112.04,
+          "threads": 20
+        },
+        "io_c32_1iso": {
+          "p50_us": 127011.8,
+          "p95_us": 141397.2,
+          "p99_us": 156616.3,
+          "rps": 242.8,
+          "elapsed_ms": 1317.8,
+          "pss_mib": 59.33,
+          "threads": 13
+        }
+      },
+      {
+        "single_boot_ms": 10.62,
+        "get_text_seq": {
+          "p50_us": 65.7,
+          "p95_us": 95.7,
+          "rps": 13906.4
+        },
+        "get_json_seq": {
+          "p50_us": 95.8,
+          "p95_us": 259.2,
+          "rps": 8072.3
+        },
+        "post_echo_seq": {
+          "p50_us": 403.5,
+          "p95_us": 960.8,
+          "rps": 2116.7
+        },
+        "post_echo_c8": {
+          "p50_us": 961.4,
+          "p95_us": 2234.1,
+          "p99_us": 2756.4,
+          "rps": 7071.7,
+          "elapsed_ms": 282.8
+        },
+        "svc_binding_seq": {
+          "p50_us": 491.7,
+          "p95_us": 1143.9,
+          "rps": 1743.4
+        },
+        "svc_binding_c8": {
+          "p50_us": 1750.6,
+          "p95_us": 3503.2,
+          "p99_us": 7162.6,
+          "rps": 4035.6,
+          "elapsed_ms": 297.4
+        },
+        "single_idle": {
+          "pss_mib": 105.56,
+          "threads": 21,
+          "cpu_sec": 2.27
+        },
+        "multi_default": {
+          "deploy_ms": 953.3,
+          "churn": {
+            "p50_us": 4046.0,
+            "p95_us": 7377.0,
+            "p99_us": 8790.0,
+            "rps": 1689.9,
+            "elapsed_ms": 303.0
+          },
+          "active_pss_mib": 99.29,
+          "threads": 20,
+          "idle_cpu_2s_ms": 0.0,
+          "idle_pss_mib": 90.41,
+          "restore_boot_ms": 848.1
+        },
+        "multi_cap8": {
+          "deploy_ms": 891.8,
+          "churn": {
+            "p50_us": 4675.0,
+            "p95_us": 8209.8,
+            "p99_us": 10264.8,
+            "rps": 1561.6,
+            "elapsed_ms": 327.9
+          },
+          "active_pss_mib": 99.9,
+          "threads": 20,
+          "idle_cpu_2s_ms": 0.0,
+          "idle_pss_mib": 90.92,
+          "restore_boot_ms": 869.1
+        },
+        "heavy_init_churn_cap2": {
+          "p50_us": 3747.8,
+          "p95_us": 8518.8,
+          "p99_us": 14912.1,
+          "rps": 837.1,
+          "elapsed_ms": 57.3
+        },
+        "io_c32_default": {
+          "p50_us": 16147.4,
+          "p95_us": 41301.5,
+          "p99_us": 46113.9,
+          "rps": 1602.0,
+          "elapsed_ms": 199.8,
+          "pss_mib": 111.25,
+          "threads": 20
+        },
+        "io_c32_1iso": {
+          "p50_us": 126174.5,
+          "p95_us": 136178.6,
+          "p99_us": 151306.4,
+          "rps": 246.0,
+          "elapsed_ms": 1300.9,
+          "pss_mib": 59.2,
+          "threads": 13
+        }
+      },
+      {
+        "single_boot_ms": 10.74,
+        "get_text_seq": {
+          "p50_us": 57.5,
+          "p95_us": 104.5,
+          "rps": 14635.5
+        },
+        "get_json_seq": {
+          "p50_us": 74.8,
+          "p95_us": 138.4,
+          "rps": 11150.7
+        },
+        "post_echo_seq": {
+          "p50_us": 414.4,
+          "p95_us": 746.7,
+          "rps": 2218.3
+        },
+        "post_echo_c8": {
+          "p50_us": 941.1,
+          "p95_us": 2231.6,
+          "p99_us": 2876.5,
+          "rps": 7178.3,
+          "elapsed_ms": 278.6
+        },
+        "svc_binding_seq": {
+          "p50_us": 455.2,
+          "p95_us": 886.6,
+          "rps": 1970.3
+        },
+        "svc_binding_c8": {
+          "p50_us": 1616.1,
+          "p95_us": 3306.7,
+          "p99_us": 8238.7,
+          "rps": 4074.7,
+          "elapsed_ms": 294.5
+        },
+        "single_idle": {
+          "pss_mib": 111.41,
+          "threads": 21,
+          "cpu_sec": 2.28
+        },
+        "multi_default": {
+          "deploy_ms": 871.1,
+          "churn": {
+            "p50_us": 4208.8,
+            "p95_us": 7593.4,
+            "p99_us": 9355.9,
+            "rps": 1709.5,
+            "elapsed_ms": 299.5
+          },
+          "active_pss_mib": 99.65,
+          "threads": 20,
+          "idle_cpu_2s_ms": 0.0,
+          "idle_pss_mib": 90.37,
+          "restore_boot_ms": 858.0
+        },
+        "multi_cap8": {
+          "deploy_ms": 886.9,
+          "churn": {
+            "p50_us": 4355.3,
+            "p95_us": 7832.8,
+            "p99_us": 10418.8,
+            "rps": 1599.6,
+            "elapsed_ms": 320.1
+          },
+          "active_pss_mib": 99.76,
+          "threads": 20,
+          "idle_cpu_2s_ms": 0.0,
+          "idle_pss_mib": 90.97,
+          "restore_boot_ms": 848.9
+        },
+        "heavy_init_churn_cap2": {
+          "p50_us": 27386.7,
+          "p95_us": 53387.3,
+          "p99_us": 55294.8,
+          "rps": 127.1,
+          "elapsed_ms": 377.5
+        },
+        "io_c32_default": {
+          "p50_us": 16169.3,
+          "p95_us": 53795.5,
+          "p99_us": 56345.9,
+          "rps": 1529.2,
+          "elapsed_ms": 209.3,
+          "pss_mib": 111.13,
+          "threads": 20
+        },
+        "io_c32_1iso": {
+          "p50_us": 127083.1,
+          "p95_us": 137006.6,
+          "p99_us": 153529.3,
+          "rps": 244.0,
+          "elapsed_ms": 1311.7,
+          "pss_mib": 59.28,
+          "threads": 13
+        }
+      }
+    ],
+    "current": [
+      {
+        "single_boot_ms": 62.51,
+        "get_text_seq": {
+          "p50_us": 56.3,
+          "p95_us": 118.8,
+          "rps": 13451.1
+        },
+        "get_json_seq": {
+          "p50_us": 101.7,
+          "p95_us": 376.2,
+          "rps": 6687.8
+        },
+        "post_echo_seq": {
+          "p50_us": 119.7,
+          "p95_us": 199.8,
+          "rps": 7112.7
+        },
+        "post_echo_c8": {
+          "p50_us": 660.3,
+          "p95_us": 1602.3,
+          "p99_us": 1975.7,
+          "rps": 10070.8,
+          "elapsed_ms": 198.6
+        },
+        "svc_binding_seq": {
+          "p50_us": 199.4,
+          "p95_us": 791.4,
+          "rps": 3768.7
+        },
+        "svc_binding_c8": {
+          "p50_us": 512.1,
+          "p95_us": 2046.2,
+          "p99_us": 9562.2,
+          "rps": 7756.3,
+          "elapsed_ms": 154.7
+        },
+        "single_idle": {
+          "pss_mib": 101.74,
+          "threads": 20,
+          "cpu_sec": 1.06
+        },
+        "multi_default": {
+          "deploy_ms": 685.9,
+          "churn": {
+            "p50_us": 567.5,
+            "p95_us": 2487.8,
+            "p99_us": 4159.7,
+            "rps": 8877.8,
+            "elapsed_ms": 57.7
+          },
+          "active_pss_mib": 378.52,
+          "threads": 20,
+          "idle_cpu_2s_ms": 20.0,
+          "idle_pss_mib": 345.24,
+          "restore_boot_ms": 205.5
+        },
+        "multi_cap8": {
+          "deploy_ms": 647.7,
+          "churn": {
+            "p50_us": 4210.5,
+            "p95_us": 6236.0,
+            "p99_us": 7580.7,
+            "rps": 1788.9,
+            "elapsed_ms": 286.2
+          },
+          "active_pss_mib": 91.46,
+          "threads": 20,
+          "idle_cpu_2s_ms": 0.0,
+          "idle_pss_mib": 85.63,
+          "restore_boot_ms": 194.4
+        },
+        "heavy_init_churn_cap2": {
+          "p50_us": 4879.3,
+          "p95_us": 6595.8,
+          "p99_us": 6956.0,
+          "rps": 830.7,
+          "elapsed_ms": 57.8
+        },
+        "io_c32_default": {
+          "p50_us": 15598.0,
+          "p95_us": 24908.7,
+          "p99_us": 37739.6,
+          "rps": 1743.2,
+          "elapsed_ms": 183.6,
+          "pss_mib": 91.18,
+          "threads": 20
+        },
+        "io_c32_1iso": {
+          "p50_us": 16582.1,
+          "p95_us": 42275.8,
+          "p99_us": 43805.7,
+          "rps": 1578.9,
+          "elapsed_ms": 202.7,
+          "pss_mib": 58.67,
+          "threads": 13
+        }
+      },
+      {
+        "single_boot_ms": 10.65,
+        "get_text_seq": {
+          "p50_us": 75.7,
+          "p95_us": 148.6,
+          "rps": 10392.9
+        },
+        "get_json_seq": {
+          "p50_us": 102.2,
+          "p95_us": 184.7,
+          "rps": 8065.0
+        },
+        "post_echo_seq": {
+          "p50_us": 113.1,
+          "p95_us": 231.6,
+          "rps": 7150.1
+        },
+        "post_echo_c8": {
+          "p50_us": 697.6,
+          "p95_us": 1670.7,
+          "p99_us": 2194.7,
+          "rps": 9602.6,
+          "elapsed_ms": 208.3
+        },
+        "svc_binding_seq": {
+          "p50_us": 199.6,
+          "p95_us": 516.8,
+          "rps": 4313.3
+        },
+        "svc_binding_c8": {
+          "p50_us": 562.8,
+          "p95_us": 1799.9,
+          "p99_us": 3716.0,
+          "rps": 8077.9,
+          "elapsed_ms": 148.6
+        },
+        "single_idle": {
+          "pss_mib": 101.41,
+          "threads": 20,
+          "cpu_sec": 1.0
+        },
+        "multi_default": {
+          "deploy_ms": 668.3,
+          "churn": {
+            "p50_us": 606.2,
+            "p95_us": 1944.5,
+            "p99_us": 2744.0,
+            "rps": 9222.4,
+            "elapsed_ms": 55.5
+          },
+          "active_pss_mib": 378.63,
+          "threads": 20,
+          "idle_cpu_2s_ms": 20.0,
+          "idle_pss_mib": 345.55,
+          "restore_boot_ms": 194.5
+        },
+        "multi_cap8": {
+          "deploy_ms": 677.0,
+          "churn": {
+            "p50_us": 4595.9,
+            "p95_us": 6701.6,
+            "p99_us": 8006.2,
+            "rps": 1694.6,
+            "elapsed_ms": 302.1
+          },
+          "active_pss_mib": 91.42,
+          "threads": 20,
+          "idle_cpu_2s_ms": 0.0,
+          "idle_pss_mib": 85.25,
+          "restore_boot_ms": 182.9
+        },
+        "heavy_init_churn_cap2": {
+          "p50_us": 3420.3,
+          "p95_us": 4576.0,
+          "p99_us": 8433.2,
+          "rps": 1046.5,
+          "elapsed_ms": 45.9
+        },
+        "io_c32_default": {
+          "p50_us": 15816.1,
+          "p95_us": 32242.2,
+          "p99_us": 32878.7,
+          "rps": 1662.0,
+          "elapsed_ms": 192.5,
+          "pss_mib": 91.59,
+          "threads": 20
+        },
+        "io_c32_1iso": {
+          "p50_us": 15913.1,
+          "p95_us": 38466.2,
+          "p99_us": 39180.5,
+          "rps": 1635.0,
+          "elapsed_ms": 195.7,
+          "pss_mib": 58.47,
+          "threads": 13
+        }
+      },
+      {
+        "single_boot_ms": 10.54,
+        "get_text_seq": {
+          "p50_us": 66.9,
+          "p95_us": 127.4,
+          "rps": 12208.8
+        },
+        "get_json_seq": {
+          "p50_us": 86.3,
+          "p95_us": 161.0,
+          "rps": 9437.0
+        },
+        "post_echo_seq": {
+          "p50_us": 121.4,
+          "p95_us": 178.6,
+          "rps": 7400.3
+        },
+        "post_echo_c8": {
+          "p50_us": 688.7,
+          "p95_us": 1608.7,
+          "p99_us": 2274.2,
+          "rps": 9976.5,
+          "elapsed_ms": 200.5
+        },
+        "svc_binding_seq": {
+          "p50_us": 179.3,
+          "p95_us": 247.4,
+          "rps": 5116.3
+        },
+        "svc_binding_c8": {
+          "p50_us": 563.2,
+          "p95_us": 1549.0,
+          "p99_us": 2195.7,
+          "rps": 9959.5,
+          "elapsed_ms": 120.5
+        },
+        "single_idle": {
+          "pss_mib": 96.86,
+          "threads": 20,
+          "cpu_sec": 0.93
+        },
+        "multi_default": {
+          "deploy_ms": 686.4,
+          "churn": {
+            "p50_us": 625.0,
+            "p95_us": 1788.9,
+            "p99_us": 3169.0,
+            "rps": 9362.4,
+            "elapsed_ms": 54.7
+          },
+          "active_pss_mib": 356.49,
+          "threads": 20,
+          "idle_cpu_2s_ms": 10.0,
+          "idle_pss_mib": 322.4,
+          "restore_boot_ms": 200.1
+        },
+        "multi_cap8": {
+          "deploy_ms": 651.4,
+          "churn": {
+            "p50_us": 4531.9,
+            "p95_us": 6588.2,
+            "p99_us": 8184.3,
+            "rps": 1711.8,
+            "elapsed_ms": 299.1
+          },
+          "active_pss_mib": 82.99,
+          "threads": 20,
+          "idle_cpu_2s_ms": 10.0,
+          "idle_pss_mib": 76.83,
+          "restore_boot_ms": 218.0
+        },
+        "heavy_init_churn_cap2": {
+          "p50_us": 3187.4,
+          "p95_us": 5192.5,
+          "p99_us": 6367.5,
+          "rps": 1053.2,
+          "elapsed_ms": 45.6
+        },
+        "io_c32_default": {
+          "p50_us": 15733.0,
+          "p95_us": 44780.0,
+          "p99_us": 46178.8,
+          "rps": 1578.4,
+          "elapsed_ms": 202.7,
+          "pss_mib": 91.46,
+          "threads": 20
+        },
+        "io_c32_1iso": {
+          "p50_us": 15979.5,
+          "p95_us": 47599.2,
+          "p99_us": 48096.7,
+          "rps": 1570.4,
+          "elapsed_ms": 203.8,
+          "pss_mib": 58.52,
+          "threads": 13
+        }
+      }
+    ]
+  }
+}
