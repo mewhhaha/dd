@@ -310,6 +310,29 @@ impl WorkerManager {
                 self.handle_scale_up_hint(&worker_name, generation, event_tx);
                 true
             }
+            RuntimeCommand::CapacityAvailable { .. } => {
+                self.process_scale_up_requests(event_tx);
+                if self.regular_isolate_slots_used() < self.config.max_global_isolates {
+                    self.admission.notify_capacity_available();
+                }
+                true
+            }
+            RuntimeCommand::ReclaimIdle {
+                worker_name,
+                generation,
+                isolate_id,
+                requester_worker,
+                requester_generation,
+            } => {
+                self.retire_idle_isolate_for_budget(
+                    &worker_name,
+                    generation,
+                    isolate_id,
+                    &requester_worker,
+                    requester_generation,
+                );
+                true
+            }
             RuntimeCommand::Stats { worker_name, reply } => {
                 let _ = reply.send(self.worker_stats(&worker_name));
                 true
@@ -515,6 +538,8 @@ impl WorkerManager {
                 generation,
                 isolate_id,
             } => {
+                self.admission
+                    .clear_retiring(&worker_name, generation, isolate_id);
                 self.handle_isolate_exited(&worker_name, generation, isolate_id);
                 self.dispatch_pool(&worker_name, generation, event_tx);
                 self.cleanup_drained_generations_for(&worker_name);

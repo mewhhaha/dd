@@ -161,7 +161,8 @@ pub enum CryptoError {
 
 /// `op_crypto_get_random_values(len)`: returns `len` random bytes (copied into
 /// the caller's TypedArray by the JS wrapper).
-fn op_crypto_get_random_values(_state: &mut OpState, len: u32) -> Result<ToJsBuffer, CryptoError> {
+fn op_crypto_get_random_values(state: &mut OpState, len: u32) -> Result<ToJsBuffer, CryptoError> {
+    crate::ops::mark_worker_snapshot_tainted(state);
     let len = len as usize;
     if len > 65536 {
         return Err(CryptoError::ArrayBufferViewLengthExceeded(len));
@@ -641,7 +642,8 @@ fn read_rsa_public_key(key_data: KeyData) -> Result<RsaPublicKey, CryptoError> {
     Ok(public_key)
 }
 
-pub fn op_crypto_random_uuid(_state: &mut OpState) -> String {
+pub fn op_crypto_random_uuid(state: &mut OpState) -> String {
+    crate::ops::mark_worker_snapshot_tainted(state);
     let mut bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut bytes);
     fast_uuid_v4(&mut bytes)

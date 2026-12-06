@@ -67,6 +67,14 @@ pub(crate) struct RuntimeCommandSender {
     admission: Arc<RuntimeAdmission>,
 }
 
+pub(crate) struct DirectInternalDispatch {
+    pub(crate) runtime_request_id: crate::ops::CompactToken,
+    pub(crate) ready_rx: oneshot::Receiver<Result<WorkerStreamOutput>>,
+    pub(crate) isolate: Arc<super::direct::DirectIsolate>,
+    pub(crate) wall_timeout: Duration,
+    pub(crate) max_response_body_bytes: usize,
+}
+
 impl RuntimeCommandSender {
     pub(super) fn new(
         coordinator: mpsc::Sender<RuntimeCommand>,
@@ -166,6 +174,56 @@ impl RuntimeCommandSender {
     }
 
     #[allow(clippy::result_large_err)]
+    pub(crate) fn try_dispatch_direct_internal_stream(
+        &self,
+        target_worker: &str,
+        request: WorkerInvocation,
+    ) -> std::result::Result<DirectInternalDispatch, WorkerInvocation> {
+        if self.coordinator.is_closed()
+            || !matches!(self.lane, CommandLane::Internal)
+            || !super::direct::is_direct_eligible_request(&request)
+        {
+            return Err(request);
+        }
+        let bytes = super::dispatch::estimate_pending_invoke_bytes(&request, false);
+        if !self.admission.can_admit_direct(bytes) {
+            return Err(request);
+        }
+        let routes = self.routes.snapshot.load();
+        let Some(entry) = routes.get(target_worker) else {
+            return Err(request);
+        };
+        let direct_guard = entry.direct.load();
+        let Some(direct_pool) = direct_guard.as_ref() else {
+            return Err(request);
+        };
+        let runtime_request_id = next_runtime_token_compact("svc");
+        let (ready_tx, ready_rx) = oneshot::channel();
+        match direct_pool.try_dispatch_remote(
+            runtime_request_id.clone(),
+            request,
+            local_execution::StreamReplySender::Oneshot(ready_tx),
+        ) {
+            Ok(dispatched) => {
+                if dispatched.request_scale_up {
+                    let _ = entry.internal.try_send(RuntimeCommand::ScaleUpHint {
+                        worker_name: direct_pool.worker_name.as_ref().to_owned(),
+                        generation: direct_pool.generation,
+                    });
+                }
+                Ok(DirectInternalDispatch {
+                    runtime_request_id,
+                    ready_rx,
+                    isolate: dispatched.isolate,
+                    wall_timeout: direct_pool.request_wall_timeout,
+                    max_response_body_bytes: direct_pool.max_response_body_bytes,
+                })
+            }
+            Err((request, _)) => Err(request),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
     pub(crate) fn try_dispatch_direct_public_stream(
         &self,
         route: &PublicWorkerRoute,
@@ -180,8 +238,7 @@ impl RuntimeCommandSender {
     > {
         if self.coordinator.is_closed()
             || !matches!(self.lane, CommandLane::Request)
-            || !matches!(request.method.as_str(), "GET" | "HEAD")
-            || !request.body.is_empty()
+            || !super::direct::is_direct_eligible_request(&request)
         {
             return Err(request);
         }
@@ -261,8 +318,7 @@ impl RuntimeCommandSender {
                 request_body: None,
                 ..
             } = &command
-            && matches!(request.method.as_str(), "GET" | "HEAD")
-            && request.body.is_empty()
+            && super::direct::is_direct_eligible_request(request)
         {
             let bytes = super::dispatch::estimate_pending_invoke_bytes(request, false);
             if self.admission.can_admit_direct(bytes) {
@@ -423,6 +479,8 @@ impl RuntimeCommand {
             | Self::Undeploy { worker_name, .. }
             | Self::Cancel { worker_name, .. }
             | Self::ScaleUpHint { worker_name, .. }
+            | Self::CapacityAvailable { worker_name }
+            | Self::ReclaimIdle { worker_name, .. }
             | Self::Stats { worker_name, .. }
             | Self::DebugDump { worker_name, .. }
             | Self::OpenWebsocket { worker_name, .. }
@@ -450,46 +508,136 @@ pub(super) struct AdmissionSnapshot {
     pub(super) regular: usize,
     pub(super) rescue: usize,
     pub(super) starting: usize,
-    pub(super) queue: RuntimeQueueCounters,
+}
+
+#[derive(Default)]
+pub(super) struct SharedMemoryOutboxWorkerStats {
+    pub(super) pending_shards: AtomicUsize,
+    pub(super) in_flight_shards: AtomicUsize,
+    pub(super) parallelism_limit: AtomicUsize,
+    pub(super) parallelism_peak: AtomicUsize,
+    pub(super) duplicate_schedule_coalesced_count: AtomicU64,
+    pub(super) task_failure_count: AtomicU64,
+    pub(super) shard_requeue_count: AtomicU64,
+}
+
+impl SharedMemoryOutboxWorkerStats {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn update(
+        &self,
+        pending_shards: usize,
+        in_flight_shards: usize,
+        parallelism_limit: usize,
+        parallelism_peak: usize,
+        duplicate_schedule_coalesced_count: u64,
+        task_failure_count: u64,
+        shard_requeue_count: u64,
+    ) {
+        self.pending_shards.store(pending_shards, Ordering::Relaxed);
+        self.in_flight_shards
+            .store(in_flight_shards, Ordering::Relaxed);
+        self.parallelism_limit
+            .store(parallelism_limit, Ordering::Relaxed);
+        self.parallelism_peak
+            .fetch_max(parallelism_peak, Ordering::Relaxed);
+        self.duplicate_schedule_coalesced_count
+            .store(duplicate_schedule_coalesced_count, Ordering::Relaxed);
+        self.task_failure_count
+            .store(task_failure_count, Ordering::Relaxed);
+        self.shard_requeue_count
+            .store(shard_requeue_count, Ordering::Relaxed);
+    }
 }
 
 pub(super) type IdleCandidate = (Instant, Arc<str>, u64, u64);
 
+#[derive(Default)]
+struct IdleIsolateIndex {
+    by_worker: HashMap<Arc<str>, IdleCandidate>,
+    lru: std::collections::BTreeSet<IdleCandidate>,
+    retiring: HashSet<(Arc<str>, u64, u64)>,
+}
+
+#[derive(Default)]
+struct ScaleUpWaiters {
+    queue: VecDeque<Arc<str>>,
+    members: HashSet<Arc<str>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct IsolateCounters {
+    regular: usize,
+    rescue: usize,
+    starting: usize,
+}
+
 pub(super) struct RuntimeAdmission {
-    counters: StdMutex<AdmissionSnapshot>,
+    counters: StdMutex<IsolateCounters>,
+    regular_count: AtomicUsize,
     queued_requests: AtomicUsize,
     queued_bytes: AtomicUsize,
     max_queued_requests: usize,
     max_queued_bytes: usize,
     reserved_internal_requests: usize,
-    idle_candidates: StdMutex<HashMap<Arc<str>, IdleCandidate>>,
-    idle_retirement: AtomicBool,
+    idle_index: StdMutex<IdleIsolateIndex>,
+    scale_up_waiters: StdMutex<ScaleUpWaiters>,
+    outbox_subscribers: StdMutex<HashSet<Arc<str>>>,
+    routes: WorkerRoutes,
+    pub(super) outbox_stats: SharedMemoryOutboxWorkerStats,
     pub(super) response_bytes: Arc<tokio::sync::Semaphore>,
     pub(super) websocket_bytes: Arc<tokio::sync::Semaphore>,
-    pub(super) capacity_changed: tokio::sync::watch::Sender<()>,
-    pub(super) reclaim_idle: tokio::sync::watch::Sender<Option<(String, u64)>>,
 }
 
 impl RuntimeAdmission {
-    pub(super) fn new(config: &RuntimeConfig) -> Arc<Self> {
+    pub(super) fn new(config: &RuntimeConfig, routes: WorkerRoutes) -> Arc<Self> {
         Arc::new(Self {
-            counters: StdMutex::new(AdmissionSnapshot::default()),
+            counters: StdMutex::new(IsolateCounters::default()),
+            regular_count: AtomicUsize::new(0),
             queued_requests: AtomicUsize::new(0),
             queued_bytes: AtomicUsize::new(0),
             max_queued_requests: config.max_global_queued_requests,
             max_queued_bytes: config.max_global_queued_bytes,
             reserved_internal_requests: config.reserved_internal_queued_requests_per_worker,
-            idle_candidates: StdMutex::new(HashMap::new()),
-            idle_retirement: AtomicBool::new(false),
+            idle_index: StdMutex::new(IdleIsolateIndex::default()),
+            scale_up_waiters: StdMutex::new(ScaleUpWaiters::default()),
+            outbox_subscribers: StdMutex::new(HashSet::new()),
+            routes,
+            outbox_stats: SharedMemoryOutboxWorkerStats::default(),
             response_bytes: Arc::new(tokio::sync::Semaphore::new(
                 config.max_buffered_response_bytes,
             )),
             websocket_bytes: Arc::new(tokio::sync::Semaphore::new(
                 config.max_buffered_websocket_bytes,
             )),
-            capacity_changed: tokio::sync::watch::channel(()).0,
-            reclaim_idle: tokio::sync::watch::channel(None).0,
         })
+    }
+
+    #[inline]
+    pub(super) fn regular_slots_used(&self) -> usize {
+        self.regular_count.load(Ordering::Acquire)
+    }
+
+    pub(super) fn set_outbox_subscriber(&self, worker: &str, interested: bool) {
+        let mut subscribers = self
+            .outbox_subscribers
+            .lock()
+            .expect("outbox subscribers lock poisoned");
+        if interested {
+            if !subscribers.contains(worker) {
+                subscribers.insert(Arc::<str>::from(worker));
+            }
+        } else {
+            subscribers.remove(worker);
+        }
+    }
+
+    pub(super) fn outbox_subscribers_snapshot(&self) -> Vec<Arc<str>> {
+        self.outbox_subscribers
+            .lock()
+            .expect("outbox subscribers lock poisoned")
+            .iter()
+            .cloned()
+            .collect()
     }
 
     #[inline]
@@ -505,48 +653,122 @@ impl RuntimeAdmission {
         worker: &str,
         candidate: Option<(Instant, Arc<str>, u64, u64)>,
     ) {
-        let mut candidates = self
-            .idle_candidates
-            .lock()
-            .expect("idle isolate lock poisoned");
-        match candidate {
-            Some(candidate) => {
-                if let Some(entry) = candidates.get_mut(worker) {
-                    *entry = candidate;
-                } else {
-                    let key = if candidate.1.as_ref() == worker {
-                        Arc::clone(&candidate.1)
-                    } else {
-                        Arc::<str>::from(worker)
-                    };
-                    candidates.insert(key, candidate);
-                }
+        let mut index = self.idle_index.lock().expect("idle isolate lock poisoned");
+        if let Some(previous) = index.by_worker.remove(worker) {
+            index.lru.remove(&previous);
+        }
+        if let Some(candidate) = candidate {
+            let retiring_key = (Arc::clone(&candidate.1), candidate.2, candidate.3);
+            if index.retiring.contains(&retiring_key) {
+                return;
             }
-            None => {
-                candidates.remove(worker);
-            }
+            let key = if candidate.1.as_ref() == worker {
+                Arc::clone(&candidate.1)
+            } else {
+                Arc::<str>::from(worker)
+            };
+            index.lru.insert(candidate.clone());
+            index.by_worker.insert(key, candidate);
         }
     }
 
-    pub(super) fn claim_idle_isolate(&self, candidate: &(Instant, Arc<str>, u64, u64)) -> bool {
-        let mut candidates = self
-            .idle_candidates
-            .lock()
-            .expect("idle isolate lock poisoned");
-        if candidates.values().min() != Some(candidate)
-            || self.idle_retirement.swap(true, Ordering::AcqRel)
-        {
-            return false;
+    pub(super) fn clear_retiring(&self, worker: &str, generation: u64, isolate_id: u64) {
+        let mut index = self.idle_index.lock().expect("idle isolate lock poisoned");
+        let key = (Arc::<str>::from(worker), generation, isolate_id);
+        index.retiring.remove(&key);
+    }
+
+    /// Directly signals the single oldest non-retiring idle isolate in O(log W)
+    /// instead of waking every worker scheduler in the process.
+    pub(super) fn request_lru_reclaim(
+        &self,
+        requester_worker: &str,
+        requester_generation: u64,
+    ) -> bool {
+        loop {
+            let victim = {
+                let mut index = self.idle_index.lock().expect("idle isolate lock poisoned");
+                let Some(oldest) = index.lru.pop_first() else {
+                    return false;
+                };
+                index.by_worker.remove(oldest.1.as_ref());
+                let key = (Arc::clone(&oldest.1), oldest.2, oldest.3);
+                if !index.retiring.insert(key) {
+                    continue;
+                }
+                oldest
+            };
+            let (_, victim_worker, generation, isolate_id) = victim;
+            if let Some(route) = self.routes.get(victim_worker.as_ref())
+                && route
+                    .internal
+                    .try_send(RuntimeCommand::ReclaimIdle {
+                        worker_name: victim_worker.as_ref().to_owned(),
+                        generation,
+                        isolate_id,
+                        requester_worker: requester_worker.to_owned(),
+                        requester_generation,
+                    })
+                    .is_ok()
+            {
+                return true;
+            }
+            // Route disappeared or internal channel full; release claim and try next oldest.
+            self.clear_retiring(victim_worker.as_ref(), generation, isolate_id);
         }
-        candidates.remove(candidate.1.as_ref());
-        true
+    }
+
+    pub(super) fn register_scale_up_waiter(&self, worker: &str) {
+        let mut waiters = self
+            .scale_up_waiters
+            .lock()
+            .expect("scale-up waiters lock poisoned");
+        if waiters.members.contains(worker) {
+            return;
+        }
+        let key = Arc::<str>::from(worker);
+        waiters.members.insert(Arc::clone(&key));
+        waiters.queue.push_back(key);
+    }
+
+    pub(super) fn notify_capacity_available(&self) {
+        loop {
+            let next_worker = {
+                let mut waiters = self
+                    .scale_up_waiters
+                    .lock()
+                    .expect("scale-up waiters lock poisoned");
+                let Some(worker) = waiters.queue.pop_front() else {
+                    return;
+                };
+                waiters.members.remove(worker.as_ref());
+                worker
+            };
+            if let Some(route) = self.routes.get(next_worker.as_ref()) {
+                match route.internal.try_send(RuntimeCommand::CapacityAvailable {
+                    worker_name: next_worker.as_ref().to_owned(),
+                }) {
+                    Ok(()) => return,
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        // Target worker already has unread internal traffic and will wake on its own.
+                        return;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => continue,
+                }
+            }
+        }
     }
 
     pub(super) fn snapshot(&self) -> AdmissionSnapshot {
-        *self
+        let counters = *self
             .counters
             .lock()
-            .expect("runtime admission lock poisoned")
+            .expect("runtime admission lock poisoned");
+        AdmissionSnapshot {
+            regular: counters.regular,
+            rescue: counters.rescue,
+            starting: counters.starting,
+        }
     }
 
     pub(super) fn reserve_queue(
@@ -554,33 +776,57 @@ impl RuntimeAdmission {
         bytes: usize,
         internal: bool,
     ) -> Result<QueueAdmission> {
-        let mut counters = self
-            .counters
-            .lock()
-            .expect("runtime admission lock poisoned");
         let limit = self.max_queued_requests
             + if internal {
                 self.reserved_internal_requests
             } else {
                 0
             };
-        if counters.queue.requests >= limit {
-            return Err(PlatformError::overloaded(format!(
-                "runtime queue is full (max {limit} queued requests)"
-            )));
+        let mut requests = self.queued_requests.load(Ordering::Acquire);
+        loop {
+            if requests >= limit {
+                return Err(PlatformError::overloaded(format!(
+                    "runtime queue is full (max {limit} queued requests)"
+                )));
+            }
+            match self.queued_requests.compare_exchange_weak(
+                requests,
+                requests + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => requests = observed,
+            }
         }
-        if counters.queue.bytes.saturating_add(bytes) > self.max_queued_bytes {
-            return Err(PlatformError::overloaded(format!(
-                "runtime queue byte budget is full (max {} bytes)",
-                self.max_queued_bytes
-            )));
+
+        let mut used_bytes = self.queued_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next_bytes) = used_bytes.checked_add(bytes) else {
+                self.queued_requests.fetch_sub(1, Ordering::AcqRel);
+                return Err(PlatformError::overloaded(format!(
+                    "runtime queue byte budget is full (max {} bytes)",
+                    self.max_queued_bytes
+                )));
+            };
+            if next_bytes > self.max_queued_bytes {
+                self.queued_requests.fetch_sub(1, Ordering::AcqRel);
+                return Err(PlatformError::overloaded(format!(
+                    "runtime queue byte budget is full (max {} bytes)",
+                    self.max_queued_bytes
+                )));
+            }
+            match self.queued_bytes.compare_exchange_weak(
+                used_bytes,
+                next_bytes,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => used_bytes = observed,
+            }
         }
-        counters.queue.requests += 1;
-        counters.queue.bytes += bytes;
-        self.queued_requests
-            .store(counters.queue.requests, Ordering::Release);
-        self.queued_bytes
-            .store(counters.queue.bytes, Ordering::Release);
+
         Ok(QueueAdmission {
             admission: Arc::clone(self),
             bytes,
@@ -601,6 +847,8 @@ impl RuntimeAdmission {
             && !matches!(policy, IsolateSpawnPolicy::InternalRescueOnly)
         {
             counters.regular += 1;
+            self.regular_count
+                .store(counters.regular, Ordering::Release);
             IsolateSlotReservation::Regular
         } else if !matches!(policy, IsolateSpawnPolicy::WithinGlobalBudget)
             && counters.rescue < config.max_global_isolates
@@ -636,41 +884,55 @@ pub(crate) struct QueueAdmission {
 
 impl QueueAdmission {
     pub(super) fn resize(&mut self, bytes: usize) -> Result<()> {
-        let mut counters = self
-            .admission
-            .counters
-            .lock()
-            .expect("runtime admission lock poisoned");
-        let retained = counters.queue.bytes - self.bytes;
-        if retained.saturating_add(bytes) > self.admission.max_queued_bytes {
-            return Err(PlatformError::overloaded(format!(
-                "runtime queue byte budget is full (max {} bytes)",
-                self.admission.max_queued_bytes
-            )));
+        if bytes == self.bytes {
+            return Ok(());
         }
-        counters.queue.bytes = retained + bytes;
-        self.admission
-            .queued_bytes
-            .store(counters.queue.bytes, Ordering::Release);
-        self.bytes = bytes;
-        Ok(())
+        if bytes < self.bytes {
+            let delta = self.bytes - bytes;
+            self.admission
+                .queued_bytes
+                .fetch_sub(delta, Ordering::AcqRel);
+            self.bytes = bytes;
+            return Ok(());
+        }
+        let delta = bytes - self.bytes;
+        let mut used = self.admission.queued_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = used.checked_add(delta) else {
+                return Err(PlatformError::overloaded(format!(
+                    "runtime queue byte budget is full (max {} bytes)",
+                    self.admission.max_queued_bytes
+                )));
+            };
+            if next > self.admission.max_queued_bytes {
+                return Err(PlatformError::overloaded(format!(
+                    "runtime queue byte budget is full (max {} bytes)",
+                    self.admission.max_queued_bytes
+                )));
+            }
+            match self.admission.queued_bytes.compare_exchange_weak(
+                used,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.bytes = bytes;
+                    return Ok(());
+                }
+                Err(observed) => used = observed,
+            }
+        }
     }
 
     pub(super) fn release(&self) {
         if self.held.swap(false, Ordering::AcqRel) {
-            let mut counters = self
-                .admission
-                .counters
-                .lock()
-                .expect("runtime admission lock poisoned");
-            counters.queue.requests -= 1;
-            counters.queue.bytes -= self.bytes;
             self.admission
                 .queued_requests
-                .store(counters.queue.requests, Ordering::Release);
+                .fetch_sub(1, Ordering::AcqRel);
             self.admission
                 .queued_bytes
-                .store(counters.queue.bytes, Ordering::Release);
+                .fetch_sub(self.bytes, Ordering::AcqRel);
         }
     }
 }
@@ -689,23 +951,33 @@ pub(super) struct IsolateAdmission {
 
 impl Drop for IsolateAdmission {
     fn drop(&mut self) {
-        let mut counters = self
-            .admission
-            .counters
-            .lock()
-            .expect("runtime admission lock poisoned");
-        match self.reservation {
-            IsolateSlotReservation::Regular => counters.regular -= 1,
-            IsolateSlotReservation::InternalRescue => counters.rescue -= 1,
+        let released_regular = {
+            let mut counters = self
+                .admission
+                .counters
+                .lock()
+                .expect("runtime admission lock poisoned");
+            let regular = match self.reservation {
+                IsolateSlotReservation::Regular => {
+                    counters.regular -= 1;
+                    self.admission
+                        .regular_count
+                        .store(counters.regular, Ordering::Release);
+                    true
+                }
+                IsolateSlotReservation::InternalRescue => {
+                    counters.rescue -= 1;
+                    false
+                }
+            };
+            if self.starting.swap(false, Ordering::AcqRel) {
+                counters.starting -= 1;
+            }
+            regular
+        };
+        if released_regular {
+            self.admission.notify_capacity_available();
         }
-        if self.starting.swap(false, Ordering::AcqRel) {
-            counters.starting -= 1;
-        }
-        drop(counters);
-        self.admission
-            .idle_retirement
-            .store(false, Ordering::Release);
-        self.admission.capacity_changed.send_replace(());
     }
 }
 
@@ -757,6 +1029,8 @@ impl RuntimeCommand {
             }
             Self::Cancel { .. }
             | Self::ScaleUpHint { .. }
+            | Self::CapacityAvailable { .. }
+            | Self::ReclaimIdle { .. }
             | Self::DiscardStagedDeployment { .. } => {}
             #[cfg(test)]
             Self::ForceFailIsolate { reply, .. } => {
@@ -778,6 +1052,8 @@ pub(super) async fn run_runtime_coordinator(
         routes,
         admission,
         worker_http_lanes,
+        executor_pool,
+        egress_pool,
         asset_catalog,
         bootstrap_snapshot,
         console,
@@ -815,6 +1091,8 @@ pub(super) async fn run_runtime_coordinator(
         asset_catalog,
         admission,
         worker_http_lanes,
+        executor_pool: executor_pool.clone(),
+        egress_pool,
     };
     let mut workers = JoinSet::new();
     let mut outbox_deliveries = JoinSet::new();
@@ -913,11 +1191,13 @@ pub(super) async fn run_runtime_coordinator(
                     RuntimeEvent::MemoryOutboxDelivery { shard_index, claims, saturated, reply } => {
                         let snapshot = routes.all();
                         if claims.is_empty() {
-                            for route in snapshot.values() {
-                                let (reply, _) = oneshot::channel();
-                                let _ = route.events.try_send(RuntimeEvent::MemoryOutboxDelivery {
-                                    shard_index, claims: Vec::new(), saturated: false, reply,
-                                });
+                            for worker in init.admission.outbox_subscribers_snapshot() {
+                                if let Some(route) = snapshot.get(worker.as_ref()) {
+                                    let (reply, _) = oneshot::channel();
+                                    let _ = route.events.try_send(RuntimeEvent::MemoryOutboxDelivery {
+                                        shard_index, claims: Vec::new(), saturated: false, reply,
+                                    });
+                                }
                             }
                             let _ = reply.send(Vec::new());
                             continue;
@@ -964,20 +1244,26 @@ pub(super) async fn run_runtime_coordinator(
                         });
                     }
                     RuntimeEvent::MemoryOutboxAckFailed { shard_index } => {
-                        for route in routes.all().values() {
-                            let _ = route.events.try_send(RuntimeEvent::MemoryOutboxAckFailed { shard_index });
+                        let snapshot = routes.all();
+                        for worker in init.admission.outbox_subscribers_snapshot() {
+                            if let Some(route) = snapshot.get(worker.as_ref()) {
+                                let _ = route.events.try_send(RuntimeEvent::MemoryOutboxAckFailed { shard_index });
+                            }
                         }
                     }
                     RuntimeEvent::MemoryOutboxWorkerStats {
                         pending_shards, in_flight_shards, parallelism_limit, parallelism_peak,
                         duplicate_schedule_coalesced_count, task_failure_count, shard_requeue_count,
                     } => {
-                        for route in routes.all().values() {
-                            let _ = route.events.try_send(RuntimeEvent::MemoryOutboxWorkerStats {
-                                pending_shards, in_flight_shards, parallelism_limit, parallelism_peak,
-                                duplicate_schedule_coalesced_count, task_failure_count, shard_requeue_count,
-                            });
-                        }
+                        init.admission.outbox_stats.update(
+                            pending_shards,
+                            in_flight_shards,
+                            parallelism_limit,
+                            parallelism_peak,
+                            duplicate_schedule_coalesced_count,
+                            task_failure_count,
+                            shard_requeue_count,
+                        );
                     }
                     _ => unreachable!("isolate events are delivered directly to their worker"),
                 }
@@ -1028,6 +1314,8 @@ pub(super) async fn run_runtime_coordinator(
         }
     }
     drop(init);
+    // All worker schedulers and isolate tasks have finished; stop executor threads.
+    executor_pool.shutdown();
     // Queued deliveries own reply senders that the outbox worker awaits.
     drop(event_rx);
     outbox_deliveries.abort_all();
@@ -1054,10 +1342,9 @@ async fn run_worker_scheduler(
     assist: Arc<IdleScheduler>,
     direct_pool: Arc<ArcSwapOption<super::direct::DirectPool>>,
 ) {
-    let mut capacity_changed = init.admission.capacity_changed.subscribe();
-    let mut reclaim_idle = init.admission.reclaim_idle.subscribe();
     let mut ticker = tokio::time::interval(init.config.scale_tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick_armed = false;
     let deadline_timer = tokio::time::sleep(Duration::ZERO);
     tokio::pin!(deadline_timer);
     let mut state = Box::new(SchedulerState {
@@ -1079,14 +1366,17 @@ async fn run_worker_scheduler(
         {
             deadline_timer.as_mut().reset(deadline.into());
         }
+        let needs_tick = state.manager.needs_periodic_tick();
+        if needs_tick && !tick_armed {
+            ticker.reset();
+        }
+        tick_armed = needs_tick;
         let turn = {
             let parked = assist.park(state);
             let (turn, returned) = tokio::select! {
                 _ = &mut deadline_timer, if wasm_deadline.is_some() => (Turn::WasmDeadline, parked.take()),
                 Some(r) = parked.recv_any() => r,
-                _ = capacity_changed.changed() => (Turn::Capacity, parked.take()),
-                _ = reclaim_idle.changed() => (Turn::Reclaim, parked.take()),
-                _ = ticker.tick() => (Turn::Tick, parked.take()),
+                _ = ticker.tick(), if needs_tick => (Turn::Tick, parked.take()),
                 else => (Turn::Stop, parked.take()),
             };
             state = returned;
@@ -1112,6 +1402,9 @@ async fn run_worker_scheduler(
                 true
             }
             Turn::Command(command) => {
+                if matches!(command, RuntimeCommand::ReclaimIdle { .. }) {
+                    *published_idle = None;
+                }
                 if matches!(command, RuntimeCommand::Shutdown { .. }) {
                     event_rx.close();
                     shutdown_complete = true;
@@ -1120,18 +1413,6 @@ async fn run_worker_scheduler(
             }
             Turn::Event(event) => {
                 manager.handle_event(event, &event_tx).await;
-                true
-            }
-            Turn::Capacity => {
-                manager.process_scale_up_requests(&event_tx);
-                true
-            }
-            Turn::Reclaim => {
-                *published_idle = None;
-                let request = reclaim_idle.borrow_and_update().clone();
-                if let Some((worker, generation)) = request {
-                    manager.retire_lru_idle_isolate_for_budget(&worker, generation);
-                }
                 true
             }
             Turn::Tick => {
@@ -1217,6 +1498,7 @@ async fn run_worker_scheduler(
     } = &mut *state;
     manager.disable_direct_pool();
     manager.admission.publish_idle_isolate(&worker_name, None);
+    manager.admission.set_outbox_subscriber(&worker_name, false);
     event_rx.close();
     if !shutdown_complete && let Err(error) = manager.shutdown_all().await {
         warn!(error = %error, "worker scheduler failed to stop isolates");

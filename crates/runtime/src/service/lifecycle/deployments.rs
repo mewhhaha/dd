@@ -198,6 +198,7 @@ impl WorkerManager {
                 retired_at: None,
                 snapshot,
                 snapshot_preloaded,
+                worker_snapshot: Arc::new(ArcSwapOption::empty()),
                 source: worker_source,
                 memory_bindings: bindings.memory.clone(),
                 deployment_config,
@@ -231,8 +232,11 @@ impl WorkerManager {
         if let Some(previous) = entry.pools.get_mut(&entry.current_generation) {
             previous.retired_at = Some(Instant::now());
         }
+        let has_memory_bindings = !pool.memory_bindings.is_empty();
         entry.current_generation = generation;
         entry.pools.insert(generation, pool);
+        self.admission
+            .set_outbox_subscriber(&worker_name, has_memory_bindings);
         self.asset_catalog
             .insert(worker_name.clone(), catalog_entry);
         let retiring_sessions = self

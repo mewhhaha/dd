@@ -15,8 +15,14 @@ pub(super) const IDLE_GC_DELAY: Duration = Duration::from_millis(500);
 
 thread_local! {
     static HTTP_POLL: Cell<bool> = const { Cell::new(false) };
-    static IDLE: RefCell<Option<LocalIsolate>> = const { RefCell::new(None) };
+    static IDLE: RefCell<Vec<LocalIsolate>> = const { RefCell::new(Vec::new()) };
+    static PENDING_LOCAL: RefCell<Option<LocalIsolate>> = const { RefCell::new(None) };
     static DELIVERED: Cell<Option<Option<Instant>>> = const { Cell::new(None) };
+    static THREAD_REPLY_SLOTS: RefCell<Option<[Arc<LocalReplySlot>; 8]>> =
+        const { RefCell::new(None) };
+    static THREAD_REQUEST_HEADERS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    static THREAD_REQUEST_STRINGS: RefCell<Option<(String, String, String)>> =
+        const { RefCell::new(None) };
 }
 
 #[derive(Clone)]
@@ -36,9 +42,6 @@ struct Isolate {
     runtime: RefCell<Option<Box<dd_v8::JsRuntime>>>,
     command: Cell<Option<IsolateExecutePayload>>,
     launch_error: Cell<Option<RuntimeEvent>>,
-    request_headers: RefCell<Vec<(String, String)>>,
-    request_strings: RefCell<Option<(String, String, String)>>,
-    reply_slots: [Arc<LocalReplySlot>; 4],
     failure: Cell<Option<LocalFailure>>,
     last_activity: Cell<Option<Instant>>,
     gc_watch: Cell<bool>,
@@ -278,22 +281,19 @@ impl Future for StreamReplyReceiver {
 
 fn is_current_local_reply_slot(slot: &Arc<LocalReplySlot>) -> bool {
     DELIVERED.get().is_some()
-        && IDLE.with_borrow(|idle| {
-            idle.as_ref().is_some_and(|isolate| {
-                isolate
-                    .0
-                    .reply_slots
-                    .iter()
-                    .any(|candidate| Arc::ptr_eq(candidate, slot))
-            })
+        && THREAD_REPLY_SLOTS.with_borrow(|slots| {
+            slots
+                .as_ref()
+                .is_some_and(|slots| slots.iter().any(|candidate| Arc::ptr_eq(candidate, slot)))
         })
 }
 
 pub(in crate::service) fn stream_reply_channel() -> (StreamReplySender, StreamReplyReceiver) {
     if HTTP_POLL.get() {
-        let local = IDLE.with_borrow(|slot| {
-            let isolate = slot.as_ref()?;
-            for candidate in &isolate.0.reply_slots {
+        let local = THREAD_REPLY_SLOTS.with_borrow_mut(|slot_array| {
+            let slots = slot_array
+                .get_or_insert_with(|| std::array::from_fn(|_| Arc::new(LocalReplySlot::new())));
+            for candidate in slots.iter() {
                 if let Some(pair) = candidate.try_acquire() {
                     return Some(pair);
                 }
@@ -311,15 +311,17 @@ pub(in crate::service) fn stream_reply_channel() -> (StreamReplySender, StreamRe
     )
 }
 
-// Only the parked isolate owns this buffer. A connection reclaimed by the
-// independent executor acquires fresh storage through the normal path.
+// Reuses executor-thread request buffers during an inline HTTP poll.
 pub(crate) fn take_request_header_buffer() -> Option<Vec<(String, String)>> {
     if !HTTP_POLL.get() {
         return None;
     }
-    IDLE.with_borrow(|slot| {
-        let isolate = slot.as_ref()?;
-        Some(isolate.0.request_headers.take())
+    THREAD_REQUEST_HEADERS.with_borrow_mut(|buf| {
+        if buf.is_empty() && buf.capacity() == 0 {
+            None
+        } else {
+            Some(std::mem::take(buf))
+        }
     })
 }
 
@@ -327,11 +329,9 @@ pub(crate) fn take_request_strings() -> (String, String, String) {
     if !HTTP_POLL.get() {
         return (String::new(), String::new(), String::new());
     }
-    IDLE.with_borrow(|slot| {
-        slot.as_ref()
-            .and_then(|isolate| isolate.0.request_strings.take())
-    })
-    .unwrap_or_default()
+    THREAD_REQUEST_STRINGS
+        .with_borrow_mut(Option::take)
+        .unwrap_or_default()
 }
 
 pub(crate) fn recycle_request_buffers(
@@ -344,15 +344,14 @@ pub(crate) fn recycle_request_buffers(
     if method.capacity() > 16 || url.capacity() > 1024 || request_id.capacity() > 64 {
         return;
     }
-    IDLE.with_borrow(|slot| {
-        let Some(isolate) = slot.as_ref() else { return };
-        method.clear();
-        url.clear();
-        request_id.clear();
-        isolate
-            .0
-            .request_strings
-            .replace(Some((method, url, request_id)));
+    if IDLE.with_borrow(|idle| idle.is_empty()) {
+        return;
+    }
+    method.clear();
+    url.clear();
+    request_id.clear();
+    THREAD_REQUEST_STRINGS.with_borrow_mut(|slot| {
+        *slot = Some((method, url, request_id));
     });
 }
 
@@ -360,20 +359,22 @@ pub(crate) fn recycle_request_header_buffer(mut headers: Vec<(String, String)>) 
     if headers.is_empty() || headers.capacity() > 32 {
         return;
     }
-    IDLE.with_borrow(|slot| {
-        let Some(isolate) = slot.as_ref() else { return };
-        let mut bytes = 0usize;
-        for (name, value) in &mut headers {
-            bytes = bytes
-                .saturating_add(name.capacity())
-                .saturating_add(value.capacity());
-            name.clear();
-            value.clear();
-        }
-        if bytes <= 4096 {
-            isolate.0.request_headers.replace(headers);
-        }
-    });
+    if IDLE.with_borrow(|idle| idle.is_empty()) {
+        return;
+    }
+    let mut bytes = 0usize;
+    for (name, value) in &mut headers {
+        bytes = bytes
+            .saturating_add(name.capacity())
+            .saturating_add(value.capacity());
+        name.clear();
+        value.clear();
+    }
+    if bytes <= 4096 {
+        THREAD_REQUEST_HEADERS.with_borrow_mut(|slot| {
+            *slot = headers;
+        });
+    }
 }
 
 impl LocalIsolate {
@@ -403,9 +404,6 @@ impl LocalIsolate {
             runtime: RefCell::new(None),
             command: Cell::new(None),
             launch_error: Cell::new(None),
-            request_headers: RefCell::new(Vec::new()),
-            request_strings: RefCell::new(None),
-            reply_slots: std::array::from_fn(|_| Arc::new(LocalReplySlot::new())),
             failure: Cell::new(None),
             last_activity: Cell::new(None),
             gc_watch: Cell::new(false),
@@ -415,10 +413,16 @@ impl LocalIsolate {
 
     pub(super) fn schedule(self, command: IsolateExecutePayload) {
         assert!(self.0.command.replace(Some(command)).is_none());
+        let prev = PENDING_LOCAL.with_borrow_mut(|slot| slot.replace(self));
+        debug_assert!(prev.is_none());
     }
 
     pub(super) fn clear_activity(&self) {
         self.0.last_activity.set(None);
+    }
+
+    pub(super) fn defer_gc(&self) {
+        self.0.last_activity.set(Some(Instant::now()));
     }
 
     pub(super) fn gc_wait(&self) -> Duration {
@@ -474,6 +478,25 @@ pub(super) struct ParkedRuntime {
     runtime: Option<Box<dd_v8::JsRuntime>>,
 }
 
+fn remove_from_idle(target: &LocalIsolate) {
+    IDLE.with_borrow_mut(|idle| {
+        if let Some(pos) = idle
+            .iter()
+            .position(|entry| Rc::ptr_eq(&entry.0, &target.0))
+        {
+            idle.swap_remove(pos);
+        }
+    });
+    PENDING_LOCAL.with_borrow_mut(|pending| {
+        if pending
+            .as_ref()
+            .is_some_and(|entry| Rc::ptr_eq(&entry.0, &target.0))
+        {
+            pending.take();
+        }
+    });
+}
+
 impl ParkedRuntime {
     pub(super) fn new(
         isolate: Option<&LocalIsolate>,
@@ -484,7 +507,10 @@ impl ParkedRuntime {
             isolate.0.gc_watch.set(gc_watch);
             isolate.0.awaiting_isolate.set(false);
             assert!(isolate.0.runtime.replace(Some(runtime)).is_none());
-            assert!(IDLE.replace(Some(isolate.clone())).is_none());
+            IDLE.with_borrow_mut(|idle| {
+                debug_assert!(!idle.iter().any(|entry| Rc::ptr_eq(&entry.0, &isolate.0)));
+                idle.push(isolate.clone());
+            });
             Self {
                 isolate: Some(isolate.clone()),
                 runtime: None,
@@ -499,7 +525,7 @@ impl ParkedRuntime {
 
     pub(super) fn unpark(mut self) -> Box<dd_v8::JsRuntime> {
         if let Some(isolate) = self.isolate.take() {
-            IDLE.with(|idle| idle.take());
+            remove_from_idle(&isolate);
             isolate.0.runtime.take().expect("parked runtime")
         } else {
             self.runtime.take().expect("isolate runtime")
@@ -510,19 +536,19 @@ impl ParkedRuntime {
 impl Drop for ParkedRuntime {
     fn drop(&mut self) {
         if let Some(isolate) = self.isolate.take() {
-            IDLE.with(|idle| idle.take());
+            remove_from_idle(&isolate);
             isolate.0.runtime.take();
         }
     }
 }
 
 pub(super) fn available(worker: &str, generation: u64, id: u64) -> Option<LocalIsolate> {
-    if !HTTP_POLL.get() {
+    if !HTTP_POLL.get() || PENDING_LOCAL.with_borrow(Option::is_some) {
         return None;
     }
-    IDLE.with_borrow(|slot| {
-        slot.as_ref()
-            .filter(|isolate| {
+    IDLE.with_borrow(|idle| {
+        idle.iter()
+            .find(|isolate| {
                 let isolate = &isolate.0;
                 isolate.worker.as_ref() == worker
                     && isolate.generation == generation
@@ -539,22 +565,22 @@ pub(super) fn available_direct(
     worker: &str,
     generation: u64,
 ) -> Option<(LocalIsolate, Arc<super::direct::DirectIsolate>)> {
-    if !HTTP_POLL.get() {
+    if !HTTP_POLL.get() || PENDING_LOCAL.with_borrow(Option::is_some) {
         return None;
     }
-    IDLE.with_borrow(|slot| {
-        let isolate = slot.as_ref()?;
-        let inner = &isolate.0;
-        if inner.worker.as_ref() == worker
-            && inner.generation == generation
-            && !inner.awaiting_isolate.get()
-            && inner.runtime.borrow().is_some()
-            && inner.pending_events.borrow().is_empty()
-        {
-            Some((isolate.clone(), Arc::clone(&inner.direct)))
-        } else {
-            None
+    IDLE.with_borrow(|idle| {
+        for isolate in idle.iter() {
+            let inner = &isolate.0;
+            if inner.worker.as_ref() == worker
+                && inner.generation == generation
+                && !inner.awaiting_isolate.get()
+                && inner.runtime.borrow().is_some()
+                && inner.pending_events.borrow().is_empty()
+            {
+                return Some((isolate.clone(), Arc::clone(&inner.direct)));
+            }
         }
+        None
     })
 }
 
@@ -573,7 +599,7 @@ enum LocalTurn {
 }
 
 fn run_pending() -> LocalTurn {
-    let Some(isolate) = IDLE.with_borrow(Option::clone) else {
+    let Some(isolate) = PENDING_LOCAL.with_borrow_mut(Option::take) else {
         return LocalTurn::NoReply;
     };
     let isolate = &isolate.0;
@@ -586,6 +612,7 @@ fn run_pending() -> LocalTurn {
         return LocalTurn::NoReply;
     }
     let _enter = isolate.handle.enter();
+    let _executor_busy = super::executor::ExecutorRequestGuard::enter();
     struct ReturnRuntime<'a> {
         isolate: &'a Isolate,
         runtime: Option<Box<dd_v8::JsRuntime>>,

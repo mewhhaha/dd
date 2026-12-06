@@ -119,8 +119,13 @@ return (() => {
   }
   function bodyOf(s) {
     if (s.makeBody) {
-      s.body = B.extractBody(s.makeBody()).body;
+      const raw = s.makeBody;
       s.makeBody = null;
+      s.body = typeof raw === "function"
+        ? B.extractBody(raw()).body
+        : p.ObjectPrototypeIsPrototypeOf(B.InnerBody.prototype, raw)
+          ? raw
+          : B.fromOwnedBytes(raw);
     }
     return s.body;
   }
@@ -280,9 +285,9 @@ return (() => {
     const normalized = knownMethod ? method : methodOf(method);
     if (makeBody != null && (normalized === "GET" || normalized === "HEAD"))
       throw new p.TypeError("Request with GET/HEAD method cannot have body");
-    // The host gives the bodyless HTTP route a serialized header list. Keep
-    // the same exposed record and property order as defaults().
-    if (makeBody == null && typeof headers === "string" && headers.length !== 0
+    // The host gives HTTP routes a serialized header list. Keep the same
+    // exposed record and property order as defaults().
+    if (typeof headers === "string" && headers.length !== 0
         && typeof url === "string" && url.length !== 0 && url[0] === "h") {
       return wrap({
         __proto__: null,
@@ -292,7 +297,7 @@ return (() => {
         list: null,
         encodedHeaders: headers,
         body: null,
-        makeBody: null,
+        makeBody: makeBody ?? null,
         signal: null,
         makeSignal,
       });

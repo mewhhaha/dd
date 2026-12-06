@@ -533,6 +533,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
         admission,
         snapshot,
         snapshot_preloaded,
+        worker_snapshot,
         source,
         module_registry,
         deployment_config,
@@ -555,6 +556,8 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
         event_tx,
         thread_tracker,
         worker_http_lanes,
+        executor_pool,
+        egress_pool,
         activate,
     } = start;
     let (shutdown, mut shutdown_rx) = tokio::sync::watch::channel(());
@@ -568,48 +571,60 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
     let event_loop_waker = Waker::from(Arc::new(IsolateEventLoopWaker {
         notify: Arc::clone(&event_loop_notify),
     }));
-    let thread_name = format!("dd-isolate-{worker_name}-{generation}-{isolate_id}");
-    let thread_event_tx = event_tx.clone();
     let exit_event_tx = event_tx.clone();
     let exit_worker_name = worker_name.clone();
+    let spawn_worker_name = worker_name.clone();
     let thread_guard = thread_tracker.register();
 
-    thread::Builder::new()
-        .name(thread_name)
-        .stack_size(16 * 1024 * 1024)
-        .spawn(move || {
-            let runtime = match Builder::new_current_thread().enable_all().build() {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    drop(thread_guard);
-                    let _ = thread_event_tx.blocking_send(RuntimeEvent::IsolateFailed {
-                        worker_name: worker_name.clone(),
-                        generation,
-                        isolate_id,
-                        error: PlatformError::internal(error.to_string()),
-                    });
-                    let _ = exit_event_tx.blocking_send(RuntimeEvent::IsolateExited {
-                        worker_name: exit_worker_name.clone(),
-                        generation,
-                        isolate_id,
-                    });
-                    return;
-                }
-            };
-
-            let startup_shutdown = shutdown_rx.clone();
-            runtime.block_on(async move {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => {},
-                    _ = async move {
+    executor_pool.spawn_isolate(&spawn_worker_name, move |executor_guard| async move {
+        let startup_shutdown = shutdown_rx.clone();
+        {
+            let _executor_guard = executor_guard;
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {},
+                _ = async move {
                         let pending_isolate_events = Rc::new(RefCell::new(VecDeque::<RuntimeEvent>::new()));
-                        let mut js_runtime = match new_runtime_from_snapshot_with_heap_limit(
-                            snapshot,
-                            policy,
-                            execution_limits.max_isolate_heap_bytes,
-                            module_registry.clone(),
-                        ) {
+                        let existing_worker_snapshot = if inspector.is_none() {
+                            worker_snapshot.load_full()
+                        } else {
+                            None
+                        };
+                        let (runtime_result, restored_from_worker_snapshot) =
+                            match existing_worker_snapshot.as_deref() {
+                                Some(worker_snap) => match new_runtime_from_worker_snapshot(
+                                    snapshot,
+                                    worker_snap,
+                                    policy,
+                                    execution_limits.max_isolate_heap_bytes,
+                                    module_registry.clone(),
+                                ) {
+                                    Ok(Some(runtime)) => (Ok(runtime), true),
+                                    Ok(None) => {
+                                        worker_snapshot.store(None);
+                                        (
+                                            new_runtime_from_snapshot_with_heap_limit(
+                                                snapshot,
+                                                policy,
+                                                execution_limits.max_isolate_heap_bytes,
+                                                module_registry.clone(),
+                                            ),
+                                            false,
+                                        )
+                                    }
+                                    Err(error) => (Err(error), false),
+                                },
+                                None => (
+                                    new_runtime_from_snapshot_with_heap_limit(
+                                        snapshot,
+                                        policy,
+                                        execution_limits.max_isolate_heap_bytes,
+                                        module_registry.clone(),
+                                    ),
+                                    false,
+                                ),
+                            };
+                        let mut js_runtime = match runtime_result {
                             Ok(runtime) => runtime,
                             Err(error) => {
                                 let _ = event_tx.send(RuntimeEvent::IsolateFailed {
@@ -726,13 +741,47 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             op_state.put(execution_limits.clone());
                             op_state.put(crate::ops::ServiceFetchAborts::default());
                             op_state.put(RuntimeFastCommandSender(runtime_fast_sender.clone()));
+                            op_state.put(egress_pool.clone());
                         }
                         if inspector.as_ref().is_some_and(InspectorRegistry::wait_for_debugger) {
                             js_runtime.wait_for_debugger();
                         }
-                        if !snapshot_preloaded {
-                            if let Err(error) =
-                                crate::engine::load_worker_source(&mut js_runtime, &source).await
+                        if !restored_from_worker_snapshot {
+                            const WORKER_SNAPSHOT_MIN_INIT_DURATION: Duration =
+                                Duration::from_millis(15);
+                            let should_capture_snapshot =
+                                inspector.is_none() && worker_snapshot.load().is_none();
+                            if should_capture_snapshot {
+                                js_runtime
+                                    .op_state()
+                                    .borrow_mut()
+                                    .put(crate::ops::WorkerSnapshotTaint::default());
+                            }
+                            let init_started = Instant::now();
+                            if !snapshot_preloaded
+                                && let Err(error) =
+                                    crate::engine::load_worker_source(&mut js_runtime, &source)
+                                        .await
+                            {
+                                let _ = event_tx
+                                    .send(RuntimeEvent::IsolateFailed {
+                                        worker_name: worker_name.clone(),
+                                        generation,
+                                        isolate_id,
+                                        error,
+                                    })
+                                    .await;
+                                return;
+                            }
+                            let init_elapsed = init_started.elapsed();
+                            let has_bindings = !deployment_config.kv_bindings.is_empty()
+                                || !deployment_config.memory_bindings.is_empty()
+                                || !deployment_config.service_bindings.is_empty();
+                            if has_bindings
+                                && let Err(error) = install_worker_deployment_config(
+                                    &mut js_runtime,
+                                    (*deployment_config).clone(),
+                                )
                             {
                                 let _ = event_tx.send(RuntimeEvent::IsolateFailed {
                                     worker_name: worker_name.clone(),
@@ -742,21 +791,17 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                 }).await;
                                 return;
                             }
-                            if activate.is_some() {
-                                dd_v8::reclaim_process_allocator_pages();
-                                dd_v8::reclaim_cold_file_backed_pages();
+                            if should_capture_snapshot
+                                && init_elapsed >= WORKER_SNAPSHOT_MIN_INIT_DURATION
+                                && let Some(captured) =
+                                    try_capture_worker_snapshot(&mut js_runtime, policy)
+                            {
+                                worker_snapshot.store(Some(Arc::new(captured)));
                             }
-                        }
-                        if let Err(error) =
-                            install_worker_deployment_config(&mut js_runtime, (*deployment_config).clone())
-                        {
-                            let _ = event_tx.send(RuntimeEvent::IsolateFailed {
-                                worker_name: worker_name.clone(),
-                                generation,
-                                isolate_id,
-                                error,
-                            }).await;
-                            return;
+                            let _ = js_runtime
+                                .op_state()
+                                .borrow_mut()
+                                .try_take::<crate::ops::WorkerSnapshotTaint>();
                         }
                         let _ = event_tx.send(RuntimeEvent::IsolateReady {
                             worker_name: worker_name.clone(),
@@ -999,6 +1044,8 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                                 let Some(command) = command else {
                                                     return;
                                                 };
+                                                let _executor_busy =
+                                                    super::executor::ExecutorRequestGuard::enter();
                                                 if !handle_isolate_command_or_fail(
                                                     &mut runtime,
                                                     &event_tx,
@@ -1019,23 +1066,51 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             }
                                             IdleTurn::Collect => {
                                                 if local_isolate.can_collect() {
-                                                    isolate_byte_budget.reclaim_idle();
-                                                    runtime.reclaim_inactive_gc_space();
-                                                    let evicted = dd_v8::reclaim_idle_bootstrap_snapshots(Some(
-                                                        std::time::Duration::from_millis(200),
-                                                    ));
-                                                    if evicted {
-                                                        dd_v8::reclaim_process_allocator_pages();
+                                                    if super::executor::executor_is_busy() {
+                                                        // Defer GC when sibling isolates on this shared
+                                                        // executor thread are actively serving requests so
+                                                        // idle reclamation never adds tail latency.
+                                                        local_isolate.defer_gc();
+                                                    } else {
+                                                        isolate_byte_budget.reclaim_idle();
+                                                        runtime.reclaim_inactive_gc_space();
+                                                        // Debounce process-wide snapshot and allocator sweeps so a
+                                                        // burst of N isolates going idle together runs one sweep
+                                                        // instead of N redundant sweeps.
+                                                        static LAST_GLOBAL_SWEEP_MS: AtomicU64 =
+                                                            AtomicU64::new(0);
+                                                        let now_ms = crate::ops::process_mono_ms(
+                                                            Instant::now(),
+                                                        );
+                                                        let prev_ms = LAST_GLOBAL_SWEEP_MS
+                                                            .load(Ordering::Relaxed);
+                                                        if now_ms.saturating_sub(prev_ms) >= 250
+                                                            && LAST_GLOBAL_SWEEP_MS
+                                                                .compare_exchange(
+                                                                    prev_ms,
+                                                                    now_ms,
+                                                                    Ordering::AcqRel,
+                                                                    Ordering::Relaxed,
+                                                                )
+                                                                .is_ok()
+                                                        {
+                                                            let evicted = dd_v8::reclaim_idle_bootstrap_snapshots(Some(
+                                                                std::time::Duration::from_millis(200),
+                                                            ));
+                                                            if evicted {
+                                                                dd_v8::reclaim_process_allocator_pages();
+                                                            }
+                                                        }
+                                                        static RECLAIMED_COLD_PAGES_ONCE: std::sync::atomic::AtomicBool =
+                                                            std::sync::atomic::AtomicBool::new(false);
+                                                        if !RECLAIMED_COLD_PAGES_ONCE
+                                                            .swap(true, std::sync::atomic::Ordering::AcqRel)
+                                                        {
+                                                            dd_v8::reclaim_process_allocator_pages();
+                                                            dd_v8::reclaim_cold_file_backed_pages();
+                                                        }
+                                                        gc_reclaimed_while_idle = true;
                                                     }
-                                                    static RECLAIMED_COLD_PAGES_ONCE: std::sync::atomic::AtomicBool =
-                                                        std::sync::atomic::AtomicBool::new(false);
-                                                    if !RECLAIMED_COLD_PAGES_ONCE
-                                                        .swap(true, std::sync::atomic::Ordering::AcqRel)
-                                                    {
-                                                        dd_v8::reclaim_process_allocator_pages();
-                                                        dd_v8::reclaim_cold_file_backed_pages();
-                                                    }
-                                                    gc_reclaimed_while_idle = true;
                                                 }
                                             }
                                         }
@@ -1122,18 +1197,19 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                 }
                             }
                         }
-                    } => {},
-                }
-            });
-            drop(thread_guard);
-            drop(admission);
-            let _ = exit_event_tx.blocking_send(RuntimeEvent::IsolateExited {
+                } => {},
+            }
+        }
+        drop(admission);
+        let _ = exit_event_tx
+            .send(RuntimeEvent::IsolateExited {
                 worker_name: exit_worker_name,
                 generation,
                 isolate_id,
-            });
-        })
-        .map_err(|error| PlatformError::internal(error.to_string()))?;
+            })
+            .await;
+        drop(thread_guard);
+    })?;
 
     Ok(IsolateHandle {
         shutdown,
@@ -1401,6 +1477,7 @@ fn spawn_pure_wasm_isolate_thread(
         isolate_id,
         event_tx,
         thread_tracker,
+        executor_pool,
         activate,
         ..
     } = start;
@@ -1410,41 +1487,19 @@ fn spawn_pure_wasm_isolate_thread(
     let direct_isolate = super::direct::DirectIsolate::new(command_tx.clone());
     let v8_handle = Arc::new(StdMutex::new(None));
     let thread_v8_handle = Arc::clone(&v8_handle);
-    let thread_name = format!("dd-wasm-{worker_name}-{generation}-{isolate_id}");
-    let thread_event_tx = event_tx.clone();
     let exit_event_tx = event_tx.clone();
     let exit_worker_name = worker_name.clone();
+    let spawn_worker_name = worker_name.clone();
     let thread_guard = thread_tracker.register();
 
-    thread::Builder::new()
-        .name(thread_name)
-        .stack_size(16 * 1024 * 1024)
-        .spawn(move || {
-            let runtime = match Builder::new_current_thread().enable_all().build() {
-                Ok(runtime) => runtime,
-                Err(error) => {
-                    drop(thread_guard);
-                    let _ = thread_event_tx.blocking_send(RuntimeEvent::IsolateFailed {
-                        worker_name: worker_name.clone(),
-                        generation,
-                        isolate_id,
-                        error: PlatformError::internal(error.to_string()),
-                    });
-                    let _ = exit_event_tx.blocking_send(RuntimeEvent::IsolateExited {
-                        worker_name: exit_worker_name.clone(),
-                        generation,
-                        isolate_id,
-                    });
-                    return;
-                }
-            };
-
-            let startup_shutdown = shutdown_rx.clone();
-            runtime.block_on(async move {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => {},
-                    _ = async move {
+    executor_pool.spawn_isolate(&spawn_worker_name, move |executor_guard| async move {
+        let startup_shutdown = shutdown_rx.clone();
+        {
+            let _executor_guard = executor_guard;
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {},
+                _ = async move {
                         let module = match dd_v8::PureWasmModule::compile(&wasm_bytes) {
                             Ok(module) => module,
                             Err(error) => {
@@ -1652,18 +1707,19 @@ fn spawn_pure_wasm_isolate_thread(
                                 }
                             }
                         }
-                    } => {},
-                }
-            });
-            drop(thread_guard);
-            drop(admission);
-            let _ = exit_event_tx.blocking_send(RuntimeEvent::IsolateExited {
+                } => {},
+            }
+        }
+        drop(admission);
+        let _ = exit_event_tx
+            .send(RuntimeEvent::IsolateExited {
                 worker_name: exit_worker_name,
                 generation,
                 isolate_id,
-            });
-        })
-        .map_err(|error| PlatformError::internal(error.to_string()))?;
+            })
+            .await;
+        drop(thread_guard);
+    })?;
 
     Ok(IsolateHandle {
         shutdown,

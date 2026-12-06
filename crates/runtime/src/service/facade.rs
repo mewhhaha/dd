@@ -36,13 +36,20 @@ struct DeployWithConfigRequest {
     temporary: bool,
     expires_at_ms: Option<i64>,
     enforce_temporary_transition: bool,
+    skip_order_lock: bool,
 }
 
-fn default_global_isolate_budget() -> usize {
+fn default_max_isolates_per_worker() -> usize {
     std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1)
         .max(2)
+}
+
+fn default_global_isolate_budget() -> usize {
+    default_max_isolates_per_worker()
+        .saturating_mul(8)
+        .clamp(32, 128)
 }
 
 fn default_memory_outbox_parallelism(shard_count: usize) -> usize {

@@ -497,9 +497,105 @@ impl BootstrapHeapSnapshot {
     }
 }
 
-/// Drops decoded bootstrap heap snapshots that have been idle for at least
-/// `min_idle` (or immediately when `min_idle` is `None`), retaining only a
-/// compact zstd-compressed image in RAM. Returns `true` if any snapshot was evicted.
+const MAX_WARM_WORKER_SNAPSHOTS: usize = 8;
+
+static WORKER_SNAPSHOTS: LazyLock<Mutex<Vec<std::sync::Weak<WorkerHeapSnapshotInner>>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+struct WarmWorkerHeap {
+    captured_budget: usize,
+    decoded: Arc<EmbeddedSnapshot>,
+    last_used: Instant,
+}
+
+struct WorkerHeapSnapshotInner {
+    warm: Mutex<Option<WarmWorkerHeap>>,
+    modules_bytes: Box<[u8]>,
+    precompiled_worker: Option<Arc<CompiledPrecompiledWorker>>,
+}
+
+impl WorkerHeapSnapshotInner {
+    fn load_warm(&self) -> Option<(usize, Arc<EmbeddedSnapshot>)> {
+        let mut guard = self.warm.lock().unwrap_or_else(|e| e.into_inner());
+        let warm = guard.as_mut()?;
+        warm.last_used = Instant::now();
+        Some((warm.captured_budget, Arc::clone(&warm.decoded)))
+    }
+
+    fn warm_last_used(&self) -> Option<Instant> {
+        self.warm
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|warm| warm.last_used)
+    }
+
+    fn evict_if_idle(&self, min_idle: Option<Duration>) -> bool {
+        let mut guard = self.warm.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(warm) = guard.as_ref() else {
+            return false;
+        };
+        if min_idle.is_some_and(|d| warm.last_used.elapsed() < d) {
+            return false;
+        }
+        *guard = None;
+        true
+    }
+}
+
+/// Reusable post-init heap snapshot for a deployed worker generation with
+/// expensive top-level module initialization.
+///
+/// Kept warm in a bounded LRU cache (`MAX_WARM_WORKER_SNAPSHOTS`) for fast
+/// isolate restore and dropped in O(1) when evicted or idle (avoiding slow
+/// synchronous zstd compression/decompression on worker churn).
+#[derive(Clone)]
+pub struct WorkerHeapSnapshot(Arc<WorkerHeapSnapshotInner>);
+
+impl WorkerHeapSnapshot {
+    pub fn precompiled_worker(&self) -> Option<Arc<CompiledPrecompiledWorker>> {
+        self.0.precompiled_worker.clone()
+    }
+
+    pub fn is_warm(&self) -> bool {
+        self.0.warm_last_used().is_some()
+    }
+}
+
+fn register_worker_snapshot(inner: &Arc<WorkerHeapSnapshotInner>) {
+    let to_evict: Vec<Arc<WorkerHeapSnapshotInner>> = {
+        let mut list = WORKER_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|weak| weak.strong_count() > 0);
+        list.push(Arc::downgrade(inner));
+
+        let mut warm: Vec<(Instant, Arc<WorkerHeapSnapshotInner>)> = list
+            .iter()
+            .filter_map(|weak| {
+                let snap = weak.upgrade()?;
+                if Arc::ptr_eq(&snap, inner) {
+                    return None;
+                }
+                let last_used = snap.warm_last_used()?;
+                Some((last_used, snap))
+            })
+            .collect();
+        if warm.len() >= MAX_WARM_WORKER_SNAPSHOTS {
+            warm.sort_by_key(|(last_used, _)| *last_used);
+            let excess = warm.len() + 1 - MAX_WARM_WORKER_SNAPSHOTS;
+            warm.into_iter().take(excess).map(|(_, s)| s).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    for snap in to_evict {
+        snap.evict_if_idle(None);
+    }
+}
+
+/// Drops decoded bootstrap and per-worker heap snapshots that have been idle
+/// for at least `min_idle` (or immediately when `min_idle` is `None`).
+/// Bootstrap snapshots retain compact zstd bytes; per-worker snapshots are
+/// dropped in O(1) so idle GC never stalls an executor thread.
 pub fn reclaim_idle_bootstrap_snapshots(min_idle: Option<Duration>) -> bool {
     let snapshots: Vec<Arc<CompiledSnapshot>> = SNAPSHOTS
         .lock()
@@ -510,6 +606,16 @@ pub fn reclaim_idle_bootstrap_snapshots(min_idle: Option<Duration>) -> bool {
     let mut evicted = false;
     for snap in snapshots {
         if snap.heap_snapshot.evict_if_idle(min_idle) {
+            evicted = true;
+        }
+    }
+    let worker_snapshots: Vec<Arc<WorkerHeapSnapshotInner>> = {
+        let mut list = WORKER_SNAPSHOTS.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|weak| weak.strong_count() > 0);
+        list.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    for snap in worker_snapshots {
+        if snap.evict_if_idle(min_idle) {
             evicted = true;
         }
     }
@@ -540,7 +646,7 @@ pub(crate) fn shared_engine() -> Result<&'static wasmtime::Engine, Error> {
             config.cranelift_opt_level(wasmtime::OptLevel::Speed);
             // Keep per-isolate semi-space footprint tight (grows automatically on demand
             // up to the 8 GiB virtual reservation and shrinks back after transient bursts).
-            config.gc_heap_initial_size(4 << 20);
+            config.gc_heap_initial_size(1 << 20);
             // Allow unbounded runtimes (e.g. >2 GiB typed-array views plus wire copies)
             // to use the full 8 GiB virtual semi-space reserved by wtime-aot-host.
             config.gc_heap_reservation(8u64 << 30);
@@ -1421,6 +1527,124 @@ impl JsRuntime {
         Self::build(options, false)
     }
 
+    /// Captures a reusable post-init heap snapshot of this live runtime without
+    /// consuming or resetting the runtime. Returns `Ok(None)` when the runtime
+    /// has pending async I/O, active guest Wasm, an attached inspector, or live
+    /// non-snapshottable buffer views.
+    pub fn capture_worker_snapshot(&mut self) -> Result<Option<WorkerHeapSnapshot>, Error> {
+        self.check_terminated()?;
+        if self.recorder.is_some()
+            || self.inspector_handle.get().is_some()
+            || !self.state.pending_ops.borrow().is_empty()
+            || !self.state.wasm.borrow().is_empty()
+        {
+            return Ok(None);
+        }
+        self.pump_microtasks()?;
+        if !self.state.pending_ops.borrow().is_empty() || !self.prepare_to_hibernate() {
+            return Ok(None);
+        }
+        let vm = match self.vm.as_mut() {
+            Some(vm) => vm,
+            None => return Ok(None),
+        };
+        let export_refs = vm.exports.as_refs();
+        let snap = vm
+            .instance
+            .capture_snapshot(&mut vm.store, &export_refs)
+            .map_err(|e| Error::new(format!("worker capture_snapshot failed: {e}")))?;
+        let mut modules_bytes = Vec::new();
+        self.state.modules.borrow().encode_bytes(&mut modules_bytes);
+        let precompiled_worker = self.state.precompiled_worker.borrow().clone();
+        let inner = Arc::new(WorkerHeapSnapshotInner {
+            warm: Mutex::new(Some(WarmWorkerHeap {
+                captured_budget: self.state.max_op_argument_bytes,
+                decoded: Arc::new(snap),
+                last_used: Instant::now(),
+            })),
+            modules_bytes: modules_bytes.into_boxed_slice(),
+            precompiled_worker,
+        });
+        register_worker_snapshot(&inner);
+        Ok(Some(WorkerHeapSnapshot(inner)))
+    }
+
+    /// Instantiates a fresh [`JsRuntime`] directly from a warm
+    /// [`WorkerHeapSnapshot`], bypassing both bootstrap execution and worker
+    /// module evaluation. Returns `Ok(None)` if the warm snapshot was evicted.
+    pub fn from_worker_snapshot(
+        options: RuntimeOptions,
+        worker_snapshot: &WorkerHeapSnapshot,
+    ) -> Result<Option<Self>, Error> {
+        let Some((captured_budget, heap_snap)) = worker_snapshot.0.load_warm() else {
+            return Ok(None);
+        };
+        platform::init();
+        let RuntimeOptions {
+            ops,
+            module_loader,
+            startup_snapshot,
+            max_heap_bytes,
+            max_op_argument_bytes,
+            max_call_stack_depth,
+            ext_scripts,
+        } = options;
+
+        let waker = Arc::new(AtomicWaker::new());
+        let max_arg_bytes = match max_op_argument_bytes {
+            0 => serde_v8::DEFAULT_MAX_OP_ARGUMENT_BYTES,
+            n => n,
+        };
+        let terminated = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let active_guest_interrupt = Arc::new(Mutex::new(None));
+        let inspector_handle = Arc::new(OnceLock::new());
+        let mut pos = 0usize;
+        let module_map = ModuleMap::decode_bytes(&worker_snapshot.0.modules_bytes, &mut pos)?;
+        let state = Rc::new(RuntimeState {
+            op_state: Rc::new(RefCell::new(OpState::new(Arc::clone(&waker)))),
+            max_op_argument_bytes: max_arg_bytes,
+            ops,
+            pending_ops: RefCell::new(FuturesUnordered::new()),
+            pending_meta: RefCell::new(HashMap::new()),
+            next_pending_id: RefCell::new(1),
+            waker,
+            loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
+            modules: RefCell::new(module_map),
+            precompiled_worker: RefCell::new(worker_snapshot.0.precompiled_worker.clone()),
+            wasm: RefCell::new(WasmHostState::new(max_heap_bytes)),
+            terminated: Arc::clone(&terminated),
+            active_guest_interrupt,
+            inspector: Arc::clone(&inspector_handle),
+            last_wire_out: RefCell::new(Vec::new()),
+            pending_bytes_fallback: RefCell::new(None),
+        });
+
+        let (embedded, _, _) = resolve_embedded_runtime(&state.ops, startup_snapshot, ext_scripts)?;
+        let (vm, interrupt) = instantiate_vm_from_decoded_snapshot(
+            &embedded,
+            &state,
+            max_heap_bytes,
+            max_call_stack_depth,
+            captured_budget,
+            heap_snap,
+        )?;
+        let mut runtime = Self {
+            vm: Some(vm),
+            recorder: None,
+            state,
+            terminated,
+            alive,
+            interrupt_handle: Some(interrupt),
+            inspector_handle,
+            max_heap_bytes,
+        };
+        if let Some(worker) = worker_snapshot.0.precompiled_worker.as_ref() {
+            runtime.install_precompiled_worker(worker)?;
+        }
+        Ok(Some(runtime))
+    }
+
     /// A runtime whose bootstrap steps can be AOT-compiled into a reusable
     /// native x64 snapshot with [`JsRuntime::snapshot`].
     pub fn new_for_snapshot(options: RuntimeOptions) -> Result<Self, Error> {
@@ -2030,6 +2254,10 @@ impl JsRuntime {
         self.load_module(name, code, true)
     }
 
+    pub fn has_inspector(&self) -> bool {
+        self.inspector_handle.get().is_some()
+    }
+
     pub fn load_side_module(
         &mut self,
         name: &str,
@@ -2095,16 +2323,31 @@ impl JsRuntime {
             .as_mut()
             .ok_or_else(|| Error::new("no live JavaScript isolate"))?;
         let mut modules = self.state.modules.borrow_mut();
-        if !modules.is_empty()
-            && (modules.ids != worker.modules.ids
-                || modules
-                    .modules
-                    .iter()
-                    .zip(&worker.modules.modules)
-                    .any(|(actual, expected)| {
-                        actual.payload != expected.payload || actual.dep_ids != expected.dep_ids
-                    }))
-        {
+        let mismatch =
+            if modules.is_empty() {
+                false
+            } else if worker.sealed_graph {
+                modules.ids != worker.modules.ids
+                    || modules.modules.len() != worker.modules.modules.len()
+                    || modules.modules.iter().zip(&worker.modules.modules).any(
+                        |(actual, expected)| {
+                            actual.payload != expected.payload || actual.dep_ids != expected.dep_ids
+                        },
+                    )
+            } else {
+                modules.modules.len() < worker.modules.modules.len()
+                    || worker
+                        .modules
+                        .ids
+                        .iter()
+                        .any(|(key, id)| modules.ids.get(key) != Some(id))
+                    || modules.modules.iter().zip(&worker.modules.modules).any(
+                        |(actual, expected)| {
+                            actual.payload != expected.payload || actual.dep_ids != expected.dep_ids
+                        },
+                    )
+            };
+        if mismatch {
             return Err(Error::new(
                 "isolate module records do not match the precompiled worker",
             ));
@@ -3436,6 +3679,78 @@ fn instantiate_vm_and_capture(
     )
 }
 
+fn instantiate_vm_from_decoded_snapshot(
+    embedded: &Arc<CompiledProgram>,
+    state: &Rc<RuntimeState>,
+    max_heap_bytes: usize,
+    max_call_stack_depth: Option<u32>,
+    captured_budget: usize,
+    heap_snap: Arc<EmbeddedSnapshot>,
+) -> Result<(LiveVm, wasmtime::InterruptHandle), Error> {
+    let engine = shared_engine()?;
+    let mut store_state = embedded
+        .runtime
+        .new_state(RealmBuilder::new().build(), StatePtr(Rc::as_ptr(state)))
+        .map_err(|e| Error::new(format!("scriptw new_state failed: {e}")))?;
+    let heap_limit = if max_heap_bytes > 0 {
+        max_heap_bytes
+    } else {
+        usize::MAX
+    };
+    *store_state.limits_mut() = wasmtime::StoreLimitsBuilder::new()
+        .memory_size(heap_limit)
+        .build();
+    let mut store = wasmtime::Store::new(engine, store_state);
+    store.limiter(|s| s.limits_mut());
+    let interrupt = store.interrupt_handle();
+
+    let mut linker = embedded.linker(engine)?;
+    embedded
+        .runtime
+        .register(&mut store, &mut linker)
+        .map_err(|e| Error::new(format!("scriptw register failed: {e}")))?;
+    let mut instance = embedded
+        .runtime
+        .instantiate(&mut store, &mut linker)
+        .map_err(|e| Error::new(format!("scriptw instantiate failed: {e}")))?;
+
+    let restored = instance
+        .restore_snapshot(&mut store, &heap_snap)
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("GC heap out of memory") || msg.contains("allocation too large") {
+                Error::terminated()
+            } else {
+                Error::new(format!("scriptw restore_snapshot failed: {msg}"))
+            }
+        })?;
+    drop(heap_snap);
+    let exports = KernelExports::from_vec(restored)?;
+    let mut vm = LiveVm {
+        store,
+        instance,
+        exports,
+    };
+    if let Some(max_depth) = max_call_stack_depth {
+        vm.instance
+            .set_max_source_call_depth(&mut vm.store, max_depth)
+            .map_err(|e| Error::new(e.to_string()))?;
+    }
+    if state.max_op_argument_bytes != captured_budget {
+        let budget_v = vm
+            .instance
+            .value(
+                &mut vm.store,
+                ForeignValue::Number(state.max_op_argument_bytes as f64),
+            )
+            .map_err(|e| Error::new(e.to_string()))?;
+        let dummy_term = AtomicBool::new(false);
+        let set_budget_fn = vm.exports.set_max_op_arg_bytes.clone();
+        let _ = call_js(&mut vm, &dummy_term, &set_budget_fn, &[budget_v])?;
+    }
+    Ok((vm, interrupt))
+}
+
 fn instantiate_vm(
     embedded: &Arc<CompiledProgram>,
     state: &Rc<RuntimeState>,
@@ -4522,7 +4837,11 @@ fn register_dd_foreigns(
                     .resolve(&specifier, &referrer)
                     .map_err(OpError::type_error)?;
                 let mut mods = state.modules.borrow_mut();
-                let (root_id, newly_added) = if state.precompiled_worker.borrow().is_some() {
+                let (root_id, newly_added) = if let Some(precompiled) =
+                    state.precompiled_worker.borrow().as_ref()
+                    && (precompiled.sealed_graph
+                        || mods.ids.contains_key(&(resolved.clone(), req_type)))
+                {
                     let root_id =
                         *mods.ids.get(&(resolved.clone(), req_type)).ok_or_else(|| {
                             OpError::type_error(format!(

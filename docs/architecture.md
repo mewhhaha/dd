@@ -21,13 +21,17 @@ flowchart LR
   HTTP --> Cache[cache.db and bounded RAM cache]
 ```
 
-Each worker owns a scheduler task and its deployment generations. Invocations
-route directly to that worker's bounded mailbox. Service-binding authorization
-is checked by the caller's worker before forwarding through an internal lane.
-Reserved internal capacity lets service calls progress when public requests
-occupy regular capacity. A single worker can use the entire regular isolate
-budget; the default follows available CPU parallelism, with a minimum of two.
-Isolates start lazily by default.
+Isolates multiplex onto a bounded pool of OS executor threads (`available_parallelism`,
+clamped to 2–8) rather than spawning one OS thread per isolate. Each worker owns a
+scheduler task and its deployment generations. Invocations route directly to warm
+isolates via a lock-free `DirectPool` when capacity is available, falling back to the
+worker's bounded mailbox. Service-binding authorization is checked by the caller's
+worker before forwarding directly or through an internal lane. Reserved internal
+capacity lets service calls progress when public requests occupy regular capacity. A
+single worker can use up to `available_parallelism` isolates (minimum two) while the
+default global regular budget scales to `8 × available_parallelism` (clamped 32–128)
+so many tenants stay warm simultaneously without thread explosion. Isolates start
+lazily by default (and prewarm on deploy when global capacity allows).
 
 Pure Wasm requests arm a scheduler timer at dispatch so compute-bound guests
 can be interrupted at the request deadline, independently of the scaling tick.
@@ -70,10 +74,10 @@ a read deadline; a full budget rejects new requests with `503`.
 
 | Resource | Default |
 | --- | --- |
-| Regular isolates across the service | Available CPU parallelism, minimum 2 |
+| Regular isolates across the service | `8 × CPUs`, clamped 32–128 |
 | Additional isolates reserved for internal work | Same as the regular global budget |
-| Regular isolates per worker | Same as the global default |
-| Concurrent requests per isolate | 4 |
+| Regular isolates per worker | Available CPU parallelism, minimum 2 |
+| Concurrent requests per isolate | 16 |
 | Queued requests per worker | 1,024 |
 | Reserved internal queued requests per worker | 64 |
 | Queued requests across the service | 16,384 |

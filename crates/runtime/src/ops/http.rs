@@ -46,16 +46,142 @@ trait EgressDnsResolver: Send + Sync {
     fn resolve(&self, host: &str, port: u16) -> EgressDnsFuture;
 }
 
-#[derive(Debug)]
-struct SystemEgressDnsResolver;
+const EGRESS_DNS_CACHE_TTL: Duration = Duration::from_secs(10);
+const EGRESS_DNS_CACHE_MAX_ENTRIES: usize = 512;
+const EGRESS_SHARED_CLIENT_POOLS_MAX: usize = 64;
+const EGRESS_POOL_MAX_IDLE_PER_HOST: usize = 32;
+const EGRESS_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-impl EgressDnsResolver for SystemEgressDnsResolver {
+struct CachedDnsEntry {
+    addresses: Vec<SocketAddr>,
+    expires_at: Instant,
+    seq: u64,
+}
+
+#[derive(Default)]
+struct EgressDnsCache {
+    entries: HashMap<(String, u16), CachedDnsEntry>,
+    next_seq: u64,
+}
+
+impl EgressDnsCache {
+    fn get(&self, host: &str, port: u16, now: Instant) -> Option<Vec<SocketAddr>> {
+        let entry = self.entries.get(&(host.to_ascii_lowercase(), port))?;
+        (entry.expires_at > now).then(|| entry.addresses.clone())
+    }
+
+    fn insert(&mut self, host: String, port: u16, addresses: Vec<SocketAddr>, now: Instant) {
+        let key = (host.to_ascii_lowercase(), port);
+        if self.entries.len() >= EGRESS_DNS_CACHE_MAX_ENTRIES && !self.entries.contains_key(&key) {
+            self.entries.retain(|_, entry| entry.expires_at > now);
+            if self.entries.len() >= EGRESS_DNS_CACHE_MAX_ENTRIES
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.seq)
+                    .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.entries.insert(
+            key,
+            CachedDnsEntry {
+                addresses,
+                expires_at: now + EGRESS_DNS_CACHE_TTL,
+                seq: self.next_seq,
+            },
+        );
+    }
+}
+
+/// Service-scoped egress DNS cache and worker-isolated pinned HTTP client pool.
+///
+/// Every outbound request still validates `egress_allow_hosts` and public-IP
+/// rules on every call, and redirect hops force fresh DNS resolution so DNS
+/// rebinding across redirects is rejected immediately.
+#[derive(Clone, Default)]
+pub(crate) struct SharedEgressPool {
+    inner: Arc<SharedEgressPoolInner>,
+}
+
+#[derive(Default)]
+struct SharedEgressPoolInner {
+    dns: StdMutex<EgressDnsCache>,
+    clients: StdMutex<SharedPinnedEgressClients>,
+}
+
+impl SharedEgressPool {
+    fn lookup_dns(&self, host: &str, port: u16) -> Option<Vec<SocketAddr>> {
+        self.inner
+            .dns
+            .lock()
+            .expect("egress DNS cache mutex poisoned")
+            .get(host, port, Instant::now())
+    }
+
+    fn store_dns(&self, host: String, port: u16, addresses: Vec<SocketAddr>) {
+        if addresses.is_empty() {
+            return;
+        }
+        self.inner
+            .dns
+            .lock()
+            .expect("egress DNS cache mutex poisoned")
+            .insert(host, port, addresses, Instant::now());
+    }
+
+    fn get_or_build_client(
+        &self,
+        worker_name: Arc<str>,
+        origin: url::Origin,
+        target: ResolvedEgressTarget,
+    ) -> std::result::Result<reqwest::Client, String> {
+        {
+            let mut clients = self
+                .inner
+                .clients
+                .lock()
+                .expect("egress client pool mutex poisoned");
+            if let Some(client) = clients.get_existing(&worker_name, &origin, &target) {
+                return Ok(client);
+            }
+        }
+        let built = build_pinned_http_client(target.clone())?;
+        let mut clients = self
+            .inner
+            .clients
+            .lock()
+            .expect("egress client pool mutex poisoned");
+        if let Some(existing) = clients.get_existing(&worker_name, &origin, &target) {
+            return Ok(existing);
+        }
+        clients.insert(worker_name, origin, target, built.clone());
+        Ok(built)
+    }
+}
+
+struct CachedSystemEgressDnsResolver<'a> {
+    pool: &'a SharedEgressPool,
+    fresh: bool,
+}
+
+impl EgressDnsResolver for CachedSystemEgressDnsResolver<'_> {
     fn resolve(&self, host: &str, port: u16) -> EgressDnsFuture {
+        if !self.fresh
+            && let Some(cached) = self.pool.lookup_dns(host, port)
+        {
+            return Box::pin(std::future::ready(Ok(cached)));
+        }
+        let pool = self.pool.clone();
         let host = host.to_string();
         Box::pin(async move {
-            tokio::net::lookup_host((host.as_str(), port))
-                .await
-                .map(|addresses| addresses.collect())
+            let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+                .await?
+                .collect();
+            pool.store_dns(host, port, addresses.clone());
+            Ok(addresses)
         })
     }
 }
@@ -89,44 +215,53 @@ struct ResolvedEgressTarget {
     addresses: Vec<SocketAddr>,
 }
 
-/// An isolate belongs to one deployment. Every checkout still resolves and
-/// validates the destination against the request policy before using a pool.
+/// Worker-scoped bounded LRU pool of pinned `reqwest::Client` instances shared
+/// across all isolates (and hibernation wakes) of the same worker while keeping
+/// connections and TLS sessions strictly isolated between workers.
 #[derive(Default)]
-struct PinnedEgressClients(VecDeque<PinnedEgressClient>);
+struct SharedPinnedEgressClients(VecDeque<SharedPinnedEgressClient>);
 
-struct PinnedEgressClient {
+struct SharedPinnedEgressClient {
+    worker_name: Arc<str>,
     origin: url::Origin,
     target: ResolvedEgressTarget,
     client: reqwest::Client,
 }
 
-impl PinnedEgressClients {
-    fn get(
+impl SharedPinnedEgressClients {
+    fn get_existing(
         &mut self,
+        worker_name: &str,
+        origin: &url::Origin,
+        target: &ResolvedEgressTarget,
+    ) -> Option<reqwest::Client> {
+        let index = self.0.iter().position(|entry| {
+            entry.worker_name.as_ref() == worker_name
+                && &entry.origin == origin
+                && &entry.target == target
+        })?;
+        let entry = self.0.remove(index).expect("matched pinned client");
+        let client = entry.client.clone();
+        self.0.push_back(entry);
+        Some(client)
+    }
+
+    fn insert(
+        &mut self,
+        worker_name: Arc<str>,
         origin: url::Origin,
         target: ResolvedEgressTarget,
-    ) -> std::result::Result<reqwest::Client, String> {
-        const MAX_POOLS: usize = 8;
-        if let Some(index) = self
-            .0
-            .iter()
-            .position(|entry| entry.origin == origin && entry.target == target)
-        {
-            let entry = self.0.remove(index).expect("matched pinned client");
-            let client = entry.client.clone();
-            self.0.push_back(entry);
-            return Ok(client);
-        }
-        let client = build_pinned_http_client(target.clone())?;
-        if self.0.len() == MAX_POOLS {
+        client: reqwest::Client,
+    ) {
+        if self.0.len() == EGRESS_SHARED_CLIENT_POOLS_MAX {
             self.0.pop_front();
         }
-        self.0.push_back(PinnedEgressClient {
+        self.0.push_back(SharedPinnedEgressClient {
+            worker_name,
             origin,
             target,
-            client: client.clone(),
+            client,
         });
-        Ok(client)
     }
 }
 
@@ -134,6 +269,7 @@ async fn pinned_client(
     state: &Rc<RefCell<OpState>>,
     request_context_handle: u32,
     url: &reqwest::Url,
+    fresh_dns: bool,
 ) -> std::result::Result<reqwest::Client, String> {
     let (context, canceled, _) = http_fetch_context(state, request_context_handle)?;
     if canceled.load(Ordering::SeqCst) {
@@ -145,18 +281,22 @@ async fn pinned_client(
             url.origin().ascii_serialization()
         ));
     }
-    let target =
-        resolve_egress_target(url, &context.egress_allow_hosts, &SystemEgressDnsResolver).await?;
+    let egress_pool = {
+        let mut op_state = state.borrow_mut();
+        if !op_state.has::<SharedEgressPool>() {
+            op_state.put(SharedEgressPool::default());
+        }
+        op_state.borrow::<SharedEgressPool>().clone()
+    };
+    let resolver = CachedSystemEgressDnsResolver {
+        pool: &egress_pool,
+        fresh: fresh_dns,
+    };
+    let target = resolve_egress_target(url, &context.egress_allow_hosts, &resolver).await?;
     if canceled.load(Ordering::SeqCst) {
         return Err("host fetch request canceled".into());
     }
-    let mut state = state.borrow_mut();
-    if !state.has::<PinnedEgressClients>() {
-        state.put(PinnedEgressClients::default());
-    }
-    state
-        .borrow_mut::<PinnedEgressClients>()
-        .get(url.origin(), target)
+    egress_pool.get_or_build_client(Arc::clone(&context.worker_name), url.origin(), target)
 }
 
 async fn resolve_egress_target(
@@ -224,8 +364,8 @@ async fn resolve_egress_target(
 }
 
 /// Builds a client that can only reach the validated addresses of the
-/// validated host. A pool is shared only for an exact origin and freshly
-/// validated address set within the isolate.
+/// validated host. A pool is shared only for an exact worker, origin, and
+/// validated address set.
 fn build_pinned_http_client(
     target: ResolvedEgressTarget,
 ) -> std::result::Result<reqwest::Client, String> {
@@ -236,8 +376,8 @@ fn build_pinned_http_client(
         }))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .pool_max_idle_per_host(2)
-        .pool_idle_timeout(Duration::from_secs(20))
+        .pool_max_idle_per_host(EGRESS_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(EGRESS_POOL_IDLE_TIMEOUT)
         .build()
         .map_err(|error| format!("failed to create pinned host fetch client: {error}"))
 }
@@ -290,22 +430,78 @@ impl Drop for ResponseRead {
         }
     }
 }
+/// Per-isolate pending request body handle staged immediately before
+/// `execute_worker_packed` so buffered POST/PUT/PATCH requests can use the
+/// packed HTTP entry without widening its 3-bit flags field.
+#[derive(Default)]
+pub(crate) struct PendingPackedRequestBody(pub(crate) std::cell::Cell<u32>);
+
+pub(crate) fn op_take_pending_request_body(state: &mut OpState) -> u32 {
+    state
+        .try_borrow::<PendingPackedRequestBody>()
+        .map(|slot| slot.0.replace(0))
+        .unwrap_or(0)
+}
+
 /// The response to a host fetch, whatever its status. Its body is read
-/// through `op_http_response_read`.
+/// through `op_http_response_read`, `op_http_response_take_text`, or
+/// `op_http_response_take_bytes`.
 #[derive(Debug, Serialize)]
 pub(crate) struct HttpFetchResponse {
     status: u16,
     status_text: String,
     headers: Vec<(String, String)>,
     body_handle: u32,
+    boundary_now_ms: u64,
+    boundary_perf_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prepared_handle: Option<u32>,
 }
 
 /// Sends one hop. The body is reference-counted for redirects that replay it.
+/// When `handle == 0` and `direct_url` is `Some`, fuses prepare + send for a
+/// standard headerless GET request and only stages a `PreparedFetch` entry if
+/// the origin replies with a redirect status.
 pub(crate) async fn op_http_fetch(
     state: Rc<RefCell<OpState>>,
     context: u32,
     handle: u32,
+    direct_url: Option<String>,
 ) -> std::result::Result<HttpFetchResponse, OpError> {
+    if handle == 0
+        && let Some(raw_url) = direct_url
+    {
+        let (_, canceled, notify) =
+            http_fetch_context(&state, context).map_err(OpError::type_error)?;
+        let url = reqwest::Url::parse(&raw_url)
+            .map_err(|e| OpError::type_error(format!("invalid host fetch URL: {e}")))?;
+        let client = pinned_client(&state, context, &url, false)
+            .await
+            .map_err(OpError::type_error)?;
+        let request = client.get(url.clone());
+        let mut response = send_fetch(&state, request, Some((canceled, notify)))
+            .await
+            .map_err(OpError::type_error)?;
+        if matches!(response.status, 301 | 302 | 303 | 307 | 308)
+            && response
+                .headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("location"))
+        {
+            let fetches = prepared_fetches(&mut state.borrow_mut());
+            let prepared = fetches.borrow_mut().insert(PreparedFetch {
+                owner: context,
+                closed: Rc::new(Notify::new()),
+                method: reqwest::Method::GET,
+                url,
+                headers: reqwest::header::HeaderMap::new(),
+                body: Bytes::new(),
+                client,
+            });
+            response.prepared_handle = Some(prepared);
+        }
+        return Ok(response);
+    }
     let (_, canceled, notify) = http_fetch_context(&state, context).map_err(OpError::type_error)?;
     let fetches = prepared_fetches(&mut state.borrow_mut());
     let (request, closed) = {
@@ -426,12 +622,67 @@ async fn send_fetch(
         upstream: Some(response),
         cancel: None,
     });
+    let boundary = current_time_boundary();
     Ok(HttpFetchResponse {
         status: status.as_u16(),
         status_text: status.canonical_reason().unwrap_or_default().to_string(),
         headers,
         body_handle,
+        boundary_now_ms: boundary.now_ms,
+        boundary_perf_ms: boundary.perf_ms,
+        prepared_handle: None,
     })
+}
+
+/// Drains a host fetch response body directly into a UTF-8 string in one op
+/// (skipping `ReadableStream`, chunk loops, and a separate UTF-8 decode call).
+pub(crate) async fn op_http_response_take_text(
+    state: Rc<RefCell<OpState>>,
+    body_handle: u32,
+) -> std::result::Result<String, OpError> {
+    let Some(mut read) = ResponseRead::begin(&state.borrow(), body_handle) else {
+        return Ok(String::new());
+    };
+    let upstream = read.upstream.take().expect("checked upstream");
+    let bytes = tokio::select! {
+        biased;
+        _ = &mut read.canceled => {
+            read.bodies.borrow_mut().remove(read.id);
+            return Err(OpError::type_error("Host fetch body was canceled"));
+        }
+        bytes = upstream.bytes() => {
+            read.bodies.borrow_mut().remove(read.id);
+            bytes.map_err(|e| OpError::type_error(format!("error reading a host fetch body: {e}")))?
+        }
+    };
+    let slice = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    Ok(match std::str::from_utf8(slice) {
+        Ok(text) => text.to_owned(),
+        Err(_) => String::from_utf8_lossy(slice).into_owned(),
+    })
+}
+
+/// Drains a host fetch response body directly into raw bytes in one op.
+pub(crate) async fn op_http_response_take_bytes(
+    state: Rc<RefCell<OpState>>,
+    body_handle: u32,
+) -> std::result::Result<ToJsBuffer, OpError> {
+    let Some(mut read) = ResponseRead::begin(&state.borrow(), body_handle) else {
+        return Ok(Vec::new().into());
+    };
+    let upstream = read.upstream.take().expect("checked upstream");
+    let bytes = tokio::select! {
+        biased;
+        _ = &mut read.canceled => {
+            read.bodies.borrow_mut().remove(read.id);
+            return Err(OpError::type_error("Host fetch body was canceled"));
+        }
+        bytes = upstream.bytes() => {
+            read.bodies.borrow_mut().remove(read.id);
+            bytes.map_err(|e| OpError::type_error(format!("error reading a host fetch body: {e}")))?
+        }
+    };
+    Ok(Vec::from(bytes).into())
 }
 
 /// The next chunk of a host fetch response body, or `null` at its end.
@@ -525,7 +776,7 @@ pub(crate) async fn op_http_prepare(
     let method = reqwest::Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
         .map_err(|e| OpError::type_error(format!("invalid host fetch method: {e}")))?;
     let fetches = prepared_fetches(&mut state.borrow_mut());
-    let client = pinned_client(&state, request_context_handle, &url)
+    let client = pinned_client(&state, request_context_handle, &url, false)
         .await
         .map_err(OpError::type_error)?;
     let mut headers = fetch_headers(headers)?;
@@ -555,6 +806,20 @@ pub(crate) fn op_http_body_take(state: &mut OpState, body_handle: u32) -> ToJsBu
         .map(Vec::from)
         .unwrap_or_default()
         .into()
+}
+
+/// Takes a prepared host body directly as a UTF-8 string (stripping any
+/// leading UTF-8 BOM to match WHATWG Fetch `UTF-8 decode`), avoiding an
+/// intermediate `Uint8Array` and a separate `op_encoding_decode_utf8` call.
+pub(crate) fn op_http_body_take_text(state: &mut OpState, body_handle: u32) -> String {
+    let Some(bytes) = state.borrow_mut::<HttpPreparedBodies>().take(body_handle) else {
+        return String::new();
+    };
+    let slice = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    match std::str::from_utf8(slice) {
+        Ok(text) => text.to_owned(),
+        Err(_) => String::from_utf8_lossy(slice).into_owned(),
+    }
 }
 
 pub(crate) fn op_http_body_store(
@@ -619,7 +884,7 @@ pub(crate) async fn op_http_redirect(
         .url
         .join(&location)
         .map_err(|e| OpError::type_error(format!("invalid redirect URL: {e}")))?;
-    let client = pinned_client(&state, context, &next)
+    let client = pinned_client(&state, context, &next, true)
         .await
         .map_err(OpError::type_error)?;
     let mut fetches = fetches.borrow_mut();
@@ -964,6 +1229,35 @@ mod egress_dns_tests {
                 .resolve(Name::from_str("rebound.example.com").expect("name"))
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn shared_egress_pool_caches_dns_and_isolates_clients_by_worker() {
+        let pool = SharedEgressPool::default();
+        let addr: SocketAddr = "93.184.216.34:443".parse().expect("address");
+        pool.store_dns("API.Example.Com".to_string(), 443, vec![addr]);
+        assert_eq!(pool.lookup_dns("api.example.com", 443), Some(vec![addr]));
+        assert_eq!(pool.lookup_dns("api.example.com", 8443), None);
+
+        let url = reqwest::Url::parse("https://api.example.com/resource").expect("url");
+        let target = ResolvedEgressTarget {
+            host: "api.example.com".to_string(),
+            addresses: vec![addr],
+        };
+        let _c1 = pool
+            .get_or_build_client(Arc::from("worker-a"), url.origin(), target.clone())
+            .expect("worker-a client 1");
+        let _c2 = pool
+            .get_or_build_client(Arc::from("worker-a"), url.origin(), target.clone())
+            .expect("worker-a client 2");
+        let _c3 = pool
+            .get_or_build_client(Arc::from("worker-b"), url.origin(), target)
+            .expect("worker-b client");
+        let count = pool.inner.clients.lock().expect("lock").0.len();
+        assert_eq!(
+            count, 2,
+            "same worker shares one pinned client pool while distinct workers stay isolated"
         );
     }
 }

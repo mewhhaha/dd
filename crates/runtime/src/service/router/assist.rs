@@ -256,6 +256,7 @@ impl SchedulerState {
         }
         isolate.served_requests += 1;
         isolate.inflight_count += 1;
+        isolate.direct.set_accepting(false);
         let isolate_id = isolate.id;
         let reply = LocalDirectReply {
             generation,
@@ -295,8 +296,6 @@ pub(super) enum Turn {
     Command(RuntimeCommand),
     Event(RuntimeEvent),
     WasmDeadline,
-    Capacity,
-    Reclaim,
     Tick,
     Stop,
 }
@@ -434,16 +433,16 @@ impl IdleScheduler {
             local_execution::StreamReplySender,
         ),
     > {
-        if !self.can_dispatch_fast()
-            || !matches!(request.method.as_str(), "GET" | "HEAD")
-            || !request.body.is_empty()
-        {
+        if !self.can_dispatch_fast() || !super::direct::is_direct_eligible_request(&request) {
             return Err((target, runtime_request_id, request, ready));
         }
         let mut slot = self.state.lock().expect("scheduler lock poisoned");
         let Some(worker) = slot.as_mut() else {
             return Err((target, runtime_request_id, request, ready));
         };
+        if request.body.len() > worker.manager.config.max_request_body_bytes {
+            return Err((target, runtime_request_id, request, ready));
+        }
         let Some(isolate_idx) = worker.select_direct_isolate(&target) else {
             self.hints.store(worker.compute_hints(), Ordering::Release);
             return Err((target, runtime_request_id, request, ready));
@@ -491,13 +490,16 @@ impl IdleScheduler {
         else {
             return Err(command);
         };
-        if !matches!(http.method.as_str(), "GET" | "HEAD") || !http.body.is_empty() {
+        if !super::direct::is_direct_eligible_request(http) {
             return Err(command);
         }
         let mut slot = self.state.lock().expect("scheduler lock poisoned");
         let Some(worker) = slot.as_mut() else {
             return Err(command);
         };
+        if http.body.len() > worker.manager.config.max_request_body_bytes {
+            return Err(command);
+        }
         let Some(isolate_idx) = worker.select_direct_isolate(target) else {
             self.hints.store(worker.compute_hints(), Ordering::Release);
             return Err(command);
@@ -636,6 +638,7 @@ impl IdleScheduler {
             );
             state.manager.clear_revalidation_for_request(&request_id);
             state.publish_idle();
+            state.manager.sync_direct_pool(&worker_name);
             self.hints.store(state.compute_hints(), Ordering::Release);
             drop(slot);
             tracing::trace!(target: "dd_direct_admission", worker_name = %worker_name, "completed without dispatching a pool");
@@ -698,6 +701,7 @@ impl IdleScheduler {
         );
         state.manager.clear_revalidation_for_request(&request_id);
         state.publish_idle();
+        state.manager.sync_direct_pool(&worker_name);
         self.hints.store(state.compute_hints(), Ordering::Release);
         drop(slot);
         tracing::trace!(target: "dd_direct_admission", worker_name = %worker_name, "completed without dispatching a pool");

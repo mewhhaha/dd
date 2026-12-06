@@ -207,6 +207,7 @@ impl WorkerManager {
                 let isolate = &mut pool.isolates[isolate_idx];
                 isolate.served_requests += 1;
                 isolate.inflight_count += 1;
+                isolate.direct.set_accepting(false);
                 isolate.pending_replies.insert(
                     runtime_request_id.clone(),
                     PendingReply {
@@ -357,7 +358,14 @@ impl WorkerManager {
         generation: u64,
         event_tx: &RuntimeEventSender,
     ) {
+        let clear_hint =
+            |direct_pool: &arc_swap::ArcSwapOption<super::super::direct::DirectPool>| {
+                if let Some(pool) = direct_pool.load().as_ref() {
+                    pool.clear_scale_up_requested();
+                }
+            };
         if self.regular_isolate_slots_used() >= self.config.max_global_isolates {
+            clear_hint(&self.direct_pool);
             return;
         }
         let max_isolates = self.config.max_isolates_per_worker;
@@ -380,31 +388,29 @@ impl WorkerManager {
                 if regular_count < self.config.min_isolates {
                     return true;
                 }
-                let mut all_busy = true;
-                let mut has_excess_concurrency = !pool.queue.is_empty();
-                for isolate in pool
+                let total_inflight: usize = pool
                     .isolates
                     .iter()
                     .filter(|isolate| !isolate.internal_rescue && isolate.startup.is_ready())
-                {
-                    let inflight = isolate.total_inflight();
-                    if inflight == 0 {
-                        all_busy = false;
-                        break;
-                    }
-                    if inflight >= 2 {
-                        has_excess_concurrency = true;
-                    }
-                }
-                all_busy && has_excess_concurrency
+                    .map(|isolate| isolate.total_inflight())
+                    .sum::<usize>()
+                    .saturating_add(pool.queue.len());
+                total_inflight >= regular_count
             });
         if should_spawn {
-            let _ = self.spawn_isolate(
-                worker_name,
-                generation,
-                event_tx.clone(),
-                IsolateSpawnPolicy::WithinGlobalBudget,
-            );
+            if self
+                .spawn_isolate(
+                    worker_name,
+                    generation,
+                    event_tx.clone(),
+                    IsolateSpawnPolicy::WithinGlobalBudget,
+                )
+                .is_err()
+            {
+                clear_hint(&self.direct_pool);
+            }
+        } else {
+            clear_hint(&self.direct_pool);
         }
     }
 
@@ -461,6 +467,7 @@ impl WorkerManager {
             admission,
             snapshot: pool.snapshot,
             snapshot_preloaded: pool.snapshot_preloaded,
+            worker_snapshot: Arc::clone(&pool.worker_snapshot),
             source: pool.source.clone(),
             module_registry: self.module_registry.clone(),
             deployment_config: Arc::clone(&pool.deployment_config),
@@ -489,6 +496,8 @@ impl WorkerManager {
             event_tx,
             thread_tracker: self.isolate_thread_tracker.clone(),
             worker_http_lanes: self.worker_http_lanes.clone(),
+            executor_pool: self.executor_pool.clone(),
+            egress_pool: self.egress_pool.clone(),
             activate,
         })
     }
@@ -517,21 +526,24 @@ impl WorkerManager {
             if self.regular_isolate_slots_used() >= self.config.max_global_isolates
                 && !allow_internal_rescue
             {
-                self.request_scale_up(&worker_name, generation);
-                let exiting_regular_slots = self
-                    .exiting_isolate_slots
-                    .keys()
-                    .filter(|key| !self.internal_rescue_isolate_slots.contains(*key))
-                    .count();
-                let live_slots = self
-                    .regular_isolate_slots_used()
-                    .saturating_sub(exiting_regular_slots);
-                if live_slots >= self.config.max_global_isolates {
-                    self.admission
-                        .reclaim_idle
-                        .send_replace(Some((worker_name.clone(), generation)));
+                self.admission.register_scale_up_waiter(&worker_name);
+                // Dekker re-check: if a slot freed concurrently while registering,
+                // retry immediately instead of sleeping.
+                if self.regular_isolate_slots_used() >= self.config.max_global_isolates {
+                    self.request_scale_up(&worker_name, generation);
+                    let exiting_regular_slots = self
+                        .exiting_isolate_slots
+                        .keys()
+                        .filter(|key| !self.internal_rescue_isolate_slots.contains(*key))
+                        .count();
+                    let live_slots = self
+                        .regular_isolate_slots_used()
+                        .saturating_sub(exiting_regular_slots);
+                    if live_slots >= self.config.max_global_isolates {
+                        self.admission.request_lru_reclaim(&worker_name, generation);
+                    }
+                    continue;
                 }
-                continue;
             }
             let worker_regular_slots = self
                 .workers
@@ -561,7 +573,13 @@ impl WorkerManager {
                     }
                 }
                 Err(error) if error.kind() == ErrorKind::Overloaded => {
+                    self.admission.register_scale_up_waiter(&worker_name);
                     self.request_scale_up(&worker_name, generation);
+                    if self.regular_isolate_slots_used() >= self.config.max_global_isolates {
+                        self.admission.request_lru_reclaim(&worker_name, generation);
+                    } else {
+                        self.admission.notify_capacity_available();
+                    }
                     continue;
                 }
                 Err(error) => {
@@ -620,7 +638,7 @@ impl WorkerManager {
     }
 
     pub(in crate::service) fn regular_isolate_slots_used(&self) -> usize {
-        self.admission.snapshot().regular
+        self.admission.regular_slots_used()
     }
 
     pub(crate) fn global_isolate_slot_released(

@@ -175,6 +175,18 @@ impl DirectIsolate {
             .expect("direct isolate failure mutex poisoned")
             .clone()
     }
+
+    pub(crate) fn abort_request(&self, runtime_request_id: String) {
+        if let Err(mpsc::error::TrySendError::Full(cmd)) = self
+            .sender
+            .try_send(IsolateCommand::Abort { runtime_request_id })
+        {
+            let sender = self.sender.clone();
+            tokio::spawn(async move {
+                let _ = sender.send(cmd).await;
+            });
+        }
+    }
 }
 
 /// Transfers one reserved direct in-flight slot from a `DirectReplyHandle` to
@@ -560,6 +572,20 @@ impl DirectRequestReplies {
     }
 }
 
+/// Maximum buffered request body size eligible for lock-free direct dispatch.
+pub(in crate::service) const MAX_DIRECT_BODY_BYTES: usize = 64 * 1024;
+
+#[inline]
+pub(in crate::service) fn is_direct_eligible_request(request: &WorkerInvocation) -> bool {
+    match request.method.as_str() {
+        "GET" | "HEAD" => request.body.is_empty(),
+        "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" => {
+            request.body.len() <= MAX_DIRECT_BODY_BYTES
+        }
+        _ => false,
+    }
+}
+
 /// Immutable per-generation lock-free direct dispatch table published via
 /// `ArcSwapOption` on `WorkerRoute`.
 pub(in crate::service) struct DirectPool {
@@ -567,6 +593,8 @@ pub(in crate::service) struct DirectPool {
     pub(in crate::service) generation: u64,
     pub(in crate::service) catalog_entry: Arc<AssetCatalogEntry>,
     pub(in crate::service) max_inflight: usize,
+    pub(in crate::service) max_request_body_bytes: usize,
+    pub(in crate::service) max_response_body_bytes: usize,
     pub(in crate::service) request_wall_timeout: Duration,
     pub(in crate::service) enabled: AtomicBool,
     pub(in crate::service) scale_up_allowed: bool,
@@ -586,6 +614,8 @@ impl DirectPool {
         generation: u64,
         catalog_entry: Arc<AssetCatalogEntry>,
         max_inflight: usize,
+        max_request_body_bytes: usize,
+        max_response_body_bytes: usize,
         request_wall_timeout: Duration,
         scale_up_allowed: bool,
         isolates: Vec<Arc<DirectIsolate>>,
@@ -595,6 +625,8 @@ impl DirectPool {
             generation,
             catalog_entry,
             max_inflight,
+            max_request_body_bytes,
+            max_response_body_bytes,
             request_wall_timeout,
             enabled: AtomicBool::new(true),
             scale_up_allowed,
@@ -654,8 +686,8 @@ impl DirectPool {
     ) -> std::result::Result<DirectDispatchSuccess, (WorkerInvocation, StreamReplySender)> {
         if !self.enabled.load(Ordering::Acquire)
             || self.isolates.is_empty()
-            || !matches!(request.method.as_str(), "GET" | "HEAD")
-            || !request.body.is_empty()
+            || !is_direct_eligible_request(&request)
+            || request.body.len() > self.max_request_body_bytes
             || tracing::enabled!(Level::DEBUG)
             || tracing::enabled!(target: "runtime::service::dispatch::pool", Level::DEBUG)
         {
@@ -711,6 +743,43 @@ impl DirectPool {
             });
         }
 
+        self.dispatch_remote_entered(runtime_request_id, request, ready, dispatched_at, now_ms)
+    }
+
+    /// Dispatches directly over an isolate's channel without re-entering a
+    /// parked local isolate on the calling thread. Used by internal service
+    /// bindings so caller and callee isolates can safely share an executor
+    /// thread or self-invoke without re-entrant V8 calls.
+    #[allow(clippy::result_large_err)]
+    pub(in crate::service) fn try_dispatch_remote(
+        &self,
+        runtime_request_id: CompactToken,
+        request: WorkerInvocation,
+        ready: StreamReplySender,
+    ) -> std::result::Result<DirectDispatchSuccess, (WorkerInvocation, StreamReplySender)> {
+        if !self.enabled.load(Ordering::Acquire)
+            || self.isolates.is_empty()
+            || !is_direct_eligible_request(&request)
+            || request.body.len() > self.max_request_body_bytes
+            || tracing::enabled!(Level::DEBUG)
+            || tracing::enabled!(target: "runtime::service::dispatch::pool", Level::DEBUG)
+        {
+            return Err((request, ready));
+        }
+        let dispatched_at = Instant::now();
+        let now_ms = crate::ops::process_mono_ms(dispatched_at);
+        self.dispatch_remote_entered(runtime_request_id, request, ready, dispatched_at, now_ms)
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn dispatch_remote_entered(
+        &self,
+        runtime_request_id: CompactToken,
+        request: WorkerInvocation,
+        ready: StreamReplySender,
+        dispatched_at: Instant,
+        now_ms: u64,
+    ) -> std::result::Result<DirectDispatchSuccess, (WorkerInvocation, StreamReplySender)> {
         // Fast path 2: Lock-free power-of-two / least-loaded selection across
         // all ready isolates in this generation.
         let Some((isolate, prev_inflight)) = self.select_and_enter(now_ms) else {
@@ -758,6 +827,11 @@ impl DirectPool {
         self.scale_up_allowed
             && prev_inflight >= 1
             && !self.scale_up_requested.swap(true, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub(in crate::service) fn clear_scale_up_requested(&self) {
+        self.scale_up_requested.store(false, Ordering::Release);
     }
 
     fn select_and_enter(&self, now_ms: u64) -> Option<(Arc<DirectIsolate>, usize)> {

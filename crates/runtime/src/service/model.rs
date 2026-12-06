@@ -28,6 +28,8 @@ pub(super) struct WorkerManager {
     pub(super) admission: Arc<RuntimeAdmission>,
     pub(super) direct_pool: Arc<ArcSwapOption<super::direct::DirectPool>>,
     pub(super) worker_http_lanes: crate::worker_http::WorkerHttpLanes,
+    pub(super) executor_pool: IsolateExecutorPool,
+    pub(super) egress_pool: crate::ops::SharedEgressPool,
     pub(super) revalidation_keys: HashSet<String>,
     pub(super) revalidation_requests: HashMap<String, String>,
     pub(super) websocket_sessions: HashMap<String, WorkerWebSocketSession>,
@@ -100,6 +102,8 @@ impl Drop for IsolateThreadGuard {
 pub(super) struct WorkerManagerInit {
     pub(super) admission: Arc<RuntimeAdmission>,
     pub(super) worker_http_lanes: crate::worker_http::WorkerHttpLanes,
+    pub(super) executor_pool: IsolateExecutorPool,
+    pub(super) egress_pool: crate::ops::SharedEgressPool,
     pub(super) bootstrap_snapshot: &'static [u8],
     pub(super) console: crate::ops::WorkerConsoleSink,
     pub(super) inspector: Option<InspectorRegistry>,
@@ -311,6 +315,7 @@ pub(super) struct WorkerPool {
     pub(super) retired_at: Option<Instant>,
     pub(super) snapshot: &'static [u8],
     pub(super) snapshot_preloaded: bool,
+    pub(super) worker_snapshot: Arc<ArcSwapOption<dd_v8::WorkerHeapSnapshot>>,
     pub(super) source: crate::ops::WorkerSource,
     pub(super) memory_bindings: Vec<String>,
     pub(super) deployment_config: Arc<crate::ops::WorkerDeploymentPayload>,
@@ -658,6 +663,8 @@ pub(super) struct ServiceBindingFetchStart {
 pub(super) struct RuntimeThreadStart {
     pub(super) admission: Arc<RuntimeAdmission>,
     pub(super) worker_http_lanes: crate::worker_http::WorkerHttpLanes,
+    pub(super) executor_pool: IsolateExecutorPool,
+    pub(super) egress_pool: crate::ops::SharedEgressPool,
     pub(super) routes: WorkerRoutes,
     pub(super) receiver: mpsc::Receiver<RuntimeCommand>,
     pub(super) cancel_receiver: mpsc::Receiver<RuntimeCommand>,
@@ -680,6 +687,7 @@ pub(super) struct IsolateThreadStart {
     pub(super) admission: IsolateAdmission,
     pub(super) snapshot: &'static [u8],
     pub(super) snapshot_preloaded: bool,
+    pub(super) worker_snapshot: Arc<ArcSwapOption<dd_v8::WorkerHeapSnapshot>>,
     pub(super) source: crate::ops::WorkerSource,
     pub(super) module_registry: crate::module_registry::ModuleRegistry,
     pub(super) deployment_config: Arc<crate::ops::WorkerDeploymentPayload>,
@@ -702,6 +710,8 @@ pub(super) struct IsolateThreadStart {
     pub(super) event_tx: RuntimeEventSender,
     pub(super) thread_tracker: IsolateThreadTracker,
     pub(super) worker_http_lanes: crate::worker_http::WorkerHttpLanes,
+    pub(super) executor_pool: IsolateExecutorPool,
+    pub(super) egress_pool: crate::ops::SharedEgressPool,
     pub(super) activate: Option<oneshot::Receiver<()>>,
 }
 

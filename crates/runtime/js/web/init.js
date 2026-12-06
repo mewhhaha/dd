@@ -112,7 +112,7 @@ const {
   tryTakeDefaultResponseText,
   tryTakeStaticResponseBody,
 } = core.loadExtScript("ext:web/response.js");
-const { InnerBody } = core.loadExtScript("ext:web/body.js");
+const { InnerBody, fromString } = core.loadExtScript("ext:web/body.js");
 const {
   op_cache_hit_drop,
   op_cache_hit_materialize,
@@ -243,12 +243,20 @@ function hostFetchResponse(fetched, url, method, firstUrl = undefined, signal = 
       op_http_response_close(bodyHandle);
     } else {
       const lease = fetchLease(bodyHandle, signal);
-      const source = { __proto__: null, response: bodyHandle, signal, finish() {
-        fetchBodies.unregister(source);
-        closeFetchBody(lease);
-      }};
+      const source = {
+        __proto__: null,
+        response: bodyHandle,
+        signal,
+        throwIfAborted() {
+          if (signal) webPrimordials.AbortSignalPrototypeThrowIfAborted(signal);
+        },
+        finish() {
+          fetchBodies.unregister(source);
+          closeFetchBody(lease);
+        },
+      };
       fetchBodies.register(source, lease, source);
-      inner.body = new InnerBody(nativeStream(source, () => new ReadableStream({
+      const makeStream = () => nativeStream(source, () => new ReadableStream({
         __proto__: null,
         async pull(controller) {
           try {
@@ -268,7 +276,14 @@ function hostFetchResponse(fetched, url, method, firstUrl = undefined, signal = 
           }
         },
         cancel: source.finish,
-      }, STREAM_PULL_ON_READ)));
+      }, STREAM_PULL_ON_READ));
+      inner.body = new InnerBody({
+        __proto__: null,
+        hostFetch: true,
+        consumed: false,
+        source,
+        makeStream,
+      });
     }
   }
   return fromInnerResponse(inner, "immutable");
@@ -276,26 +291,8 @@ function hostFetchResponse(fetched, url, method, firstUrl = undefined, signal = 
 
 const preparedBodies = new primordials.SafeFinalizationRegistry((id) => op_http_body_drop(id));
 
-function createPreparedInnerBody(handle) {
-  let alive = true;
-  const source = {
-    __proto__: null,
-    prepared: handle,
-    take() {
-      if (!alive) return 0;
-      alive = false;
-      preparedBodies.unregister(source);
-      return handle;
-    },
-    finish() {
-      if (!alive) return;
-      alive = false;
-      preparedBodies.unregister(source);
-      op_http_body_drop(handle);
-    },
-  };
-  preparedBodies.register(source, handle, source);
-  return new InnerBody(nativeStream(source, () => {
+function createPreparedBodyFromSource(source) {
+  const makeStream = () => nativeStream(source, () => {
     let read = false;
     let canceled = false;
     return new ReadableStream({
@@ -319,7 +316,56 @@ function createPreparedInnerBody(handle) {
         source.finish();
       },
     }, STREAM_PULL_ON_READ);
-  }));
+  });
+  return new InnerBody({
+    __proto__: null,
+    prepared: true,
+    consumed: false,
+    source,
+    makeStream,
+  });
+}
+
+function createPreparedInnerBody(handle) {
+  let alive = true;
+  const source = {
+    __proto__: null,
+    prepared: handle,
+    take() {
+      if (!alive) return 0;
+      alive = false;
+      preparedBodies.unregister(source);
+      return handle;
+    },
+    finish() {
+      if (!alive) return;
+      alive = false;
+      preparedBodies.unregister(source);
+      op_http_body_drop(handle);
+    },
+  };
+  preparedBodies.register(source, handle, source);
+  return createPreparedBodyFromSource(source);
+}
+
+function createManagedPreparedInnerBody(requestContext) {
+  const source = {
+    __proto__: null,
+    prepared: requestContext.packedBodyHandle,
+    take() {
+      const id = requestContext.packedBodyHandle;
+      requestContext.packedBodyHandle = 0;
+      return id;
+    },
+    finish() {
+      const id = requestContext.packedBodyHandle;
+      if (id > 0) {
+        requestContext.packedBodyHandle = 0;
+        op_http_body_drop(id);
+      }
+    },
+  };
+  return createPreparedBodyFromSource(source);
 }
 
 function decodeFlatHeaders(flat) {
@@ -430,12 +476,15 @@ function consumeCachedPreparedResponse(payload) {
 // A Response backed by an HttpPreparedBodies handle in Rust. Bytes stay in
 // Rust until JS reads the stream, or forward zero-copy into responses,
 // cache.put, and outbound fetch/service calls.
-function preparedBodyResponse(status, headers, bodyHandle, nullBody = false) {
+function preparedBodyResponse(status, headers, bodyHandle, nullBody = false, inlineText = undefined) {
   const inner = newInnerResponse(status, "");
   inner.headerList = ArrayIsArray(headers) ? headers : [];
   const handle = bodyHandle > 0 ? bodyHandle : 0;
   if (nullBody || nullBodyStatus(status)) {
     if (handle > 0) op_http_body_drop(handle);
+  } else if (typeof inlineText === "string") {
+    if (handle > 0) op_http_body_drop(handle);
+    inner.body = fromString(inlineText);
   } else if (handle > 0) {
     inner.body = createPreparedInnerBody(handle);
   } else {
@@ -658,6 +707,7 @@ dd.hostFetchResponse = hostFetchResponse;
 dd.cachedPreparedResponse = cachedPreparedResponse;
 dd.cacheHitResponse = cacheHitResponse;
 dd.consumeCachedPreparedResponse = consumeCachedPreparedResponse;
+dd.createManagedPreparedInnerBody = createManagedPreparedInnerBody;
 dd.preparedBodyResponse = preparedBodyResponse;
 dd.unscopedFetch = unscopedFetch;
 dd.STREAM_PULL_ON_READ = STREAM_PULL_ON_READ;

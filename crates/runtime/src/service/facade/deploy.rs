@@ -100,6 +100,7 @@ impl RuntimeService {
             temporary: stored.expires_at_ms.is_some(),
             expires_at_ms: stored.expires_at_ms,
             enforce_temporary_transition: false,
+            skip_order_lock: false,
         })
         .await
     }
@@ -243,6 +244,7 @@ impl RuntimeService {
             temporary,
             expires_at_ms: None,
             enforce_temporary_transition: true,
+            skip_order_lock: false,
         })
         .await
     }
@@ -256,9 +258,15 @@ impl RuntimeService {
         // Once accepted, finish persistence and publication even if the client disconnects.
         tokio::spawn(async move {
             let _admission = admission;
-            let _order = service
-                .deployment_phase(async { Ok(service.deployment_order.lock().await) })
-                .await?;
+            let _order = if request.skip_order_lock {
+                None
+            } else {
+                Some(
+                    service
+                        .deployment_phase(async { Ok(service.deployment_order.lock().await) })
+                        .await?,
+                )
+            };
             let DeployWithConfigRequest {
                 worker_name,
                 source,
@@ -271,6 +279,7 @@ impl RuntimeService {
                 temporary,
                 expires_at_ms,
                 enforce_temporary_transition,
+                skip_order_lock: _,
             } = request;
             let prepared = Arc::new(prepare_worker_deployment(
                 worker_name,
@@ -357,8 +366,10 @@ impl RuntimeService {
                     .activate_deployment(&prepared.worker_name, &deployment_id)
                     .await?;
             }
-            dd_v8::reclaim_process_allocator_pages();
-            dd_v8::reclaim_cold_host_text_pages();
+            if !matches!(persistence, DeploymentPersistence::Restore) {
+                dd_v8::reclaim_process_allocator_pages();
+                reclaim_deploy_host_text_pages_debounced();
+            }
             let (reply, receive) = oneshot::channel();
             service
                 .sender
@@ -432,7 +443,7 @@ impl RuntimeService {
 
     #[cfg(test)]
     pub(in crate::service) fn deployment_validation_active(&self) -> bool {
-        self.deployment_validator.slots.available_permits() == 0
+        self.deployment_validator.is_active()
     }
 
     fn admit_deployment(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
@@ -464,5 +475,23 @@ impl RuntimeService {
             } => Err(PlatformError::overloaded("runtime is shutting down")),
             result = phase => result,
         }
+    }
+}
+
+fn reclaim_deploy_host_text_pages_debounced() {
+    const DEPLOY_TEXT_RECLAIM_INTERVAL_MS: u64 = 1_000;
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    static LAST_RECLAIM_MS: AtomicU64 = AtomicU64::new(0);
+    let now_ms = START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64;
+    let last_ms = LAST_RECLAIM_MS.load(Ordering::Relaxed);
+    if (last_ms == 0 || now_ms.saturating_sub(last_ms) >= DEPLOY_TEXT_RECLAIM_INTERVAL_MS)
+        && LAST_RECLAIM_MS
+            .compare_exchange(last_ms, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        dd_v8::reclaim_cold_host_text_pages();
     }
 }

@@ -36,6 +36,7 @@ impl WorkerManager {
             return;
         };
         isolate.inflight_count += 1;
+        isolate.direct.set_accepting(false);
         isolate.pending_replies.insert(
             request_id.to_owned(),
             PendingReply {

@@ -291,9 +291,11 @@ impl RuntimeService {
         let (sender, receiver) = mpsc::channel(256);
         let (fast_sender, cancel_receiver) = mpsc::channel(RUNTIME_FAST_COMMAND_CHANNEL_CAPACITY);
         let (cancel_sender, cancellation_receiver) = mpsc::unbounded_channel();
-        let admission = RuntimeAdmission::new(&runtime);
-        let worker_http_lanes = crate::worker_http::WorkerHttpLanes::default();
         let routes = WorkerRoutes::default();
+        let admission = RuntimeAdmission::new(&runtime, routes.clone());
+        let worker_http_lanes = crate::worker_http::WorkerHttpLanes::default();
+        let executor_pool = IsolateExecutorPool::default_for_host();
+        let egress_pool = crate::ops::SharedEgressPool::default();
         let sender = RuntimeCommandSender::new(
             sender,
             routes.clone(),
@@ -309,13 +311,17 @@ impl RuntimeService {
         let cancel_sender = RuntimeCancellationSender::new(cancel_sender, routes.clone());
         let asset_catalog = AssetCatalog::default();
         let module_registry = crate::module_registry::ModuleRegistry::default();
-        let deployment_validator = Arc::new(crate::service::deployment::DeploymentValidator {
-            snapshot: bootstrap_snapshot,
-            max_heap_bytes: runtime.max_isolate_heap_bytes,
-            timeout: runtime.isolate_startup_timeout,
-            policy: crate::engine::IsolatePolicy::for_config(&runtime),
-            slots: Arc::new(tokio::sync::Semaphore::new(1)),
-        });
+        let validator_slots = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2)
+            .clamp(2, 8);
+        let deployment_validator = Arc::new(crate::service::deployment::DeploymentValidator::new(
+            bootstrap_snapshot,
+            runtime.max_isolate_heap_bytes,
+            runtime.isolate_startup_timeout,
+            crate::engine::IsolatePolicy::for_config(&runtime),
+            validator_slots,
+        ));
         let temporary_worker_ttl = runtime.temporary_worker_ttl;
         let prewarm_workers = std::mem::take(&mut runtime.prewarm_workers).into();
         let prewarm_on_deploy = runtime.prewarm_on_deploy;
@@ -330,6 +336,8 @@ impl RuntimeService {
             RuntimeThreadStart {
                 admission,
                 worker_http_lanes: worker_http_lanes.clone(),
+                executor_pool,
+                egress_pool,
                 routes,
                 receiver,
                 cancel_receiver,
@@ -418,7 +426,7 @@ impl RuntimeService {
             .into_iter()
             .map(|entry| entry.worker)
             .collect();
-        let mut restored = 0usize;
+        let mut active_to_restore = Vec::with_capacity(active.len());
         for stored in active {
             if stored
                 .expires_at_ms
@@ -432,47 +440,77 @@ impl RuntimeService {
                 self.control_store.deactivate_worker(&stored.worker).await?;
                 continue;
             }
-            let worker = stored.worker.clone();
-            let deployment_id = stored.deployment_id.clone();
-            let restore_result = self
-                .deploy_with_config_internal(DeployWithConfigRequest {
-                    worker_name: stored.worker,
-                    source: stored.source,
-                    config: stored.config,
-                    assets: stored.assets,
-                    server_modules: stored.server_modules,
-                    asset_headers: stored.asset_headers,
-                    deployment_id: Some(deployment_id.clone()),
-                    persistence: DeploymentPersistence::Restore,
-                    temporary: stored.expires_at_ms.is_some(),
-                    expires_at_ms: stored.expires_at_ms,
-                    enforce_temporary_transition: false,
-                })
-                .await;
-            let diagnostic = restore_result.as_ref().map(|_| ()).map_err(Clone::clone);
-            if diagnostic.is_err() || prior_failures.contains(&worker) {
-                self.control_store
-                    .record_restore_result(&worker, Some(&deployment_id), &diagnostic)
-                    .await?;
-            }
-            match restore_result {
-                Ok(restored_id) => {
-                    restored += 1;
-                    info!(
-                        worker = %worker,
-                        deployment_id = %restored_id,
-                        "restored worker from control store"
-                    );
+            active_to_restore.push(stored);
+        }
+
+        let parallelism = self.deployment_validator.max_slots.max(1);
+        let mut restored = 0usize;
+        use futures_util::stream::{self, StreamExt};
+        let mut results = stream::iter(active_to_restore)
+            .map(|stored| {
+                let service = self.clone();
+                let prior_failure = prior_failures.contains(&stored.worker);
+                async move {
+                    let worker = stored.worker.clone();
+                    let deployment_id = stored.deployment_id.clone();
+                    let restore_result = service
+                        .deploy_with_config_internal(DeployWithConfigRequest {
+                            worker_name: stored.worker,
+                            source: stored.source,
+                            config: stored.config,
+                            assets: stored.assets,
+                            server_modules: stored.server_modules,
+                            asset_headers: stored.asset_headers,
+                            deployment_id: Some(deployment_id.clone()),
+                            persistence: DeploymentPersistence::Restore,
+                            temporary: stored.expires_at_ms.is_some(),
+                            expires_at_ms: stored.expires_at_ms,
+                            enforce_temporary_transition: false,
+                            skip_order_lock: true,
+                        })
+                        .await;
+                    let diagnostic = restore_result.as_ref().map(|_| ()).map_err(Clone::clone);
+                    if diagnostic.is_err() || prior_failure {
+                        service
+                            .control_store
+                            .record_restore_result(&worker, Some(&deployment_id), &diagnostic)
+                            .await?;
+                    }
+                    match restore_result {
+                        Ok(restored_id) => {
+                            info!(
+                                worker = %worker,
+                                deployment_id = %restored_id,
+                                "restored worker from control store"
+                            );
+                            Ok(())
+                        }
+                        Err(error) => Err(PlatformError::internal(format!(
+                            "failed to restore worker {worker} deployment {deployment_id}: {error}"
+                        ))),
+                    }
                 }
+            })
+            .buffer_unordered(parallelism);
+
+        let mut first_error: Option<PlatformError> = None;
+        while let Some(outcome) = results.next().await {
+            match outcome {
+                Ok(()) => restored += 1,
                 Err(error) => {
-                    return Err(PlatformError::internal(format!(
-                        "failed to restore worker {worker} deployment {deployment_id}: {error}"
-                    )));
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
                 }
             }
         }
+        if let Some(error) = first_error {
+            return Err(error);
+        }
 
         if restored > 0 {
+            dd_v8::reclaim_process_allocator_pages();
+            dd_v8::reclaim_cold_host_text_pages();
             info!(restored, "restored workers from control store");
         }
         Ok(())
@@ -485,10 +523,11 @@ impl RuntimeService {
         // started persistence to finish publication before stopping the runtime.
         // Validation threads retain their slots until V8 actually exits.
         while self.deployment_admission.available_permits() != MAX_ACCEPTED_DEPLOYMENTS
-            || self.deployment_validator.slots.available_permits() != 1
+            || !self.deployment_validator.all_idle()
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        self.deployment_validator.close_idle();
         // Use the fast control lane so shutdown is not queued behind a full
         // request/deploy channel once the bounded drain deadline has elapsed.
         self.shutdown.start(self.fast_sender.clone());

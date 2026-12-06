@@ -227,12 +227,17 @@ function pullFrozenClock() {
   if (time[0] >= 0) setFrozenTime(time[0], time[1]);
 }
 
+let initProbeActive = false;
+let initProbeTainted = false;
+
 function frozenDateNow() {
+  if (initProbeActive) initProbeTainted = true;
   if (frozenClockPending) pullFrozenClock();
   return frozenNowMs;
 }
 
 function frozenPerformanceNow() {
+  if (initProbeActive) initProbeTainted = true;
   if (frozenClockPending) pullFrozenClock();
   return frozenPerfMs;
 }
@@ -347,6 +352,7 @@ function ensureTimerGlobals() {
   };
 
   const schedule = (callback, delay, args, repeat) => {
+    if (initProbeActive) initProbeTainted = true;
     if (typeof callback !== "function") {
       throw new TypeError("Timer callback must be a function");
     }
@@ -893,6 +899,28 @@ define("ByteLengthQueuingStrategy", ByteLengthQueuingStrategy);
 define("CountQueuingStrategy", CountQueuingStrategy);
 define("fetch", fetch);
 define("caches", new CacheStorage());
+const mathObj = globalThis.Math;
+const origMathRandom = mathObj.random;
+const probedMathRandom = function random() {
+  initProbeTainted = true;
+  return ReflectApply(origMathRandom, this, []);
+};
+dd.beginInitProbe = () => {
+  initProbeTainted = false;
+  initProbeActive = true;
+  if (mathObj.random === origMathRandom) {
+    mathObj.random = probedMathRandom;
+  }
+};
+dd.endInitProbe = () => {
+  initProbeActive = false;
+  if (mathObj.random === probedMathRandom) {
+    mathObj.random = origMathRandom;
+  }
+  const tainted = initProbeTainted;
+  initProbeTainted = false;
+  return tainted ? "1" : "0";
+};
 dd.setTime = setFrozenTime;
 dd.setRequestStartTime = setRequestStartTime;
 dd.frozenPerfNow = frozenPerformanceNow;

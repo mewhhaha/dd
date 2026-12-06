@@ -198,6 +198,79 @@ pub fn new_runtime_from_snapshot_with_heap_limit(
     new_runtime(startup_snapshot, policy, max_heap_bytes, module_registry)
 }
 
+/// Restores a fresh isolate directly from a warm per-worker post-init
+/// [`dd_v8::WorkerHeapSnapshot`], skipping worker module evaluation and
+/// deployment config installation. Returns `Ok(None)` if the warm snapshot was
+/// evicted so the caller can fall back to standard bootstrap + module load.
+pub fn new_runtime_from_worker_snapshot(
+    startup_snapshot: &'static [u8],
+    worker_snapshot: &dd_v8::WorkerHeapSnapshot,
+    policy: IsolatePolicy,
+    max_heap_bytes: usize,
+    module_registry: ModuleRegistry,
+) -> Result<Option<JsRuntime>> {
+    let Some(mut runtime) = JsRuntime::from_worker_snapshot(
+        RuntimeOptions {
+            ops: runtime_ops(),
+            module_loader: Some(Rc::new(RuntimeModuleLoader {
+                module_registry: module_registry.clone(),
+            })),
+            startup_snapshot: Some(startup_snapshot),
+            max_heap_bytes,
+            max_op_argument_bytes: policy.max_op_argument_bytes,
+            max_call_stack_depth: Some(policy.max_call_stack_depth),
+            ext_scripts: &[],
+        },
+        worker_snapshot,
+    )
+    .map_err(runtime_error)?
+    else {
+        return Ok(None);
+    };
+    {
+        let op_state = runtime.op_state();
+        let mut op_state = op_state.borrow_mut();
+        op_state.put(module_registry);
+        if let Some(worker) = worker_snapshot.precompiled_worker() {
+            op_state.put(worker);
+        }
+    }
+    runtime.set_allow_code_generation(policy.allow_code_generation);
+    cache_runtime_entrypoints(&mut runtime, !policy.expose_internals)?;
+    sync_isolate_clock(&mut runtime)?;
+    Ok(Some(runtime))
+}
+
+/// Captures a reusable post-init [`dd_v8::WorkerHeapSnapshot`] if top-level
+/// module initialization was deterministic and left no native host handles or
+/// pending async I/O.
+pub fn try_capture_worker_snapshot(
+    runtime: &mut JsRuntime,
+    policy: IsolatePolicy,
+) -> Option<dd_v8::WorkerHeapSnapshot> {
+    if policy.unscoped_fetch || policy.expose_internals || runtime.pending_io_count() > 0 {
+        return None;
+    }
+    let clean = {
+        let op_state = runtime.op_state();
+        let op_state = op_state.borrow();
+        !op_state
+            .try_borrow::<crate::ops::WorkerSnapshotTaint>()
+            .is_some_and(|taint| taint.0)
+            && !op_state.has::<crate::web::CryptoKeys>()
+            && !op_state.has::<crate::web::BlobStore>()
+            && !op_state.has::<crate::web::Decoders>()
+            && !op_state.has::<crate::web::StreamBuffers>()
+            && !op_state.has::<crate::ops::PreparedFetches>()
+            && !op_state.has::<crate::ops::Uploads>()
+            && !op_state.has::<crate::ops::HttpResponseBodies>()
+    };
+    if !clean {
+        return None;
+    }
+    runtime.capture_worker_snapshot().ok().flatten()
+}
+
 /// Clears cached JS runtime entrypoints from `OpState` before hibernating so no
 /// stale `JsValue` handle outlives the dropped Wasm `Store`.
 pub fn clear_runtime_entrypoints(runtime: &mut JsRuntime) {
@@ -334,6 +407,7 @@ pub fn transfer_hibernated_host_state(
     move_if_present::<crate::ops::ActiveFastMemoryRead>(&mut src, &mut dst);
     move_if_present::<crate::ops::MemoryHandlesTouched>(&mut src, &mut dst);
     move_if_present::<crate::ops::ServiceFetchAborts>(&mut src, &mut dst);
+    move_if_present::<crate::ops::SharedEgressPool>(&mut src, &mut dst);
     move_if_present::<crate::ops::UnscopedFetch>(&mut src, &mut dst);
 }
 
@@ -345,19 +419,45 @@ async fn load_worker(runtime: &mut JsRuntime, source: &str) -> Result<()> {
 }
 
 async fn evaluate_and_install_worker(runtime: &mut JsRuntime, module_id: ModuleId) -> Result<()> {
-    evaluate_module(runtime, module_id).await?;
-    let namespace = runtime.module_namespace(module_id).map_err(runtime_error)?;
-    let install = cached_entrypoint(runtime, |entrypoints| entrypoints.install_worker.clone());
-    let proof = runtime.take_module_fetch_projection_source(module_id);
-    let proof = proof
-        .as_deref()
-        .and_then(|text| runtime.string_value(text).ok());
-    match proof {
-        Some(proof) => runtime.call_function(&install, &[namespace, proof]),
-        None => runtime.call_function(&install, &[namespace]),
+    let probe_active = runtime
+        .op_state()
+        .borrow()
+        .has::<crate::ops::WorkerSnapshotTaint>();
+    if probe_active {
+        let begin = cached_entrypoint(runtime, |entrypoints| entrypoints.begin_init_probe.clone());
+        let _ = runtime.call_function(&begin, &[]);
     }
-    .map_err(runtime_error)?;
-    Ok(())
+
+    let result = async {
+        evaluate_module(runtime, module_id).await?;
+        let namespace = runtime.module_namespace(module_id).map_err(runtime_error)?;
+        let install = cached_entrypoint(runtime, |entrypoints| entrypoints.install_worker.clone());
+        let proof = runtime.take_module_fetch_projection_source(module_id);
+        let proof = proof
+            .as_deref()
+            .and_then(|text| runtime.string_value(text).ok());
+        match proof {
+            Some(proof) => runtime.call_function(&install, &[namespace, proof]),
+            None => runtime.call_function(&install, &[namespace]),
+        }
+        .map_err(runtime_error)?;
+        Ok(())
+    }
+    .await;
+
+    if probe_active {
+        let end = cached_entrypoint(runtime, |entrypoints| entrypoints.end_init_probe.clone());
+        let tainted = runtime
+            .call_function(&end, &[])
+            .ok()
+            .and_then(|value| runtime.value_to_string(&value).ok())
+            .is_none_or(|flag| flag != "0");
+        if tainted {
+            crate::ops::mark_worker_snapshot_tainted(&mut runtime.op_state().borrow_mut());
+        }
+    }
+
+    result
 }
 
 pub async fn load_worker_source(runtime: &mut JsRuntime, source: &WorkerSource) -> Result<()> {
@@ -375,8 +475,47 @@ pub async fn load_worker_source(runtime: &mut JsRuntime, source: &WorkerSource) 
         .borrow()
         .borrow::<ModuleRegistry>()
         .clone();
-    let source = worker_source_text(source, &module_registry)?;
-    load_worker(runtime, source.as_ref()).await
+    let source_text = worker_source_text(source, &module_registry)?;
+    #[cfg(feature = "js-compiler")]
+    if !runtime.has_inspector() {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        match source {
+            WorkerSource::Inline(code) => {
+                hasher.update(b"dd-source-inline-v1\0");
+                hasher.update(code.as_bytes());
+            }
+            WorkerSource::Module {
+                graph_id,
+                entrypoint,
+            } => {
+                hasher.update(b"dd-source-module-v1\0");
+                hasher.update(graph_id.as_bytes());
+                hasher.update([0]);
+                hasher.update(entrypoint.as_bytes());
+            }
+            WorkerSource::Wasm(_) | WorkerSource::PrecompiledWorker(_) => {}
+        }
+        let cache_key: [u8; 32] = hasher.finalize().into();
+        let loader = RuntimeModuleLoader {
+            module_registry: module_registry.clone(),
+        };
+        if let Ok(worker) = dd_v8::prepare_precompiled_source_worker(
+            cache_key,
+            WORKER_SPECIFIER,
+            source_text.as_ref(),
+            &loader,
+        ) {
+            let id = runtime
+                .load_precompiled_worker_module(&worker)
+                .map_err(runtime_error)?;
+            evaluate_and_install_worker(runtime, id).await?;
+            runtime.op_state().borrow_mut().put(worker);
+            return Ok(());
+        }
+    }
+    load_worker(runtime, source_text.as_ref()).await
 }
 
 /// The functions on the runtime's internals (`__bootstrap.dd`) the host calls.
@@ -389,6 +528,8 @@ struct RuntimeEntrypoints {
     request_metadata: RequestMetadata,
     abort_worker_request_handle: JsValue,
     set_time: JsValue,
+    begin_init_probe: JsValue,
+    end_init_probe: JsValue,
 }
 
 type CachedRequestHeaders = (Vec<(String, String)>, Option<JsValue>);
@@ -498,12 +639,12 @@ fn cache_runtime_entrypoints(runtime: &mut JsRuntime, allow_packed: bool) -> Res
     } else {
         None
     };
-    if execute_worker_packed.is_some() {
+    if execute_worker_packed.is_none() {
         let configure_text = internal_function(runtime, &dd, "configurePackedDefaultText")?;
         runtime
             .call_function_with_host_arguments(
                 &configure_text,
-                &[dd_v8::HostArgument::Boolean(true)],
+                &[dd_v8::HostArgument::Boolean(false)],
             )
             .map_err(runtime_error)?;
     }
@@ -520,6 +661,8 @@ fn cache_runtime_entrypoints(runtime: &mut JsRuntime, allow_packed: bool) -> Res
         request_metadata: RequestMetadata::default(),
         abort_worker_request_handle: internal_function(runtime, &dd, "abortWorkerRequestHandle")?,
         set_time: internal_function(runtime, &dd, "setTime")?,
+        begin_init_probe: internal_function(runtime, &dd, "beginInitProbe")?,
+        end_init_probe: internal_function(runtime, &dd, "endInitProbe")?,
     };
     let op_state = runtime.op_state();
     op_state.borrow_mut().put(entrypoints);
@@ -579,7 +722,13 @@ pub fn dispatch_worker_request(
     let mut seen_headers = false;
     let mut remember_url = false;
     let op_state = runtime.op_state();
-    let cache_enabled = memory_call.is_none() && request.body.is_empty();
+    const MAX_DIRECT_BUFFERED_BODY_BYTES: usize = 64 * 1024;
+    const MAX_PACKED_BODY_HANDLE: u32 = (1u32 << 29) - 1;
+    let can_direct_dispatch = memory_call.is_none()
+        && (request.body.is_empty()
+            || (request_body_stream_handle == 0
+                && request.body.len() <= MAX_DIRECT_BUFFERED_BODY_BYTES));
+    let cache_enabled = can_direct_dispatch;
     if cache_enabled {
         let state = op_state.borrow();
         let cache = &state.borrow::<RuntimeEntrypoints>().request_metadata;
@@ -629,8 +778,35 @@ pub fn dispatch_worker_request(
         }
     }
 
-    if memory_call.is_none() && request.body.is_empty() {
+    let mut packed_body_handle = 0u32;
+    if can_direct_dispatch && !request.body.is_empty() {
+        let mut state = op_state.borrow_mut();
+        let handle = state
+            .borrow_mut::<crate::ops::HttpPreparedBodies>()
+            .try_insert_owned(mem::take(&mut request.body))
+            .map_err(|error| PlatformError::runtime(error.to_string()))?;
+        if handle <= MAX_PACKED_BODY_HANDLE {
+            packed_body_handle = handle;
+        } else if let Some(bytes) = state
+            .borrow_mut::<crate::ops::HttpPreparedBodies>()
+            .take(handle)
+        {
+            request.body = Vec::from(bytes);
+        }
+    }
+
+    if can_direct_dispatch && request.body.is_empty() {
         use dd_v8::HostArgument::{Null, Number, String as Text};
+
+        let cleanup_packed_body = |op_state: &Rc<std::cell::RefCell<dd_v8::OpState>>,
+                                   handle: u32| {
+            if handle > 0 {
+                op_state
+                    .borrow_mut()
+                    .borrow_mut::<crate::ops::HttpPreparedBodies>()
+                    .take(handle);
+            }
+        };
 
         let method_code = direct_method_code(&request.method);
         let (response_limit, request_limit, direct, packed) = {
@@ -657,34 +833,67 @@ pub fn dispatch_worker_request(
             Some(now) => crate::ops::current_time_boundary_at(now),
             None => crate::ops::current_time_boundary(),
         };
-        let project_request_url =
-            http_url && request_body_stream_handle == 0 && matches!(method_code, Some(0 | 2));
-        let flags = u32::from(stream_response)
+        let project_request_url = http_url
+            && request_body_stream_handle == 0
+            && packed_body_handle == 0
+            && matches!(method_code, Some(0 | 2));
+        let packed_flags = u32::from(stream_response)
             | (u32::from(cache_bypass_stale) << 1)
             | (u32::from(project_request_url) << 2);
-        let headers = (guest_headers.is_none() && !request.headers.is_empty())
+        let flags = packed_flags | (packed_body_handle << 3);
+        let headers = match (guest_headers.is_none() && !request.headers.is_empty())
             .then(|| serde_json::to_string(&request.headers))
             .transpose()
-            .map_err(runtime_error)?;
+            .map_err(runtime_error)
+        {
+            Ok(headers) => headers,
+            Err(error) => {
+                cleanup_packed_body(&op_state, packed_body_handle);
+                return Err(error);
+            }
+        };
         let promote_url = seen_url && guest_url.is_none();
         let promote_headers = seen_headers && guest_headers.is_none();
         let remember_headers = !seen_headers && cache_enabled && reusable_headers(&request.headers);
         if promote_url {
-            guest_url = Some(runtime.string_value(&request.url).map_err(runtime_error)?);
+            match runtime.string_value(&request.url).map_err(runtime_error) {
+                Ok(value) => guest_url = Some(value),
+                Err(error) => {
+                    cleanup_packed_body(&op_state, packed_body_handle);
+                    return Err(error);
+                }
+            }
         }
         if promote_headers {
-            guest_headers = Some(
-                runtime
-                    .string_value(headers.as_deref().expect("nonempty encoded headers"))
-                    .map_err(runtime_error)?,
-            );
+            match runtime
+                .string_value(headers.as_deref().expect("nonempty encoded headers"))
+                .map_err(runtime_error)
+            {
+                Ok(value) => guest_headers = Some(value),
+                Err(error) => {
+                    cleanup_packed_body(&op_state, packed_body_handle);
+                    return Err(error);
+                }
+            }
         }
         let url_argument = match &guest_url {
-            Some(value) => value.as_host_argument().map_err(runtime_error)?,
+            Some(value) => match value.as_host_argument().map_err(runtime_error) {
+                Ok(arg) => arg,
+                Err(error) => {
+                    cleanup_packed_body(&op_state, packed_body_handle);
+                    return Err(error);
+                }
+            },
             None => Text(request.url.as_str()),
         };
         let headers_argument = match &guest_headers {
-            Some(value) => value.as_host_argument().map_err(runtime_error)?,
+            Some(value) => match value.as_host_argument().map_err(runtime_error) {
+                Ok(arg) => arg,
+                Err(error) => {
+                    cleanup_packed_body(&op_state, packed_body_handle);
+                    return Err(error);
+                }
+            },
             None => headers.as_deref().map_or(Null, Text),
         };
         let input_request_id = (!request.request_id.is_empty() && request.request_id != request_id)
@@ -700,8 +909,18 @@ pub fn dispatch_worker_request(
                 Some(method_code),
                 Ok(max_response_body_bytes),
                 Ok(max_request_body_bytes),
-            ) => runtime
-                .try_call_http_request_entry(
+            ) => {
+                if packed_body_handle > 0 {
+                    let mut state = op_state.borrow_mut();
+                    if !state.has::<crate::ops::PendingPackedRequestBody>() {
+                        state.put(crate::ops::PendingPackedRequestBody::default());
+                    }
+                    state
+                        .borrow::<crate::ops::PendingPackedRequestBody>()
+                        .0
+                        .set(packed_body_handle);
+                }
+                let call_result = runtime.try_call_http_request_entry(
                     entry,
                     HttpRequestArguments {
                         request_id,
@@ -712,17 +931,41 @@ pub fn dispatch_worker_request(
                         completion_handle,
                         max_response_body_bytes,
                         max_request_body_bytes,
-                        flags,
+                        flags: packed_flags,
                         method_code,
                         now_ms: time.now_ms as f64,
                         perf_ms: time.perf_ms,
                     },
-                )
-                .map_err(runtime_error)?,
+                );
+                let leftover = if packed_body_handle > 0 {
+                    op_state
+                        .borrow()
+                        .try_borrow::<crate::ops::PendingPackedRequestBody>()
+                        .map(|slot| slot.0.replace(0))
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                match call_result {
+                    Ok(true) => {
+                        if leftover > 0 {
+                            cleanup_packed_body(&op_state, leftover);
+                        }
+                        true
+                    }
+                    Ok(false) => false,
+                    Err(error) => {
+                        if leftover > 0 {
+                            cleanup_packed_body(&op_state, leftover);
+                        }
+                        return Err(runtime_error(error));
+                    }
+                }
+            }
             _ => false,
         };
-        if !used_packed {
-            runtime
+        if !used_packed
+            && let Err(error) = runtime
                 .call_function_with_host_arguments(
                     &direct,
                     &[
@@ -747,7 +990,10 @@ pub fn dispatch_worker_request(
                         headers_argument,
                     ],
                 )
-                .map_err(runtime_error)?;
+                .map_err(runtime_error)
+        {
+            cleanup_packed_body(&op_state, packed_body_handle);
+            return Err(error);
         }
         // A first observation retains only the already-validated host data. A
         // repeated value earns a guest root; unique inputs use ordinary copying.

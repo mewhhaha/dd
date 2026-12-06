@@ -48,6 +48,7 @@ pub(crate) fn op_console_write(
     indent: String,
     request_id: String,
 ) {
+    mark_worker_snapshot_tainted(state);
     let mut out = ConsoleOutput::default();
     out.append(&indent);
     out.append_output(&message.render(MAX_CONSOLE_MESSAGE_BYTES), &indent);
@@ -230,6 +231,7 @@ pub(crate) fn op_console_table(
     indent: String,
     request_id: String,
 ) {
+    mark_worker_snapshot_tainted(state);
     let headers: Vec<_> = table
         .headers
         .into_iter()

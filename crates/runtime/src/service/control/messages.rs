@@ -70,6 +70,16 @@ pub(crate) enum RuntimeCommand {
         worker_name: String,
         generation: u64,
     },
+    CapacityAvailable {
+        worker_name: String,
+    },
+    ReclaimIdle {
+        worker_name: String,
+        generation: u64,
+        isolate_id: u64,
+        requester_worker: String,
+        requester_generation: u64,
+    },
     Stats {
         worker_name: String,
         reply: oneshot::Sender<Option<WorkerStats>>,

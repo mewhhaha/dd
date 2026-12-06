@@ -44,15 +44,32 @@ mod request_types;
 #[path = "ops/response.rs"]
 mod response_ops;
 
+/// Present in `OpState` only while top-level worker module initialization runs.
+/// Non-deterministic or side-effecting ops (such as `crypto.randomUUID()` or
+/// `console.log()`) flip this flag so the runtime skips per-worker post-init
+/// heap snapshotting and re-evaluates the module cleanly per isolate.
+#[derive(Default)]
+pub(crate) struct WorkerSnapshotTaint(pub(crate) bool);
+
+#[inline]
+pub(crate) fn mark_worker_snapshot_tainted(state: &mut OpState) {
+    if let Some(taint) = state.try_borrow_mut::<WorkerSnapshotTaint>() {
+        taint.0 = true;
+    }
+}
+
 use self::cache_ops::*;
 pub(crate) use self::cache_ops::{CacheLocalL1, PreparedCacheHits};
 pub(crate) use self::console_ops::WorkerConsoleSink;
 pub use self::console_ops::{WorkerConsoleLevel, WorkerConsoleLine};
 use self::console_ops::{op_console_inspect, op_console_table, op_console_write};
 pub(crate) use self::handles::{HandleTable, OwnedHandle, OwnedHandleTable};
+pub(crate) use self::http_ops::PendingPackedRequestBody;
 use self::http_ops::*;
 mod upload;
-pub(crate) use self::http_ops::{HttpResponseBodies, PreparedFetches, UnscopedFetch};
+pub(crate) use self::http_ops::{
+    HttpResponseBodies, PreparedFetches, SharedEgressPool, UnscopedFetch,
+};
 pub(crate) use self::kv_ops::KvLocalL1;
 use self::kv_ops::*;
 pub(crate) use self::memory_ops::clear_memory_handles;
@@ -325,6 +342,8 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_sync!(op_http_body_store_text),
         op_async!(op_http_body_from_native),
         op_sync!(op_http_body_take),
+        op_sync!(op_http_body_take_text),
+        op_sync!(op_take_pending_request_body),
         OpDecl::async_byte_read("op_http_body_take_async", op_http_body_take_async),
         op_sync!(op_http_headers_store),
         op_sync!(op_http_headers_take),
@@ -341,6 +360,8 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_async!(op_http_fetch),
         op_async!(op_http_fetch_unscoped),
         OpDecl::async_byte_read("op_http_response_read", op_http_response_read),
+        op_async!(op_http_response_take_text),
+        op_async!(op_http_response_take_bytes),
         op_sync!(op_http_response_close),
         op_async!(op_service_binding_fetch),
         op_sync!(op_service_binding_abort),

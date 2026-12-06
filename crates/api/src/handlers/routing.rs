@@ -55,7 +55,6 @@ where
         || (*method == Method::POST && path == "/v1/deploy")
         || public_route_is_reserved(path)
         || (!single_host_header && is_websocket_upgrade(request.headers()))
-        || !request_method_forbids_body(method)
         || !request.body().is_end_stream()
     {
         let state = state.clone();

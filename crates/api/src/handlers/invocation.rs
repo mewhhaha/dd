@@ -133,7 +133,7 @@ where
     let url = public_request_target_for_host(host.trim(), &parts.uri);
     let max_body_bytes = state.invoke_max_body_bytes;
     validate_request_body_headers(&parts.method, &parts.headers, max_body_bytes)?;
-    let request_body_stream = if request_method_forbids_body(&parts.method) {
+    let (buffered_body, request_body_stream) = if request_method_forbids_body(&parts.method) {
         if !body.is_end_stream() {
             drop(worker_name);
             Box::pin(drain_forbidden_request_body(
@@ -150,6 +150,7 @@ where
                 &parts,
                 WorkerTargetSpec::Public(&worker_name),
                 url,
+                Vec::new(),
                 None,
             )?;
             drop(worker_name);
@@ -157,21 +158,50 @@ where
             return execute_prepared_invocation(state, prepared).await;
         }
         drop(body);
-        None
+        (Vec::new(), None)
+    } else if body.is_end_stream() {
+        drop(body);
+        (Vec::new(), None)
+    } else if body
+        .size_hint()
+        .exact()
+        .and_then(|n| usize::try_from(n).ok())
+        .is_some_and(|n| n <= MAX_BUFFERED_HYPER_DIRECT_BODY_BYTES && n <= max_body_bytes)
+    {
+        drop(worker_name);
+        let buffered = collect_buffered_request_body(body, max_body_bytes).await?;
+        let host = request_host_for_matching(&parts.headers, &parts.uri)
+            .ok_or_else(|| PlatformError::not_found("not found"))?;
+        let worker_name = parse_worker_from_host_cow(host, &state.public_base_domain)?;
+        let prepared = prepare_invocation(
+            &state,
+            &parts,
+            WorkerTargetSpec::Public(&worker_name),
+            url,
+            buffered,
+            None,
+        )?;
+        drop(worker_name);
+        drop(parts);
+        return execute_prepared_invocation(state, prepared).await;
     } else {
         let (budget, chunk_bytes) = state.runtime.request_body_budget();
-        Some(build_request_body_stream(
-            body,
-            max_body_bytes,
-            budget,
-            chunk_bytes,
-        ))
+        (
+            Vec::new(),
+            Some(build_request_body_stream(
+                body,
+                max_body_bytes,
+                budget,
+                chunk_bytes,
+            )),
+        )
     };
     let prepared = prepare_invocation(
         &state,
         &parts,
         WorkerTargetSpec::Public(&worker_name),
         url,
+        buffered_body,
         request_body_stream,
     )?;
     drop(worker_name);
@@ -217,7 +247,14 @@ where
     } else {
         WorkerTargetSpec::Private(worker_name)
     };
-    let prepared = prepare_invocation(&state, &parts, target_spec, url, request_body_stream)?;
+    let prepared = prepare_invocation(
+        &state,
+        &parts,
+        target_spec,
+        url,
+        Vec::new(),
+        request_body_stream,
+    )?;
     drop(parts);
     execute_prepared_invocation(state, prepared).await
 }
@@ -254,6 +291,7 @@ pub(super) fn prepare_public_get_sync(
         parts,
         WorkerTargetSpec::Public(&worker_name),
         url,
+        Vec::new(),
         None,
         method_buf,
         request_id_buf,
@@ -271,11 +309,52 @@ pub(crate) enum PreparedInvocation {
     },
 }
 
+const MAX_BUFFERED_HYPER_DIRECT_BODY_BYTES: usize = 64 * 1024;
+const BUFFERED_HYPER_BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn collect_buffered_request_body<B>(body: B, max_bytes: usize) -> ApiResult<Vec<u8>>
+where
+    B: HttpBody<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: std::fmt::Display + Send + Sync + 'static,
+{
+    let capacity = body
+        .size_hint()
+        .exact()
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
+        .min(MAX_BUFFERED_HYPER_DIRECT_BODY_BYTES)
+        .min(max_bytes);
+    let fut = async move {
+        let mut collected = Vec::with_capacity(capacity);
+        let mut stream = body.into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| {
+                PlatformError::bad_request(format!("failed to read request body: {error}"))
+            })?;
+            if chunk.is_empty() {
+                continue;
+            }
+            if collected.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(PlatformError::bad_request(format!(
+                    "request body too large (max {max_bytes} bytes)"
+                ))
+                .into());
+            }
+            collected.extend_from_slice(&chunk);
+        }
+        Ok(collected)
+    };
+    tokio::time::timeout(BUFFERED_HYPER_BODY_READ_TIMEOUT, fut)
+        .await
+        .map_err(|_| PlatformError::bad_request("request body deadline exceeded"))?
+}
+
 fn prepare_invocation(
     state: &AppState,
     parts: &http::request::Parts,
     target_spec: WorkerTargetSpec<'_>,
     url: WorkerRequestUrl,
+    body: Vec<u8>,
     request_body_stream: Option<runtime::InvokeRequestBodyReceiver>,
 ) -> ApiResult<PreparedInvocation> {
     prepare_invocation_with_buffers(
@@ -283,17 +362,20 @@ fn prepare_invocation(
         parts,
         target_spec,
         url,
+        body,
         request_body_stream,
         String::new(),
         String::new(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_invocation_with_buffers(
     state: &AppState,
     parts: &http::request::Parts,
     target_spec: WorkerTargetSpec<'_>,
     url: WorkerRequestUrl,
+    body: Vec<u8>,
     request_body_stream: Option<runtime::InvokeRequestBodyReceiver>,
     mut method_buf: String,
     mut request_id_buf: String,
@@ -352,7 +434,7 @@ fn prepare_invocation_with_buffers(
         method: method_buf,
         url: url.value,
         headers,
-        body: Vec::new(),
+        body,
         request_id: request_id_buf,
     };
     tracing::debug!(request_id = %invocation.request_id, "invoke request accepted");
@@ -433,6 +515,27 @@ async fn execute_invocation_body(
             cache_deployment,
         ))
         .await;
+    }
+
+    if request_body_stream.is_none()
+        && let InvocationTarget::Public(route) = target
+    {
+        match state
+            .runtime
+            .try_start_direct_public_stream(route, invocation)
+        {
+            Ok(pending) => {
+                let output = pending.await?;
+                return build_worker_stream_response(output);
+            }
+            Err((route, invocation)) => {
+                let output = state
+                    .runtime
+                    .invoke_stream_target(InvocationTarget::Public(route), invocation, None)
+                    .await?;
+                return build_worker_stream_response(output);
+            }
+        }
     }
 
     let output = state

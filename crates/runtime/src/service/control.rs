@@ -30,6 +30,8 @@ impl WorkerManager {
             asset_catalog,
             admission,
             worker_http_lanes,
+            executor_pool,
+            egress_pool,
         } = init;
         let response_byte_budget = Arc::clone(&admission.response_bytes);
         let next_memory_entity_epoch = memory_store.owner_epoch_floor();
@@ -58,6 +60,8 @@ impl WorkerManager {
             admission,
             direct_pool,
             worker_http_lanes,
+            executor_pool,
+            egress_pool,
             revalidation_keys: HashSet::new(),
             revalidation_requests: HashMap::new(),
             websocket_sessions: HashMap::new(),
@@ -185,6 +189,7 @@ impl WorkerManager {
             let can_accept = isolate.startup.is_ready()
                 && !isolate.hibernated
                 && !isolate.internal_rescue
+                && isolate.inflight_count == 0
                 && isolate.active_websocket_sessions == 0
                 && isolate.pending_wait_until.is_empty();
             isolate.direct.set_accepting(can_accept);
@@ -213,6 +218,8 @@ impl WorkerManager {
             pool.generation,
             Arc::clone(&pool.catalog_entry),
             max_inflight,
+            self.config.max_request_body_bytes,
+            self.config.max_response_body_bytes,
             self.config.request_wall_timeout,
             scale_up_allowed,
             eligible,

@@ -49,6 +49,8 @@ return (() => {
         stream.getReader();
         S.readableStreamDisturb(stream);
         S.readableStreamClose(stream);
+      } else if (value.prepared || value.hostFetch) {
+        stream = value.makeStream();
       } else {
         stream = S.createReadableStream(
           noop,
@@ -73,7 +75,7 @@ return (() => {
     }
     takeStatic() {
       const value = this.streamOrStatic;
-      if (isStream(value) || value.consumed) return undefined;
+      if (isStream(value) || value.consumed || value.prepared || value.hostFetch) return undefined;
       value.consumed = true;
       return value.body;
     }
@@ -82,23 +84,108 @@ return (() => {
       const value = this.streamOrStatic;
       if (isStream(value)) {
         S.readableStreamThrowIfErrored(value);
+        let preparedBytes;
+        if (
+          S.tryTakePreparedNativeStream(value, (source) => {
+            const id = source.take();
+            preparedBytes = id > 0 ? core.ops.op_http_body_take(id) : new p.Uint8Array();
+            return true;
+          })
+        ) {
+          return preparedBytes;
+        }
         return S.readableStreamCollectIntoUint8Array(value);
       }
       value.consumed = true;
+      if (value.prepared) {
+        const id = value.source.take();
+        return id > 0 ? core.ops.op_http_body_take(id) : new p.Uint8Array();
+      }
+      if (value.hostFetch) {
+        const src = value.source;
+        return (async () => {
+          try {
+            if (src.signal) src.throwIfAborted();
+            const raw = await core.ops.op_http_response_take_bytes(src.response);
+            if (src.signal) src.throwIfAborted();
+            return raw;
+          } catch (error) {
+            if (src.signal) src.throwIfAborted();
+            throw error;
+          } finally {
+            src.finish();
+          }
+        })();
+      }
       return value.body;
+    }
+    consumeText() {
+      if (this.unusable()) throw new p.TypeError("Body already consumed");
+      const value = this.streamOrStatic;
+      if (isStream(value)) {
+        S.readableStreamThrowIfErrored(value);
+        let preparedText;
+        if (
+          S.tryTakePreparedNativeStream(value, (source) => {
+            const id = source.take();
+            preparedText = id > 0 ? core.ops.op_http_body_take_text(id) : "";
+            return true;
+          })
+        ) {
+          return preparedText;
+        }
+        return (async () =>
+          core.ops.op_encoding_decode_utf8(
+            await S.readableStreamCollectIntoUint8Array(value),
+            false,
+          ))();
+      }
+      value.consumed = true;
+      if (value.prepared) {
+        const id = value.source.take();
+        return id > 0 ? core.ops.op_http_body_take_text(id) : "";
+      }
+      if (value.hostFetch) {
+        const src = value.source;
+        return (async () => {
+          try {
+            if (src.signal) src.throwIfAborted();
+            const text = await core.ops.op_http_response_take_text(src.response);
+            if (src.signal) src.throwIfAborted();
+            return text;
+          } catch (error) {
+            if (src.signal) src.throwIfAborted();
+            throw error;
+          } finally {
+            src.finish();
+          }
+        })();
+      }
+      const raw = value.body;
+      return typeof raw === "string"
+        ? c.USVString(raw[0] === "\ufeff" ? p.StringPrototypeSlice(raw, 1) : raw)
+        : core.ops.op_encoding_decode_utf8(raw, false);
     }
     error(reason) {
       const value = this.streamOrStatic;
       if (isStream(value)) S.errorReadableStream(value, reason);
-      else value.consumed = true;
+      else {
+        value.consumed = true;
+        if (value.prepared || value.hostFetch) value.source.finish();
+      }
     }
     cancel(reason) {
       const value = this.streamOrStatic;
       if (isStream(value)) return value.cancel(reason);
       value.consumed = true;
+      if (value.prepared || value.hostFetch) value.source.finish();
     }
     #branch(proxy) {
       const value = this.streamOrStatic;
+      if (!isStream(value) && (value.prepared || value.hostFetch)) {
+        this.stream;
+        return this.#branch(proxy);
+      }
       let other;
       if (isStream(value)) {
         if (proxy) {
@@ -216,14 +303,11 @@ return (() => {
       methods[kind] = {
         [kind]: async function () {
           const inner = get(this);
-          const value = inner ? await inner.consume() : new p.Uint8Array();
           if (kind === "text" || kind === "json") {
-            const decoded =
-              typeof value === "string"
-                ? c.USVString(value[0] === "\ufeff" ? p.StringPrototypeSlice(value, 1) : value)
-                : core.ops.op_encoding_decode_utf8(value, false);
+            const decoded = inner ? await inner.consumeText() : "";
             return kind === "json" ? p.JSONParse(decoded) : decoded;
           }
+          const value = inner ? await inner.consume() : new p.Uint8Array();
           if (kind === "bytes") return bytes(value);
           if (kind === "arrayBuffer") return p.TypedArrayPrototypeGetBuffer(bytes(value));
           const mime = this[mimeKey];
@@ -264,5 +348,16 @@ return (() => {
     return c.DOMString(value, prefix, context, options);
   };
   c["BodyInit_DOMString?"] = idl.createNullableConverter(c.BodyInit_DOMString);
-  return { InnerBody, mixinBody, extractBody };
+  function fromOwnedBytes(value) {
+    const body = new InnerBody(staticData(value));
+    body.source = value;
+    body.length = p.TypedArrayPrototypeGetByteLength(value);
+    return body;
+  }
+  function fromString(value) {
+    const body = new InnerBody(staticData(value));
+    body.source = value;
+    return body;
+  }
+  return { InnerBody, mixinBody, extractBody, fromOwnedBytes, fromString };
 })();

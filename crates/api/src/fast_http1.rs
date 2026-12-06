@@ -28,12 +28,14 @@ const INITIAL_READ_BUF_BYTES: usize = 2048;
 const INITIAL_WRITE_BUF_BYTES: usize = 1024;
 const MAX_RETAINED_BUF_BYTES: usize = 4096;
 const MAX_FAST_HEADER_BYTES: usize = 16 * 1024;
+const MAX_FAST_BODY_BYTES: usize = 64 * 1024;
 const MAX_FAST_HEADER_NAME_BYTES: usize = 128;
 const MAX_RESPONSE_HEADERS: usize = 256;
 const MAX_RESPONSE_HEADER_TOTAL_BYTES: usize = 64 * 1024;
 const INLINE_BODY_WRITE_LIMIT: usize = 8 * 1024;
 const MAX_STACK_HEADERS: usize = 16;
 const KEEP_ALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Replays already-read bytes before delegating to the underlying `LaneTcpStream`.
@@ -108,6 +110,11 @@ impl AsyncWrite for PrefixedLaneStream {
 enum FastMethod {
     Get,
     Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
 }
 
 impl FastMethod {
@@ -115,7 +122,17 @@ impl FastMethod {
         match self {
             Self::Get => "GET",
             Self::Head => "HEAD",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Options => "OPTIONS",
         }
+    }
+
+    #[inline]
+    fn allows_body(self) -> bool {
+        !matches!(self, Self::Get | Self::Head)
     }
 }
 
@@ -124,6 +141,7 @@ struct ParsedRequest<'a> {
     target: &'a str,
     path: &'a str,
     host: &'a str,
+    content_length: usize,
     close_after: bool,
     headers: ParsedHeaders<'a>,
 }
@@ -177,6 +195,65 @@ enum HeaderRead {
     Error(io::Error),
 }
 
+const MAX_CACHED_ROUTES: usize = 64;
+
+struct RouteCache {
+    catalog_version: u64,
+    entries: Vec<(String, runtime::PublicWorkerRoute)>,
+}
+
+impl RouteCache {
+    fn new() -> Self {
+        Self {
+            catalog_version: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    fn promote(&mut self, host: &str, catalog_version: u64) -> bool {
+        if self.catalog_version != catalog_version {
+            self.entries.clear();
+            self.catalog_version = catalog_version;
+            return false;
+        }
+        if let Some((first_host, _)) = self.entries.first()
+            && first_host == host
+        {
+            return true;
+        }
+        let Some(pos) = self.entries.iter().position(|(cached, _)| cached == host) else {
+            return false;
+        };
+        self.entries[..=pos].rotate_right(1);
+        true
+    }
+
+    fn front(&self) -> &runtime::PublicWorkerRoute {
+        &self
+            .entries
+            .first()
+            .expect("cached route populated above")
+            .1
+    }
+
+    fn insert(
+        &mut self,
+        host: &str,
+        catalog_version: u64,
+        route: runtime::PublicWorkerRoute,
+    ) -> &runtime::PublicWorkerRoute {
+        if self.catalog_version != catalog_version {
+            self.entries.clear();
+            self.catalog_version = catalog_version;
+        }
+        if self.entries.len() >= MAX_CACHED_ROUTES {
+            self.entries.pop();
+        }
+        self.entries.insert(0, (host.to_owned(), route));
+        &self.entries[0].1
+    }
+}
+
 pub(super) async fn serve_public_connection(
     mut stream: LaneTcpStream,
     state: AppState,
@@ -187,7 +264,7 @@ pub(super) async fn serve_public_connection(
     let mut read_buf: Vec<u8> = Vec::new();
     let mut write_buf: Vec<u8> = Vec::new();
     let mut handled_requests: u64 = 0;
-    let mut cached_route: Option<(String, u64, runtime::PublicWorkerRoute)> = None;
+    let mut route_cache = RouteCache::new();
 
     loop {
         read_buf.clear();
@@ -227,23 +304,22 @@ pub(super) async fn serve_public_connection(
             *slot.get_or_insert_with(|| tokio::time::Instant::now() + header_read_timeout)
         };
 
-        if read_buf.len() > MAX_FAST_HEADER_BYTES {
-            return handoff_to_hyper(
-                stream,
-                read_buf,
-                state,
-                affinity,
-                limits,
-                deadline_for(&mut header_deadline),
-                remote_addr,
-            )
-            .await;
-        }
-
         let header_end = match find_header_end(&read_buf, 0) {
-            Some(end) => end,
+            Some(end) if end <= MAX_FAST_HEADER_BYTES => end,
+            Some(_) => {
+                return handoff_to_hyper(
+                    stream,
+                    read_buf,
+                    state,
+                    affinity,
+                    limits,
+                    deadline_for(&mut header_deadline),
+                    remote_addr,
+                )
+                .await;
+            }
             None => {
-                if !starts_like_fast_method(&read_buf) {
+                if read_buf.len() > MAX_FAST_HEADER_BYTES || !starts_like_fast_method(&read_buf) {
                     return handoff_to_hyper(
                         stream,
                         read_buf,
@@ -279,20 +355,6 @@ pub(super) async fn serve_public_connection(
             }
         };
 
-        // Any pipelined trailing bytes after the header block defer to Hyper.
-        if header_end != read_buf.len() {
-            return handoff_to_hyper(
-                stream,
-                read_buf,
-                state,
-                affinity,
-                limits,
-                deadline_for(&mut header_deadline),
-                remote_addr,
-            )
-            .await;
-        }
-
         let head = &read_buf[..header_end - 4];
         let Some(parsed) = parse_fast_request(head, limits.max_headers) else {
             return handoff_to_hyper(
@@ -306,6 +368,33 @@ pub(super) async fn serve_public_connection(
             )
             .await;
         };
+
+        let Some(total_len) = header_end.checked_add(parsed.content_length) else {
+            return handoff_to_hyper(
+                stream,
+                read_buf,
+                state,
+                affinity,
+                limits,
+                deadline_for(&mut header_deadline),
+                remote_addr,
+            )
+            .await;
+        };
+        // Reject body sizes over the configured invoke limit and any pipelined
+        // trailing bytes after the request body by handing off to Hyper.
+        if parsed.content_length > state.invoke_max_body_bytes || read_buf.len() > total_len {
+            return handoff_to_hyper(
+                stream,
+                read_buf,
+                state,
+                affinity,
+                limits,
+                deadline_for(&mut header_deadline),
+                remote_addr,
+            )
+            .await;
+        }
 
         if parsed.method == FastMethod::Get && parsed.path == "/healthz" {
             affinity.observe_non_worker_route();
@@ -353,12 +442,9 @@ pub(super) async fn serve_public_connection(
         };
 
         let catalog_version = state.runtime.route_catalog_version();
-        let cache_hit = matches!(
-            &cached_route,
-            Some((cached_host, cached_version, _))
-                if *cached_version == catalog_version && cached_host == parsed.host
-        );
-        if !cache_hit {
+        let route = if route_cache.promote(parsed.host, catalog_version) {
+            route_cache.front()
+        } else {
             let Ok(worker_name) =
                 parse_worker_from_host_cow(parsed.host, &state.public_base_domain)
             else {
@@ -387,12 +473,8 @@ pub(super) async fn serve_public_connection(
                 )
                 .await;
             };
-            cached_route = Some((parsed.host.to_owned(), catalog_version, route));
-        }
-        let route = &cached_route
-            .as_ref()
-            .expect("cached route populated above")
-            .2;
+            route_cache.insert(parsed.host, catalog_version, route)
+        };
 
         if route.is_cache_enabled() {
             drop(active_request);
@@ -439,6 +521,7 @@ pub(super) async fn serve_public_connection(
 
         let method = parsed.method;
         let close_after = parsed.close_after;
+        let content_length = parsed.content_length;
         let (mut method_buf, mut url_buf, mut request_id_buf) =
             runtime::worker_http::take_request_strings();
         method_buf.clear();
@@ -446,15 +529,34 @@ pub(super) async fn serve_public_connection(
         build_https_url_into(parsed.host, parsed.target, &mut url_buf);
         request_id_buf.clear();
 
+        // Release borrows on `read_buf` before reading any remaining body bytes
+        // or awaiting worker execution.
+        if read_buf.len() < total_len {
+            match read_remaining_body(&mut stream, &mut read_buf, total_len, BODY_READ_TIMEOUT)
+                .await
+            {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(error) => {
+                    log_io_error(remote_addr, error);
+                    return;
+                }
+            }
+        }
+        let body = if content_length > 0 {
+            read_buf[header_end..total_len].to_vec()
+        } else {
+            Vec::new()
+        };
+
         let invocation = WorkerInvocation {
             method: method_buf,
             url: url_buf,
             headers,
-            body: Vec::new(),
+            body,
             request_id: request_id_buf,
         };
 
-        // Release borrows on `read_buf` before awaiting worker execution.
         let result = match state
             .runtime
             .try_start_direct_public_stream_ref(route, invocation)
@@ -552,11 +654,15 @@ async fn read_remaining_headers(
                 Ok(_) => {}
                 Err(error) => return HeaderRead::Error(error),
             }
+            if let Some(end) = find_header_end(read_buf, prev_len.saturating_sub(3)) {
+                return if end <= MAX_FAST_HEADER_BYTES {
+                    HeaderRead::Complete(end)
+                } else {
+                    HeaderRead::Fallback
+                };
+            }
             if read_buf.len() > MAX_FAST_HEADER_BYTES {
                 return HeaderRead::Fallback;
-            }
-            if let Some(end) = find_header_end(read_buf, prev_len.saturating_sub(3)) {
-                return HeaderRead::Complete(end);
             }
             if !starts_like_fast_method(read_buf) {
                 return HeaderRead::Fallback;
@@ -566,6 +672,30 @@ async fn read_remaining_headers(
     match tokio::time::timeout_at(header_deadline, read_fut).await {
         Ok(res) => res,
         Err(_) => HeaderRead::Close,
+    }
+}
+
+async fn read_remaining_body(
+    stream: &mut LaneTcpStream,
+    read_buf: &mut Vec<u8>,
+    total_len: usize,
+    timeout: Duration,
+) -> io::Result<bool> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let fut = async {
+        while read_buf.len() < total_len {
+            let remaining = total_len - read_buf.len();
+            match read_capped(stream, read_buf, remaining).await {
+                Ok(0) => return Ok(false),
+                Ok(_) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    };
+    match tokio::time::timeout_at(deadline, fut).await {
+        Ok(res) => res,
+        Err(_) => Ok(false),
     }
 }
 
@@ -646,16 +776,22 @@ async fn read_capped_with_timeout(
     .await
 }
 
+const FAST_METHOD_PREFIXES: [&[u8]; 7] = [
+    b"GET ",
+    b"HEAD ",
+    b"POST ",
+    b"PUT ",
+    b"PATCH ",
+    b"DELETE ",
+    b"OPTIONS ",
+];
+
 #[inline]
 fn starts_like_fast_method(buf: &[u8]) -> bool {
-    match buf.len() {
-        0 => true,
-        1 => buf[0] == b'G' || buf[0] == b'H',
-        2 => buf == b"GE" || buf == b"HE",
-        3 => buf == b"GET" || buf == b"HEA",
-        4 => buf == b"GET " || buf == b"HEAD",
-        _ => buf.starts_with(b"GET ") || buf.starts_with(b"HEAD "),
-    }
+    FAST_METHOD_PREFIXES.iter().any(|prefix| {
+        let n = buf.len().min(prefix.len());
+        buf[..n] == prefix[..n]
+    })
 }
 
 #[inline]
@@ -685,9 +821,19 @@ fn parse_fast_request(head: &[u8], max_headers: usize) -> Option<ParsedRequest<'
 
     let (method, after_method) = if let Some(tail) = req_line.strip_prefix(b"GET ") {
         (FastMethod::Get, tail)
-    } else {
-        let tail = req_line.strip_prefix(b"HEAD ")?;
+    } else if let Some(tail) = req_line.strip_prefix(b"POST ") {
+        (FastMethod::Post, tail)
+    } else if let Some(tail) = req_line.strip_prefix(b"HEAD ") {
         (FastMethod::Head, tail)
+    } else if let Some(tail) = req_line.strip_prefix(b"PUT ") {
+        (FastMethod::Put, tail)
+    } else if let Some(tail) = req_line.strip_prefix(b"PATCH ") {
+        (FastMethod::Patch, tail)
+    } else if let Some(tail) = req_line.strip_prefix(b"DELETE ") {
+        (FastMethod::Delete, tail)
+    } else {
+        let tail = req_line.strip_prefix(b"OPTIONS ")?;
+        (FastMethod::Options, tail)
     };
 
     let target_bytes = after_method.strip_suffix(b" HTTP/1.1")?;
@@ -707,7 +853,7 @@ fn parse_fast_request(head: &[u8], max_headers: usize) -> Option<ParsedRequest<'
     let mut headers = ParsedHeaders::new();
     let mut header_count = 0usize;
     let mut host: Option<&str> = None;
-    let mut saw_content_length = false;
+    let mut content_length: Option<usize> = None;
     let mut close_after = false;
 
     while !rest.is_empty() {
@@ -764,10 +910,21 @@ fn parse_fast_request(head: &[u8], max_headers: usize) -> Option<ParsedRequest<'
                 return None;
             }
         } else if name.eq_ignore_ascii_case("content-length") {
-            if saw_content_length || value != "0" {
+            if content_length.is_some()
+                || value.is_empty()
+                || !value.bytes().all(|b| b.is_ascii_digit())
+            {
                 return None;
             }
-            saw_content_length = true;
+            let parsed_len = value.parse::<usize>().ok()?;
+            if !method.allows_body() {
+                if parsed_len != 0 {
+                    return None;
+                }
+            } else if parsed_len > MAX_FAST_BODY_BYTES {
+                return None;
+            }
+            content_length = Some(parsed_len);
         } else if name.eq_ignore_ascii_case("transfer-encoding")
             || name.eq_ignore_ascii_case("upgrade")
             || name.eq_ignore_ascii_case("expect")
@@ -787,6 +944,7 @@ fn parse_fast_request(head: &[u8], max_headers: usize) -> Option<ParsedRequest<'
         target,
         path,
         host,
+        content_length: content_length.unwrap_or(0),
         close_after,
         headers,
     })
@@ -1407,13 +1565,22 @@ mod tests {
         let head_close = b"HEAD /text HTTP/1.1\r\nHost: hello.example.com\r\nConnection: close";
         let req = parse_fast_request(head_close, 100).expect("valid fast HEAD");
         assert_eq!(req.method, FastMethod::Head);
+        assert_eq!(req.content_length, 0);
         assert!(req.close_after);
+
+        let post = b"POST /echo HTTP/1.1\r\nHost: hello.example.com\r\nContent-Length: 128";
+        let req = parse_fast_request(post, 100).expect("valid fast POST");
+        assert_eq!(req.method, FastMethod::Post);
+        assert_eq!(req.content_length, 128);
+        assert!(!req.close_after);
     }
 
     #[test]
     fn parse_fast_request_rejects_ineligible_or_malformed_requests() {
         let cases: &[&[u8]] = &[
-            b"POST /text HTTP/1.1\r\nHost: hello.example.com",
+            b"TRACE /text HTTP/1.1\r\nHost: hello.example.com",
+            b"POST /text HTTP/1.1\r\nHost: hello.example.com\r\nContent-Length: 65537",
+            b"POST /text HTTP/1.1\r\nHost: hello.example.com\r\nContent-Length: +5",
             b"GET /text HTTP/1.0\r\nHost: hello.example.com",
             b"GET /text HTTP/1.1\r\nX-No-Host: 1",
             b"GET /text HTTP/1.1\r\nHost: a.example.com\r\nHost: b.example.com",
@@ -1515,6 +1682,9 @@ export default {
     }
     if (path === "/204") {
       return new Response(null, { status: 204 });
+    }
+    if (path === "/echo") {
+      return request.text().then((text) => new Response("echo:" + text));
     }
     return new Response("hello-fast", {
       headers: { "x-custom": "ok", "x-dd-internal": "strip-me" }
@@ -1638,6 +1808,39 @@ export default {
         );
         assert!(streamed_str.contains("chunk-1:"), "{streamed_str}");
         assert!(streamed_str.contains("chunk-2"), "{streamed_str}");
+
+        // 4b. Keep-alive POST (single-packet and fragmented body) stays on fast lane
+        stream
+            .write_all(
+                b"POST /echo HTTP/1.1\r\nHost: fast.example.com\r\nContent-Length: 11\r\n\r\nhello-world",
+            )
+            .await
+            .unwrap();
+        let n = timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={resp}");
+        assert!(resp.ends_with("\r\n\r\necho:hello-world"), "resp={resp}");
+
+        stream
+            .write_all(
+                b"POST /echo HTTP/1.1\r\nHost: fast.example.com\r\nContent-Length: 9\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        stream.write_all(b"part1").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        stream.write_all(b"-pt2").await.unwrap();
+        let n = timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "resp={resp}");
+        assert!(resp.ends_with("\r\n\r\necho:part1-pt2"), "resp={resp}");
 
         // 5. Pipelined requests fall back to Hyper seamlessly
         stream
@@ -1791,6 +1994,167 @@ export default {
             .expect("idle connection should time out instead of hanging")
             .expect("read eof");
         assert_eq!(n, 0, "expected clean EOF on first-byte timeout");
+
+        let _ = shutdown_tx.send(());
+        let _ = timeout(Duration::from_secs(5), server_task).await;
+        state.runtime.shutdown().await.expect("shutdown");
+        let _ = tokio::fs::remove_dir_all(store_dir).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn fast_http1_multihost_route_cache_and_http2_direct_dispatch() {
+        use crate::deploy_tokens::DeployTokenStore;
+        use crate::handlers::{
+            PublicRequestStart, build_tracked_worker_stream_response, handle_public_request,
+            start_public_request,
+        };
+        use bytes::Bytes;
+        use common::DeployConfig;
+        use http::{Method, Request, Version};
+        use http_body_util::{BodyExt, Full};
+        use runtime::{RuntimeConfig, RuntimeService, RuntimeServiceConfig, RuntimeStorageConfig};
+        use std::path::PathBuf;
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio::sync::oneshot;
+        use tokio::time::timeout;
+        use uuid::Uuid;
+
+        let store_dir = PathBuf::from(format!("./target/test-store-h2-{}", Uuid::new_v4()));
+        let rt = RuntimeService::start(RuntimeServiceConfig {
+            runtime: RuntimeConfig::default(),
+            storage: RuntimeStorageConfig {
+                store_dir: store_dir.clone(),
+                worker_store_enabled: false,
+                ..RuntimeStorageConfig::default()
+            },
+        })
+        .await
+        .expect("runtime start");
+        for i in 0..3 {
+            rt.deploy_with_config(
+                format!("m{i}"),
+                format!(
+                    r#"export default {{
+  async fetch(request) {{
+    if (request.method === "POST") {{
+      return new Response("m{i}:" + (await request.text()));
+    }}
+    return new Response("m{i}:" + request.method);
+  }}
+}};"#
+                ),
+                DeployConfig {
+                    public: true,
+                    ..DeployConfig::default()
+                },
+            )
+            .await
+            .expect("deploy");
+        }
+
+        let deploy_tokens = DeployTokenStore::from_control_store(rt.control_store());
+        let state = AppState::new(
+            rt,
+            deploy_tokens,
+            1024 * 1024,
+            "example.com".to_string(),
+            Some("test-token".to_string()),
+        );
+        let public_addr = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let private_addr = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_state = state.clone();
+        let server_task = tokio::spawn(async move {
+            let _ = crate::serve_until(
+                public_addr,
+                private_addr,
+                server_state,
+                ServerLimits::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await;
+        });
+
+        let mut stream = loop {
+            if let Ok(s) = TcpStream::connect(public_addr).await {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let mut buf = vec![0u8; 4096];
+
+        // Multi-host keep-alive cycling through 3 workers twice (fills + hits LRU cache).
+        for round in 0..2 {
+            for i in 0..3 {
+                let req = format!("GET /r{round} HTTP/1.1\r\nHost: m{i}.example.com\r\n\r\n");
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let expected_suffix = format!("\r\n\r\nm{i}:GET");
+                let mut total = 0usize;
+                loop {
+                    let n = timeout(Duration::from_secs(5), stream.read(&mut buf[total..]))
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(n > 0, "unexpected EOF reading multi-host response");
+                    total += n;
+                    let resp = std::str::from_utf8(&buf[..total]).unwrap();
+                    if resp.ends_with(&expected_suffix) {
+                        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{resp}");
+                        break;
+                    }
+                }
+            }
+        }
+        drop(stream);
+
+        // HTTP/2 empty-body DELETE takes synchronous DirectStream path.
+        let h2_delete = Request::builder()
+            .version(Version::HTTP_2)
+            .method(Method::DELETE)
+            .uri("https://m0.example.com/item")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp = match start_public_request(&state, h2_delete) {
+            PublicRequestStart::DirectStream {
+                stream,
+                response_headers,
+                active_request,
+            } => build_tracked_worker_stream_response(
+                stream.await.expect("direct stream"),
+                response_headers,
+                active_request,
+            )
+            .expect("tracked response"),
+            PublicRequestStart::Ready(resp) => resp,
+            PublicRequestStart::Slow(fut) => fut.await,
+        };
+        assert_eq!(resp.status(), 200);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"m0:DELETE");
+
+        // HTTP/2 buffered POST takes direct buffered dispatch path.
+        let h2_post = Request::builder()
+            .version(Version::HTTP_2)
+            .method(Method::POST)
+            .uri("https://m1.example.com/echo")
+            .header("content-length", "11")
+            .body(Full::new(Bytes::from_static(b"hello-http2")))
+            .unwrap();
+        let resp = handle_public_request(state.clone(), h2_post).await;
+        assert_eq!(resp.status(), 200);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"m1:hello-http2");
 
         let _ = shutdown_tx.send(());
         let _ = timeout(Duration::from_secs(5), server_task).await;

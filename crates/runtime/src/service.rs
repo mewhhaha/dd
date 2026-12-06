@@ -5,6 +5,7 @@ mod debug;
 mod deployment;
 pub(crate) mod direct;
 mod dispatch;
+mod executor;
 mod facade;
 mod inspector;
 mod isolate;
@@ -23,7 +24,8 @@ use crate::engine::{
     WorkerDispatchRequest, abort_worker_request_handle, build_bootstrap_snapshot,
     clear_runtime_entrypoints, dispatch_worker_request, ensure_v8_flags,
     install_worker_deployment_config, new_runtime_from_snapshot_with_heap_limit,
-    pump_event_loop_once, wake_runtime_from_hibernation_with_op_state,
+    new_runtime_from_worker_snapshot, pump_event_loop_once, try_capture_worker_snapshot,
+    wake_runtime_from_hibernation_with_op_state,
 };
 use crate::kv::KvStore;
 use crate::memory::{
@@ -161,6 +163,7 @@ struct AssetCatalogEntry {
     public: bool,
     cache_enabled: bool,
 }
+use self::executor::IsolateExecutorPool;
 pub(crate) use self::isolate::*;
 use self::model::*;
 use self::protocol::*;

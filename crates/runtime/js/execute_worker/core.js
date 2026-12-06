@@ -94,6 +94,7 @@ const {
   Set,
   SetPrototypeAdd,
   String,
+  StringPrototypeCharCodeAt,
   StringPrototypeIndexOf,
   StringPrototypeLocaleCompare,
   StringPrototypeSlice,
@@ -175,6 +176,7 @@ const {
   headerPairs,
   hostFetchResponse,
   consumeCachedPreparedResponse,
+  createManagedPreparedInnerBody,
   preparedBodyResponse,
   claimNativeStream,
   tryTakePreparedNativeStream,
@@ -201,6 +203,7 @@ const {
   op_upload_response,
   op_blob_take_http_body,
   op_http_body_take,
+  op_take_pending_request_body,
   op_http_fetch,
   op_http_headers_store,
   op_http_headers_take,
@@ -277,6 +280,60 @@ const EMPTY_BYTES = new Uint8Array(0);
 const EMPTY_HEADERS = ObjectFreeze([]);
 const DIRECT_METHODS = ObjectFreeze(["GET", "POST", "HEAD", "PUT", "DELETE", "PATCH", "OPTIONS"]);
 
+const isFastCanonicalHttpUrl = (s) => {
+  let i;
+  if (StringPrototypeStartsWith(s, "https://")) {
+    i = 8;
+  } else if (StringPrototypeStartsWith(s, "http://")) {
+    i = 7;
+  } else {
+    return false;
+  }
+  const len = s.length;
+  let slash = -1;
+  let colon = -1;
+  for (; i < len; i++) {
+    const ch = StringPrototypeCharCodeAt(s, i);
+    if (ch === 47) { // '/'
+      slash = i;
+      break;
+    }
+    if (ch === 58) { // ':'
+      if (colon >= 0) return false;
+      colon = i;
+      continue;
+    }
+    if (colon >= 0) {
+      if (ch < 48 || ch > 57) return false;
+      continue;
+    }
+    if (
+      (ch >= 97 && ch <= 122) ||
+      (ch >= 48 && ch <= 57) ||
+      ch === 45 ||
+      ch === 46
+    ) {
+      continue;
+    }
+    return false;
+  }
+  if (slash <= (StringPrototypeStartsWith(s, "https://") ? 8 : 7)) return false;
+  if (colon >= 0 && colon + 1 === slash) return false;
+  for (let j = slash; j < len; j++) {
+    const ch = StringPrototypeCharCodeAt(s, j);
+    if (ch <= 32 || ch === 35 || ch === 92 || ch >= 127) return false;
+    if (ch === 46 && j > slash && StringPrototypeCharCodeAt(s, j - 1) === 47) {
+      const next = j + 1 < len ? StringPrototypeCharCodeAt(s, j + 1) : -1;
+      if (next === -1 || next === 47 || next === 63) return false;
+      if (next === 46) {
+        const after = j + 2 < len ? StringPrototypeCharCodeAt(s, j + 2) : -1;
+        if (after === -1 || after === 47 || after === 63) return false;
+      }
+    }
+  }
+  return true;
+};
+
 /** A handle number from an op result or descriptor: a non-negative integer. */
 const toHandle = (value) => MathMax(0, MathTrunc(Number(value ?? 0) || 0));
 
@@ -311,6 +368,7 @@ const RequestContext = record(function RequestContext(
   this.completionHandle = completionHandle;
   this.memoryRequestScopeHandle = memoryRequestScopeHandle;
   this.requestBodyStreamHandle = requestBodyStreamHandle;
+  this.packedBodyHandle = 0;
   this.maxRequestBodyBytes = maxRequestBodyBytes;
   this.memoryEntry = null;
   this.memoryTxnScope = null;

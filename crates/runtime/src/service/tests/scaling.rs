@@ -179,8 +179,8 @@ async fn active_workers_share_small_global_isolate_budget() {
 #[test]
 fn runtime_default_global_isolate_budget_has_two_slot_floor() {
     let config = RuntimeConfig::default();
-    assert!(config.max_global_isolates >= 2);
-    assert_eq!(config.max_isolates_per_worker, config.max_global_isolates);
+    assert!(config.max_isolates_per_worker >= 2);
+    assert!(config.max_global_isolates >= config.max_isolates_per_worker);
     assert_eq!(config.min_isolates, 0);
 }
 

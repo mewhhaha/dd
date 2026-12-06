@@ -74,14 +74,14 @@ impl ServiceFetchAborts {
 }
 
 pub struct ServiceFetchCancellation {
-    reply: oneshot::Receiver<()>,
+    reply: Option<oneshot::Receiver<()>>,
     parent_canceled: Arc<AtomicBool>,
     parent_notify: Arc<Notify>,
 }
 
 impl ServiceFetchCancellation {
     pub(crate) fn new(
-        reply: oneshot::Receiver<()>,
+        reply: Option<oneshot::Receiver<()>>,
         parent_canceled: Arc<AtomicBool>,
         parent_notify: Arc<Notify>,
     ) -> Self {
@@ -93,11 +93,13 @@ impl ServiceFetchCancellation {
     }
 
     pub(crate) fn is_canceled(&mut self) -> bool {
-        self.parent_canceled.load(Ordering::Acquire)
-            || !matches!(
-                self.reply.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            )
+        if self.parent_canceled.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(reply) = self.reply.as_mut() else {
+            return false;
+        };
+        !matches!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty))
     }
 
     pub(crate) async fn cancelled(mut self) {
@@ -107,9 +109,16 @@ impl ServiceFetchCancellation {
         if self.parent_canceled.load(Ordering::Acquire) {
             return;
         }
-        tokio::select! {
-            _ = &mut parent => {},
-            _ = &mut self.reply => {},
+        match self.reply.as_mut() {
+            Some(reply) => {
+                tokio::select! {
+                    _ = &mut parent => {},
+                    _ = reply => {},
+                }
+            }
+            None => {
+                parent.await;
+            }
         }
     }
 }
@@ -118,7 +127,10 @@ impl ServiceFetchCancellation {
 pub struct ServiceFetchReply {
     pub status: u16,
     pub headers_handle: u32,
+    pub known_content_type: u8,
     pub body_handle: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inline_text: Option<String>,
     pub boundary_now_ms: u64,
     pub boundary_perf_ms: f64,
 }

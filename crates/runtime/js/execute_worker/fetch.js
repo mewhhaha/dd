@@ -174,7 +174,7 @@ const scopedFetch = async (current, request) => {
     let url = normalized.url;
     for (let hops = 0; ; hops++) {
       if (AbortSignalPrototypeGetAborted(normalized.signal)) throw abortErrorForSignal(normalized.signal);
-      const sent = op_http_fetch(ctx, handle);
+      const sent = op_http_fetch(ctx, handle, undefined);
       let fetched;
       try {
         fetched = await raceAbortSignal(sent, normalized.signal);
@@ -182,6 +182,7 @@ const scopedFetch = async (current, request) => {
         PromisePrototypeThen(sent, (late) => op_http_response_close(late.body_handle), noop);
         throw error;
       }
+      setTime(fetched.boundary_now_ms, fetched.boundary_perf_ms);
       const response = hostFetchResponse(fetched, url, normalized.method, hops > 0 ? normalized.url : undefined, normalized.signal);
       const status = fetched.status;
       if (normalized.redirect === "manual" || !HOST_FETCH_REDIRECT_STATUSES.has(status)) return response;
@@ -203,9 +204,93 @@ const scopedFetch = async (current, request) => {
   }
 };
 
+// Fast direct GET fetch for plain canonical http(s) URL strings with no init
+// options: fuses prepare + send into a single `op_http_fetch` call and skips
+// Request/AbortSignal construction. Falls into the redirect loop seamlessly
+// if the origin replies with a redirect status.
+const scopedDirectGetFetch = async (current, initialUrl) => {
+  if (current.aborted) {
+    throw current.abortReason;
+  }
+  const ctx = current.requestContextHandle;
+  let fetched;
+  try {
+    fetched = await op_http_fetch(ctx, 0, initialUrl);
+  } catch (error) {
+    syncFrozenTime();
+    if (current.aborted) {
+      throw current.abortReason;
+    }
+    throw error;
+  }
+  setTime(fetched.boundary_now_ms, fetched.boundary_perf_ms);
+  const handle = fetched.prepared_handle ?? 0;
+  if (handle === 0) {
+    return hostFetchResponse(fetched, initialUrl, "GET", undefined, undefined);
+  }
+  try {
+    let url = initialUrl;
+    for (let hops = 0; ; hops++) {
+      const response = hostFetchResponse(
+        fetched,
+        url,
+        "GET",
+        hops > 0 ? initialUrl : undefined,
+        undefined,
+      );
+      const status = fetched.status;
+      if (!HOST_FETCH_REDIRECT_STATUSES.has(status)) return response;
+      const location = HeadersPrototypeGet(ResponsePrototypeGetHeaders(response), "location");
+      if (!location) return response;
+      const body = ResponsePrototypeGetBody(response);
+      if (body !== null) await ReadableStreamPrototypeCancel(body);
+      if (hops >= HOST_FETCH_MAX_REDIRECTS) {
+        throw new TypeError("host fetch exceeded redirect limit");
+      }
+      try {
+        url = await op_http_redirect(ctx, handle, status, location);
+      } finally {
+        await syncFrozenTime();
+      }
+      if (current.aborted) {
+        throw current.abortReason;
+      }
+      try {
+        fetched = await op_http_fetch(ctx, handle, undefined);
+      } catch (error) {
+        syncFrozenTime();
+        if (current.aborted) {
+          throw current.abortReason;
+        }
+        throw error;
+      }
+      setTime(fetched.boundary_now_ms, fetched.boundary_perf_ms);
+    }
+  } finally {
+    op_http_fetch_close(handle);
+  }
+};
+
 // The global fetch (web/init.js) calls dd.hostFetch. A fetch from a memory
 // call goes out in order with the memory entry's other output.
 dd.hostFetch = async (inputValue, initValue = undefined) => {
+  if (
+    typeof inputValue === "string"
+    && initValue === undefined
+    && isFastCanonicalHttpUrl(inputValue)
+  ) {
+    const current = currentRequestContext(false);
+    if (!current) {
+      throw new TypeError("fetch is only available while handling a request");
+    }
+    if (current.memoryEntry) {
+      return await gateMemoryOutput(
+        current.memoryEntry,
+        () => scopedDirectGetFetch(current, inputValue),
+      );
+    }
+    return await scopedDirectGetFetch(current, inputValue);
+  }
   const request = new Request(inputValue, initValue);
   const current = currentRequestContext(false);
   if (StringPrototypeStartsWith(RequestPrototypeGetUrl(request), "blob:")) {

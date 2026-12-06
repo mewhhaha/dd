@@ -1,3 +1,10 @@
+const SERVICE_KNOWN_CONTENT_TYPES = [
+  null,
+  "text/plain;charset=UTF-8",
+  "application/json",
+  "text/html;charset=UTF-8",
+];
+
 let nextServiceFetchId = 0;
 const activeServiceFetchIds = new SafeSet();
 
@@ -6,19 +13,25 @@ const invokeServiceBindingFetch = async (
   request,
   requestContextHandle,
   signal,
+  currentContext = null,
 ) => {
   if (signal && AbortSignalPrototypeGetAborted(signal)) {
     throw abortErrorForSignal(signal);
   }
-  do {
-    nextServiceFetchId = (nextServiceFetchId % 0x7fffffff) + 1;
-  } while (activeServiceFetchIds.has(nextServiceFetchId));
-  const callId = nextServiceFetchId;
-  activeServiceFetchIds.add(callId);
+  let callId = 0;
+  if (signal) {
+    do {
+      nextServiceFetchId = (nextServiceFetchId % 0x7fffffff) + 1;
+    } while (activeServiceFetchIds.has(nextServiceFetchId));
+    callId = nextServiceFetchId;
+    activeServiceFetchIds.add(callId);
+  }
   let headersHandle = 0;
   let pending;
   try {
-    headersHandle = storeResponseHeaders(request.headers);
+    headersHandle = ArrayIsArray(request.headers) && request.headers.length > 0
+      ? storeResponseHeaders(request.headers)
+      : 0;
     pending = op_service_binding_fetch(
       bindingName,
       request.method,
@@ -29,41 +42,75 @@ const invokeServiceBindingFetch = async (
       callId,
     );
   } catch (error) {
-    activeServiceFetchIds.delete(callId);
+    if (callId > 0) activeServiceFetchIds.delete(callId);
     if (headersHandle > 0) op_http_headers_take(headersHandle);
     throw error;
   }
-  const onAbort = () => op_service_binding_abort(callId);
+  const onAbort = callId > 0 ? () => op_service_binding_abort(callId) : null;
   if (signal) AbortSignalPrototypeAddEventListener(signal, "abort", onAbort, ONCE);
   let result;
   try {
-    result = await raceAbortSignal(pending, signal);
+    result = signal ? await raceAbortSignal(pending, signal) : await pending;
   } catch (error) {
-    PromisePrototypeThen(pending, (late) => {
-      if (late && typeof late === "object") {
-        const h = toHandle(late.headers_handle);
-        const b = toHandle(late.body_handle);
-        if (h > 0) op_http_headers_take(h);
-        if (b > 0) op_http_body_drop(b);
-      }
-    }, noop);
+    if (signal) {
+      PromisePrototypeThen(pending, (late) => {
+        if (late && typeof late === "object") {
+          const h = toHandle(late.headers_handle);
+          const b = toHandle(late.body_handle);
+          if (h > 0) op_http_headers_take(h);
+          if (b > 0) op_http_body_drop(b);
+        }
+      }, noop);
+    }
     if (headersHandle) op_http_headers_take(headersHandle);
     syncFrozenTime();
+    if (!signal && currentContext !== null && currentContext.aborted) {
+      throw currentContext.abortReason;
+    }
     throw error;
   } finally {
-    activeServiceFetchIds.delete(callId);
+    if (callId > 0) activeServiceFetchIds.delete(callId);
     if (signal) AbortSignalPrototypeRemoveEventListener(signal, "abort", onAbort);
   }
   setTime(result.boundary_now_ms, result.boundary_perf_ms);
   const status = Number(result.status ?? 200);
   const nullBody = request.method === "HEAD" || status === 101 || status === 204 || status === 205 || status === 304;
-  const headers = op_http_headers_take(toHandle(result.headers_handle));
-  return preparedBodyResponse(status, headers, toHandle(result.body_handle), nullBody);
+  const responseHeadersHandle = toHandle(result.headers_handle);
+  const knownCt = SERVICE_KNOWN_CONTENT_TYPES[result.known_content_type ?? 0];
+  const headers = responseHeadersHandle > 0
+    ? op_http_headers_take(responseHeadersHandle)
+    : (knownCt !== null && knownCt !== undefined ? [["content-type", knownCt]] : []);
+  return preparedBodyResponse(
+    status,
+    headers,
+    toHandle(result.body_handle),
+    nullBody,
+    result.inline_text,
+  );
 };
 
 const createServiceBinding = (bindingName, targetWorker) => ObjectFreeze({
   worker: targetWorker,
   async fetch(inputValue, initValue = undefined) {
+    if (typeof inputValue === "string" && initValue === undefined) {
+      const url = isFastCanonicalHttpUrl(inputValue)
+        ? inputValue
+        : URLPrototypeGetHref(new URL(inputValue, "http://worker"));
+      if (!StringPrototypeStartsWith(url, "http:") && !StringPrototypeStartsWith(url, "https:")) {
+        throw new TypeError("fetch requires an http(s) URL in this runtime");
+      }
+      const current = currentRequestContext();
+      if (current.aborted) {
+        throw current.abortReason;
+      }
+      return await invokeServiceBindingFetch(
+        bindingName,
+        { method: "GET", url, headers: EMPTY_HEADERS, body: 0 },
+        activeRequestContextHandle(current),
+        null,
+        current,
+      );
+    }
     const input = ObjectPrototypeIsPrototypeOf(RequestPrototype, inputValue)
       ? inputValue : URLPrototypeGetHref(new URL(String(inputValue ?? "/"), "http://worker"));
     const request = await normalizeFetchInput(new Request(input, initValue));
@@ -75,7 +122,7 @@ const createServiceBinding = (bindingName, targetWorker) => ObjectFreeze({
         request.signal,
       );
     } finally {
-      op_http_body_drop(request.body);
+      if (request.body > 0) op_http_body_drop(request.body);
     }
   },
 });
@@ -400,7 +447,14 @@ async function sleep(millis) {
 }
 
 // The deployment the host installed: the worker's bindings.
-let workerDeployment = null;
+// Pre-initialized to an empty frozen binding set so binding-less workers can
+// skip `installWorkerDeploymentHandle` on every cold start.
+let workerDeployment = ObjectFreeze({
+  __proto__: null,
+  kv_bindings: EMPTY_HEADERS,
+  memory_bindings: EMPTY_HEADERS,
+  service_bindings: EMPTY_HEADERS,
+});
 
 // The requests still running, by request context handle, for
 // dd.abortWorkerRequestHandle.
@@ -435,6 +489,14 @@ const cleanupRequestResources = (requestContext) => {
     requestContext.requestBodyStreamHandle = 0;
     try {
       op_request_body_close(streamHandle);
+    } catch {
+    }
+  }
+  if (requestContext.packedBodyHandle > 0) {
+    const packedHandle = requestContext.packedBodyHandle;
+    requestContext.packedBodyHandle = 0;
+    try {
+      op_http_body_drop(packedHandle);
     } catch {
     }
   }
@@ -1014,9 +1076,17 @@ const executeWorker = (
       outcome = invokeMemoryCall(memoryCall, env, worker);
     } else {
       const streamHandle = requestContext.requestBodyStreamHandle;
-      const requestBody = streamHandle > 0
-        ? () => createRequestBodyStream(streamHandle)
-        : body ? () => body : undefined;
+      let requestBody;
+      if (streamHandle > 0) {
+        requestBody = () => createRequestBodyStream(streamHandle);
+      } else if (typeof body === "number" && body > 0) {
+        requestContext.packedBodyHandle = body;
+        requestBody = createManagedPreparedInnerBody(requestContext);
+      } else if (body) {
+        requestBody = ArrayBufferIsView(body) ? body : () => body;
+      } else {
+        requestBody = undefined;
+      }
       const method = requestContext.method || "GET";
       const liveFetch = projectRequestUrl && requestBody === undefined
         && worker === installedWorker && workerFetchProjection !== null
@@ -1073,6 +1143,11 @@ const executeWorker = (
                 text,
               ))
         ) {
+          if (requestContext.packedBodyHandle > 0) {
+            const packedHandle = requestContext.packedBodyHandle;
+            requestContext.packedBodyHandle = 0;
+            op_http_body_drop(packedHandle);
+          }
           if (requestContext.bypassTracked) {
             requestContext.bypassTracked = false;
             activeCacheBypassStaleCount -= 1;
@@ -1173,21 +1248,24 @@ dd.executeWorkerDirect = (
 ) => {
   setStartTimeForRequest(nowMs, perfMs);
   const normalizedMethod = method ?? DIRECT_METHODS[methodCode];
+  const bodyHandle = flags >>> 3;
   executeWorker(new RequestContext(
     requestId, null, requestContextHandle, completionHandle, memoryRequestScopeHandle,
     requestBodyStreamHandle, maxRequestBodyBytes, (flags & 2) !== 0,
     normalizedMethod, maxResponseBodyBytes, (flags & 1) !== 0,
-  ), url, headers ?? EMPTY_HEADERS, inputRequestId ?? requestId, null, null,
-  method == null && normalizedMethod !== undefined, (flags & 4) !== 0);
+  ), url, headers ?? EMPTY_HEADERS, inputRequestId ?? requestId, bodyHandle > 0 ? bodyHandle : null, null,
+  method == null && normalizedMethod !== undefined, (flags & 4) !== 0,
+  requestBodyStreamHandle === 0 && memoryRequestScopeHandle === 0 && packedDefaultTextEnabled);
 };
 
-let packedDefaultTextEnabled = false;
+let packedDefaultTextEnabled = true;
 dd.configurePackedDefaultText = (enabled) => {
   packedDefaultTextEnabled = enabled === true;
 };
 
-// DD calls this entry for a bodyless request with a known method and no
-// memory scope. The same dispatcher still constructs and settles the request.
+// DD calls this entry for a buffered or bodyless request with a known method
+// and no memory scope. Body-capable methods read any staged body handle from
+// the per-isolate side slot without widening the 3-bit packed flags field.
 dd.executeWorkerPacked = (
   requestId,
   requestContextHandle,
@@ -1204,10 +1282,13 @@ dd.executeWorkerPacked = (
 ) => {
   setStartTimeForRequest(nowMs, perfMs);
   const method = DIRECT_METHODS[methodCode];
+  const bodyHandle = methodCode !== 0 && methodCode !== 2
+    ? op_take_pending_request_body()
+    : 0;
   executeWorker(new RequestContext(
     requestId, null, requestContextHandle, completionHandle, 0, 0,
     maxRequestBodyBytes, (flags & 2) !== 0, method, maxResponseBodyBytes, (flags & 1) !== 0,
-  ), url, headers ?? EMPTY_HEADERS, inputRequestId ?? requestId, null, null,
+  ), url, headers ?? EMPTY_HEADERS, inputRequestId ?? requestId, bodyHandle > 0 ? bodyHandle : null, null,
   method !== undefined, (flags & 4) !== 0, packedDefaultTextEnabled);
 };
 

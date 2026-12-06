@@ -402,34 +402,77 @@ impl WorkerManager {
             })
     }
 
-    pub(crate) fn retire_lru_idle_isolate_for_budget(
+    pub(crate) fn needs_periodic_tick(&self) -> bool {
+        if self.staged_deployment.is_some()
+            || !self.exiting_isolate_slots.is_empty()
+            || !self.pending_memory_outbox_shards.is_empty()
+            || !self.websocket_sessions.is_empty()
+            || !self.pre_canceled.is_empty()
+            || !self.scale_up_requests.is_empty()
+        {
+            return true;
+        }
+        self.workers.values().any(|entry| {
+            entry.pools.len() > 1
+                || entry.pools.values().any(|pool| {
+                    !pool.isolates.is_empty()
+                        || !pool.queue.is_empty()
+                        || pool.retired_at.is_some()
+                        || pool.expires_at_ms.is_some()
+                })
+        })
+    }
+
+    pub(crate) fn retire_idle_isolate_for_budget(
         &mut self,
+        target_worker: &str,
+        target_generation: u64,
+        target_isolate_id: u64,
         requesting_worker_name: &str,
         requesting_generation: u64,
     ) -> bool {
         if self.regular_isolate_slots_used() < self.config.max_global_isolates {
-            return false;
-        }
-        let candidate = self.oldest_idle_isolate();
-        if let Some((_, ref candidate_worker, _, _)) = candidate {
             self.admission
-                .publish_idle_isolate(candidate_worker.as_ref(), candidate.clone());
-        }
-        if !candidate
-            .as_ref()
-            .is_some_and(|candidate| self.admission.claim_idle_isolate(candidate))
-        {
+                .clear_retiring(target_worker, target_generation, target_isolate_id);
+            let idle = self.oldest_idle_isolate();
+            self.admission.publish_idle_isolate(target_worker, idle);
             return false;
         }
-        let Some((_last_used_at, worker_name, generation, isolate_id)) = candidate else {
-            return false;
-        };
-        let isolate_idx = self
+        let target_idx = self
             .workers
-            .get(worker_name.as_ref())
-            .and_then(|entry| entry.pools.get(&generation))
-            .and_then(|pool| pool.isolate_idx(isolate_id));
-        let Some(isolate_idx) = isolate_idx else {
+            .get(target_worker)
+            .and_then(|entry| entry.pools.get(&target_generation))
+            .and_then(|pool| {
+                if !pool.queue.is_empty() {
+                    return None;
+                }
+                let idx = pool.isolate_idx(target_isolate_id)?;
+                let isolate = &pool.isolates[idx];
+                if isolate.startup.is_ready()
+                    && isolate.is_idle()
+                    && isolate.pending_replies.is_empty()
+                {
+                    Some(idx)
+                } else {
+                    None
+                }
+            });
+        let (worker_name, generation, isolate_id, isolate_idx) = if let Some(idx) = target_idx {
+            (
+                target_worker.to_owned(),
+                target_generation,
+                target_isolate_id,
+                idx,
+            )
+        } else {
+            // The originally targeted isolate became busy or exited; release its claim,
+            // refresh our idle publication, and forward reclaim to the next global LRU victim.
+            self.admission
+                .clear_retiring(target_worker, target_generation, target_isolate_id);
+            let idle = self.oldest_idle_isolate();
+            self.admission.publish_idle_isolate(target_worker, idle);
+            self.admission
+                .request_lru_reclaim(requesting_worker_name, requesting_generation);
             return false;
         };
         // Dekker handshake: stop direct arrivals first, then verify the isolate
@@ -439,6 +482,12 @@ impl WorkerManager {
             isolate.direct.set_accepting(false);
             if !isolate.is_idle() {
                 isolate.direct.set_accepting(true);
+                self.admission
+                    .clear_retiring(&worker_name, generation, isolate_id);
+                let idle = self.oldest_idle_isolate();
+                self.admission.publish_idle_isolate(&worker_name, idle);
+                self.admission
+                    .request_lru_reclaim(requesting_worker_name, requesting_generation);
                 return false;
             }
             pool.stats.scale_down_count = pool.stats.scale_down_count.saturating_add(1);
@@ -447,6 +496,8 @@ impl WorkerManager {
         let removed = self.remove_isolate(&worker_name, generation, isolate_idx);
         debug_assert!(removed.removed);
         debug_assert!(removed.replies.is_empty());
+        let next_idle = self.oldest_idle_isolate();
+        self.admission.publish_idle_isolate(&worker_name, next_idle);
         tracing::debug!(
             worker = %worker_name,
             generation,
@@ -664,17 +715,20 @@ impl WorkerManager {
         stats.memory_outbox_ack_failure_count = self.stats.memory_outbox_ack_failure_count;
         stats.memory_outbox_channel_full_count = self.stats.memory_outbox_channel_full_count;
         stats.memory_outbox_reschedule_count = self.stats.memory_outbox_reschedule_count;
-        stats.memory_outbox_worker_pending_shards = self.stats.memory_outbox_worker_pending_shards;
+        let outbox = &self.admission.outbox_stats;
+        stats.memory_outbox_worker_pending_shards = outbox.pending_shards.load(Ordering::Relaxed);
         stats.memory_outbox_worker_in_flight_shards =
-            self.stats.memory_outbox_worker_in_flight_shards;
+            outbox.in_flight_shards.load(Ordering::Relaxed);
         stats.memory_outbox_worker_parallelism_limit =
-            self.stats.memory_outbox_worker_parallelism_limit;
+            outbox.parallelism_limit.load(Ordering::Relaxed);
         stats.memory_outbox_worker_parallelism_peak =
-            self.stats.memory_outbox_worker_parallelism_peak;
-        stats.memory_outbox_duplicate_schedule_coalesced_count =
-            self.stats.memory_outbox_duplicate_schedule_coalesced_count;
-        stats.memory_outbox_task_failure_count = self.stats.memory_outbox_task_failure_count;
-        stats.memory_outbox_shard_requeue_count = self.stats.memory_outbox_shard_requeue_count;
+            outbox.parallelism_peak.load(Ordering::Relaxed);
+        stats.memory_outbox_duplicate_schedule_coalesced_count = outbox
+            .duplicate_schedule_coalesced_count
+            .load(Ordering::Relaxed);
+        stats.memory_outbox_task_failure_count = outbox.task_failure_count.load(Ordering::Relaxed);
+        stats.memory_outbox_shard_requeue_count =
+            outbox.shard_requeue_count.load(Ordering::Relaxed);
         Some(stats)
     }
 
@@ -712,17 +766,19 @@ impl WorkerManager {
         dump.memory_outbox.ack_failure_count = self.stats.memory_outbox_ack_failure_count;
         dump.memory_outbox.channel_full_count = self.stats.memory_outbox_channel_full_count;
         dump.memory_outbox.reschedule_count = self.stats.memory_outbox_reschedule_count;
-        dump.memory_outbox.worker_pending_shards = self.stats.memory_outbox_worker_pending_shards;
+        let outbox = &self.admission.outbox_stats;
+        dump.memory_outbox.worker_pending_shards = outbox.pending_shards.load(Ordering::Relaxed);
         dump.memory_outbox.worker_in_flight_shards =
-            self.stats.memory_outbox_worker_in_flight_shards;
+            outbox.in_flight_shards.load(Ordering::Relaxed);
         dump.memory_outbox.worker_parallelism_limit =
-            self.stats.memory_outbox_worker_parallelism_limit;
+            outbox.parallelism_limit.load(Ordering::Relaxed);
         dump.memory_outbox.worker_parallelism_peak =
-            self.stats.memory_outbox_worker_parallelism_peak;
-        dump.memory_outbox.duplicate_schedule_coalesced_count =
-            self.stats.memory_outbox_duplicate_schedule_coalesced_count;
-        dump.memory_outbox.task_failure_count = self.stats.memory_outbox_task_failure_count;
-        dump.memory_outbox.shard_requeue_count = self.stats.memory_outbox_shard_requeue_count;
+            outbox.parallelism_peak.load(Ordering::Relaxed);
+        dump.memory_outbox.duplicate_schedule_coalesced_count = outbox
+            .duplicate_schedule_coalesced_count
+            .load(Ordering::Relaxed);
+        dump.memory_outbox.task_failure_count = outbox.task_failure_count.load(Ordering::Relaxed);
+        dump.memory_outbox.shard_requeue_count = outbox.shard_requeue_count.load(Ordering::Relaxed);
         Some(dump)
     }
 }
