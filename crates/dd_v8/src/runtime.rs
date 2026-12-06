@@ -12,8 +12,9 @@ use crate::platform;
 use crate::precompiled_worker::CompiledPrecompiledWorker;
 use crate::serde_v8::{
     self, WireValue, decode_json_args, decode_wire_args, encode_err_envelope, encode_ok_envelope,
-    encode_pending_envelope, encode_str_err, encode_str_pending, encode_wire, str_to_utf16,
-    try_encode_str_ok, utf16_to_string_strict, wire_args_within_budget,
+    encode_pending_envelope, encode_str_err, encode_str_pending, encode_utf8_err, encode_wire,
+    str_to_utf16, try_encode_str_ok, try_encode_utf8_ok, utf16_to_string_strict,
+    wire_args_within_budget,
 };
 use crate::state::OpState;
 use crate::wasm_api::WasmHostState;
@@ -2605,8 +2606,13 @@ impl JsRuntime {
             return Poll::Ready(Err(err));
         }
 
-        // 1. Drain pending JS microtasks.
-        if let Err(err) = self.pump_microtasks() {
+        // 1. Drain pending JS microtasks (skip Wasm entry when checkpoint is already clean).
+        let needs_initial_microtasks = self.vm.as_mut().is_none_or(|vm| {
+            !vm.instance
+                .checkpoint_has_no_work(&mut vm.store)
+                .unwrap_or(false)
+        });
+        if needs_initial_microtasks && let Err(err) = self.pump_microtasks() {
             return Poll::Ready(Err(err));
         }
 
@@ -2635,9 +2641,16 @@ impl JsRuntime {
             }
         }
 
-        // 4. Drain microtasks queued by settled Promises.
-        if settled_any && let Err(err) = self.pump_microtasks() {
-            return Poll::Ready(Err(err));
+        // 4. Drain microtasks queued by settled Promises (skip if already drained).
+        if settled_any {
+            let needs_post_microtasks = self.vm.as_mut().is_none_or(|vm| {
+                !vm.instance
+                    .checkpoint_has_no_work(&mut vm.store)
+                    .unwrap_or(false)
+            });
+            if needs_post_microtasks && let Err(err) = self.pump_microtasks() {
+                return Poll::Ready(Err(err));
+            }
         }
 
         if self.state.has_pending_work() {
@@ -3537,38 +3550,34 @@ fn deliver_async_result(
         return Ok(());
     }
     let str_opt = match &result {
-        Ok(val) => try_encode_str_ok(val),
-        Err(err) => Some(encode_str_err(err)),
+        Ok(val) => try_encode_utf8_ok(val),
+        Err(err) => Some(encode_utf8_err(err)),
     };
-    let id_v = vm
-        .instance
-        .value(&mut vm.store, ForeignValue::Number(f64::from(id)))
-        .map_err(|e| map_engine_err(terminated, e))?;
-    if let Some(str_u16) = str_opt {
-        let str_v = vm
-            .instance
-            .value(&mut vm.store, ForeignValue::StringUtf16(str_u16))
-            .map_err(|e| map_engine_err(terminated, e))?;
-        call_js(
+    if let Some(str_utf8) = str_opt {
+        let settle = vm.exports.settle_async_str.clone();
+        call_js_with_host_arguments(
             vm,
             terminated,
-            &vm.exports.settle_async_str.clone(),
-            &[id_v, str_v],
+            &settle,
+            &[
+                HostArgument::Number(f64::from(id)),
+                HostArgument::String(&str_utf8),
+            ],
         )?;
     } else {
         let env_bytes = match result {
             Ok(val) => encode_ok_envelope(&val),
             Err(err) => encode_err_envelope(&err),
         };
-        let bytes_v = vm
-            .instance
-            .value(&mut vm.store, ForeignValue::Bytes(env_bytes))
-            .map_err(|e| map_engine_err(terminated, e))?;
-        call_js(
+        let settle = vm.exports.settle_async.clone();
+        call_js_with_host_arguments(
             vm,
             terminated,
-            &vm.exports.settle_async.clone(),
-            &[id_v, bytes_v],
+            &settle,
+            &[
+                HostArgument::Number(f64::from(id)),
+                HostArgument::Bytes(&env_bytes),
+            ],
         )?;
     }
     Ok(())

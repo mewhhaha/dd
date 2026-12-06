@@ -5,8 +5,11 @@ return (() => {
   const idl = core.loadExtScript("ext:web/idl.js");
   const { EventTarget } = core.loadExtScript("ext:web/events.js");
   const { DOMException } = core.loadExtScript("ext:web/dom_exception.js");
-  const { structuredClone } = core.loadExtScript("ext:web/structured_clone.js");
   const { privateCustomInspect, inspectFields } = core.loadExtScript("ext:web/console.js");
+  const cloneDetail = (value) =>
+    value === null
+      ? null
+      : core.loadExtScript("ext:web/structured_clone.js").structuredClone(value);
   const c = idl.converters;
   const token = p.Symbol("performance entry");
   const slot = p.Symbol("performance data");
@@ -94,7 +97,7 @@ return (() => {
         entryType: "mark",
         startTime: checked(opts.startTime ?? clock()),
         duration: 0,
-        detail: structuredClone(opts.detail ?? null),
+        detail: cloneDetail(opts.detail ?? null),
       });
     }
     get detail() {
@@ -161,7 +164,7 @@ return (() => {
         entryType: "measure",
         startTime: start,
         duration: finish - start,
-        detail: structuredClone(o.detail ?? null),
+        detail: cloneDetail(o.detail ?? null),
       });
       p.ArrayPrototypePush(timeline, entry);
       return entry;

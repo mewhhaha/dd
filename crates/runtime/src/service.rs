@@ -167,6 +167,7 @@ use self::executor::IsolateExecutorPool;
 pub(crate) use self::isolate::*;
 use self::model::*;
 use self::protocol::*;
+pub(crate) use self::router::DirectInternalDispatch;
 use self::router::*;
 use self::runtime::*;
 use self::storage::epoch_ms_i64;

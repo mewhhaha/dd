@@ -459,36 +459,28 @@ fn write_wire_json(val: &WireValue, out: &mut String) -> bool {
     }
 }
 
-/// Encodes an `Ok(WireValue)` into a tagged UTF-16 response string when it is
+/// Encodes an `Ok(WireValue)` into a tagged UTF-8 response string when it is
 /// JSON/primitive-safe (zero `Uint8Array` indexing on the JS side). Returns
 /// `None` if the value contains `Bytes`, `BigInt`, nested `Undefined`, or
 /// non-finite/`-0` floats so the caller falls back to binary wire.
-pub fn try_encode_str_ok(val: &WireValue) -> Option<Vec<u16>> {
+pub fn try_encode_utf8_ok(val: &WireValue) -> Option<String> {
     match val {
-        WireValue::Undefined => Some(vec![u16::from(b'u')]),
-        WireValue::Null => Some(vec![u16::from(b'n')]),
-        WireValue::Bool(true) => Some(vec![u16::from(b't')]),
-        WireValue::Bool(false) => Some(vec![u16::from(b'f')]),
-        WireValue::I32(n) => {
-            let s = format!("i{n}");
-            Some(str_to_utf16(&s))
-        }
+        WireValue::Undefined => Some("u".to_string()),
+        WireValue::Null => Some("n".to_string()),
+        WireValue::Bool(true) => Some("t".to_string()),
+        WireValue::Bool(false) => Some("f".to_string()),
+        WireValue::I32(n) => Some(format!("i{n}")),
         WireValue::F64(x) => {
             if !x.is_finite() || (*x == 0.0 && x.is_sign_negative()) {
                 return None;
             }
             let num = serde_json::Number::from_f64(*x)?;
-            let s = format!("d{num}");
-            Some(str_to_utf16(&s))
+            Some(format!("d{num}"))
         }
         WireValue::String(s) => {
-            let mut out = Vec::with_capacity(1 + s.len());
-            out.push(u16::from(b's'));
-            if s.is_ascii() {
-                out.extend(s.as_bytes().iter().map(|&b| u16::from(b)));
-            } else {
-                out.extend(s.encode_utf16());
-            }
+            let mut out = String::with_capacity(1 + s.len());
+            out.push('s');
+            out.push_str(s);
             Some(out)
         }
         WireValue::Array(items) => {
@@ -506,7 +498,7 @@ pub fn try_encode_str_ok(val: &WireValue) -> Option<Vec<u16>> {
                 if write_wire_num(&items[0], &mut s) {
                     s.push(',');
                     if write_wire_num(&items[1], &mut s) {
-                        return Some(str_to_utf16(&s));
+                        return Some(s);
                     }
                 }
                 return None;
@@ -523,7 +515,7 @@ pub fn try_encode_str_ok(val: &WireValue) -> Option<Vec<u16>> {
                     if write_wire_num(&items[1], &mut s) {
                         s.push(',');
                         if write_wire_num(&items[2], &mut s) {
-                            return Some(str_to_utf16(&s));
+                            return Some(s);
                         }
                     }
                 }
@@ -544,7 +536,7 @@ pub fn try_encode_str_ok(val: &WireValue) -> Option<Vec<u16>> {
                         if write_wire_num(&items[2], &mut s) {
                             s.push(',');
                             if write_wire_num(&items[3], &mut s) {
-                                return Some(str_to_utf16(&s));
+                                return Some(s);
                             }
                         }
                     }
@@ -570,7 +562,7 @@ pub fn try_encode_str_ok(val: &WireValue) -> Option<Vec<u16>> {
                     if write_wire_num(n3, &mut s) {
                         s.push(',');
                         if write_wire_num(n4, &mut s) {
-                            return Some(str_to_utf16(&s));
+                            return Some(s);
                         }
                     }
                 }
@@ -581,7 +573,7 @@ pub fn try_encode_str_ok(val: &WireValue) -> Option<Vec<u16>> {
             if !write_wire_json(val, &mut json) {
                 return None;
             }
-            Some(str_to_utf16(&json))
+            Some(json)
         }
         WireValue::Object(entries) => {
             // Fast zero-JSON-parse encoding for `{ text, encoding: "utf8" }`
@@ -592,13 +584,9 @@ pub fn try_encode_str_ok(val: &WireValue) -> Option<Vec<u16>> {
                 && k1 == "encoding"
                 && enc == "utf8"
             {
-                let mut out = Vec::with_capacity(1 + text.len());
-                out.push(u16::from(b'm'));
-                if text.is_ascii() {
-                    out.extend(text.as_bytes().iter().map(|&b| u16::from(b)));
-                } else {
-                    out.extend(text.encode_utf16());
-                }
+                let mut out = String::with_capacity(1 + text.len());
+                out.push('m');
+                out.push_str(text);
                 return Some(out);
             }
             // Fast zero-JSON-parse encoding for `{ text, value_handle: 0, encoding: "utf8" }`
@@ -613,13 +601,9 @@ pub fn try_encode_str_ok(val: &WireValue) -> Option<Vec<u16>> {
                 && k2 == "encoding"
                 && enc == "utf8"
             {
-                let mut out = Vec::with_capacity(1 + text.len());
-                out.push(u16::from(b'r'));
-                if text.is_ascii() {
-                    out.extend(text.as_bytes().iter().map(|&b| u16::from(b)));
-                } else {
-                    out.extend(text.encode_utf16());
-                }
+                let mut out = String::with_capacity(1 + text.len());
+                out.push('r');
+                out.push_str(text);
                 return Some(out);
             }
             let mut json = String::with_capacity(128);
@@ -627,13 +611,19 @@ pub fn try_encode_str_ok(val: &WireValue) -> Option<Vec<u16>> {
             if !write_wire_json(val, &mut json) {
                 return None;
             }
-            Some(str_to_utf16(&json))
+            Some(json)
         }
         WireValue::BigInt(_) | WireValue::Bytes(_) | WireValue::Error(_) => None,
     }
 }
 
-pub fn encode_str_err(error: &crate::ops::OpError) -> Vec<u16> {
+/// Encodes an `Ok(WireValue)` into a tagged UTF-16 response string for foreign
+/// op returns.
+pub fn try_encode_str_ok(val: &WireValue) -> Option<Vec<u16>> {
+    try_encode_utf8_ok(val).map(|s| str_to_utf16(&s))
+}
+
+pub fn encode_utf8_err(error: &crate::ops::OpError) -> String {
     use crate::ops::OpErrorClass;
     let (cls, custom): (u8, &str) = match error.class() {
         OpErrorClass::Error => (0, ""),
@@ -643,14 +633,14 @@ pub fn encode_str_err(error: &crate::ops::OpError) -> Vec<u16> {
     };
     let json = serde_json::to_string(&(cls, custom, error.message()))
         .unwrap_or_else(|_| "[0,\"\",\"op error\"]".to_string());
-    let mut out = Vec::with_capacity(1 + json.len());
-    out.push(u16::from(b'e'));
-    if json.is_ascii() {
-        out.extend(json.as_bytes().iter().map(|&b| u16::from(b)));
-    } else {
-        out.extend(json.encode_utf16());
-    }
+    let mut out = String::with_capacity(1 + json.len());
+    out.push('e');
+    out.push_str(&json);
     out
+}
+
+pub fn encode_str_err(error: &crate::ops::OpError) -> Vec<u16> {
+    str_to_utf16(&encode_utf8_err(error))
 }
 
 pub fn encode_str_pending(pending_id: u32) -> Vec<u16> {

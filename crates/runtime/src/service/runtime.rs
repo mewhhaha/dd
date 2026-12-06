@@ -547,6 +547,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
         open_handle_registry,
         execution_limits,
         io_hibernate_after,
+        idle_hibernate_after,
         io_hibernate_storage,
         hibernation_dir,
         runtime_fast_sender,
@@ -557,6 +558,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
         thread_tracker,
         worker_http_lanes,
         executor_pool,
+        co_locate_with,
         egress_pool,
         activate,
     } = start;
@@ -576,7 +578,10 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
     let spawn_worker_name = worker_name.clone();
     let thread_guard = thread_tracker.register();
 
-    executor_pool.spawn_isolate(&spawn_worker_name, move |executor_guard| async move {
+    executor_pool.spawn_js_isolate(
+        &spawn_worker_name,
+        &co_locate_with,
+        move |executor_guard| async move {
         let startup_shutdown = shutdown_rx.clone();
         {
             let _executor_guard = executor_guard;
@@ -872,18 +877,40 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                         }
                                     }
 
-                                    if !runtime.try_skip_idle_checkpoint(&event_loop_waker)
-                                        && let Err(error) =
-                                            pump_event_loop_once(&mut runtime, &event_loop_waker)
-                                    {
-                                        let _ = event_tx
-                                            .send(RuntimeEvent::IsolateFailed {
-                                                worker_name: worker_name.clone(),
-                                                generation,
-                                                isolate_id,
-                                                error,
-                                            })
-                                            .await;
+                                    let mut svc_hops = 0u8;
+                                    let mut pump_failed = false;
+                                    loop {
+                                        let (pump_res, ran_local_service) = if !runtime
+                                            .try_skip_idle_checkpoint(&event_loop_waker)
+                                        {
+                                            let scope =
+                                                super::local_execution::LocalServiceScope::enter();
+                                            let res =
+                                                pump_event_loop_once(&mut runtime, &event_loop_waker);
+                                            let ran = scope.finish_and_drain();
+                                            (res, ran)
+                                        } else {
+                                            (Ok(()), false)
+                                        };
+                                        if let Err(error) = pump_res {
+                                            let _ = event_tx
+                                                .send(RuntimeEvent::IsolateFailed {
+                                                    worker_name: worker_name.clone(),
+                                                    generation,
+                                                    isolate_id,
+                                                    error,
+                                                })
+                                                .await;
+                                            pump_failed = true;
+                                            break;
+                                        }
+                                        if !ran_local_service || svc_hops >= 8 {
+                                            break;
+                                        }
+                                        svc_hops += 1;
+                                        made_progress = true;
+                                    }
+                                    if pump_failed {
                                         break;
                                     }
                                     if !flush_pending_isolate_events(&pending_isolate_events, &event_tx).await {
@@ -1007,8 +1034,14 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             Command(Option<IsolateCommand>),
                                             Event,
                                             Collect,
+                                            IdleHibernate,
                                         }
                                         let wait = local_isolate.gc_wait();
+                                        let idle_hib_delay = if gc_reclaimed_while_idle {
+                                            idle_hibernate_after
+                                        } else {
+                                            None
+                                        };
                                         let parked = super::local_execution::ParkedRuntime::new(
                                             Some(&local_isolate),
                                             runtime,
@@ -1019,6 +1052,11 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             _ = event_loop_notify.notified() => IdleTurn::Event,
                                             _ = async { tokio::time::sleep(wait).await },
                                                 if !gc_reclaimed_while_idle => IdleTurn::Collect,
+                                            _ = async {
+                                                if let Some(delay) = idle_hib_delay {
+                                                    tokio::time::sleep(delay).await;
+                                                }
+                                            }, if idle_hib_delay.is_some() => IdleTurn::IdleHibernate,
                                         };
                                         let mut runtime = parked.unpark();
                                         if local_isolate.take_isolate_turn() {
@@ -1094,12 +1132,10 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                                                 )
                                                                 .is_ok()
                                                         {
-                                                            let evicted = dd_v8::reclaim_idle_bootstrap_snapshots(Some(
+                                                            let _ = dd_v8::reclaim_idle_bootstrap_snapshots(Some(
                                                                 std::time::Duration::from_millis(200),
                                                             ));
-                                                            if evicted {
-                                                                dd_v8::reclaim_process_allocator_pages();
-                                                            }
+                                                            dd_v8::reclaim_process_allocator_pages();
                                                         }
                                                         static RECLAIMED_COLD_PAGES_ONCE: std::sync::atomic::AtomicBool =
                                                             std::sync::atomic::AtomicBool::new(false);
@@ -1110,6 +1146,108 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                                             dd_v8::reclaim_cold_file_backed_pages();
                                                         }
                                                         gc_reclaimed_while_idle = true;
+                                                    }
+                                                }
+                                            }
+                                            IdleTurn::IdleHibernate => {
+                                                if !super::executor::executor_is_busy()
+                                                    && local_isolate.can_collect()
+                                                    && runtime.pending_io_count() == 0
+                                                    && !has_open_memory_transaction(&runtime)
+                                                    && runtime.prepare_to_hibernate()
+                                                {
+                                                    let was_accepting =
+                                                        thread_direct_isolate.is_accepting();
+                                                    thread_direct_isolate.set_accepting(false);
+                                                    if !thread_direct_isolate.is_direct_idle()
+                                                        || !command_rx.is_empty()
+                                                    {
+                                                        if was_accepting {
+                                                            thread_direct_isolate
+                                                                .set_accepting(true);
+                                                        }
+                                                        gc_reclaimed_while_idle = false;
+                                                    } else {
+                                                        clear_runtime_entrypoints(&mut runtime);
+                                                        let hib = match (*runtime).hibernate(&[]) {
+                                                            Ok(hib) => hib,
+                                                            Err(error) => {
+                                                                let _ = event_tx.send(RuntimeEvent::IsolateFailed {
+                                                                    worker_name: worker_name.clone(),
+                                                                    generation,
+                                                                    isolate_id,
+                                                                    error: PlatformError::runtime(error.to_string()),
+                                                                }).await;
+                                                                return;
+                                                            }
+                                                        };
+                                                        *thread_v8_handle
+                                                            .lock()
+                                                            .expect("v8 handle mutex poisoned") = None;
+                                                        let (bytes, detached, op_state, _heap_bytes) =
+                                                            hib.into_parts();
+                                                        let image = match store_hibernated_image(
+                                                            io_hibernate_storage,
+                                                            &hibernation_dir,
+                                                            isolate_id,
+                                                            bytes,
+                                                        )
+                                                        .await
+                                                        {
+                                                            Ok(image) => image,
+                                                            Err(error) => {
+                                                                let _ = event_tx.send(RuntimeEvent::IsolateFailed {
+                                                                    worker_name: worker_name.clone(),
+                                                                    generation,
+                                                                    isolate_id,
+                                                                    error,
+                                                                }).await;
+                                                                return;
+                                                            }
+                                                        };
+                                                        let image_bytes = image.len();
+                                                        let detached_futures =
+                                                            FuturesUnordered::new();
+                                                        for op in detached {
+                                                            detached_futures.push(
+                                                                DetachedOpFuture { op: Some(op) },
+                                                            );
+                                                        }
+                                                        let _ = event_tx
+                                                            .send(RuntimeEvent::IsolateHibernated {
+                                                                worker_name: worker_name.clone(),
+                                                                generation,
+                                                                isolate_id,
+                                                                bytes: image_bytes,
+                                                            })
+                                                            .await;
+                                                        static LAST_HIB_TRIM_MS: AtomicU64 =
+                                                            AtomicU64::new(0);
+                                                        let now_ms = crate::ops::process_mono_ms(
+                                                            Instant::now(),
+                                                        );
+                                                        let prev_ms = LAST_HIB_TRIM_MS
+                                                            .load(Ordering::Relaxed);
+                                                        if now_ms.saturating_sub(prev_ms) >= 250
+                                                            && LAST_HIB_TRIM_MS
+                                                                .compare_exchange(
+                                                                    prev_ms,
+                                                                    now_ms,
+                                                                    Ordering::AcqRel,
+                                                                    Ordering::Relaxed,
+                                                                )
+                                                                .is_ok()
+                                                        {
+                                                            dd_v8::reclaim_process_allocator_pages();
+                                                        }
+                                                        vm_state = IsolateVmState::Hibernated(
+                                                            HibernatedIsolate {
+                                                                image,
+                                                                op_state,
+                                                                detached_futures,
+                                                            },
+                                                        );
+                                                        continue;
                                                     }
                                                 }
                                             }
@@ -1395,9 +1533,19 @@ async fn handle_isolate_command(
 ) -> Result<bool> {
     match command {
         IsolateCommand::Execute(payload) => {
-            if let Some(error) =
-                launch_isolate_execute(js_runtime, worker_name, generation, isolate_id, *payload)
-            {
+            let launch_error = {
+                let scope = super::local_execution::LocalServiceScope::enter();
+                let err = launch_isolate_execute(
+                    js_runtime,
+                    worker_name,
+                    generation,
+                    isolate_id,
+                    *payload,
+                );
+                let _ = scope.finish_and_drain();
+                err
+            };
+            if let Some(error) = launch_error {
                 let _ = event_tx.send(error).await;
             }
             Ok(true)

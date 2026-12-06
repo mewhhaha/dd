@@ -263,8 +263,19 @@ impl WorkerManager {
             // If every ready regular isolate is now executing at least one request
             // and free global capacity exists, scale up asynchronously so parallel
             // load fans out across CPU cores instead of piling onto one isolate.
-            let should_hint_scale_up = self.regular_isolate_slots_used()
-                < self.config.max_global_isolates
+            // Once live isolates across all tenants already saturate host CPU cores,
+            // require stronger per-worker concurrency before duplicating a tenant.
+            let global_used = self.regular_isolate_slots_used();
+            let host_parallelism = std::thread::available_parallelism()
+                .map(usize::from)
+                .unwrap_or(2)
+                .max(2);
+            let min_inflight_to_scale = if global_used >= host_parallelism {
+                4
+            } else {
+                2
+            };
+            let should_hint_scale_up = global_used < self.config.max_global_isolates
                 && self
                     .get_pool_mut(worker_name, generation)
                     .is_some_and(|pool| {
@@ -287,7 +298,7 @@ impl WorkerManager {
                                         all_busy = false;
                                         break;
                                     }
-                                    if inflight >= 2 {
+                                    if inflight >= min_inflight_to_scale {
                                         has_excess_concurrency = true;
                                     }
                                 }
@@ -364,10 +375,16 @@ impl WorkerManager {
                     pool.clear_scale_up_requested();
                 }
             };
-        if self.regular_isolate_slots_used() >= self.config.max_global_isolates {
+        let global_used = self.regular_isolate_slots_used();
+        if global_used >= self.config.max_global_isolates {
             clear_hint(&self.direct_pool);
             return;
         }
+        let host_parallelism = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(2)
+            .max(2);
+        let oversubscribed = global_used >= host_parallelism;
         let max_isolates = self.config.max_isolates_per_worker;
         let should_spawn = self
             .workers
@@ -395,7 +412,12 @@ impl WorkerManager {
                     .map(|isolate| isolate.total_inflight())
                     .sum::<usize>()
                     .saturating_add(pool.queue.len());
-                total_inflight >= regular_count
+                if oversubscribed {
+                    !pool.queue.is_empty()
+                        || total_inflight >= regular_count.saturating_mul(4).max(4)
+                } else {
+                    total_inflight >= regular_count
+                }
             });
         if should_spawn {
             if self
@@ -463,6 +485,44 @@ impl WorkerManager {
         event_tx: RuntimeEventSender,
         activate: Option<oneshot::Receiver<()>>,
     ) -> Result<IsolateHandle> {
+        let mut co_locate_with = Vec::new();
+        if !matches!(pool.source, crate::ops::WorkerSource::Wasm(_)) {
+            for binding in &pool.deployment_config.service_bindings {
+                let target_is_wasm = self
+                    .workers
+                    .get(&binding.service)
+                    .and_then(|entry| entry.pools.get(&entry.current_generation))
+                    .is_some_and(|p| matches!(p.source, crate::ops::WorkerSource::Wasm(_)));
+                if !target_is_wasm {
+                    let target: Arc<str> = Arc::from(binding.service.as_str());
+                    if !co_locate_with.contains(&target) {
+                        co_locate_with.push(target);
+                    }
+                }
+            }
+            for (other_name, entry) in &self.workers {
+                if other_name == &pool.worker_name {
+                    continue;
+                }
+                let Some(other_pool) = entry.pools.get(&entry.current_generation) else {
+                    continue;
+                };
+                if matches!(other_pool.source, crate::ops::WorkerSource::Wasm(_)) {
+                    continue;
+                }
+                if other_pool
+                    .deployment_config
+                    .service_bindings
+                    .iter()
+                    .any(|b| b.service == pool.worker_name)
+                {
+                    let peer: Arc<str> = Arc::from(other_name.as_str());
+                    if !co_locate_with.contains(&peer) {
+                        co_locate_with.push(peer);
+                    }
+                }
+            }
+        }
         spawn_isolate_thread(IsolateThreadStart {
             admission,
             snapshot: pool.snapshot,
@@ -487,6 +547,7 @@ impl WorkerManager {
                 response_byte_budget: Arc::clone(&self.response_byte_budget),
             },
             io_hibernate_after: self.config.io_hibernate_after,
+            idle_hibernate_after: self.config.idle_hibernate_after,
             io_hibernate_storage: self.config.io_hibernate_storage,
             hibernation_dir: self.hibernation_dir.clone(),
             runtime_fast_sender: self.runtime_fast_sender.clone(),
@@ -497,6 +558,7 @@ impl WorkerManager {
             thread_tracker: self.isolate_thread_tracker.clone(),
             worker_http_lanes: self.worker_http_lanes.clone(),
             executor_pool: self.executor_pool.clone(),
+            co_locate_with,
             egress_pool: self.egress_pool.clone(),
             activate,
         })

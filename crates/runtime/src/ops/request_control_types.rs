@@ -123,14 +123,39 @@ impl ServiceFetchCancellation {
     }
 }
 
-#[derive(Serialize)]
 pub struct ServiceFetchReply {
     pub status: u16,
     pub headers_handle: u32,
     pub known_content_type: u8,
     pub body_handle: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub inline_text: Option<String>,
     pub boundary_now_ms: u64,
     pub boundary_perf_ms: f64,
+}
+
+impl ServiceFetchReply {
+    /// Encodes the reply into a compact flat string avoiding JSON object
+    /// serialization and `JSON.parse` on the JS side:
+    /// `"{status},{headers_handle},{known_content_type},{body_handle},{boundary_now_ms},{boundary_perf_ms}"`
+    /// optionally followed by `"\0{inline_text}"`.
+    pub(crate) fn encode_compact(self) -> String {
+        use std::fmt::Write;
+        let extra = self.inline_text.as_ref().map_or(0, |s| 1 + s.len());
+        let mut out = String::with_capacity(64 + extra);
+        let _ = write!(
+            out,
+            "{},{},{},{},{},{}",
+            self.status,
+            self.headers_handle,
+            self.known_content_type,
+            self.body_handle,
+            self.boundary_now_ms,
+            self.boundary_perf_ms,
+        );
+        if let Some(text) = self.inline_text {
+            out.push('\0');
+            out.push_str(&text);
+        }
+        out
+    }
 }

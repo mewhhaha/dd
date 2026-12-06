@@ -18,6 +18,10 @@ thread_local! {
     static IDLE: RefCell<Vec<LocalIsolate>> = const { RefCell::new(Vec::new()) };
     static PENDING_LOCAL: RefCell<Option<LocalIsolate>> = const { RefCell::new(None) };
     static DELIVERED: Cell<Option<Option<Instant>>> = const { Cell::new(None) };
+    static ALLOW_LOCAL_SERVICE: Cell<bool> = const { Cell::new(false) };
+    static LOCAL_SERVICE_DEPTH: Cell<u8> = const { Cell::new(0) };
+    static PENDING_LOCAL_SERVICE: RefCell<VecDeque<(LocalIsolate, IsolateExecutePayload)>> =
+        const { RefCell::new(VecDeque::new()) };
     static THREAD_REPLY_SLOTS: RefCell<Option<[Arc<LocalReplySlot>; 8]>> =
         const { RefCell::new(None) };
     static THREAD_REQUEST_HEADERS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
@@ -179,6 +183,35 @@ pub(crate) struct LocalReplyRx {
     done: bool,
 }
 
+impl LocalReplyRx {
+    fn try_take_ready(&mut self) -> Option<std::result::Result<Result<WorkerStreamOutput>, ()>> {
+        if self.done {
+            return None;
+        }
+        let ready = {
+            let mut inner = self
+                .slot
+                .inner
+                .lock()
+                .expect("local reply slot mutex poisoned");
+            if let Some(value) = inner.value.take() {
+                inner.rx_alive = false;
+                Some(Ok(value))
+            } else if inner.tx_closed {
+                inner.rx_alive = false;
+                Some(Err(()))
+            } else {
+                None
+            }
+        };
+        if ready.is_some() {
+            self.done = true;
+            self.slot.release_handle();
+        }
+        ready
+    }
+}
+
 impl Future for LocalReplyRx {
     type Output = std::result::Result<Result<WorkerStreamOutput>, ()>;
 
@@ -268,6 +301,21 @@ pub(crate) enum StreamReplyReceiver {
     Local(LocalReplyRx),
 }
 
+impl StreamReplyReceiver {
+    pub(crate) fn try_take_ready(
+        &mut self,
+    ) -> Option<std::result::Result<Result<WorkerStreamOutput>, ()>> {
+        match self {
+            Self::Oneshot(rx) => match rx.try_recv() {
+                Ok(value) => Some(Ok(value)),
+                Err(oneshot::error::TryRecvError::Closed) => Some(Err(())),
+                Err(oneshot::error::TryRecvError::Empty) => None,
+            },
+            Self::Local(rx) => rx.try_take_ready(),
+        }
+    }
+}
+
 impl Future for StreamReplyReceiver {
     type Output = std::result::Result<Result<WorkerStreamOutput>, ()>;
 
@@ -288,21 +336,36 @@ fn is_current_local_reply_slot(slot: &Arc<LocalReplySlot>) -> bool {
         })
 }
 
-pub(in crate::service) fn stream_reply_channel() -> (StreamReplySender, StreamReplyReceiver) {
-    if HTTP_POLL.get() {
-        let local = THREAD_REPLY_SLOTS.with_borrow_mut(|slot_array| {
-            let slots = slot_array
-                .get_or_insert_with(|| std::array::from_fn(|_| Arc::new(LocalReplySlot::new())));
-            for candidate in slots.iter() {
-                if let Some(pair) = candidate.try_acquire() {
-                    return Some(pair);
-                }
+fn acquire_thread_reply_slot() -> Option<(StreamReplySender, StreamReplyReceiver)> {
+    let local = THREAD_REPLY_SLOTS.with_borrow_mut(|slot_array| {
+        let slots = slot_array
+            .get_or_insert_with(|| std::array::from_fn(|_| Arc::new(LocalReplySlot::new())));
+        for candidate in slots.iter() {
+            if let Some(pair) = candidate.try_acquire() {
+                return Some(pair);
             }
-            None
-        });
-        if let Some((tx, rx)) = local {
-            return (StreamReplySender::Local(tx), StreamReplyReceiver::Local(rx));
         }
+        None
+    });
+    local.map(|(tx, rx)| (StreamReplySender::Local(tx), StreamReplyReceiver::Local(rx)))
+}
+
+pub(in crate::service) fn stream_reply_channel() -> (StreamReplySender, StreamReplyReceiver) {
+    if HTTP_POLL.get()
+        && let Some(pair) = acquire_thread_reply_slot()
+    {
+        return pair;
+    }
+    let (tx, rx) = oneshot::channel();
+    (
+        StreamReplySender::Oneshot(tx),
+        StreamReplyReceiver::Oneshot(rx),
+    )
+}
+
+pub(in crate::service) fn service_reply_channel() -> (StreamReplySender, StreamReplyReceiver) {
+    if let Some(pair) = acquire_thread_reply_slot() {
+        return pair;
     }
     let (tx, rx) = oneshot::channel();
     (
@@ -584,6 +647,233 @@ pub(super) fn available_direct(
     })
 }
 
+const MAX_LOCAL_SERVICE_DEPTH: u8 = 4;
+const MAX_LOCAL_SERVICE_HOPS: u8 = 8;
+
+/// Enables deferred top-level same-thread execution of JS-to-JS service-binding
+/// calls while the caller is executing inside `scriptw`'s guarded fiber stack.
+/// Dropping the guard restores the outer allowance and drains any queued
+/// sibling calls top-level (outside `scriptw`'s fiber, avoiding reentrant OS
+/// thread spawns).
+pub(super) struct LocalServiceScope {
+    prev_allow: bool,
+    finished: bool,
+}
+
+impl LocalServiceScope {
+    pub(super) fn enter() -> Self {
+        let prev_allow = ALLOW_LOCAL_SERVICE.replace(true);
+        Self {
+            prev_allow,
+            finished: false,
+        }
+    }
+
+    /// Restores the outer allowance and drains any locally queued sibling
+    /// service-binding calls top-level. Returns `true` if at least one sibling
+    /// service call was executed.
+    pub(super) fn finish_and_drain(mut self) -> bool {
+        self.finished = true;
+        ALLOW_LOCAL_SERVICE.set(self.prev_allow);
+        drain_pending_local_service()
+    }
+}
+
+impl Drop for LocalServiceScope {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        ALLOW_LOCAL_SERVICE.set(self.prev_allow);
+        let _ = drain_pending_local_service();
+    }
+}
+
+pub(super) fn available_service_direct(
+    worker: &str,
+    generation: u64,
+) -> Option<(LocalIsolate, Arc<super::direct::DirectIsolate>)> {
+    if !ALLOW_LOCAL_SERVICE.get() || LOCAL_SERVICE_DEPTH.get() >= MAX_LOCAL_SERVICE_DEPTH {
+        return None;
+    }
+    IDLE.with_borrow(|idle| {
+        for isolate in idle.iter() {
+            let inner = &isolate.0;
+            if inner.worker.as_ref() == worker
+                && inner.generation == generation
+                && !inner.awaiting_isolate.get()
+                && inner.runtime.borrow().is_some()
+                && inner.pending_events.borrow().is_empty()
+            {
+                return Some((isolate.clone(), Arc::clone(&inner.direct)));
+            }
+        }
+        None
+    })
+}
+
+pub(super) fn schedule_service_direct(local_isolate: LocalIsolate, command: IsolateExecutePayload) {
+    PENDING_LOCAL_SERVICE.with_borrow_mut(|queue| {
+        queue.push_back((local_isolate, command));
+    });
+}
+
+/// Drains queued same-thread sibling service-binding invocations at top-level
+/// (after the caller has exited `scriptw`'s execution stack) so each callee
+/// reuses this executor thread's cached fiber stack with zero OS thread spawns
+/// and zero cross-thread wakeups.
+pub(super) fn drain_pending_local_service() -> bool {
+    let mut ran_any = false;
+    while let Some((local_isolate, command)) =
+        PENDING_LOCAL_SERVICE.with_borrow_mut(VecDeque::pop_front)
+    {
+        ran_any = true;
+        run_service_direct(local_isolate, command);
+    }
+    ran_any
+}
+
+fn forward_deferred_service_command(isolate: &Isolate, command: IsolateExecutePayload) {
+    let cmd = IsolateCommand::Execute(Box::new(command));
+    match isolate.direct.sender.try_send(cmd) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(cmd)) => {
+            let sender = isolate.direct.sender.clone();
+            isolate.handle.spawn(async move {
+                let _ = sender.send(cmd).await;
+            });
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {}
+    }
+}
+
+fn run_service_direct(local_isolate: LocalIsolate, command: IsolateExecutePayload) {
+    let isolate = &local_isolate.0;
+    if isolate.shutdown.has_changed().unwrap_or(true) {
+        // Dropping `command` drops `DirectReplyHandle`, releasing `direct_inflight`
+        // and failing the waiting receiver cleanly.
+        return;
+    }
+    if isolate.awaiting_isolate.get() {
+        forward_deferred_service_command(isolate, command);
+        return;
+    }
+    let Some(runtime) = isolate.runtime.borrow_mut().take() else {
+        forward_deferred_service_command(isolate, command);
+        return;
+    };
+    let prev_depth = LOCAL_SERVICE_DEPTH.get();
+    LOCAL_SERVICE_DEPTH.set(prev_depth.saturating_add(1));
+    let prev_delivered = DELIVERED.replace(Some(None));
+    let _enter = isolate.handle.enter();
+    let _executor_busy = super::executor::ExecutorRequestGuard::enter();
+
+    struct ReturnServiceRuntime<'a> {
+        isolate: &'a Isolate,
+        runtime: Option<Box<dd_v8::JsRuntime>>,
+        prev_delivered: Option<Option<Instant>>,
+        prev_depth: u8,
+    }
+    impl Drop for ReturnServiceRuntime<'_> {
+        fn drop(&mut self) {
+            assert!(self.isolate.runtime.replace(self.runtime.take()).is_none());
+            DELIVERED.set(self.prev_delivered);
+            LOCAL_SERVICE_DEPTH.set(self.prev_depth);
+            if std::thread::panicking() {
+                self.isolate.awaiting_isolate.set(true);
+                self.isolate.report_failure(PlatformError::internal(
+                    "isolate panicked while driving a local service invocation",
+                ));
+                self.isolate.notified.notify_one();
+            }
+        }
+    }
+
+    let mut lease = ReturnServiceRuntime {
+        isolate,
+        runtime: Some(runtime),
+        prev_delivered,
+        prev_depth,
+    };
+    let runtime = lease.runtime.as_mut().expect("parked service runtime");
+    let launch_error = {
+        let scope = LocalServiceScope::enter();
+        let err = super::runtime::launch_isolate_execute(
+            runtime,
+            &isolate.worker,
+            isolate.generation,
+            isolate.id,
+            command,
+        );
+        let _ = scope.finish_and_drain();
+        err
+    };
+    let mut delivered_at = DELIVERED.get().flatten();
+    let mut pre_pump_result: Option<Result<()>> = None;
+    let mut svc_hops = 0u8;
+    while launch_error.is_none() && delivered_at.is_none() {
+        let scope = LocalServiceScope::enter();
+        let pump = pump_event_loop_once(runtime, &isolate.waker);
+        let ran_nested = scope.finish_and_drain();
+        delivered_at = DELIVERED.get().flatten();
+        let pump_ok = pump.is_ok();
+        pre_pump_result = Some(pump);
+        if !pump_ok || delivered_at.is_some() || !ran_nested || svc_hops >= MAX_LOCAL_SERVICE_HOPS {
+            break;
+        }
+        svc_hops += 1;
+    }
+    let completed = delivered_at.is_some();
+
+    let must_notify = if let Some(error) = launch_error {
+        isolate.launch_error.set(Some(error));
+        true
+    } else if let Some(pump) = pre_pump_result {
+        match pump {
+            Ok(()) if completed => {
+                !isolate.gc_watch.get()
+                    || runtime.pending_io_count() != 0
+                    || !isolate.pending_events.borrow().is_empty()
+            }
+            Ok(()) => true,
+            Err(error) => {
+                isolate.report_failure(error);
+                true
+            }
+        }
+    } else if completed {
+        let pump = if runtime.try_skip_idle_checkpoint(&isolate.waker) {
+            Ok(())
+        } else {
+            pump_event_loop_once(runtime, &isolate.waker)
+        };
+        match pump {
+            Ok(()) => {
+                !isolate.gc_watch.get()
+                    || runtime.pending_io_count() != 0
+                    || !isolate.pending_events.borrow().is_empty()
+            }
+            Err(error) => {
+                isolate.report_failure(error);
+                true
+            }
+        }
+    } else {
+        true
+    };
+
+    isolate
+        .last_activity
+        .set(Some(delivered_at.unwrap_or_else(Instant::now)));
+    isolate.awaiting_isolate.set(must_notify);
+    drop(lease);
+
+    if must_notify {
+        isolate.notified.notify_one();
+    }
+}
+
 /// The manager validates the active request and completion token before this call.
 /// While running locally there is only one matching terminal receipt on this thread.
 pub(super) fn mark_delivered(finished_at: Instant) {
@@ -636,23 +926,37 @@ fn run_pending() -> LocalTurn {
     };
     let runtime = lease.runtime.as_mut().expect("parked runtime");
     DELIVERED.set(Some(None));
-    let launch_error = super::runtime::launch_isolate_execute(
-        runtime,
-        &isolate.worker,
-        isolate.generation,
-        isolate.id,
-        command,
-    );
+    let launch_error = {
+        let scope = LocalServiceScope::enter();
+        let err = super::runtime::launch_isolate_execute(
+            runtime,
+            &isolate.worker,
+            isolate.generation,
+            isolate.id,
+            command,
+        );
+        let _ = scope.finish_and_drain();
+        err
+    };
     let mut delivered_at = DELIVERED.get().flatten();
     let mut pre_pump_result: Option<Result<()>> = None;
-    if launch_error.is_none() && delivered_at.is_none() {
+    let mut svc_hops = 0u8;
+    while launch_error.is_none() && delivered_at.is_none() {
         // Async fetch handlers whose awaited ops resolved synchronously (for
-        // example hot KV, Memory, or Cache RAM hits) only need a single
-        // microtask/event-loop turn to deliver their response inline without
-        // waking and unparking the isolate task.
+        // example hot KV, Memory, Cache RAM hits, or same-thread co-located
+        // service bindings) only need microtask/event-loop turns to deliver
+        // their response inline without waking and unparking the isolate task.
+        let scope = LocalServiceScope::enter();
         let pump = pump_event_loop_once(runtime, &isolate.waker);
+        let ran_service = scope.finish_and_drain();
         delivered_at = DELIVERED.get().flatten();
+        let pump_ok = pump.is_ok();
         pre_pump_result = Some(pump);
+        if !pump_ok || delivered_at.is_some() || !ran_service || svc_hops >= MAX_LOCAL_SERVICE_HOPS
+        {
+            break;
+        }
+        svc_hops += 1;
     }
     DELIVERED.set(None);
     let completed = delivered_at.is_some();

@@ -628,3 +628,56 @@ async fn incoming_request_wakes_hibernated_isolate_and_undeploy_cleans_disk_imag
     service2.shutdown().await.expect("shutdown2");
     let _ = std::fs::remove_dir_all(store_dir);
 }
+
+#[tokio::test]
+#[serial]
+async fn idle_worker_hibernates_after_idle_delay_and_wakes_preserving_state() {
+    let service = test_service(RuntimeConfig {
+        min_isolates: 0,
+        max_isolates_per_worker: 1,
+        max_inflight_per_isolate: 1,
+        idle_ttl: Duration::from_secs(30),
+        idle_hibernate_after: Some(Duration::from_millis(60)),
+        io_hibernate_storage: IoHibernationStorage::Memory,
+        ..RuntimeConfig::default()
+    })
+    .await;
+
+    let worker = "idle-hibernate-counter";
+    service
+        .deploy(worker.to_string(), counter_worker())
+        .await
+        .expect("deploy");
+
+    let first = service
+        .invoke(worker.to_string(), test_invocation_with_path("/", "idle-1"))
+        .await
+        .expect("first invoke");
+    assert_eq!(String::from_utf8(first.body).expect("utf8"), "1");
+
+    // Wait for IDLE_GC_DELAY (500 ms) + idle_hibernate_after (60 ms) to hibernate.
+    let slept = wait_for_stats(&service, worker, |s| {
+        s.hibernated_isolates == 1 && s.hibernate_count >= 1
+    })
+    .await;
+    assert!(
+        slept.hibernated_bytes > 0 && slept.hibernated_bytes < 2 * 1024 * 1024,
+        "expected compact zstd idle hibernation image, got {} bytes",
+        slept.hibernated_bytes
+    );
+
+    // Next request must transparently wake the isolate and preserve JS heap state.
+    let second = service
+        .invoke(worker.to_string(), test_invocation_with_path("/", "idle-2"))
+        .await
+        .expect("second invoke after wake");
+    assert_eq!(String::from_utf8(second.body).expect("utf8"), "2");
+
+    let woke = wait_for_stats(&service, worker, |s| {
+        s.hibernated_isolates == 0 && s.wake_count >= 1
+    })
+    .await;
+    assert_eq!(woke.hibernate_count, woke.wake_count);
+
+    service.shutdown().await.expect("shutdown");
+}

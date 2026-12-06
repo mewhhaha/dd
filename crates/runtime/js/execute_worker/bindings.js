@@ -8,9 +8,26 @@ const SERVICE_KNOWN_CONTENT_TYPES = [
 let nextServiceFetchId = 0;
 const activeServiceFetchIds = new SafeSet();
 
+const releaseLateServiceReply = (late) => {
+  if (typeof late !== "string") return;
+  const c1 = StringPrototypeIndexOf(late, ",");
+  if (c1 < 0) return;
+  const c2 = StringPrototypeIndexOf(late, ",", c1 + 1);
+  const c3 = StringPrototypeIndexOf(late, ",", c2 + 1);
+  const c4 = StringPrototypeIndexOf(late, ",", c3 + 1);
+  if (c2 < 0 || c3 < 0 || c4 < 0) return;
+  const h = toHandle(Number(StringPrototypeSlice(late, c1 + 1, c2)));
+  const b = toHandle(Number(StringPrototypeSlice(late, c3 + 1, c4)));
+  if (h > 0) op_http_headers_take(h);
+  if (b > 0) op_http_body_drop(b);
+};
+
 const invokeServiceBindingFetch = async (
   bindingName,
-  request,
+  method,
+  url,
+  requestHeaders,
+  requestBodyHandle,
   requestContextHandle,
   signal,
   currentContext = null,
@@ -29,16 +46,16 @@ const invokeServiceBindingFetch = async (
   let headersHandle = 0;
   let pending;
   try {
-    headersHandle = ArrayIsArray(request.headers) && request.headers.length > 0
-      ? storeResponseHeaders(request.headers)
+    headersHandle = ArrayIsArray(requestHeaders) && requestHeaders.length > 0
+      ? storeResponseHeaders(requestHeaders)
       : 0;
     pending = op_service_binding_fetch(
       bindingName,
-      request.method,
-      request.url,
+      method,
+      url,
       requestContextHandle,
       headersHandle,
-      request.body,
+      requestBodyHandle,
       callId,
     );
   } catch (error) {
@@ -48,19 +65,12 @@ const invokeServiceBindingFetch = async (
   }
   const onAbort = callId > 0 ? () => op_service_binding_abort(callId) : null;
   if (signal) AbortSignalPrototypeAddEventListener(signal, "abort", onAbort, ONCE);
-  let result;
+  let raw;
   try {
-    result = signal ? await raceAbortSignal(pending, signal) : await pending;
+    raw = signal ? await raceAbortSignal(pending, signal) : await pending;
   } catch (error) {
     if (signal) {
-      PromisePrototypeThen(pending, (late) => {
-        if (late && typeof late === "object") {
-          const h = toHandle(late.headers_handle);
-          const b = toHandle(late.body_handle);
-          if (h > 0) op_http_headers_take(h);
-          if (b > 0) op_http_body_drop(b);
-        }
-      }, noop);
+      PromisePrototypeThen(pending, releaseLateServiceReply, noop);
     }
     if (headersHandle) op_http_headers_take(headersHandle);
     syncFrozenTime();
@@ -72,58 +82,90 @@ const invokeServiceBindingFetch = async (
     if (callId > 0) activeServiceFetchIds.delete(callId);
     if (signal) AbortSignalPrototypeRemoveEventListener(signal, "abort", onAbort);
   }
-  setTime(result.boundary_now_ms, result.boundary_perf_ms);
-  const status = Number(result.status ?? 200);
-  const nullBody = request.method === "HEAD" || status === 101 || status === 204 || status === 205 || status === 304;
-  const responseHeadersHandle = toHandle(result.headers_handle);
-  const knownCt = SERVICE_KNOWN_CONTENT_TYPES[result.known_content_type ?? 0];
+  const sep = StringPrototypeIndexOf(raw, "\0");
+  const end = sep >= 0 ? sep : raw.length;
+  const c1 = StringPrototypeIndexOf(raw, ",");
+  const c2 = StringPrototypeIndexOf(raw, ",", c1 + 1);
+  const c3 = StringPrototypeIndexOf(raw, ",", c2 + 1);
+  const c4 = StringPrototypeIndexOf(raw, ",", c3 + 1);
+  const c5 = StringPrototypeIndexOf(raw, ",", c4 + 1);
+  const status = Number(StringPrototypeSlice(raw, 0, c1));
+  const responseHeadersHandle = toHandle(Number(StringPrototypeSlice(raw, c1 + 1, c2)));
+  const knownContentType = Number(StringPrototypeSlice(raw, c2 + 1, c3));
+  const bodyHandle = toHandle(Number(StringPrototypeSlice(raw, c3 + 1, c4)));
+  const boundaryNowMs = Number(StringPrototypeSlice(raw, c4 + 1, c5));
+  const boundaryPerfMs = Number(StringPrototypeSlice(raw, c5 + 1, end));
+  const inlineText = sep >= 0 ? StringPrototypeSlice(raw, sep + 1) : undefined;
+  setTime(boundaryNowMs, boundaryPerfMs);
+  const nullBody = method === "HEAD" || status === 101 || status === 204 || status === 205 || status === 304;
+  const knownCt = SERVICE_KNOWN_CONTENT_TYPES[knownContentType];
   const headers = responseHeadersHandle > 0
     ? op_http_headers_take(responseHeadersHandle)
     : (knownCt !== null && knownCt !== undefined ? [["content-type", knownCt]] : []);
   return preparedBodyResponse(
     status,
     headers,
-    toHandle(result.body_handle),
+    bodyHandle,
     nullBody,
-    result.inline_text,
+    inlineText,
   );
+};
+
+const invokeServiceBindingFetchNormalized = async (bindingName, inputValue, initValue) => {
+  const input = ObjectPrototypeIsPrototypeOf(RequestPrototype, inputValue)
+    ? inputValue : URLPrototypeGetHref(new URL(String(inputValue ?? "/"), "http://worker"));
+  const request = await normalizeFetchInput(new Request(input, initValue));
+  try {
+    return await invokeServiceBindingFetch(
+      bindingName,
+      request.method,
+      request.url,
+      request.headers,
+      request.body,
+      activeRequestContextHandle(),
+      request.signal,
+    );
+  } finally {
+    if (request.body > 0) op_http_body_drop(request.body);
+  }
 };
 
 const createServiceBinding = (bindingName, targetWorker) => ObjectFreeze({
   worker: targetWorker,
-  async fetch(inputValue, initValue = undefined) {
+  fetch(inputValue, initValue = undefined) {
     if (typeof inputValue === "string" && initValue === undefined) {
-      const url = isFastCanonicalHttpUrl(inputValue)
-        ? inputValue
-        : URLPrototypeGetHref(new URL(inputValue, "http://worker"));
+      let url;
+      try {
+        url = isFastCanonicalHttpUrl(inputValue)
+          ? inputValue
+          : URLPrototypeGetHref(new URL(inputValue, "http://worker"));
+      } catch (error) {
+        return PromiseReject(error);
+      }
       if (!StringPrototypeStartsWith(url, "http:") && !StringPrototypeStartsWith(url, "https:")) {
-        throw new TypeError("fetch requires an http(s) URL in this runtime");
+        return PromiseReject(new TypeError("fetch requires an http(s) URL in this runtime"));
       }
-      const current = currentRequestContext();
+      let current;
+      try {
+        current = currentRequestContext();
+      } catch (error) {
+        return PromiseReject(error);
+      }
       if (current.aborted) {
-        throw current.abortReason;
+        return PromiseReject(current.abortReason);
       }
-      return await invokeServiceBindingFetch(
+      return invokeServiceBindingFetch(
         bindingName,
-        { method: "GET", url, headers: EMPTY_HEADERS, body: 0 },
+        "GET",
+        url,
+        EMPTY_HEADERS,
+        0,
         activeRequestContextHandle(current),
         null,
         current,
       );
     }
-    const input = ObjectPrototypeIsPrototypeOf(RequestPrototype, inputValue)
-      ? inputValue : URLPrototypeGetHref(new URL(String(inputValue ?? "/"), "http://worker"));
-    const request = await normalizeFetchInput(new Request(input, initValue));
-    try {
-      return await invokeServiceBindingFetch(
-        bindingName,
-        request,
-        activeRequestContextHandle(),
-        request.signal,
-      );
-    } finally {
-      if (request.body > 0) op_http_body_drop(request.body);
-    }
+    return invokeServiceBindingFetchNormalized(bindingName, inputValue, initValue);
   },
 });
 
@@ -623,8 +665,14 @@ const completeStreamOrAsyncResponse = async (
         claim.finish();
       } else if (responseBody !== null && requestContext.method === "HEAD") {
         // A HEAD reply exposes the same headers but must not consume a producer.
-        ignoreRejection(ReadableStreamPrototypeCancel(responseBody));
+        ignoreRejection(streamPrimordials().ReadableStreamPrototypeCancel(responseBody));
       } else if (responseBody !== null) {
+        const {
+          ReadableStreamPrototypeGetReader,
+          ReadableStreamDefaultReaderPrototypeCancel,
+          ReadableStreamDefaultReaderPrototypeRead,
+          ReadableStreamDefaultReaderPrototypeReleaseLock,
+        } = streamPrimordials();
         const reader = ReadableStreamPrototypeGetReader(responseBody);
         // An aborted request stops reading its body, so a producer waiting
         // for more data cannot keep it, or its isolate, alive.

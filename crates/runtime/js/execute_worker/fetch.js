@@ -6,7 +6,7 @@ const readFetchBody = async (request, signal, current) => {
     const error = abortErrorForSignal(signal);
     const body = RequestPrototypeGetBody(request);
     if (body !== null) {
-      ignoreRejection(ReadableStreamPrototypeCancel(body, error));
+      ignoreRejection(streamPrimordials().ReadableStreamPrototypeCancel(body, error));
     }
     throw error;
   }
@@ -74,6 +74,12 @@ const readFetchBody = async (request, signal, current) => {
       }
     }
   }
+  const {
+    ReadableStreamPrototypeGetReader,
+    ReadableStreamDefaultReaderPrototypeCancel,
+    ReadableStreamDefaultReaderPrototypeRead,
+    ReadableStreamDefaultReaderPrototypeReleaseLock,
+  } = streamPrimordials();
   const reader = ReadableStreamPrototypeGetReader(body);
   const cancel = (error) => {
     ignoreRejection(ReadableStreamDefaultReaderPrototypeCancel(reader, error));
@@ -189,7 +195,7 @@ const scopedFetch = async (current, request) => {
       const location = HeadersPrototypeGet(ResponsePrototypeGetHeaders(response), "location");
       if (!location) return response;
       const body = ResponsePrototypeGetBody(response);
-      if (body !== null) await ReadableStreamPrototypeCancel(body);
+      if (body !== null) await streamPrimordials().ReadableStreamPrototypeCancel(body);
       if (normalized.redirect === "error") throw new TypeError(`host fetch redirect blocked: ${status}`);
       if (hops >= HOST_FETCH_MAX_REDIRECTS) throw new TypeError("host fetch exceeded redirect limit");
       try {
@@ -243,7 +249,7 @@ const scopedDirectGetFetch = async (current, initialUrl) => {
       const location = HeadersPrototypeGet(ResponsePrototypeGetHeaders(response), "location");
       if (!location) return response;
       const body = ResponsePrototypeGetBody(response);
-      if (body !== null) await ReadableStreamPrototypeCancel(body);
+      if (body !== null) await streamPrimordials().ReadableStreamPrototypeCancel(body);
       if (hops >= HOST_FETCH_MAX_REDIRECTS) {
         throw new TypeError("host fetch exceeded redirect limit");
       }

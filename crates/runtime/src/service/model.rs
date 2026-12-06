@@ -701,6 +701,7 @@ pub(super) struct IsolateThreadStart {
     pub(super) open_handle_registry: crate::ops::MemoryOpenHandleRegistry,
     pub(super) execution_limits: crate::ops::RuntimeExecutionLimits,
     pub(super) io_hibernate_after: Option<Duration>,
+    pub(super) idle_hibernate_after: Option<Duration>,
     pub(super) io_hibernate_storage: IoHibernationStorage,
     pub(super) hibernation_dir: PathBuf,
     pub(super) runtime_fast_sender: RuntimeCommandSender,
@@ -711,6 +712,7 @@ pub(super) struct IsolateThreadStart {
     pub(super) thread_tracker: IsolateThreadTracker,
     pub(super) worker_http_lanes: crate::worker_http::WorkerHttpLanes,
     pub(super) executor_pool: IsolateExecutorPool,
+    pub(super) co_locate_with: Vec<Arc<str>>,
     pub(super) egress_pool: crate::ops::SharedEgressPool,
     pub(super) activate: Option<oneshot::Receiver<()>>,
 }

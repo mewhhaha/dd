@@ -4,10 +4,10 @@ return (() => {
   const { core, primordials: p } = __bootstrap;
   const idl = core.loadExtScript("ext:web/idl.js");
   const H = core.loadExtScript("ext:web/headers.js");
-  const { resolveObjectURL } = core.loadExtScript("ext:web/blob.js");
   const B = core.loadExtScript("ext:web/body.js");
   const A = core.loadExtScript("ext:web/abort.js");
   const { privateCustomInspect, inspectFields } = core.loadExtScript("ext:web/console.js");
+  const resolveObjectURL = (url) => core.loadExtScript("ext:web/blob.js").resolveObjectURL(url);
   const c = idl.converters;
   const brand = idl.brand;
   const slot = p.Symbol("request state");

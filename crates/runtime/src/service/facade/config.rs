@@ -80,6 +80,10 @@ pub struct RuntimeConfig {
     /// I/O (such as slow `fetch` or timers) for at least this duration. Set to
     /// `None` to disable automatic I/O hibernation.
     pub io_hibernate_after: Option<Duration>,
+    /// Automatically hibernate an idle JS isolate into a compressed `DDHB0001`
+    /// snapshot after remaining idle (post-GC) for at least this duration. Set
+    /// to `None` to disable automatic idle hibernation.
+    pub idle_hibernate_after: Option<Duration>,
     /// Where automatically hibernated `DDHB0001` images live while asleep.
     pub io_hibernate_storage: IoHibernationStorage,
 }
@@ -128,6 +132,7 @@ impl Default for RuntimeConfig {
             memory_profile_enabled: false,
             temporary_worker_ttl: Duration::from_secs(60 * 60),
             io_hibernate_after: Some(Duration::from_millis(250)),
+            idle_hibernate_after: Some(Duration::from_secs(5)),
             io_hibernate_storage: IoHibernationStorage::Memory,
         }
     }

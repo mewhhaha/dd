@@ -51,44 +51,23 @@ const inspectorConsole = globalThis.console;
 const {
   AbortController,
   AbortSignal,
-  Blob,
-  ByteLengthQueuingStrategy,
   CloseEvent,
-  CountQueuingStrategy,
   CustomEvent,
   DOMException,
   ErrorEvent,
   Event,
   EventTarget,
-  File,
-  FormData,
   Headers,
   MessageEvent,
   ProgressEvent,
   PromiseRejectionEvent,
-  ReadableByteStreamController,
-  ReadableStream,
-  ReadableStreamBYOBReader,
-  ReadableStreamBYOBRequest,
-  ReadableStreamDefaultController,
-  ReadableStreamDefaultReader,
   Request,
   Response,
-  TextDecoder,
-  TextDecoderStream,
-  TextEncoder,
-  TextEncoderStream,
-  TransformStream,
-  TransformStreamDefaultController,
   URL,
   URLSearchParams,
-  WritableStream,
-  WritableStreamDefaultController,
-  WritableStreamDefaultWriter,
   fetch,
   performance,
   reportError,
-  structuredClone,
 } = dd.web;
 
 const {
@@ -202,15 +181,9 @@ const requireRuntimeFunction = (name, value) => {
 
 const RuntimeHeaders = requireRuntimeFunction("Headers", Headers);
 const RuntimeResponse = requireRuntimeFunction("Response", Response);
-const RuntimeFormData = requireRuntimeFunction("FormData", FormData);
 const RuntimeRequest = requireRuntimeFunction("Request", Request);
 const RuntimeURL = requireRuntimeFunction("URL", URL);
 const RuntimeURLSearchParams = requireRuntimeFunction("URLSearchParams", URLSearchParams);
-const RuntimeBlob = requireRuntimeFunction("Blob", Blob);
-const RuntimeFile = requireRuntimeFunction("File", File);
-const RuntimeReadableStream = requireRuntimeFunction("ReadableStream", ReadableStream);
-const RuntimeWritableStream = requireRuntimeFunction("WritableStream", WritableStream);
-const RuntimeTransformStream = requireRuntimeFunction("TransformStream", TransformStream);
 
 let frozenNowMs = DateNow();
 let frozenPerfMs = 0;
@@ -400,10 +373,10 @@ function ensureTimerGlobals() {
 }
 
 function ensureEncodingGlobals() {
-  define("TextEncoder", TextEncoder);
-  define("TextDecoder", TextDecoder);
-  define("TextEncoderStream", TextEncoderStream);
-  define("TextDecoderStream", TextDecoderStream);
+  defineLazy("TextEncoder", () => dd.web.TextEncoder);
+  defineLazy("TextDecoder", () => dd.web.TextDecoder);
+  defineLazy("TextEncoderStream", () => dd.web.TextEncoderStream);
+  defineLazy("TextDecoderStream", () => dd.web.TextDecoderStream);
 
   // HTML's forgiving base64 (the encoding ops implement it). Both throw an
   // InvalidCharacterError DOMException for input they cannot take.
@@ -423,7 +396,7 @@ function ensureEncodingGlobals() {
 }
 
 function ensureStructuredCloneGlobal() {
-  define("structuredClone", structuredClone);
+  defineLazy("structuredClone", () => dd.web.structuredClone);
 }
 
 // The request a continuation belongs to, and the stores of AsyncLocalStorage
@@ -879,24 +852,24 @@ define("Response", RuntimeResponse);
 define("URL", RuntimeURL);
 define("URLSearchParams", RuntimeURLSearchParams);
 defineLazy("URLPattern", () => dd.web.URLPattern);
-define("Blob", RuntimeBlob);
-define("File", RuntimeFile);
-define("FormData", RuntimeFormData);
-define("WritableStream", RuntimeWritableStream);
-define("TransformStream", RuntimeTransformStream);
+defineLazy("Blob", () => dd.web.Blob);
+defineLazy("File", () => dd.web.File);
+defineLazy("FormData", () => dd.web.FormData);
+defineLazy("WritableStream", () => dd.web.WritableStream);
+defineLazy("TransformStream", () => dd.web.TransformStream);
 define("Cache", Cache);
 define("CacheStorage", CacheStorage);
-define("ReadableStream", RuntimeReadableStream);
-define("ReadableStreamDefaultReader", ReadableStreamDefaultReader);
-define("ReadableStreamBYOBReader", ReadableStreamBYOBReader);
-define("ReadableStreamBYOBRequest", ReadableStreamBYOBRequest);
-define("ReadableStreamDefaultController", ReadableStreamDefaultController);
-define("ReadableByteStreamController", ReadableByteStreamController);
-define("WritableStreamDefaultWriter", WritableStreamDefaultWriter);
-define("WritableStreamDefaultController", WritableStreamDefaultController);
-define("TransformStreamDefaultController", TransformStreamDefaultController);
-define("ByteLengthQueuingStrategy", ByteLengthQueuingStrategy);
-define("CountQueuingStrategy", CountQueuingStrategy);
+defineLazy("ReadableStream", () => dd.web.ReadableStream);
+defineLazy("ReadableStreamDefaultReader", () => dd.web.ReadableStreamDefaultReader);
+defineLazy("ReadableStreamBYOBReader", () => dd.web.ReadableStreamBYOBReader);
+defineLazy("ReadableStreamBYOBRequest", () => dd.web.ReadableStreamBYOBRequest);
+defineLazy("ReadableStreamDefaultController", () => dd.web.ReadableStreamDefaultController);
+defineLazy("ReadableByteStreamController", () => dd.web.ReadableByteStreamController);
+defineLazy("WritableStreamDefaultWriter", () => dd.web.WritableStreamDefaultWriter);
+defineLazy("WritableStreamDefaultController", () => dd.web.WritableStreamDefaultController);
+defineLazy("TransformStreamDefaultController", () => dd.web.TransformStreamDefaultController);
+defineLazy("ByteLengthQueuingStrategy", () => dd.web.ByteLengthQueuingStrategy);
+defineLazy("CountQueuingStrategy", () => dd.web.CountQueuingStrategy);
 define("fetch", fetch);
 define("caches", new CacheStorage());
 const mathObj = globalThis.Math;

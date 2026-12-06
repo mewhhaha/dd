@@ -147,6 +147,12 @@ struct Cli {
     runtime_io_hibernate_after_ms: Option<u64>,
 
     #[arg(
+        long = "runtime-idle-hibernate-after-ms",
+        env = "DD_RUNTIME_IDLE_HIBERNATE_AFTER_MS"
+    )]
+    runtime_idle_hibernate_after_ms: Option<u64>,
+
+    #[arg(
         long = "runtime-io-hibernate-storage",
         env = "DD_RUNTIME_IO_HIBERNATE_STORAGE"
     )]
@@ -278,6 +284,13 @@ async fn async_main() -> Result<()> {
     }
     if let Some(ms) = cli.runtime_io_hibernate_after_ms {
         server_config.runtime.runtime.io_hibernate_after = if ms == 0 {
+            None
+        } else {
+            Some(std::time::Duration::from_millis(ms))
+        };
+    }
+    if let Some(ms) = cli.runtime_idle_hibernate_after_ms {
+        server_config.runtime.runtime.idle_hibernate_after = if ms == 0 {
             None
         } else {
             Some(std::time::Duration::from_millis(ms))

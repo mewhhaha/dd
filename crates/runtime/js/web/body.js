@@ -3,14 +3,20 @@
 return (() => {
   const { core, primordials: p } = __bootstrap;
   const idl = core.loadExtScript("ext:web/idl.js");
-  const S = core.loadExtScript("ext:web/streams.js");
-  const { Blob, BlobPrototype } = core.loadExtScript("ext:web/blob.js");
-  const F = core.loadExtScript("ext:web/form_data.js");
   const U = core.loadExtScript("ext:web/url.js");
-  const { TextDecoderStream } = core.loadExtScript("ext:web/encoding.js");
   const c = idl.converters;
+  const loadStreams = () => core.loadExtScript("ext:web/streams.js");
+  const loadBlob = () => core.loadExtScript("ext:web/blob.js");
+  const loadFormData = () => core.loadExtScript("ext:web/form_data.js");
   const bytes = (value) => (typeof value === "string" ? core.encode(value) : value);
-  const isStream = (value) => p.ObjectPrototypeIsPrototypeOf(S.ReadableStreamPrototype, value);
+  const isStream = (value) => {
+    const S = core.getLoadedExtScript("ext:web/streams.js");
+    return S !== undefined && p.ObjectPrototypeIsPrototypeOf(S.ReadableStreamPrototype, value);
+  };
+  const isBlob = (value) => {
+    const B = core.getLoadedExtScript("ext:web/blob.js");
+    return B !== undefined && p.ObjectPrototypeIsPrototypeOf(B.BlobPrototype, value);
+  };
   const noop = () => {};
   const done = async () => {};
   const staticData = (body, consumed = false) => ({ body, consumed });
@@ -45,6 +51,7 @@ return (() => {
       if (isStream(value)) return value;
       let stream;
       if (value.consumed) {
+        const S = loadStreams();
         stream = new S.ReadableStream();
         stream.getReader();
         S.readableStreamDisturb(stream);
@@ -52,6 +59,7 @@ return (() => {
       } else if (value.prepared || value.hostFetch) {
         stream = value.makeStream();
       } else {
+        const S = loadStreams();
         stream = S.createReadableStream(
           noop,
           (controller) => {
@@ -67,11 +75,13 @@ return (() => {
     }
     consumed() {
       const value = this.streamOrStatic;
-      return isStream(value) ? S.isReadableStreamDisturbed(value) : value.consumed;
+      return isStream(value) ? loadStreams().isReadableStreamDisturbed(value) : value.consumed;
     }
     unusable() {
       const value = this.streamOrStatic;
-      return isStream(value) ? value.locked || S.isReadableStreamDisturbed(value) : value.consumed;
+      return isStream(value)
+        ? value.locked || loadStreams().isReadableStreamDisturbed(value)
+        : value.consumed;
     }
     takeStatic() {
       const value = this.streamOrStatic;
@@ -83,6 +93,7 @@ return (() => {
       if (this.unusable()) throw new p.TypeError("Body already consumed");
       const value = this.streamOrStatic;
       if (isStream(value)) {
+        const S = loadStreams();
         S.readableStreamThrowIfErrored(value);
         let preparedBytes;
         if (
@@ -123,6 +134,7 @@ return (() => {
       if (this.unusable()) throw new p.TypeError("Body already consumed");
       const value = this.streamOrStatic;
       if (isStream(value)) {
+        const S = loadStreams();
         S.readableStreamThrowIfErrored(value);
         let preparedText;
         if (
@@ -168,7 +180,7 @@ return (() => {
     }
     error(reason) {
       const value = this.streamOrStatic;
-      if (isStream(value)) S.errorReadableStream(value, reason);
+      if (isStream(value)) loadStreams().errorReadableStream(value, reason);
       else {
         value.consumed = true;
         if (value.prepared || value.hostFetch) value.source.finish();
@@ -188,6 +200,7 @@ return (() => {
       }
       let other;
       if (isStream(value)) {
+        const S = loadStreams();
         if (proxy) {
           const claim = S.claimNativeStream(value, () => true);
           other = claim ? claim.proxy() : S.createProxy(value);
@@ -218,6 +231,7 @@ return (() => {
   }
 
   function fromSequence(sequence) {
+    const S = loadStreams();
     const input = sequence.value;
     const iter = sequence.open();
     const state = input?._readableState;
@@ -244,7 +258,7 @@ return (() => {
     if (typeof value === "string") contentType = "text/plain;charset=UTF-8";
     else if (core.isArrayBuffer(value) || p.ArrayBufferIsView(value)) source = copyBytes(value);
     else if (isStream(value)) {
-      if (value.locked || S.isReadableStreamDisturbed(value))
+      if (value.locked || loadStreams().isReadableStreamDisturbed(value))
         throw new p.TypeError("ReadableStream is locked or disturbed");
       source = null;
       stream = value;
@@ -255,9 +269,7 @@ return (() => {
       source = null;
       stream = fromSequence(value);
     } else {
-      const blob = p.ObjectPrototypeIsPrototypeOf(BlobPrototype, value)
-        ? value
-        : F.formDataToBlob(value);
+      const blob = isBlob(value) ? value : loadFormData().formDataToBlob(value);
       source = blob;
       length = blob.size;
       contentType = blob.type || null;
@@ -293,7 +305,11 @@ return (() => {
       textStream() {
         const inner = get(this);
         if (inner?.unusable()) throw new p.TypeError("Body already consumed");
-        if (inner) return inner.stream.pipeThrough(new TextDecoderStream());
+        if (inner) {
+          const { TextDecoderStream } = core.loadExtScript("ext:web/encoding.js");
+          return inner.stream.pipeThrough(new TextDecoderStream());
+        }
+        const S = loadStreams();
         const empty = new S.ReadableStream();
         S.readableStreamClose(empty);
         return empty;
@@ -311,7 +327,8 @@ return (() => {
           if (kind === "bytes") return bytes(value);
           if (kind === "arrayBuffer") return p.TypedArrayPrototypeGetBuffer(bytes(value));
           const mime = this[mimeKey];
-          if (kind === "blob") return new Blob([value], { type: mime?.serialized ?? "" });
+          if (kind === "blob") return new (loadBlob().Blob)([value], { type: mime?.serialized ?? "" });
+          const F = loadFormData();
           if (mime?.essence === "multipart/form-data" && mime.boundary !== null)
             return F.parseFormData(bytes(value), mime.boundary);
           if (mime?.essence === "application/x-www-form-urlencoded")
@@ -328,19 +345,19 @@ return (() => {
     p.ObjectDefineProperties(proto, p.ObjectGetOwnPropertyDescriptors(methods));
   }
   const sequence = idl.createAsyncSequenceConverter(c.Uint8Array);
-  const interfaces = [
-    [S.ReadableStreamPrototype, "ReadableStream"],
-    [BlobPrototype, "Blob"],
-    [F.FormDataPrototype, "FormData"],
-    [U.URLSearchParamsPrototype, "URLSearchParams"],
-  ];
   c.BodyInit_DOMString = (value, prefix, context, options) => {
     if (typeof value === "string") return value;
-    for (let i = 0; i < interfaces.length; i++) {
-      const pair = interfaces[i];
-      if (p.ObjectPrototypeIsPrototypeOf(pair[0], value))
-        return c[pair[1]](value, prefix, context, options);
-    }
+    const S = core.getLoadedExtScript("ext:web/streams.js");
+    if (S !== undefined && p.ObjectPrototypeIsPrototypeOf(S.ReadableStreamPrototype, value))
+      return c.ReadableStream(value, prefix, context, options);
+    const B = core.getLoadedExtScript("ext:web/blob.js");
+    if (B !== undefined && p.ObjectPrototypeIsPrototypeOf(B.BlobPrototype, value))
+      return c.Blob(value, prefix, context, options);
+    const F = core.getLoadedExtScript("ext:web/form_data.js");
+    if (F !== undefined && p.ObjectPrototypeIsPrototypeOf(F.FormDataPrototype, value))
+      return c.FormData(value, prefix, context, options);
+    if (p.ObjectPrototypeIsPrototypeOf(U.URLSearchParamsPrototype, value))
+      return c.URLSearchParams(value, prefix, context, options);
     if (core.isAnyArrayBuffer(value)) return c.ArrayBuffer(value, prefix, context, options);
     if (p.ArrayBufferIsView(value)) return c.ArrayBufferView(value, prefix, context, options);
     if (idl.isAsyncSequence(value) && !core.isStringObject(value))

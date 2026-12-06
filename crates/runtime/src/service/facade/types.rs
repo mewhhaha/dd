@@ -396,6 +396,11 @@ impl WorkerStreamBody {
         }
     }
 
+    /// Returns `true` when this stream already holds a complete buffered body.
+    pub fn is_completed_admitted(&self) -> bool {
+        matches!(&self.source, WorkerStreamSource::Complete(Some(_)))
+    }
+
     /// Take the response body and its byte-budget permit when already completed.
     pub fn take_completed_admitted(
         &mut self,

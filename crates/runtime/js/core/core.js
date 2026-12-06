@@ -64,6 +64,11 @@ function loadExtScript(specifier) {
   return exports;
 }
 
+/** Returns already-loaded exports for `specifier`, or `undefined` without loading it. */
+function getLoadedExtScript(specifier) {
+  return MapPrototypeGet(extScripts, specifier);
+}
+
 const hostObjectBrand = SymbolFor("dd.hostObject");
 const cloneableSerializers = new SafeMap();
 const resourceInstances = new primordials.SafeWeakMap();
@@ -82,11 +87,19 @@ function registerCloneableResource(name, prototype, serialize, deserialize, clon
   cloneableDeserializers[name] = deserialize;
 }
 
-// A stored key can be the first use of WebCrypto in a fresh isolate.
+// A stored key or blob can be the first use of WebCrypto or FileAPI in a fresh isolate.
 const portableDeserializers = primordials.ObjectCreate(cloneableDeserializers);
 portableDeserializers.CryptoKey = (record) => {
   loadExtScript("ext:web/crypto.js");
   return cloneableDeserializers.CryptoKey(record);
+};
+portableDeserializers.Blob = (record) => {
+  loadExtScript("ext:web/blob.js");
+  return cloneableDeserializers.Blob(record);
+};
+portableDeserializers.File = (record) => {
+  loadExtScript("ext:web/blob.js");
+  return cloneableDeserializers.File(record);
 };
 
 let nextTimerId = 1;
@@ -104,6 +117,7 @@ function createSystemTimer(callback, timeout) {
 const core = {
   ops,
   loadExtScript,
+  getLoadedExtScript,
   hostObjectBrand,
   registerCloneableResource,
   markCloneableResource(object, prototype) {

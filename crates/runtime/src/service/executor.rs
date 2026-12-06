@@ -54,6 +54,7 @@ struct ExecutorSlot {
     thread: Option<thread::JoinHandle<()>>,
     active_isolates: usize,
     worker_counts: HashMap<Arc<str>, usize>,
+    js_worker_counts: HashMap<Arc<str>, usize>,
 }
 
 impl ExecutorSlot {
@@ -63,6 +64,7 @@ impl ExecutorSlot {
             thread: None,
             active_isolates: 0,
             worker_counts: HashMap::new(),
+            js_worker_counts: HashMap::new(),
         }
     }
 }
@@ -82,6 +84,7 @@ pub(super) struct IsolateExecutorGuard {
     pool: IsolateExecutorPool,
     slot_idx: usize,
     worker: Arc<str>,
+    is_js: bool,
 }
 
 impl Drop for IsolateExecutorGuard {
@@ -96,6 +99,15 @@ impl Drop for IsolateExecutorGuard {
             if let Some(count) = slot.worker_counts.get_mut(&self.worker) {
                 if *count <= 1 {
                     slot.worker_counts.remove(&self.worker);
+                } else {
+                    *count -= 1;
+                }
+            }
+            if self.is_js
+                && let Some(count) = slot.js_worker_counts.get_mut(&self.worker)
+            {
+                if *count <= 1 {
+                    slot.js_worker_counts.remove(&self.worker);
                 } else {
                     *count -= 1;
                 }
@@ -136,6 +148,33 @@ impl IsolateExecutorPool {
         F: FnOnce(IsolateExecutorGuard) -> Fut + Send + 'static,
         Fut: Future<Output = ()> + 'static,
     {
+        self.spawn_isolate_inner(worker, false, &[], build_future)
+    }
+
+    pub(super) fn spawn_js_isolate<F, Fut>(
+        &self,
+        worker: &str,
+        co_locate_with: &[Arc<str>],
+        build_future: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(IsolateExecutorGuard) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
+        self.spawn_isolate_inner(worker, true, co_locate_with, build_future)
+    }
+
+    fn spawn_isolate_inner<F, Fut>(
+        &self,
+        worker: &str,
+        is_js: bool,
+        co_locate_with: &[Arc<str>],
+        build_future: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(IsolateExecutorGuard) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + 'static,
+    {
         let worker_arc: Arc<str> = Arc::from(worker);
         let (slot_idx, sender) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -144,7 +183,7 @@ impl IsolateExecutorPool {
                     "isolate executor pool is shutting down",
                 ));
             }
-            let slot_idx = select_slot(&mut state, &worker_arc);
+            let slot_idx = select_slot(&mut state, &worker_arc, is_js, co_locate_with);
             if state.slots[slot_idx].sender.is_none() {
                 let (tx, handle) = spawn_executor_thread(slot_idx)?;
                 state.slots[slot_idx].sender = Some(tx);
@@ -156,6 +195,12 @@ impl IsolateExecutorPool {
                 .worker_counts
                 .entry(Arc::clone(&worker_arc))
                 .or_insert(0) += 1;
+            if is_js {
+                *slot
+                    .js_worker_counts
+                    .entry(Arc::clone(&worker_arc))
+                    .or_insert(0) += 1;
+            }
             let sender = slot
                 .sender
                 .clone()
@@ -167,6 +212,7 @@ impl IsolateExecutorPool {
             pool: self.clone(),
             slot_idx,
             worker: worker_arc,
+            is_js,
         };
         let task: LocalSpawnFn = Box::new(move || Box::pin(build_future(guard)));
         if sender.send(task).is_err() {
@@ -196,10 +242,43 @@ impl IsolateExecutorPool {
     }
 }
 
-fn select_slot(state: &mut ExecutorPoolState, worker: &Arc<str>) -> usize {
+fn select_slot(
+    state: &mut ExecutorPoolState,
+    worker: &Arc<str>,
+    is_js: bool,
+    co_locate_with: &[Arc<str>],
+) -> usize {
     let len = state.slots.len();
     let start = state.rr_cursor % len;
     state.rr_cursor = state.rr_cursor.wrapping_add(1);
+
+    // 0. For JS workers with JS service-binding peers, prefer pairing onto an
+    //    executor slot that already hosts a peer JS isolate and does not yet host
+    //    this worker. This lets caller#k and callee#k share a core for zero-hop
+    //    local dispatch while scaling linearly across cores under concurrency.
+    //    Pure-Wasm workers never register in `js_worker_counts` and never co-locate.
+    if is_js && !co_locate_with.is_empty() {
+        let mut best_peer: Option<(usize, usize)> = None;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let slot = &state.slots[idx];
+            if slot.sender.is_none() || slot.worker_counts.contains_key(worker) {
+                continue;
+            }
+            let has_js_peer = co_locate_with
+                .iter()
+                .any(|peer| slot.js_worker_counts.get(peer).copied().unwrap_or(0) > 0);
+            if has_js_peer {
+                let load = slot.active_isolates;
+                if best_peer.is_none_or(|(_, best_load)| load < best_load) {
+                    best_peer = Some((idx, load));
+                }
+            }
+        }
+        if let Some((idx, _)) = best_peer {
+            return idx;
+        }
+    }
 
     // 1. Prefer an already-spawned completely empty slot (avoids spawning extra OS
     //    threads when a single worker scales down and back up).

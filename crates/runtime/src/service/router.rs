@@ -69,10 +69,11 @@ pub(crate) struct RuntimeCommandSender {
 
 pub(crate) struct DirectInternalDispatch {
     pub(crate) runtime_request_id: crate::ops::CompactToken,
-    pub(crate) ready_rx: oneshot::Receiver<Result<WorkerStreamOutput>>,
+    pub(crate) ready_rx: local_execution::StreamReplyReceiver,
     pub(crate) isolate: Arc<super::direct::DirectIsolate>,
     pub(crate) wall_timeout: Duration,
     pub(crate) max_response_body_bytes: usize,
+    pub(crate) deferred_local: bool,
 }
 
 impl RuntimeCommandSender {
@@ -198,12 +199,8 @@ impl RuntimeCommandSender {
             return Err(request);
         };
         let runtime_request_id = next_runtime_token_compact("svc");
-        let (ready_tx, ready_rx) = oneshot::channel();
-        match direct_pool.try_dispatch_remote(
-            runtime_request_id.clone(),
-            request,
-            local_execution::StreamReplySender::Oneshot(ready_tx),
-        ) {
+        let (ready_tx, ready_rx) = local_execution::service_reply_channel();
+        match direct_pool.try_dispatch_remote(runtime_request_id.clone(), request, ready_tx) {
             Ok(dispatched) => {
                 if dispatched.request_scale_up {
                     let _ = entry.internal.try_send(RuntimeCommand::ScaleUpHint {
@@ -217,6 +214,7 @@ impl RuntimeCommandSender {
                     isolate: dispatched.isolate,
                     wall_timeout: direct_pool.request_wall_timeout,
                     max_response_body_bytes: direct_pool.max_response_body_bytes,
+                    deferred_local: dispatched.deferred_local,
                 })
             }
             Err((request, _)) => Err(request),

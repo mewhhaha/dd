@@ -114,7 +114,7 @@ const {
   Uint8Array,
   globalThis,
 } = primordials;
-const { AbortController, Headers, ReadableStream, Request, Response, URL } = dd.web;
+const { AbortController, Headers, Request, Response, URL } = dd.web;
 const {
   AbortControllerPrototypeAbort,
   AbortControllerPrototypeGetSignal,
@@ -126,13 +126,6 @@ const {
   HeadersPrototype,
   HeadersPrototypeGet,
   HeadersPrototypeSet,
-  ReadableStreamDefaultControllerPrototypeClose,
-  ReadableStreamDefaultControllerPrototypeEnqueue,
-  ReadableStreamDefaultReaderPrototypeCancel,
-  ReadableStreamDefaultReaderPrototypeRead,
-  ReadableStreamDefaultReaderPrototypeReleaseLock,
-  ReadableStreamPrototypeCancel,
-  ReadableStreamPrototypeGetReader,
   RequestPrototype,
   RequestPrototypeArrayBuffer,
   RequestPrototypeClone,
@@ -152,6 +145,7 @@ const {
   URLPrototypeGetHref,
 
 } = dd.webPrimordials;
+const { streamPrimordials } = dd;
 const {
   RECORD,
   ResponseInit,
@@ -745,23 +739,29 @@ const createKvBinding = (bindingName) => ObjectFreeze({
 
 // The worker's request body, read from the host stream `handle` as the
 // worker reads it.
-const createRequestBodyStream = (handle) => nativeStream({ __proto__: null, incoming: handle }, () => new ReadableStream({
-  __proto__: null,
-  async pull(controller) {
-    let chunk;
-    try {
-      chunk = await op_request_body_read(handle);
-    } finally {
+const createRequestBodyStream = (handle) => nativeStream({ __proto__: null, incoming: handle }, () => {
+  const {
+    ReadableStreamDefaultControllerPrototypeClose,
+    ReadableStreamDefaultControllerPrototypeEnqueue,
+  } = streamPrimordials();
+  return new dd.web.ReadableStream({
+    __proto__: null,
+    async pull(controller) {
+      let chunk;
+      try {
+        chunk = await op_request_body_read(handle);
+      } finally {
+        await syncFrozenTime();
+      }
+      if (chunk === null) {
+        ReadableStreamDefaultControllerPrototypeClose(controller);
+        return;
+      }
+      ReadableStreamDefaultControllerPrototypeEnqueue(controller, chunk);
+    },
+    async cancel() {
+      await op_request_body_close(handle);
       await syncFrozenTime();
-    }
-    if (chunk === null) {
-      ReadableStreamDefaultControllerPrototypeClose(controller);
-      return;
-    }
-    ReadableStreamDefaultControllerPrototypeEnqueue(controller, chunk);
-  },
-  async cancel() {
-    await op_request_body_close(handle);
-    await syncFrozenTime();
-  },
-}, STREAM_PULL_ON_READ));
+    },
+  }, STREAM_PULL_ON_READ);
+});

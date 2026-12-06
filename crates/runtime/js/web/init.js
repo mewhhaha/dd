@@ -37,6 +37,57 @@ function loadUrlPattern() {
   }
   return loadedUrlPattern;
 }
+let loadedStructuredClone = null;
+function loadStructuredClone() {
+  if (loadedStructuredClone === null) {
+    loadedStructuredClone = core.loadExtScript("ext:web/structured_clone.js").structuredClone;
+  }
+  return loadedStructuredClone;
+}
+let loadedEncodingRuntime = null;
+function loadEncodingRuntime() {
+  if (loadedEncodingRuntime === null) {
+    loadedEncodingRuntime = core.loadExtScript("ext:web/encoding.js");
+  }
+  return loadedEncodingRuntime;
+}
+let loadedBlobRuntime = null;
+function loadBlobRuntime() {
+  if (loadedBlobRuntime === null) {
+    loadedBlobRuntime = core.loadExtScript("ext:web/blob.js");
+  }
+  return loadedBlobRuntime;
+}
+let loadedFormDataRuntime = null;
+function loadFormDataRuntime() {
+  if (loadedFormDataRuntime === null) {
+    loadedFormDataRuntime = core.loadExtScript("ext:web/form_data.js");
+  }
+  return loadedFormDataRuntime;
+}
+let loadedStreamsRuntime = null;
+let loadedStreamPrimordials = null;
+function loadStreamsRuntime() {
+  if (loadedStreamsRuntime === null) {
+    const streams = core.loadExtScript("ext:web/streams.js");
+    const sp = { __proto__: null };
+    copyWebPrototypeInto(sp, "ReadableStream", streams.ReadableStream.prototype);
+    copyWebPrototypeInto(sp, "ReadableByteStreamController", streams.ReadableByteStreamController.prototype);
+    copyWebPrototypeInto(sp, "ReadableStreamBYOBRequest", streams.ReadableStreamBYOBRequest.prototype);
+    copyWebPrototypeInto(sp, "ReadableStreamDefaultController", streams.ReadableStreamDefaultController.prototype);
+    copyWebPrototypeInto(sp, "ReadableStreamDefaultReader", streams.ReadableStreamDefaultReader.prototype);
+    ObjectFreeze(sp);
+    loadedStreamPrimordials = sp;
+    loadedStreamsRuntime = streams;
+  }
+  return loadedStreamsRuntime;
+}
+function loadStreamPrimordials() {
+  if (loadedStreamPrimordials === null) {
+    loadStreamsRuntime();
+  }
+  return loadedStreamPrimordials;
+}
 const {
   CloseEvent,
   CustomEvent,
@@ -60,36 +111,29 @@ for (let i = 0; i < domExceptionErrors.length; i++) {
     (message) => new DOMException(message, name),
   );
 }
-const {
-  ByteLengthQueuingStrategy,
-  CountQueuingStrategy,
-  ReadableByteStreamController,
-  ReadableStream,
-  nativeStream,
-  claimNativeStream,
-  tryTakePreparedNativeStream,
-  ReadableStreamBYOBReader,
-  ReadableStreamBYOBRequest,
-  ReadableStreamDefaultController,
-  ReadableStreamDefaultReader,
-  TransformStream,
-  TransformStreamDefaultController,
-  WritableStream,
-  WritableStreamDefaultController,
-  WritableStreamDefaultWriter,
-} = core.loadExtScript("ext:web/streams.js");
-const { structuredClone } = core.loadExtScript("ext:web/structured_clone.js");
-const {
-  TextDecoder,
-  TextDecoderStream,
-  TextEncoder,
-  TextEncoderStream,
-} = core.loadExtScript("ext:web/encoding.js");
-const { Blob, File, fromBlobRef } = core.loadExtScript("ext:web/blob.js");
 const { URL, URLSearchParams } = core.loadExtScript("ext:web/url.js");
+for (const methodName of ["createObjectURL", "revokeObjectURL"]) {
+  ObjectDefineProperty(URL, methodName, {
+    __proto__: null,
+    get() {
+      loadBlobRuntime();
+      return URL[methodName];
+    },
+    set(value) {
+      ObjectDefineProperty(URL, methodName, {
+        __proto__: null,
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    },
+    enumerable: true,
+    configurable: true,
+  });
+}
 const { performance } = core.loadExtScript("ext:web/performance.js");
 const { Headers, iterableHeaders } = core.loadExtScript("ext:web/headers.js");
-const { FormData } = core.loadExtScript("ext:web/form_data.js");
 const { fromHostRequest, peekRequestProjection, requestBlob, Request, takeStaticRequest, tryPeekFastCacheRequest } = core.loadExtScript("ext:web/request.js");
 const {
   createCachedPreparedResponse,
@@ -130,8 +174,8 @@ const {
 // runtime's own use of web objects ignores what worker code later does to
 // those prototypes.
 const webPrimordials = { __proto__: null };
-function copyWebPrototype(name, prototype) {
-  webPrimordials[`${name}Prototype`] = prototype;
+function copyWebPrototypeInto(target, name, prototype) {
+  target[`${name}Prototype`] = prototype;
   const keys = ReflectOwnKeys(prototype);
   for (let i = 0; i < keys.length; i++) {
     const key = keys[i];
@@ -141,15 +185,18 @@ function copyWebPrototype(name, prototype) {
     const suffix = `${StringPrototypeToUpperCase(key[0])}${StringPrototypeSlice(key, 1)}`;
     const descriptor = ReflectGetOwnPropertyDescriptor(prototype, key);
     if (descriptor.get !== undefined) {
-      webPrimordials[`${name}PrototypeGet${suffix}`] = uncurryThis(descriptor.get);
+      target[`${name}PrototypeGet${suffix}`] = uncurryThis(descriptor.get);
     }
     if (descriptor.set !== undefined) {
-      webPrimordials[`${name}PrototypeSet${suffix}`] = uncurryThis(descriptor.set);
+      target[`${name}PrototypeSet${suffix}`] = uncurryThis(descriptor.set);
     }
     if (typeof descriptor.value === "function") {
-      webPrimordials[`${name}Prototype${suffix}`] = uncurryThis(descriptor.value);
+      target[`${name}Prototype${suffix}`] = uncurryThis(descriptor.value);
     }
   }
+}
+function copyWebPrototype(name, prototype) {
+  copyWebPrototypeInto(webPrimordials, name, prototype);
 }
 copyWebPrototype("AbortController", AbortController.prototype);
 // AbortSignal's own addEventListener keeps a dependent signal (one from
@@ -157,11 +204,6 @@ copyWebPrototype("AbortController", AbortController.prototype);
 // EventTarget's would let it be collected before the abort arrives.
 copyWebPrototype("AbortSignal", AbortSignal.prototype);
 copyWebPrototype("Headers", Headers.prototype);
-copyWebPrototype("ReadableStream", ReadableStream.prototype);
-copyWebPrototype("ReadableByteStreamController", ReadableByteStreamController.prototype);
-copyWebPrototype("ReadableStreamBYOBRequest", ReadableStreamBYOBRequest.prototype);
-copyWebPrototype("ReadableStreamDefaultController", ReadableStreamDefaultController.prototype);
-copyWebPrototype("ReadableStreamDefaultReader", ReadableStreamDefaultReader.prototype);
 copyWebPrototype("Request", Request.prototype);
 copyWebPrototype("Response", Response.prototype);
 copyWebPrototype("URL", URL.prototype);
@@ -174,10 +216,6 @@ const {
   HeadersPrototypeAppend,
   HeadersPrototypeGet,
   HeadersPrototypeGetIterableHeaders,
-  ReadableStreamDefaultControllerPrototypeClose,
-  ReadableStreamDefaultControllerPrototypeEnqueue,
-  ReadableStreamDefaultReaderPrototypeRead,
-  ReadableStreamPrototypeGetReader,
   RequestPrototypeArrayBuffer,
   RequestPrototypeGetBody,
   RequestPrototypeGetHeaders,
@@ -256,27 +294,34 @@ function hostFetchResponse(fetched, url, method, firstUrl = undefined, signal = 
         },
       };
       fetchBodies.register(source, lease, source);
-      const makeStream = () => nativeStream(source, () => new ReadableStream({
-        __proto__: null,
-        async pull(controller) {
-          try {
-            if (signal) webPrimordials.AbortSignalPrototypeThrowIfAborted(signal);
-            const chunk = await op_http_response_read(bodyHandle);
-            if (signal) webPrimordials.AbortSignalPrototypeThrowIfAborted(signal);
-            if (chunk === null) {
+      const makeStream = () => {
+        const S = loadStreamsRuntime();
+        const {
+          ReadableStreamDefaultControllerPrototypeClose,
+          ReadableStreamDefaultControllerPrototypeEnqueue,
+        } = loadStreamPrimordials();
+        return S.nativeStream(source, () => new S.ReadableStream({
+          __proto__: null,
+          async pull(controller) {
+            try {
+              if (signal) webPrimordials.AbortSignalPrototypeThrowIfAborted(signal);
+              const chunk = await op_http_response_read(bodyHandle);
+              if (signal) webPrimordials.AbortSignalPrototypeThrowIfAborted(signal);
+              if (chunk === null) {
+                source.finish();
+                ReadableStreamDefaultControllerPrototypeClose(controller);
+              } else {
+                ReadableStreamDefaultControllerPrototypeEnqueue(controller, chunk);
+              }
+            } catch (error) {
               source.finish();
-              ReadableStreamDefaultControllerPrototypeClose(controller);
-            } else {
-              ReadableStreamDefaultControllerPrototypeEnqueue(controller, chunk);
+              if (signal) webPrimordials.AbortSignalPrototypeThrowIfAborted(signal);
+              throw error;
             }
-          } catch (error) {
-            source.finish();
-            if (signal) webPrimordials.AbortSignalPrototypeThrowIfAborted(signal);
-            throw error;
-          }
-        },
-        cancel: source.finish,
-      }, STREAM_PULL_ON_READ));
+          },
+          cancel: source.finish,
+        }, STREAM_PULL_ON_READ));
+      };
       inner.body = new InnerBody({
         __proto__: null,
         hostFetch: true,
@@ -292,31 +337,38 @@ function hostFetchResponse(fetched, url, method, firstUrl = undefined, signal = 
 const preparedBodies = new primordials.SafeFinalizationRegistry((id) => op_http_body_drop(id));
 
 function createPreparedBodyFromSource(source) {
-  const makeStream = () => nativeStream(source, () => {
-    let read = false;
-    let canceled = false;
-    return new ReadableStream({
-      __proto__: null,
-      async pull(controller) {
-        if (!read) {
-          read = true;
-          const id = source.take();
-          if (id > 0) {
-            const bytes = await op_http_body_take_async(id);
-            if (canceled) return;
-            if (bytes !== null && primordials.TypedArrayPrototypeGetByteLength(bytes) > 0) {
-              ReadableStreamDefaultControllerPrototypeEnqueue(controller, bytes);
+  const makeStream = () => {
+    const S = loadStreamsRuntime();
+    const {
+      ReadableStreamDefaultControllerPrototypeClose,
+      ReadableStreamDefaultControllerPrototypeEnqueue,
+    } = loadStreamPrimordials();
+    return S.nativeStream(source, () => {
+      let read = false;
+      let canceled = false;
+      return new S.ReadableStream({
+        __proto__: null,
+        async pull(controller) {
+          if (!read) {
+            read = true;
+            const id = source.take();
+            if (id > 0) {
+              const bytes = await op_http_body_take_async(id);
+              if (canceled) return;
+              if (bytes !== null && primordials.TypedArrayPrototypeGetByteLength(bytes) > 0) {
+                ReadableStreamDefaultControllerPrototypeEnqueue(controller, bytes);
+              }
             }
           }
-        }
-        ReadableStreamDefaultControllerPrototypeClose(controller);
-      },
-      cancel() {
-        canceled = true;
-        source.finish();
-      },
-    }, STREAM_PULL_ON_READ);
-  });
+          ReadableStreamDefaultControllerPrototypeClose(controller);
+        },
+        cancel() {
+          canceled = true;
+          source.finish();
+        },
+      }, STREAM_PULL_ON_READ);
+    });
+  };
   return new InnerBody({
     __proto__: null,
     prepared: true,
@@ -498,9 +550,14 @@ function preparedBodyResponse(status, headers, bodyHandle, nullBody = false, inl
 function blobFetchResponse(request, signal) {
   const ref = requestBlob(request);
   if (ref === undefined) return null;
-  const { AbortSignalPrototypeThrowIfAborted, ReadableByteStreamControllerPrototypeClose,
-    ReadableByteStreamControllerPrototypeEnqueue, ReadableByteStreamControllerPrototypeGetByobRequest,
-    ReadableStreamBYOBRequestPrototypeRespond } = webPrimordials;
+  const { AbortSignalPrototypeThrowIfAborted } = webPrimordials;
+  const { ReadableStream } = loadStreamsRuntime();
+  const {
+    ReadableByteStreamControllerPrototypeClose,
+    ReadableByteStreamControllerPrototypeEnqueue,
+    ReadableByteStreamControllerPrototypeGetByobRequest,
+    ReadableStreamBYOBRequestPrototypeRespond,
+  } = loadStreamPrimordials();
   AbortSignalPrototypeThrowIfAborted(signal);
   if (!ref || RequestPrototypeGetMethod(request) !== "GET") throw new TypeError("Cannot fetch blob URL");
   const range = HeadersPrototypeGet(RequestPrototypeGetHeaders(request), "range");
@@ -586,6 +643,10 @@ op_set_wasm_streaming_handler(async (source, id) => {
     op_wasm_streaming_set_url(id, ResponsePrototypeGetUrl(response));
     const body = ResponsePrototypeGetBody(response);
     if (body !== null) {
+      const {
+        ReadableStreamPrototypeGetReader,
+        ReadableStreamDefaultReaderPrototypeRead,
+      } = loadStreamPrimordials();
       const reader = ReadableStreamPrototypeGetReader(body);
       for (;;) {
         const { value, done } = await ReadableStreamDefaultReaderPrototypeRead(reader);
@@ -611,78 +672,69 @@ function fetch(input, init = undefined) {
 const ddRuntime = {
   AbortController,
   AbortSignal,
-  Blob,
-  ByteLengthQueuingStrategy,
   CloseEvent,
-  CountQueuingStrategy,
   CustomEvent,
   DOMException,
   ErrorEvent,
   Event,
   EventTarget,
-  File,
-  FormData,
   Headers,
   MessageEvent,
   ProgressEvent,
   PromiseRejectionEvent,
-  ReadableByteStreamController,
-  ReadableStream,
-  ReadableStreamBYOBReader,
-  ReadableStreamBYOBRequest,
-  ReadableStreamDefaultController,
-  ReadableStreamDefaultReader,
   Request,
   Response,
-  TextDecoder,
-  TextDecoderStream,
-  TextEncoder,
-  TextEncoderStream,
-  TransformStream,
-  TransformStreamDefaultController,
   URL,
   URLSearchParams,
-  WritableStream,
-  WritableStreamDefaultController,
-  WritableStreamDefaultWriter,
   fetch,
   performance,
   reportError,
-  structuredClone,
 };
 
-ObjectDefineProperty(ddRuntime, "Crypto", {
-  __proto__: null,
-  get: () => loadCryptoRuntime().Crypto,
-  enumerable: true,
-});
-ObjectDefineProperty(ddRuntime, "CryptoKey", {
-  __proto__: null,
-  get: () => loadCryptoRuntime().CryptoKey,
-  enumerable: true,
-});
-ObjectDefineProperty(ddRuntime, "SubtleCrypto", {
-  __proto__: null,
-  get: () => loadCryptoRuntime().SubtleCrypto,
-  enumerable: true,
-});
-ObjectDefineProperty(ddRuntime, "crypto", {
-  __proto__: null,
-  get: () => loadCryptoRuntime().crypto,
-  enumerable: true,
-});
-ObjectDefineProperty(ddRuntime, "URLPattern", {
-  __proto__: null,
-  get: () => loadUrlPattern(),
-  enumerable: true,
-});
+const defineLazyWeb = (name, load) => {
+  ObjectDefineProperty(ddRuntime, name, {
+    __proto__: null,
+    get: load,
+    enumerable: true,
+  });
+};
+
+defineLazyWeb("Crypto", () => loadCryptoRuntime().Crypto);
+defineLazyWeb("CryptoKey", () => loadCryptoRuntime().CryptoKey);
+defineLazyWeb("SubtleCrypto", () => loadCryptoRuntime().SubtleCrypto);
+defineLazyWeb("crypto", () => loadCryptoRuntime().crypto);
+defineLazyWeb("URLPattern", () => loadUrlPattern());
+defineLazyWeb("structuredClone", () => loadStructuredClone());
+defineLazyWeb("Blob", () => loadBlobRuntime().Blob);
+defineLazyWeb("File", () => loadBlobRuntime().File);
+defineLazyWeb("FormData", () => loadFormDataRuntime().FormData);
+defineLazyWeb("TextDecoder", () => loadEncodingRuntime().TextDecoder);
+defineLazyWeb("TextDecoderStream", () => loadEncodingRuntime().TextDecoderStream);
+defineLazyWeb("TextEncoder", () => loadEncodingRuntime().TextEncoder);
+defineLazyWeb("TextEncoderStream", () => loadEncodingRuntime().TextEncoderStream);
+defineLazyWeb("ByteLengthQueuingStrategy", () => loadStreamsRuntime().ByteLengthQueuingStrategy);
+defineLazyWeb("CountQueuingStrategy", () => loadStreamsRuntime().CountQueuingStrategy);
+defineLazyWeb("ReadableByteStreamController", () => loadStreamsRuntime().ReadableByteStreamController);
+defineLazyWeb("ReadableStream", () => loadStreamsRuntime().ReadableStream);
+defineLazyWeb("ReadableStreamBYOBReader", () => loadStreamsRuntime().ReadableStreamBYOBReader);
+defineLazyWeb("ReadableStreamBYOBRequest", () => loadStreamsRuntime().ReadableStreamBYOBRequest);
+defineLazyWeb("ReadableStreamDefaultController", () => loadStreamsRuntime().ReadableStreamDefaultController);
+defineLazyWeb("ReadableStreamDefaultReader", () => loadStreamsRuntime().ReadableStreamDefaultReader);
+defineLazyWeb("TransformStream", () => loadStreamsRuntime().TransformStream);
+defineLazyWeb("TransformStreamDefaultController", () => loadStreamsRuntime().TransformStreamDefaultController);
+defineLazyWeb("WritableStream", () => loadStreamsRuntime().WritableStream);
+defineLazyWeb("WritableStreamDefaultController", () => loadStreamsRuntime().WritableStreamDefaultController);
+defineLazyWeb("WritableStreamDefaultWriter", () => loadStreamsRuntime().WritableStreamDefaultWriter);
 
 dd.web = ddRuntime;
 dd.webPrimordials = webPrimordials;
-dd.nativeStream = nativeStream;
-dd.claimNativeStream = claimNativeStream;
-dd.tryTakePreparedNativeStream = tryTakePreparedNativeStream;
-dd.fromBlobRef = fromBlobRef;
+dd.streamPrimordials = loadStreamPrimordials;
+dd.nativeStream = (source, make) => loadStreamsRuntime().nativeStream(source, make);
+dd.claimNativeStream = (stream, predicate) =>
+  loadedStreamsRuntime === null ? null : loadedStreamsRuntime.claimNativeStream(stream, predicate);
+dd.tryTakePreparedNativeStream = (stream, fn) =>
+  loadedStreamsRuntime === null ? false : loadedStreamsRuntime.tryTakePreparedNativeStream(stream, fn);
+dd.fromBlobRef = (ref, type) => loadBlobRuntime().fromBlobRef(ref, type);
 dd.takeStaticRequest = takeStaticRequest;
 dd.fromHostRequest = fromHostRequest;
 dd.tryPeekFastCacheRequest = tryPeekFastCacheRequest;
