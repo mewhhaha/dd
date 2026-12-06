@@ -4,446 +4,446 @@
   "rounds_by_runtime": {
     "dd": [
       {
-        "first_us": 1005.954,
+        "first_us": 612.158,
         "routes": {
           "/text": {
-            "p50_us": 48.694500000000005,
-            "p95_us": 93.24,
-            "rps": 16149.87862558719,
+            "p50_us": 52.9895,
+            "p95_us": 102.85,
+            "rps": 16499.944353937666,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.0975,
+              "tokio-rt-worker": 0.1018,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 18.278695
+              "dd-isolate-exec": 15.07027
             }
           },
           "/json": {
-            "p50_us": 70.88,
-            "p95_us": 128.84,
-            "rps": 12105.572455270969,
+            "p50_us": 67.8095,
+            "p95_us": 107.98,
+            "rps": 13731.049992453072,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.128475,
+              "tokio-rt-worker": 0.117175,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 39.498295
+              "dd-isolate-exec": 29.210215
             }
           }
         },
-        "idle_pss_kib": 26363,
-        "health_p50_us": 35.7095
+        "idle_pss_kib": 25754,
+        "health_p50_us": 37.079499999999996
       },
       {
-        "first_us": 615.516,
+        "first_us": 574.288,
         "routes": {
           "/text": {
-            "p50_us": 58.429500000000004,
-            "p95_us": 103.62,
-            "rps": 14001.220486389799,
+            "p50_us": 42.855000000000004,
+            "p95_us": 79.0,
+            "rps": 19737.45143415036,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.160975,
+              "tokio-rt-worker": 0.1014,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 19.63527
+              "dd-isolate-exec": 15.0777175
             }
           },
           "/json": {
-            "p50_us": 78.07,
-            "p95_us": 127.859,
-            "rps": 12052.086466248102,
+            "p50_us": 68.755,
+            "p95_us": 118.12,
+            "rps": 12948.168481568282,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.1329,
+              "tokio-rt-worker": 0.11675,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 36.6333375
+              "dd-isolate-exec": 35.364825
             }
           }
         },
-        "idle_pss_kib": 26667,
-        "health_p50_us": 35.105000000000004
+        "idle_pss_kib": 25418,
+        "health_p50_us": 43.015
       },
       {
-        "first_us": 1013.575,
+        "first_us": 624.788,
         "routes": {
           "/text": {
-            "p50_us": 58.114999999999995,
-            "p95_us": 92.329,
-            "rps": 15505.857473336806,
+            "p50_us": 44.39,
+            "p95_us": 84.339,
+            "rps": 19066.132262045492,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.109675,
+              "tokio-rt-worker": 0.10502500000000001,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 15.45553
+              "dd-isolate-exec": 16.5157675
             }
           },
           "/json": {
-            "p50_us": 88.739,
-            "p95_us": 130.679,
-            "rps": 10514.844094566512,
+            "p50_us": 67.07,
+            "p95_us": 131.39,
+            "rps": 13103.411270021275,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.14565,
+              "tokio-rt-worker": 0.12457499999999999,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 40.432615
+              "dd-isolate-exec": 32.0030375
             }
           }
         },
-        "idle_pss_kib": 26419,
-        "health_p50_us": 35.2545
+        "idle_pss_kib": 25286,
+        "health_p50_us": 53.7495
       },
       {
-        "first_us": 638.846,
+        "first_us": 908.596,
         "routes": {
           "/text": {
-            "p50_us": 55.629999999999995,
-            "p95_us": 116.909,
-            "rps": 14955.302153746712,
+            "p50_us": 54.4195,
+            "p95_us": 112.149,
+            "rps": 15231.40560475363,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.137275,
+              "tokio-rt-worker": 0.11485,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 17.7486625
+              "dd-isolate-exec": 18.5588025
             }
           },
           "/json": {
-            "p50_us": 73.8445,
-            "p95_us": 134.649,
-            "rps": 12121.471079912464,
+            "p50_us": 93.50450000000001,
+            "p95_us": 188.76,
+            "rps": 9104.126627476437,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.13535,
+              "tokio-rt-worker": 0.23702499999999999,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 37.387
+              "dd-isolate-exec": 48.4611125
             }
           }
         },
-        "idle_pss_kib": 26103,
-        "health_p50_us": 36.775000000000006
+        "idle_pss_kib": 25857,
+        "health_p50_us": 43.6345
       },
       {
-        "first_us": 774.226,
+        "first_us": 811.887,
         "routes": {
           "/text": {
-            "p50_us": 48.16,
-            "p95_us": 116.84,
-            "rps": 14624.900194196738,
+            "p50_us": 54.269999999999996,
+            "p95_us": 104.639,
+            "rps": 14327.205873925173,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.156025,
+              "tokio-rt-worker": 0.1502,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 16.56187
+              "dd-isolate-exec": 18.3367525
             }
           },
           "/json": {
-            "p50_us": 75.3945,
-            "p95_us": 148.839,
-            "rps": 10480.925658584685,
+            "p50_us": 68.89,
+            "p95_us": 118.13,
+            "rps": 13271.76869510278,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.17845,
+              "tokio-rt-worker": 0.10065,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 40.096845
+              "dd-isolate-exec": 35.065925
             }
           }
         },
-        "idle_pss_kib": 26281,
-        "health_p50_us": 48.679
+        "idle_pss_kib": 25863,
+        "health_p50_us": 35.35
       },
       {
-        "first_us": 575.387,
+        "first_us": 568.738,
         "routes": {
           "/text": {
-            "p50_us": 58.67,
-            "p95_us": 83.709,
-            "rps": 16488.85429710467,
+            "p50_us": 56.394999999999996,
+            "p95_us": 86.66,
+            "rps": 16889.674408879342,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.1257,
+              "tokio-rt-worker": 0.102275,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 15.23702
+              "dd-isolate-exec": 15.671995
             }
           },
           "/json": {
-            "p50_us": 83.239,
-            "p95_us": 129.88,
-            "rps": 10339.891625010905,
+            "p50_us": 90.71,
+            "p95_us": 142.149,
+            "rps": 10011.835240733953,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.17859999999999998,
+              "tokio-rt-worker": 0.1321525,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 47.8793225
+              "dd-isolate-exec": 35.3238425
             }
           }
         },
-        "idle_pss_kib": 26138,
-        "health_p50_us": 38.795
+        "idle_pss_kib": 25654,
+        "health_p50_us": 49.25
       },
       {
-        "first_us": 552.037,
+        "first_us": 585.157,
         "routes": {
           "/text": {
-            "p50_us": 50.83,
-            "p95_us": 103.57,
-            "rps": 14845.552255842904,
+            "p50_us": 70.925,
+            "p95_us": 112.869,
+            "rps": 13611.694296591197,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.10744999999999999,
+              "tokio-rt-worker": 0.15597499999999997,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 17.576465
+              "dd-isolate-exec": 20.2688175
             }
           },
           "/json": {
-            "p50_us": 81.715,
-            "p95_us": 130.269,
-            "rps": 11460.827107835925,
+            "p50_us": 79.5495,
+            "p95_us": 131.41,
+            "rps": 11239.246955842937,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.14115,
+              "tokio-rt-worker": 0.12125,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 44.26105
+              "dd-isolate-exec": 31.266725
             }
           }
         },
-        "idle_pss_kib": 26334,
-        "health_p50_us": 35.5045
+        "idle_pss_kib": 25873,
+        "health_p50_us": 57.6995
       },
       {
-        "first_us": 591.217,
+        "first_us": 615.458,
         "routes": {
           "/text": {
-            "p50_us": 67.68,
-            "p95_us": 94.16,
-            "rps": 14003.445827914875,
+            "p50_us": 49.805,
+            "p95_us": 87.179,
+            "rps": 16963.385253873388,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.1251,
+              "tokio-rt-worker": 0.10427499999999999,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 15.9050425
+              "dd-isolate-exec": 16.643575
             }
           },
           "/json": {
-            "p50_us": 83.89,
-            "p95_us": 137.769,
-            "rps": 10132.720911681432,
+            "p50_us": 74.495,
+            "p95_us": 123.52,
+            "rps": 12073.92587110583,
             "cpu_us_per_request_by_thread": {
               "dd_server": 0.0,
-              "tokio-rt-worker": 0.174425,
+              "tokio-rt-worker": 0.1186,
               "dd-runtime": 0.0,
-              "dd-isolate-exec": 37.788285
+              "dd-isolate-exec": 39.22269
             }
           }
         },
-        "idle_pss_kib": 25938,
-        "health_p50_us": 34.905
+        "idle_pss_kib": 25926,
+        "health_p50_us": 39.9645
       }
     ],
     "workerd": [
       {
-        "first_us": 698.256,
+        "first_us": 771.816,
         "routes": {
           "/text": {
-            "p50_us": 67.465,
-            "p95_us": 114.789,
-            "rps": 12813.20108230547,
+            "p50_us": 64.515,
+            "p95_us": 124.989,
+            "rps": 13029.773912900717,
             "cpu_us_per_request_by_thread": {
-              "workerd": 46.270195,
+              "workerd": 44.2666375,
               "tcmalloc-bg": 0.0,
               "V8 DefaultWorke": 0.0
             }
           },
           "/json": {
-            "p50_us": 74.265,
-            "p95_us": 114.539,
-            "rps": 11807.132033165408,
+            "p50_us": 78.52000000000001,
+            "p95_us": 138.81,
+            "rps": 11300.040569970657,
             "cpu_us_per_request_by_thread": {
-              "workerd": 51.58111,
+              "workerd": 53.9307675,
               "tcmalloc-bg": 0.0,
-              "V8 DefaultWorke": 0.856125
+              "V8 DefaultWorke": 0.736225
             }
           }
         },
-        "idle_pss_kib": 68934
+        "idle_pss_kib": 70009
       },
       {
-        "first_us": 530.777,
+        "first_us": 873.496,
         "routes": {
           "/text": {
-            "p50_us": 60.3595,
-            "p95_us": 140.779,
-            "rps": 11685.09293840913,
+            "p50_us": 67.415,
+            "p95_us": 155.19,
+            "rps": 12452.832561766205,
             "cpu_us_per_request_by_thread": {
-              "workerd": 42.7482275,
+              "workerd": 44.14072,
               "tcmalloc-bg": 0.0,
               "V8 DefaultWorke": 0.0
             }
           },
           "/json": {
-            "p50_us": 78.38499999999999,
-            "p95_us": 150.709,
-            "rps": 10880.574703251366,
+            "p50_us": 67.6,
+            "p95_us": 137.16,
+            "rps": 12519.155873380756,
             "cpu_us_per_request_by_thread": {
-              "workerd": 56.121505,
+              "workerd": 50.9773375,
               "tcmalloc-bg": 0.0,
-              "V8 DefaultWorke": 0.499375
+              "V8 DefaultWorke": 0.8280000000000001
             }
           }
         },
-        "idle_pss_kib": 70923
+        "idle_pss_kib": 69495
       },
       {
-        "first_us": 640.666,
+        "first_us": 1053.936,
         "routes": {
           "/text": {
-            "p50_us": 84.63499999999999,
-            "p95_us": 140.259,
-            "rps": 10966.022710742694,
+            "p50_us": 75.89,
+            "p95_us": 178.079,
+            "rps": 9930.068978727657,
             "cpu_us_per_request_by_thread": {
-              "workerd": 42.067215,
+              "workerd": 50.8764975,
               "tcmalloc-bg": 0.0,
               "V8 DefaultWorke": 0.0
             }
           },
           "/json": {
-            "p50_us": 85.729,
-            "p95_us": 131.119,
-            "rps": 10974.880528822423,
+            "p50_us": 81.77950000000001,
+            "p95_us": 158.36,
+            "rps": 10558.691237550676,
             "cpu_us_per_request_by_thread": {
-              "workerd": 60.6489175,
+              "workerd": 55.94645,
               "tcmalloc-bg": 0.0,
-              "V8 DefaultWorke": 0.7854
+              "V8 DefaultWorke": 0.9082250000000001
             }
           }
         },
-        "idle_pss_kib": 72149
+        "idle_pss_kib": 71551
       },
       {
-        "first_us": 620.307,
+        "first_us": 733.207,
         "routes": {
           "/text": {
-            "p50_us": 59.0,
-            "p95_us": 109.349,
-            "rps": 14742.051325483633,
+            "p50_us": 71.0895,
+            "p95_us": 117.81,
+            "rps": 13128.044844876069,
             "cpu_us_per_request_by_thread": {
-              "workerd": 41.5245225,
+              "workerd": 42.924445,
               "tcmalloc-bg": 0.0,
               "V8 DefaultWorke": 0.0
             }
           },
           "/json": {
-            "p50_us": 68.3445,
-            "p95_us": 128.33,
-            "rps": 13123.213623050584,
+            "p50_us": 89.4645,
+            "p95_us": 163.829,
+            "rps": 9444.802402455498,
             "cpu_us_per_request_by_thread": {
-              "workerd": 51.4974,
+              "workerd": 59.6491575,
               "tcmalloc-bg": 0.0,
-              "V8 DefaultWorke": 0.51365
+              "V8 DefaultWorke": 0.8368
             }
           }
         },
-        "idle_pss_kib": 70190
+        "idle_pss_kib": 70041
       },
       {
-        "first_us": 639.646,
+        "first_us": 519.038,
         "routes": {
           "/text": {
-            "p50_us": 81.4445,
-            "p95_us": 159.369,
-            "rps": 10395.224891074935,
+            "p50_us": 78.8745,
+            "p95_us": 124.659,
+            "rps": 12296.253386926144,
             "cpu_us_per_request_by_thread": {
-              "workerd": 51.2211325,
+              "workerd": 48.1861325,
               "tcmalloc-bg": 0.0,
               "V8 DefaultWorke": 0.0
             }
           },
           "/json": {
-            "p50_us": 82.274,
-            "p95_us": 180.199,
-            "rps": 9547.715639812237,
+            "p50_us": 82.4145,
+            "p95_us": 141.04,
+            "rps": 10816.620797884789,
             "cpu_us_per_request_by_thread": {
-              "workerd": 56.36602,
+              "workerd": 55.235925,
               "tcmalloc-bg": 0.0,
-              "V8 DefaultWorke": 0.5032
+              "V8 DefaultWorke": 0.8485750000000001
             }
           }
         },
-        "idle_pss_kib": 69535
+        "idle_pss_kib": 70209
       },
       {
-        "first_us": 790.116,
+        "first_us": 607.808,
         "routes": {
           "/text": {
-            "p50_us": 113.804,
-            "p95_us": 187.599,
-            "rps": 7836.841812309637,
+            "p50_us": 71.88499999999999,
+            "p95_us": 177.67,
+            "rps": 11107.217105914062,
             "cpu_us_per_request_by_thread": {
-              "workerd": 56.7219725,
+              "workerd": 47.577155,
               "tcmalloc-bg": 0.0,
               "V8 DefaultWorke": 0.0
             }
           },
           "/json": {
-            "p50_us": 76.60499999999999,
-            "p95_us": 138.809,
-            "rps": 9824.556991076159,
+            "p50_us": 71.8095,
+            "p95_us": 130.139,
+            "rps": 12050.14148221741,
             "cpu_us_per_request_by_thread": {
-              "workerd": 63.151905,
+              "workerd": 53.70758,
               "tcmalloc-bg": 0.0,
-              "V8 DefaultWorke": 0.68655
+              "V8 DefaultWorke": 0.7730049999999999
             }
           }
         },
-        "idle_pss_kib": 70367
+        "idle_pss_kib": 72077
       },
       {
-        "first_us": 781.016,
+        "first_us": 813.747,
         "routes": {
           "/text": {
-            "p50_us": 81.479,
-            "p95_us": 138.869,
-            "rps": 9967.022362285465,
+            "p50_us": 86.6345,
+            "p95_us": 151.469,
+            "rps": 9595.372957633861,
             "cpu_us_per_request_by_thread": {
-              "workerd": 52.0490125,
+              "workerd": 58.109735,
               "tcmalloc-bg": 0.0,
               "V8 DefaultWorke": 0.0
             }
           },
           "/json": {
-            "p50_us": 83.2245,
-            "p95_us": 137.739,
-            "rps": 11124.12355463915,
+            "p50_us": 112.23949999999999,
+            "p95_us": 186.399,
+            "rps": 8296.470386972684,
             "cpu_us_per_request_by_thread": {
-              "workerd": 54.6295225,
+              "workerd": 73.41882,
               "tcmalloc-bg": 0.0,
-              "V8 DefaultWorke": 0.754075
+              "V8 DefaultWorke": 1.08635
             }
           }
         },
-        "idle_pss_kib": 71033
+        "idle_pss_kib": 70035
       },
       {
-        "first_us": 938.865,
+        "first_us": 1063.096,
         "routes": {
           "/text": {
-            "p50_us": 97.604,
-            "p95_us": 168.119,
-            "rps": 9113.334729344326,
+            "p50_us": 80.4945,
+            "p95_us": 118.799,
+            "rps": 11449.089833136672,
             "cpu_us_per_request_by_thread": {
-              "workerd": 54.7807925,
+              "workerd": 52.821725,
               "tcmalloc-bg": 0.0,
               "V8 DefaultWorke": 0.0
             }
           },
           "/json": {
-            "p50_us": 98.61,
-            "p95_us": 157.469,
-            "rps": 9824.294217177272,
+            "p50_us": 93.4995,
+            "p95_us": 177.81,
+            "rps": 9152.29394239409,
             "cpu_us_per_request_by_thread": {
-              "workerd": 62.2358475,
+              "workerd": 65.75902,
               "tcmalloc-bg": 0.0,
-              "V8 DefaultWorke": 0.747275
+              "V8 DefaultWorke": 0.6681524999999999
             }
           }
         },
-        "idle_pss_kib": 72436
+        "idle_pss_kib": 70265
       }
     ]
   }

@@ -31,11 +31,11 @@ See the [worker examples](examples/), [architecture](docs/architecture.md), [Vit
 
 Eight rotated rounds of the same JavaScript worker on an AMD Ryzen 7 7800X3D (`taskset -c 4-7`, `dist` profile, default settings), comparing `dd` against `workerd 2026-11-27`. First request is timed after deployment and TCP readiness on a fresh connection; idle PSS covers the server process tree 250 ms after the last connection closes.
 
-![dd vs workerd benchmark. Warm /text median is 56.9 µs for dd vs 81.5 µs for workerd (1.43x faster, -65% server CPU, +40% req/s), /json median is 79.9 vs 80.3 µs (-30% server CPU, -6% p95), first text request is 0.63 vs 0.67 ms, and idle PSS is 25.7 vs 69.0 MiB.](benchmarks/worker-http/dd-vs-workerd.svg)
+![dd vs workerd benchmark. Warm /text median is 53.6 µs for dd vs 73.9 µs for workerd (1.38x faster, -65% server CPU, +41% req/s), /json median is 71.7 vs 82.1 µs (1.15x faster, -37% server CPU, -15% p95, +17% req/s), first text request is 0.61 vs 0.79 ms (-23%), and idle PSS is 25.2 vs 68.5 MiB (-63%).](benchmarks/worker-http/dd-vs-workerd.svg)
 
 A 3-round rotated scaling and concurrency suite (`taskset -c 4-11`, `dist` profile, default settings) compares `dd` against `workerd 2026-11-27` across 48 distinct workers (`c=8`), `POST /echo` JSON bodies, worker-to-worker service bindings, and 32-client I/O egress against a 15 ms origin:
 
-![dd vs workerd scaling and concurrency benchmark. Across 48 distinct workers at c=8, dd reaches 8.76k req/s (1.29x RPS); POST /echo beats workerd sequentially (115 vs 121 µs p50, 7.98k vs 7.11k req/s) and tracks within 3% RPS at c=8 (9.82k vs 10.08k req/s, 2.29 vs 2.30 ms p99); I/O egress c=32 cuts p95 by 21% (25.8 vs 32.8 ms) and matches RPS (1,765 vs 1,761 req/s); workerd leads on same-event-loop service bindings and 48-worker resident RAM.](benchmarks/worker-http/scaling-vs-workerd.svg)
+![dd vs workerd scaling and concurrency benchmark. Across 48 distinct workers at c=8, dd reaches 11.39k req/s (1.27x RPS) and cuts p95 by 6% (1.22 vs 1.30 ms); I/O egress c=32 beats workerd on p95 (-22%, 23.9 vs 30.8 ms), p99 (-12%, 27.7 vs 31.6 ms), and RPS (1,822 vs 1,779 /s); POST /echo matches seq p95 (165 vs 164 µs) and c=8 p99 (1.60 vs 1.59 ms) within 9–10% RPS; service bindings beat workerd on c=8 p99 (2.25 vs 2.31 ms) and track within 15–21% p50; after 5s idle, dd hibernates 48 parked workers to 86.5 MiB in RAM (44.8 MiB on disk) vs 162.9 MiB for workerd.](benchmarks/worker-http/scaling-vs-workerd.svg)
 
 [Compact HTTP chart](benchmarks/worker-http/comparison.svg) · [dd baseline-to-current scaling chart](benchmarks/worker-http/scaling.svg) · [Method and measurements](benchmarks/worker-http/)
 

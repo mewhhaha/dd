@@ -13,7 +13,7 @@ taskset -c 4-7 python3 -B benchmarks/worker-http/run.py \
   --thread-cpu --output /tmp/worker-http.json
 ```
 
-The December 6, 2026 run ([results.json](results.json), rendered in [dd-vs-workerd.svg](dd-vs-workerd.svg) and [comparison.svg](comparison.svg)) used Linux x86-64 on an AMD Ryzen 7 7800X3D (`taskset -c 4-7`), `dist` profile with default runtime settings (multiplexed isolate executor pool, auto-precompiled plain JS, 1 MiB initial GC heap, lock-free `DirectPool` + HTTP/1.1 & HTTP/2 fast paths, busy-aware idle GC, Scriptw `988ee157`, wtime `c994c4b2`), and `workerd 2026-11-27`. Across 8 rotated rounds, `dd` measured **56.9 µs** `/text` p50 (`98.9 µs` p95, `17.2 µs` server CPU, `14,900 req/s`) vs `workerd` **81.5 µs** (`140.5 µs` p95, `48.7 µs` CPU, `10,681 req/s`), **79.9 µs** `/json` p50 (`130.5 µs` p95, `40.0 µs` CPU, `10,988 req/s`) vs **80.3 µs** (`138.3 µs` p95, `56.7 µs` CPU, `10,928 req/s`), **0.63 ms** first text request vs **0.67 ms**, and **25.7 MiB** idle PSS vs **69.0 MiB**. Adjust the CPU set to match the machine.
+The December 6, 2026 run ([results.json](results.json), rendered in [dd-vs-workerd.svg](dd-vs-workerd.svg) and [comparison.svg](comparison.svg)) used Linux x86-64 on an AMD Ryzen 7 7800X3D (`taskset -c 4-7`), `dist` profile with default runtime settings (multiplexed isolate executor pool, auto-precompiled plain JS, lazy Web APIs, 1 MiB initial GC heap, lock-free `DirectPool` + HTTP/1.1 & HTTP/2 fast paths, busy-aware idle GC, debounced allocator trim, Scriptw `988ee157`, wtime `c994c4b2`), and `workerd 2026-11-27`. Across 8 rotated rounds, `dd` measured **53.6 µs** `/text` p50 (`95.0 µs` p95, `16.7 µs` server CPU, `16,695 req/s`) vs `workerd` **73.9 µs** (`138.2 µs` p95, `47.9 µs` CPU, `11,873 req/s`), **71.7 µs** `/json` p50 (`127.5 µs` p95, `35.3 µs` CPU, `12,511 req/s`) vs **82.1 µs** (`149.7 µs` p95, `56.5 µs` CPU, `10,688 req/s`), **0.61 ms** first text request vs **0.79 ms**, and **25.2 MiB** idle PSS vs **68.5 MiB**. Adjust the CPU set to match the machine.
 
 Each round starts fresh processes and rotates runtime order. Each route gets 80 warmups followed by 400 sequential requests on one persistent HTTP/1.1 connection. Timing includes the client, loopback, routing and worker response. The charts report the median across rounds for each percentile. The p95 is the time within which 95% of requests completed in that round. Startup, saturation throughput and hibernation require separate measurements. For size-constrained deployments, building runtime-only `dd_server` with `--profile dist-small --no-default-features --features dd_server/websocket,dd_server/otel,dd_server/external-assets` produces a 23.2 MiB `dd_server` binary plus 63 MiB of companion assets (0.54 ms first request, 44.1 µs text p50, 58.6 µs JSON p50, and 29.9 MiB idle PSS across three quiet rounds on the same cores).
 
@@ -173,13 +173,14 @@ taskset -c 4-11 python3 -B benchmarks/worker-http/run_scaling.py \
 
 | Workload | `dd` (`dist`) | `workerd 2026-11-27` | Delta |
 | --- | ---: | ---: | ---: |
-| 48 distinct workers (`c=8`) p50 / p95 / RPS | 566 µs / 2.14 ms / **8,764 /s** | 455 µs / 1.48 ms / 6,768 /s | **1.29× RPS** (+25% p50, +45% p95) |
-| `POST /echo` seq p50 / p95 / RPS | **115 µs** / **179 µs** / **7,982 /s** | 121 µs / 183 µs / 7,108 /s | **-5% p50, -2% p95, +12% RPS** |
-| `POST /echo` `c=8` p50 / p99 / RPS | 680 µs / **2.29 ms** / 9,815 /s | 655 µs / 2.30 ms / 10,075 /s | **-1% p99**, +4% p50, -3% RPS |
-| I/O egress (`c=32`, 15 ms origin) p50 / p95 / p99 / RPS | 15.8 ms / **25.8 ms** / **27.9 ms** / **1,765 /s** | 15.6 ms / 32.8 ms / 34.4 ms / 1,761 /s | **-21% p95, -19% p99**, parity p50 & RPS |
-| Service binding seq p50 / RPS | 171 µs / 5,351 /s | 130 µs / 6,390 /s | workerd leads (+32% p50, -16% RPS) |
-| Service binding `c=8` p50 / RPS | 610 µs / 9,646 /s | 495 µs / 12,368 /s | workerd leads (+23% p50, -22% RPS) |
-| 48-worker resident PSS / OS threads | 398 MiB / 20 threads | 162 MiB / 17 threads | `dd` cap=8 drops idle PSS to ~85 MiB |
+| 48 distinct workers (`c=8`) p50 / p95 / RPS | 488 µs / **1.22 ms** / **11,385 /s** | 373 µs / 1.30 ms / 8,942 /s | **1.27× RPS, -6% p95** (+31% p50) |
+| `POST /echo` seq p50 / p95 / RPS | 115.5 µs / 165.0 µs / 8,381 /s | 96.0 µs / 164.4 µs / 9,199 /s | parity p95, +20% p50, -9% RPS |
+| `POST /echo` `c=8` p50 / p99 / RPS | 559 µs / 1.60 ms / 12,797 /s | 489 µs / 1.59 ms / 14,293 /s | parity p99, +14% p50, -10% RPS |
+| I/O egress (`c=32`, 15 ms origin) p50 / p95 / p99 / RPS | **15.5 ms** / **23.9 ms** / **27.7 ms** / **1,822 /s** | 15.5 ms / 30.8 ms / 31.6 ms / 1,779 /s | **-22% p95, -12% p99, +2% RPS** |
+| Service binding seq p50 / RPS | 167.5 µs / 5,842 /s | 138.8 µs / 6,963 /s | workerd leads (+21% p50, -16% RPS) |
+| Service binding `c=8` p50 / p99 / RPS | 545 µs / **2.25 ms** / 10,908 /s | 475 µs / 2.31 ms / 13,274 /s | **-2% p99**, +15% p50, -18% RPS |
+| 48-worker resident PSS (active / 0.5 s idle) / threads | 264 / 262 MiB / 20 threads | 163 / 163 MiB / 17 threads | **-136 MiB** vs prior `dd`; see idle hibernation below |
+| 48-worker idle hibernation (after 5 s idle, RAM / disk) | **86.5 MiB** / **44.8 MiB** | 163 MiB (stays resident) | **1.88×–3.63× lower RAM** (~26–30 ms wake) |
 
 ### `dd` baseline (`8f14807`) vs current
 
@@ -189,22 +190,23 @@ The December 6, 2026 before/after comparison ([scaling-results.json](scaling-res
 
 | Workload | Baseline (`8f14807`) | Current | Change |
 | --- | ---: | ---: | ---: |
-| `POST /echo` seq p50 / RPS | 405.0 µs / 2,187 /s | **119.7 µs** / **7,150 /s** | **3.38× faster p50, 3.27× RPS** |
-| `POST /echo` `c=8` p50 / p99 / RPS | 953.7 µs / 2.88 ms / 7,072 /s | **688.7 µs** / **2.19 ms** / **9,977 /s** | **1.38× p50, -24% p99, +41% RPS** |
-| Service binding seq p50 / RPS | 491.7 µs / 1,743 /s | **199.4 µs** / **4,313 /s** | **2.47× faster p50, 2.47× RPS** |
-| Service binding `c=8` p50 / p99 / RPS | 1,660 µs / 7.76 ms / 4,036 /s | **562.8 µs** / **3.72 ms** / **8,078 /s** | **2.95× p50, -52% p99, 2.00× RPS** |
-| 48 workers (default) deploy | 953.3 ms | **685.9 ms** | **-28%** |
-| 48 workers (default) `c=8` p50 / p99 / RPS | 4,209 µs / 9.36 ms / 1,690 /s | **606.2 µs** / **3.17 ms** / **9,222 /s** | **6.94× p50, -66% p99, 5.46× RPS** (20 threads) |
-| 48 workers (default) restore boot | 848.1 ms | **200.1 ms** | **4.24× faster** |
-| 48 workers (`cap=8`) deploy / restore | 886.9 ms / 848.9 ms | **651.4 ms** / **194.4 ms** | **-27% deploy, 4.37× faster boot** |
-| 48 workers (`cap=8`) p99 / active PSS / idle PSS | 10.26 ms / 99.9 MiB / 90.9 MiB | **8.01 ms** / **91.4 MiB** / **85.2 MiB** | **-22% p99, -8% active RAM, -6% idle RAM** |
-| Heavy-init churn (6 workers, `cap=2`) p50 / RPS | 27.39 ms / 127 /s | **3.42 ms** / **1,046 /s** | **8.01× p50, 8.23× RPS** |
-| I/O egress (`c=32`, 1 isolate, 15 ms origin) p50 / p99 / RPS | 127.0 ms / 153.5 ms / 244 /s | **16.0 ms** / **43.8 ms** / **1,579 /s** | **7.95× p50, -71% p99, 6.47× RPS** |
-| I/O egress (`c=32`, default, 15 ms origin) p50 / p99 / RPS | 16.1 ms / 46.1 ms / 1,529 /s | **15.7 ms** / **37.7 ms** / **1,662 /s** | **-3% p50, -18% p99, +9% RPS** |
+| `POST /echo` seq p50 / RPS | 392.2 µs / 2,432 /s | **101.9 µs** / **8,932 /s** | **3.85× faster p50, 3.67× RPS** |
+| `POST /echo` `c=8` p50 / p99 / RPS | 864.0 µs / 2.33 ms / 7,905 /s | **560.9 µs** / **1.28 ms** / **12,392 /s** | **1.54× p50, -45% p99, +57% RPS** |
+| Service binding seq p50 / RPS | 511.0 µs / 1,908 /s | **156.3 µs** / **5,972 /s** | **3.27× faster p50, 3.13× RPS** |
+| Service binding `c=8` p50 / p99 / RPS | 1,510 µs / 7.20 ms / 3,970 /s | **570.5 µs** / **1.51 ms** / **11,655 /s** | **2.65× p50, -79% p99, 2.94× RPS** |
+| 48 workers (default) deploy | 923.1 ms | **576.1 ms** | **-38%** |
+| 48 workers (default) `c=8` p50 / p99 / RPS | 4,390 µs / 11.05 ms / 1,548 /s | **480.9 µs** / **1.59 ms** / **13,328 /s** | **9.13× p50, -86% p99, 8.61× RPS** (20 threads) |
+| 48 workers (default) restore boot | 917.2 ms | **186.6 ms** | **4.92× faster** |
+| 48 workers (`cap=8`) deploy / restore | 911.9 ms / 757.4 ms | **603.1 ms** / **166.8 ms** | **-34% deploy, 4.54× faster boot** |
+| 48 workers (`cap=8`) p99 / active PSS / idle PSS | 9.56 ms / 99.3 MiB / 90.5 MiB | **7.93 ms** / **85.3 MiB** / **78.7 MiB** | **-17% p99, -14% active RAM, -13% idle RAM** |
+| Heavy-init churn (6 workers, `cap=2`) p50 / RPS | 3.94 ms / 794 /s | **2.95 ms** / **1,118 /s** | **1.33× p50, 1.41× RPS** |
+| I/O egress (`c=32`, 1 isolate, 15 ms origin) p50 / p99 / RPS | 126.4 ms / 156.5 ms / 245 /s | **15.8 ms** / **39.1 ms** / **1,663 /s** | **8.00× p50, -75% p99, 6.80× RPS** |
+| I/O egress (`c=32`, default, 15 ms origin) p50 / p99 / RPS | 16.4 ms / 54.1 ms / 1,459 /s | **15.6 ms** / **35.2 ms** / **1,712 /s** | **-5% p50, -35% p99, +17% RPS** |
 
 Key architectural changes driving these numbers:
-- **Multiplexed isolate executor pool & busy-aware GC**: isolates multiplex over a bounded pool of OS executor threads (`available_parallelism().clamp(2, 8)`), scaling default global isolate density to `8 × CPUs` (clamped `32–128`) without 1:1 thread explosion, and deferring idle GC turns whenever a sibling isolate on the same executor thread is actively serving a request.
+- **Multiplexed isolate executor pool, scale-up hysteresis & busy-aware GC**: isolates multiplex over a bounded pool of OS executor threads (`available_parallelism().clamp(2, 8)`), scaling default global isolate density to `8 × CPUs` (clamped `32–128`) without 1:1 thread explosion. `DirectPool` scale-up hysteresis (`busy_streak`) and a multi-tenant oversubscription guard prevent transient overlaps from spawning redundant isolates across 48 tenants (-136 MiB RAM), while idle GC defers whenever a sibling isolate on the same executor thread is active.
 - **Packed `POST` + lock-free `DirectPool` fast paths**: buffered `POST`/`PUT`/`PATCH`/`DELETE`/`OPTIONS` bodies (`<= 64 KiB`) bypass Hyper/coordinator queuing via `fast_http1` (and HTTP/2 direct dispatch) + `DirectPool`, enter JS through the scalar packed entrypoint using a pending prepared-body slot, decode text in a single host call (`op_http_body_take_text`) without `FinalizationRegistry` overhead, and cache parsed hosts in a 64-entry per-connection LRU route cache.
-- **Direct service bindings with inline replies**: service fetches dispatch directly to warm target isolates (bypassing the runtime coordinator), skip per-call `AbortController`/cancellation-channel allocation when no caller signal is passed, avoid `new URL()` on canonical HTTP URLs, and inline valid non-BOM UTF-8 replies (`<= 16 KiB`) directly in `ServiceFetchReply`.
+- **Co-located deferred service bindings & single-entry async settlement**: JS service-binding callers and callees co-locate onto the same executor slot, reuse thread-local `LocalReplySlot` channels, skip per-call abort/timer setup when no caller signal is passed, and execute parked sibling callees top-level on the executor thread's cached fiber right after the caller unwinds (zero reentrant OS thread spawns, zero cross-thread wakeups). Compact string replies avoid JSON object serialization/parsing, and `dd_v8::deliver_async_result` settles async ops in one `call_with_host_arguments` entry with `checkpoint_has_no_work` microtask guards.
 - **Fused outbound `fetch` & concurrent I/O**: simple outbound `GET` fetches fuse `prepare + send` into one `op_http_fetch` host call, drain small bodies in one `op_http_response_take_text` / `op_http_response_take_bytes` op without constructing a `ReadableStream`, share a `SharedEgressPool` (HTTP/1.1 & HTTP/2 connection reuse across isolates), and allow 16 concurrent in-flight requests per isolate.
+- **Lazy Web APIs, debounced allocator trim & idle-worker hibernation**: heavy Web APIs (`streams`, `blob`, `form_data`, `encoding`, `structured_clone`) load lazily outside the bootstrap heap snapshot, debounced `malloc_trim(0)` reclaims retained allocator arenas when traffic or isolates go idle, and idle isolates automatically hibernate into compressed `DDHB0001` images after 5 s (`--runtime-idle-hibernate-after-ms` / `DD_RUNTIME_IDLE_HIBERNATE_AFTER_MS`), shrinking 48 parked workers to 86.5 MiB in RAM (44.8 MiB on disk) while preserving JS heap state across ~26–30 ms wakes.
 - **Auto-precompiled JS, memory density & deploy throughput**: plain JS workers auto-precompile into a shared lock-free `CompiledPrecompiledWorker` cache, initial GC heap starts at `1 MiB`, empty binding configs & redundant packed-text setup are skipped on cold start, heavy-init workers (`>= 15 ms` init) reuse bounded warm heap snapshots across evictions, `DeploymentValidator` runs on pooled threads (auto-exiting after 200 ms idle), persisted workers restore in parallel, and host `.text` page reclamation is debounced.

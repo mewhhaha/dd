@@ -309,8 +309,8 @@ def main():
   <line x1="32" y1="74" x2="948" y2="74" stroke="#e2e8f0" stroke-width="1"/>
 {chr(10).join(kpi_svg)}
 {chr(10).join(panels)}
-  <text x="32" y="736" font-size="10.5" fill="#64748b">Key changes: multiplexed isolate executor pool, packed POST + DirectPool fast paths, inline service bindings, fused outbound fetch,</text>
-  <text x="32" y="753" font-size="10.5" fill="#64748b">auto-precompiled JS, 1 MiB initial GC heap, busy-aware idle GC, shared egress pool, warm heavy-init snapshots, and LRU route cache.</text>
+  <text x="32" y="736" font-size="10.5" fill="#64748b">Key changes: multiplexed isolate executors with scale-up hysteresis, packed POST + DirectPool, co-located deferred service bindings,</text>
+  <text x="32" y="753" font-size="10.5" fill="#64748b">single-entry async settlement, lazy Web APIs, debounced allocator trim, idle hibernation, auto-precompiled JS, and warm heavy-init snapshots.</text>
 </svg>
 """
     args.output.write_text(svg)

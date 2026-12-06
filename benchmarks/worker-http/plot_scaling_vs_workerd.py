@@ -99,7 +99,7 @@ def main():
             "POST /ECHO SEQ",
             f"{d['post_echo_seq']['p50_us']:.0f} µs",
             f"+{post_rps_pct}% RPS" if post_rps_pct >= 0 else f"{post_rps_pct}% RPS",
-            f"{d['post_echo_seq']['rps'] / 1000:.2f}k vs {w['post_echo_seq']['rps'] / 1000:.2f}k /s · p50 {post_p50_pct}%",
+            f"{d['post_echo_seq']['rps'] / 1000:.2f}k vs {w['post_echo_seq']['rps'] / 1000:.2f}k /s · p50 {'+' if post_p50_pct > 0 else ''}{post_p50_pct}%",
             post_rps_pct >= 0,
         ),
         (
@@ -214,7 +214,7 @@ def main():
 {chr(10).join(kpi_svg)}
 {chr(10).join(panels)}
   <text x="32" y="646" font-size="10.5" fill="#64748b">Default settings for both runtimes: dd multiplexes 48 separate Wasmtime stores across an 8-thread executor pool (1 Host-routed listener);</text>
-  <text x="32" y="663" font-size="10.5" fill="#64748b">workerd runs 48 services on 48 direct sockets in one event loop. Capping dd to 8 live slots reduces 48-worker idle PSS to ~85 MiB.</text>
+  <text x="32" y="663" font-size="10.5" fill="#64748b">workerd runs 48 services on 48 direct sockets. After 5s idle, dd hibernates parked workers to 86.5 MiB in RAM (44.8 MiB on disk), waking in ~26 ms.</text>
 </svg>
 """
     args.output.write_text(svg)

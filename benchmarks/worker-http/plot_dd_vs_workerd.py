@@ -187,7 +187,7 @@ def main():
             497, 482, "Binary footprint (Linux x86-64)", "lower is better",
             [
                 {"label": "Runtime", "dd": 23.2, "w": 149.4, "dd_str": "23.2 MiB", "w_str": "149.4 MiB", "badge": "-84%"},
-                {"label": "All-in-one", "dd": 152.6, "w": 149.4, "dd_str": "152.6 MiB", "w_str": "149.4 MiB", "badge": "+2%", "positive": False},
+                {"label": "All-in-one", "dd": 153.1, "w": 149.4, "dd_str": "153.1 MiB", "w_str": "149.4 MiB", "badge": "+2%", "positive": False},
             ],
             shared_max=155.0,
         ),
@@ -210,8 +210,8 @@ def main():
   <line x1="32" y1="74" x2="948" y2="74" stroke="#e2e8f0" stroke-width="1"/>
 {chr(10).join(kpi_svg)}
 {chr(10).join(panels)}
-  <text x="32" y="646" font-size="10.5" fill="#64748b">Measured with benchmarks/worker-http/run.py (dist profile, default settings, auto-precompiled JS, 1 MiB initial GC heap, pooled isolate executors).</text>
-  <text x="32" y="663" font-size="10.5" fill="#64748b">Runtime-only dist-small binary is 23.2 MiB (+ 63 MiB companion assets); all-in-one dist dd_server (with bundled compiler + bootstrap) is 152.6 MiB.</text>
+  <text x="32" y="646" font-size="10.5" fill="#64748b">Measured with benchmarks/worker-http/run.py (dist profile, default settings, auto-precompiled JS, lazy Web APIs, 1 MiB GC heap, pooled executors).</text>
+  <text x="32" y="663" font-size="10.5" fill="#64748b">Runtime-only dist-small binary is 23.2 MiB (+ 63 MiB companion assets); all-in-one dist dd_server (with bundled compiler + bootstrap) is 153.1 MiB.</text>
 </svg>
 """
     args.output.write_text(svg)
