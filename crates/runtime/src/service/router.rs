@@ -221,6 +221,47 @@ impl RuntimeCommandSender {
         }
     }
 
+    pub(crate) fn try_dispatch_direct_internal_stream_local_only(
+        &self,
+        target_worker: &str,
+        method: &str,
+        url: &str,
+    ) -> Option<DirectInternalDispatch> {
+        if self.coordinator.is_closed() || !matches!(self.lane, CommandLane::Internal) {
+            return None;
+        }
+        let bytes = method.len().saturating_add(url.len()).saturating_add(64);
+        if !self.admission.can_admit_direct(bytes) {
+            return None;
+        }
+        let routes = self.routes.snapshot.load();
+        let entry = routes.get(target_worker)?;
+        let direct_guard = entry.direct.load();
+        let direct_pool = direct_guard.as_ref()?;
+        let runtime_request_id = next_runtime_token_compact("svc");
+        let (ready_tx, ready_rx) = local_execution::service_reply_channel();
+        let dispatched = direct_pool.try_dispatch_local_only(
+            runtime_request_id.clone(),
+            method,
+            url,
+            ready_tx,
+        )?;
+        if dispatched.request_scale_up {
+            let _ = entry.internal.try_send(RuntimeCommand::ScaleUpHint {
+                worker_name: direct_pool.worker_name.as_ref().to_owned(),
+                generation: direct_pool.generation,
+            });
+        }
+        Some(DirectInternalDispatch {
+            runtime_request_id,
+            ready_rx,
+            isolate: dispatched.isolate,
+            wall_timeout: direct_pool.request_wall_timeout,
+            max_response_body_bytes: direct_pool.max_response_body_bytes,
+            deferred_local: dispatched.deferred_local,
+        })
+    }
+
     #[allow(clippy::result_large_err)]
     pub(crate) fn try_dispatch_direct_public_stream(
         &self,

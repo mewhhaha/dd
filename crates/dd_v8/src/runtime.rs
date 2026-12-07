@@ -1172,7 +1172,7 @@ struct RuntimeState {
     ops: Vec<OpDecl>,
     pending_ops: RefCell<FuturesUnordered<PendingOp>>,
     pending_meta: RefCell<HashMap<u32, PendingIoTicket>>,
-    next_pending_id: RefCell<u32>,
+    next_pending_id: Rc<Cell<u32>>,
     waker: Arc<AtomicWaker>,
     suppress_sync_wake: Cell<bool>,
     loader: Rc<dyn ModuleLoader>,
@@ -1192,9 +1192,8 @@ impl RuntimeState {
     }
 
     fn alloc_pending_id(&self) -> u32 {
-        let mut next = self.next_pending_id.borrow_mut();
-        let id = *next;
-        *next = next.wrapping_add(1).max(1);
+        let id = self.next_pending_id.get();
+        self.next_pending_id.set(id.wrapping_add(1).max(1));
         id
     }
 }
@@ -1624,13 +1623,15 @@ impl JsRuntime {
         let inspector_handle = Arc::new(OnceLock::new());
         let mut pos = 0usize;
         let module_map = ModuleMap::decode_bytes(&worker_snapshot.0.modules_bytes, &mut pos)?;
+        let op_state = Rc::new(RefCell::new(OpState::new(Arc::clone(&waker))));
+        let next_pending_id = op_state.borrow().shared_pending_id_counter();
         let state = Rc::new(RuntimeState {
-            op_state: Rc::new(RefCell::new(OpState::new(Arc::clone(&waker)))),
+            op_state,
             max_op_argument_bytes: max_arg_bytes,
             ops,
             pending_ops: RefCell::new(FuturesUnordered::new()),
             pending_meta: RefCell::new(HashMap::new()),
-            next_pending_id: RefCell::new(1),
+            next_pending_id,
             waker,
             suppress_sync_wake: Cell::new(false),
             loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
@@ -1696,13 +1697,15 @@ impl JsRuntime {
         let alive = Arc::new(AtomicBool::new(true));
         let active_guest_interrupt = Arc::new(Mutex::new(None));
         let inspector_handle = Arc::new(OnceLock::new());
+        let op_state = Rc::new(RefCell::new(OpState::new(Arc::clone(&waker))));
+        let next_pending_id = op_state.borrow().shared_pending_id_counter();
         let state = Rc::new(RuntimeState {
-            op_state: Rc::new(RefCell::new(OpState::new(Arc::clone(&waker)))),
+            op_state,
             max_op_argument_bytes: max_arg_bytes,
             ops,
             pending_ops: RefCell::new(FuturesUnordered::new()),
             pending_meta: RefCell::new(HashMap::new()),
-            next_pending_id: RefCell::new(1),
+            next_pending_id,
             waker,
             suppress_sync_wake: Cell::new(false),
             loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
@@ -2665,16 +2668,9 @@ impl JsRuntime {
             }
         }
 
-        // 4. Drain microtasks queued by settled Promises (skip if already drained).
-        if settled_any {
-            let needs_post_microtasks = self.vm.as_mut().is_none_or(|vm| {
-                !vm.instance
-                    .checkpoint_has_no_work(&mut vm.store)
-                    .unwrap_or(false)
-            });
-            if needs_post_microtasks && let Err(err) = self.pump_microtasks() {
-                return Poll::Ready(Err(err));
-            }
+        // 4. Drain microtasks queued by settled Promises.
+        if settled_any && let Err(err) = self.pump_microtasks() {
+            return Poll::Ready(Err(err));
         }
 
         if self.state.has_pending_work() {
@@ -2688,6 +2684,66 @@ impl JsRuntime {
     /// without polling pending Rust async I/O futures.
     pub fn drain_microtasks(&mut self) -> Result<(), Error> {
         self.pump_microtasks()
+    }
+
+    /// Returns `true` when JS microtasks or checkpoint work are queued.
+    pub fn has_pending_microtasks(&mut self) -> bool {
+        self.vm.as_mut().is_none_or(|vm| {
+            !vm.instance
+                .checkpoint_has_no_work(&mut vm.store)
+                .unwrap_or(false)
+        })
+    }
+
+    /// Settles a locally deferred async op directly with a borrowed UTF-8
+    /// string without allocating a `WireValue`, `FuturesUnordered` node, or
+    /// `pending_meta` entry. Caller must drain JS microtasks afterward.
+    pub fn deliver_local_async_str(&mut self, id: u32, text: &str) -> Result<(), Error> {
+        self.check_terminated()?;
+        let vm = self.vm.as_mut().expect("live vm");
+        let settle = vm.exports.settle_async_str.clone();
+        call_js_with_host_arguments(
+            vm,
+            &self.terminated,
+            &settle,
+            &[
+                HostArgument::Number(f64::from(id)),
+                HostArgument::String(text),
+                HostArgument::Number(1.0),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Rejects a locally deferred async op directly with an [`OpError`].
+    /// Caller must drain JS microtasks afterward.
+    pub fn deliver_local_async_err(&mut self, id: u32, err: &OpError) -> Result<(), Error> {
+        self.check_terminated()?;
+        let vm = self.vm.as_mut().expect("live vm");
+        deliver_async_result(vm, &self.terminated, id, Err(err.clone()))
+    }
+
+    /// Promotes a locally deferred async op that did not finish synchronously
+    /// into the runtime's standard `FuturesUnordered` async op queue.
+    pub fn push_deferred_async_string_op<F>(&mut self, id: u32, op_name: &'static str, future: F)
+    where
+        F: Future<Output = Result<String, OpError>> + 'static,
+    {
+        self.state.pending_meta.borrow_mut().insert(
+            id,
+            PendingIoTicket {
+                id,
+                op_name: Cow::Borrowed(op_name),
+                args: Vec::new(),
+            },
+        );
+        self.state.pending_ops.borrow_mut().push(PendingOp {
+            id,
+            future: Box::pin(async move { future.await.map(WireValue::String) }),
+        });
+        if !self.state.suppress_sync_wake.get() {
+            self.state.waker.wake();
+        }
     }
 
     /// Inspects `value` without driving the event loop: returns `Ok(Some(v))`
@@ -2904,7 +2960,7 @@ impl JsRuntime {
         }
 
         // Runtime counters & limits.
-        meta_prefix.extend_from_slice(&(*self.state.next_pending_id.borrow()).to_le_bytes());
+        meta_prefix.extend_from_slice(&self.state.next_pending_id.get().to_le_bytes());
         meta_prefix.extend_from_slice(&(self.state.max_op_argument_bytes as u64).to_le_bytes());
         meta_prefix.extend_from_slice(&(retained.len() as u32).to_le_bytes());
 
@@ -3256,18 +3312,26 @@ impl JsRuntime {
         let inspector_handle = Arc::new(OnceLock::new());
         let op_state = match existing_op_state {
             Some(existing) => {
-                existing.borrow_mut().waker = Arc::clone(&waker);
+                let mut guard = existing.borrow_mut();
+                guard.waker = Arc::clone(&waker);
+                guard.set_next_pending_id(next_pending_id);
+                drop(guard);
                 existing
             }
-            None => Rc::new(RefCell::new(OpState::new(Arc::clone(&waker)))),
+            None => {
+                let state = OpState::new(Arc::clone(&waker));
+                state.set_next_pending_id(next_pending_id);
+                Rc::new(RefCell::new(state))
+            }
         };
+        let next_pending_id_counter = op_state.borrow().shared_pending_id_counter();
         let state = Rc::new(RuntimeState {
             op_state,
             max_op_argument_bytes: effective_max_arg_bytes,
             ops,
             pending_ops: RefCell::new(FuturesUnordered::new()),
             pending_meta: RefCell::new(pending_meta),
-            next_pending_id: RefCell::new(next_pending_id),
+            next_pending_id: next_pending_id_counter,
             waker,
             suppress_sync_wake: Cell::new(false),
             loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
@@ -3451,13 +3515,15 @@ impl JsRuntime {
                     let terminated = Arc::new(AtomicBool::new(false));
                     let active_guest_interrupt = Arc::new(Mutex::new(None));
                     let inspector = Arc::new(OnceLock::new());
+                    let bg_op_state = Rc::new(RefCell::new(OpState::new(Arc::clone(&waker))));
+                    let bg_next_pending_id = bg_op_state.borrow().shared_pending_id_counter();
                     let state = Rc::new(RuntimeState {
-                        op_state: Rc::new(RefCell::new(OpState::new(Arc::clone(&waker)))),
+                        op_state: bg_op_state,
                         max_op_argument_bytes: bg_max_arg_bytes,
                         ops: make_ops(),
                         pending_ops: RefCell::new(FuturesUnordered::new()),
                         pending_meta: RefCell::new(HashMap::new()),
-                        next_pending_id: RefCell::new(1),
+                        next_pending_id: bg_next_pending_id,
                         waker,
                         suppress_sync_wake: Cell::new(false),
                         loader: Rc::new(NoModules),
@@ -3582,6 +3648,20 @@ fn deliver_async_result(
             &[
                 HostArgument::Number(f64::from(id)),
                 HostArgument::Bytes(bytes),
+                HostArgument::Number(1.0),
+            ],
+        )?;
+        return Ok(());
+    }
+    if let Ok(WireValue::String(text)) = &result {
+        let settle = vm.exports.settle_async_str.clone();
+        call_js_with_host_arguments(
+            vm,
+            terminated,
+            &settle,
+            &[
+                HostArgument::Number(f64::from(id)),
+                HostArgument::String(text),
                 HostArgument::Number(1.0),
             ],
         )?;
@@ -4372,10 +4452,10 @@ fn register_dd_foreigns(
     for &(name, types) in crate::foreign::DIRECT_OPS {
         let sync = name.starts_with("call_sync_");
         embedded
-            .register_foreign(linker, "dd", name, move |caller, args| {
-                let Some((ForeignValue::Number(id), values)) = args.split_first() else {
-                    return Err(wasmtime::Error::msg("missing direct op ID"));
-                };
+            .register_foreign_borrowed(linker, "dd", name, move |caller, args| {
+                let id = args
+                    .number(0)
+                    .map_err(|_| wasmtime::Error::msg("missing direct op ID"))?;
                 let ptr = caller
                     .data()
                     .user_data::<StatePtr>()
@@ -4384,33 +4464,48 @@ fn register_dd_foreigns(
                 // SAFETY: foreign calls execute synchronously inside the owning JsRuntime.
                 let state = unsafe { &*ptr };
                 let mut decoded = [const { WireValue::Undefined }; 7];
-                debug_assert_eq!(values.len(), types.len());
-                let args = &mut decoded[..values.len()];
-                for (dst, value) in args.iter_mut().zip(values) {
-                    *dst = match value {
-                        ForeignValue::Number(n) if f64::from(*n as i32) == *n => {
-                            WireValue::I32(*n as i32)
+                let out = &mut decoded[..types.len()];
+                for (i, (dst, ty)) in out.iter_mut().zip(types.iter()).enumerate() {
+                    let arg_idx = i + 1;
+                    *dst = match ty {
+                        scriptw_ir::foreign::ForeignValueType::Number => {
+                            let Ok(n) = args.number(arg_idx) else {
+                                return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+                            };
+                            if f64::from(n as i32) == n {
+                                WireValue::I32(n as i32)
+                            } else {
+                                WireValue::F64(n)
+                            }
                         }
-                        ForeignValue::Number(n) => WireValue::F64(*n),
-                        ForeignValue::StringUtf16(units)
-                            if units.len() <= state.max_op_argument_bytes =>
-                        {
-                            let Some(string) = utf16_to_string_strict(units) else {
+                        scriptw_ir::foreign::ForeignValueType::StringUtf16 => {
+                            let decoded_str = args
+                                .with_utf16(caller, arg_idx, |units| {
+                                    if units.len() > state.max_op_argument_bytes {
+                                        return None;
+                                    }
+                                    utf16_to_string_strict(units)
+                                })
+                                .ok()
+                                .flatten();
+                            let Some(string) = decoded_str else {
                                 return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
                             };
                             WireValue::String(string)
                         }
-                        _ => return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')])),
+                        scriptw_ir::foreign::ForeignValueType::Bytes => {
+                            return Ok(ForeignValue::StringUtf16(vec![u16::from(b'F')]));
+                        }
                     };
                 }
                 let result = if sync {
-                    dispatch_sync_direct(state, *id as usize, args)
+                    dispatch_sync_direct(state, id as usize, out)
                 } else {
-                    dispatch_async_direct(state, *id as usize, args)
+                    dispatch_async_direct(state, id as usize, out)
                 };
                 Ok(ForeignValue::StringUtf16(result))
             })
-            .map_err(|error| Error::new(format!("register_foreign {name}: {error}")))?;
+            .map_err(|error| Error::new(format!("register_foreign_borrowed {name}: {error}")))?;
     }
 
     for (shape, &(name, types, result_type)) in crate::foreign::FAST_OPS.iter().enumerate() {

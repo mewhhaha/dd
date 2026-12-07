@@ -105,7 +105,8 @@ return (() => {
           this[urlHref] = input;
           this[urlPacked] = fast;
           const p3 = (fast >>> 12) & 1023;
-          if (input.length <= 256 && p3 === input.length && p3 === ((fast >>> 22) & 1023)) {
+          const p4 = (fast >>> 22) & 1023;
+          if (input.length <= 256 && p4 === input.length) {
             const path = slice(input, (fast >>> 2) & 1023, p3);
             this[urlPath] = path;
             fastUrlKeys[fastUrlNext] = input;

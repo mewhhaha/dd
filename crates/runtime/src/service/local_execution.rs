@@ -15,6 +15,9 @@ pub(super) const IDLE_GC_DELAY: Duration = Duration::from_millis(500);
 
 thread_local! {
     static HTTP_POLL: Cell<bool> = const { Cell::new(false) };
+    static CURRENT_CONN_ID: Cell<u64> = const { Cell::new(0) };
+    static NEXT_LOCAL_POLL_ID: Cell<u64> = const { Cell::new(1) };
+    static CURRENT_LOCAL_POLL_ID: Cell<u64> = const { Cell::new(0) };
     static IDLE: RefCell<Vec<LocalIsolate>> = const { RefCell::new(Vec::new()) };
     static PENDING_LOCAL: RefCell<Option<LocalIsolate>> = const { RefCell::new(None) };
     static DELIVERED: Cell<Option<Option<Instant>>> = const { Cell::new(None) };
@@ -22,7 +25,7 @@ thread_local! {
     static LOCAL_SERVICE_DEPTH: Cell<u8> = const { Cell::new(0) };
     static PENDING_LOCAL_SERVICE: RefCell<VecDeque<(LocalIsolate, IsolateExecutePayload)>> =
         const { RefCell::new(VecDeque::new()) };
-    static THREAD_REPLY_SLOTS: RefCell<Option<[Arc<LocalReplySlot>; 8]>> =
+    static THREAD_REPLY_SLOTS: RefCell<Option<[Arc<LocalReplySlot>; 16]>> =
         const { RefCell::new(None) };
     static THREAD_REQUEST_HEADERS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     static THREAD_REQUEST_STRINGS: RefCell<Option<(String, String, String)>> =
@@ -48,6 +51,13 @@ struct Isolate {
     launch_error: Cell<Option<RuntimeEvent>>,
     failure: Cell<Option<LocalFailure>>,
     last_activity: Cell<Option<Instant>>,
+    last_conn_id: Cell<u64>,
+    last_local_done_at: Cell<Option<Instant>>,
+    sat_busy_ns: Cell<u64>,
+    sat_total_ns: Cell<u64>,
+    sat_samples: Cell<u8>,
+    sat_switches: Cell<u8>,
+    local_saturated: Cell<bool>,
     gc_watch: Cell<bool>,
     awaiting_isolate: Cell<bool>,
 }
@@ -61,7 +71,7 @@ struct LocalReplyInner {
     generation: u64,
     value: Option<Result<WorkerStreamOutput>>,
     waker: Option<Waker>,
-    waker_is_local: bool,
+    waker_poll_id: u64,
     rx_alive: bool,
     tx_closed: bool,
 }
@@ -74,7 +84,7 @@ impl LocalReplySlot {
                 generation: 0,
                 value: None,
                 waker: None,
-                waker_is_local: false,
+                waker_poll_id: 0,
                 rx_alive: false,
                 tx_closed: false,
             }),
@@ -89,7 +99,7 @@ impl LocalReplySlot {
             let mut inner = self.inner.lock().expect("local reply slot mutex poisoned");
             inner.generation = inner.generation.wrapping_add(1);
             inner.value = None;
-            inner.waker_is_local = false;
+            inner.waker_poll_id = 0;
             inner.rx_alive = true;
             inner.tx_closed = false;
             inner.generation
@@ -137,8 +147,10 @@ impl LocalReplyTx {
                 (Err(result), None)
             } else {
                 inner.value = Some(result);
+                let current_poll_id = CURRENT_LOCAL_POLL_ID.get();
                 let skip_wake = allow_skip_wake
-                    && inner.waker_is_local
+                    && current_poll_id != 0
+                    && inner.waker_poll_id == current_poll_id
                     && is_current_local_reply_slot(&self.slot);
                 let waker = if skip_wake { None } else { inner.waker.clone() };
                 (Ok(()), waker)
@@ -229,7 +241,12 @@ impl Future for LocalReplyRx {
                 inner.rx_alive = false;
                 Some(Err(()))
             } else {
-                inner.waker_is_local = HTTP_POLL.get();
+                inner.waker_poll_id = if HTTP_POLL.get() && is_current_thread_reply_slot(&self.slot)
+                {
+                    CURRENT_LOCAL_POLL_ID.get()
+                } else {
+                    0
+                };
                 match &mut inner.waker {
                     Some(existing) if existing.will_wake(cx.waker()) => {}
                     slot => *slot = Some(cx.waker().clone()),
@@ -327,13 +344,16 @@ impl Future for StreamReplyReceiver {
     }
 }
 
+fn is_current_thread_reply_slot(slot: &Arc<LocalReplySlot>) -> bool {
+    THREAD_REPLY_SLOTS.with_borrow(|slots| {
+        slots
+            .as_ref()
+            .is_some_and(|slots| slots.iter().any(|candidate| Arc::ptr_eq(candidate, slot)))
+    })
+}
+
 fn is_current_local_reply_slot(slot: &Arc<LocalReplySlot>) -> bool {
-    DELIVERED.get().is_some()
-        && THREAD_REPLY_SLOTS.with_borrow(|slots| {
-            slots
-                .as_ref()
-                .is_some_and(|slots| slots.iter().any(|candidate| Arc::ptr_eq(candidate, slot)))
-        })
+    DELIVERED.get().is_some() && is_current_thread_reply_slot(slot)
 }
 
 fn acquire_thread_reply_slot() -> Option<(StreamReplySender, StreamReplyReceiver)> {
@@ -351,9 +371,7 @@ fn acquire_thread_reply_slot() -> Option<(StreamReplySender, StreamReplyReceiver
 }
 
 pub(in crate::service) fn stream_reply_channel() -> (StreamReplySender, StreamReplyReceiver) {
-    if HTTP_POLL.get()
-        && let Some(pair) = acquire_thread_reply_slot()
-    {
+    if let Some(pair) = acquire_thread_reply_slot() {
         return pair;
     }
     let (tx, rx) = oneshot::channel();
@@ -469,9 +487,24 @@ impl LocalIsolate {
             launch_error: Cell::new(None),
             failure: Cell::new(None),
             last_activity: Cell::new(None),
+            last_conn_id: Cell::new(0),
+            last_local_done_at: Cell::new(None),
+            sat_busy_ns: Cell::new(0),
+            sat_total_ns: Cell::new(0),
+            sat_samples: Cell::new(0),
+            sat_switches: Cell::new(0),
+            local_saturated: Cell::new(false),
             gc_watch: Cell::new(false),
             awaiting_isolate: Cell::new(false),
         }))
+    }
+
+    /// Consumes the saturation flag set when an 8-request local window on this
+    /// single-threaded isolate lane exceeded 75% busy duty cycle across multiple
+    /// distinct connections.
+    #[inline]
+    pub(super) fn take_local_saturated(&self) -> bool {
+        self.0.local_saturated.replace(false)
     }
 
     pub(super) fn schedule(self, command: IsolateExecutePayload) {
@@ -817,14 +850,32 @@ fn run_service_direct(local_isolate: LocalIsolate, command: IsolateExecutePayloa
     };
     let mut delivered_at = DELIVERED.get().flatten();
     let mut pre_pump_result: Option<Result<()>> = None;
+    if launch_error.is_none()
+        && let Err(error) = crate::ops::drain_deferred_local_service_fetches(runtime)
+    {
+        pre_pump_result = Some(Err(PlatformError::runtime(error.to_string())));
+    }
     let mut svc_hops = 0u8;
-    while launch_error.is_none() && delivered_at.is_none() {
+    while launch_error.is_none()
+        && delivered_at.is_none()
+        && pre_pump_result.as_ref().is_none_or(Result::is_ok)
+    {
         let scope = LocalServiceScope::enter();
         let pump = pump_event_loop_once(runtime, &isolate.waker);
         let ran_nested = scope.finish_and_drain();
+        let drain_res = if pump.is_ok() {
+            crate::ops::drain_deferred_local_service_fetches(runtime)
+                .map_err(|error| PlatformError::runtime(error.to_string()))
+        } else {
+            Ok(false)
+        };
         delivered_at = DELIVERED.get().flatten();
-        let pump_ok = pump.is_ok();
-        pre_pump_result = Some(pump);
+        let step_result = match (pump, drain_res) {
+            (Ok(()), Ok(_)) => Ok(()),
+            (Err(err), _) | (_, Err(err)) => Err(err),
+        };
+        let pump_ok = step_result.is_ok();
+        pre_pump_result = Some(step_result);
         if !pump_ok || delivered_at.is_some() || !ran_nested || svc_hops >= MAX_LOCAL_SERVICE_HOPS {
             break;
         }
@@ -869,9 +920,8 @@ fn run_service_direct(local_isolate: LocalIsolate, command: IsolateExecutePayloa
         true
     };
 
-    isolate
-        .last_activity
-        .set(Some(delivered_at.unwrap_or_else(Instant::now)));
+    let done_at = delivered_at.unwrap_or_else(Instant::now);
+    isolate.last_activity.set(Some(done_at));
     isolate.awaiting_isolate.set(must_notify);
     drop(lease);
 
@@ -940,6 +990,7 @@ fn run_pending() -> LocalTurn {
         prev_suppress_wake,
     };
     let runtime = lease.runtime.as_mut().expect("parked runtime");
+    let run_start = Instant::now();
     DELIVERED.set(Some(None));
     let launch_error = {
         let scope = LocalServiceScope::enter();
@@ -955,8 +1006,16 @@ fn run_pending() -> LocalTurn {
     };
     let mut delivered_at = DELIVERED.get().flatten();
     let mut pre_pump_result: Option<Result<()>> = None;
+    if launch_error.is_none()
+        && let Err(error) = crate::ops::drain_deferred_local_service_fetches(runtime)
+    {
+        pre_pump_result = Some(Err(PlatformError::runtime(error.to_string())));
+    }
     let mut svc_hops = 0u8;
-    while launch_error.is_none() && delivered_at.is_none() {
+    while launch_error.is_none()
+        && delivered_at.is_none()
+        && pre_pump_result.as_ref().is_none_or(Result::is_ok)
+    {
         // Async fetch handlers whose awaited ops resolved synchronously (for
         // example hot KV, Memory, Cache RAM hits, or same-thread co-located
         // service bindings) only need microtask/event-loop turns to deliver
@@ -964,9 +1023,19 @@ fn run_pending() -> LocalTurn {
         let scope = LocalServiceScope::enter();
         let pump = pump_event_loop_once(runtime, &isolate.waker);
         let ran_service = scope.finish_and_drain();
+        let drain_res = if pump.is_ok() {
+            crate::ops::drain_deferred_local_service_fetches(runtime)
+                .map_err(|error| PlatformError::runtime(error.to_string()))
+        } else {
+            Ok(false)
+        };
         delivered_at = DELIVERED.get().flatten();
-        let pump_ok = pump.is_ok();
-        pre_pump_result = Some(pump);
+        let step_result = match (pump, drain_res) {
+            (Ok(()), Ok(_)) => Ok(()),
+            (Err(err), _) | (_, Err(err)) => Err(err),
+        };
+        let pump_ok = step_result.is_ok();
+        pre_pump_result = Some(step_result);
         if !pump_ok || delivered_at.is_some() || !ran_service || svc_hops >= MAX_LOCAL_SERVICE_HOPS
         {
             break;
@@ -1025,9 +1094,57 @@ fn run_pending() -> LocalTurn {
     } else {
         true
     };
-    isolate
-        .last_activity
-        .set(Some(delivered_at.unwrap_or_else(Instant::now)));
+    let done_at = delivered_at.unwrap_or_else(Instant::now);
+    isolate.last_activity.set(Some(done_at));
+    let conn_id = CURRENT_CONN_ID.get();
+    if conn_id != 0 {
+        let prev_conn = isolate.last_conn_id.replace(conn_id);
+        let prev_done = isolate.last_local_done_at.replace(Some(done_at));
+        if let Some(prev_done) = prev_done {
+            let gap_ns = run_start
+                .saturating_duration_since(prev_done)
+                .as_nanos()
+                .min(u128::from(u64::MAX)) as u64;
+            if gap_ns > 10_000_000 {
+                isolate.sat_busy_ns.set(0);
+                isolate.sat_total_ns.set(0);
+                isolate.sat_samples.set(0);
+                isolate.sat_switches.set(0);
+            } else {
+                let busy_ns = done_at
+                    .saturating_duration_since(run_start)
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64;
+                let total_busy = isolate.sat_busy_ns.get().saturating_add(busy_ns);
+                let total_window = isolate
+                    .sat_total_ns
+                    .get()
+                    .saturating_add(busy_ns)
+                    .saturating_add(gap_ns);
+                let samples = isolate.sat_samples.get().saturating_add(1);
+                let switches = isolate
+                    .sat_switches
+                    .get()
+                    .saturating_add(u8::from(prev_conn != 0 && prev_conn != conn_id));
+                if samples >= 16 {
+                    let saturated = switches >= 4
+                        && total_busy.saturating_mul(4) >= total_window.saturating_mul(3);
+                    if saturated {
+                        isolate.local_saturated.set(true);
+                    }
+                    isolate.sat_busy_ns.set(0);
+                    isolate.sat_total_ns.set(0);
+                    isolate.sat_samples.set(0);
+                    isolate.sat_switches.set(0);
+                } else {
+                    isolate.sat_busy_ns.set(total_busy);
+                    isolate.sat_total_ns.set(total_window);
+                    isolate.sat_samples.set(samples);
+                    isolate.sat_switches.set(switches);
+                }
+            }
+        }
+    }
     isolate.awaiting_isolate.set(must_notify);
     drop(lease);
     if must_notify {
@@ -1038,19 +1155,31 @@ fn run_pending() -> LocalTurn {
 }
 
 pub(crate) fn poll_connection(
+    conn_id: u64,
     cx: &mut Context<'_>,
     mut poll: impl FnMut(&mut Context<'_>) -> Poll<()>,
     retire: impl FnOnce(WorkerRetirement),
 ) -> Poll<()> {
-    struct Reset(bool);
+    struct Reset(bool, u64, u64);
     impl Drop for Reset {
         fn drop(&mut self) {
             HTTP_POLL.set(self.0);
+            CURRENT_CONN_ID.set(self.1);
+            CURRENT_LOCAL_POLL_ID.set(self.2);
         }
     }
+    let poll_id = NEXT_LOCAL_POLL_ID.get();
+    NEXT_LOCAL_POLL_ID.set(poll_id.wrapping_add(1).max(1));
+    let _conn_scope = Reset(
+        HTTP_POLL.get(),
+        CURRENT_CONN_ID.replace(conn_id),
+        CURRENT_LOCAL_POLL_ID.replace(poll_id),
+    );
     let polled = {
-        let _scope = Reset(HTTP_POLL.replace(true));
-        poll(cx)
+        HTTP_POLL.set(true);
+        let res = poll(cx);
+        HTTP_POLL.set(_conn_scope.0);
+        res
     };
     // Release the driver lock before Store entry. Admission already owns the
     // mailbox front, even if the connection closed during this poll.
@@ -1120,5 +1249,74 @@ mod local_reply_slot_tests {
         let (tx, rx) = slot.try_acquire().expect("acquire 5");
         assert!(tx.send_inner(Ok(sample_output(202)), false).is_ok());
         assert_eq!(rx.await.unwrap().unwrap().status, 202);
+    }
+
+    #[test]
+    fn local_reply_slot_wakes_migrated_receiver_on_sync_send() {
+        use std::sync::atomic::AtomicBool;
+        use std::task::{RawWaker, RawWakerVTable};
+
+        fn flag_waker(flag: Arc<AtomicBool>) -> Waker {
+            unsafe fn clone(ptr: *const ()) -> RawWaker {
+                let arc = unsafe { Arc::from_raw(ptr as *const AtomicBool) };
+                let cloned = Arc::clone(&arc);
+                std::mem::forget(arc);
+                RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+            }
+            unsafe fn wake(ptr: *const ()) {
+                let arc = unsafe { Arc::from_raw(ptr as *const AtomicBool) };
+                arc.store(true, Ordering::SeqCst);
+            }
+            unsafe fn wake_by_ref(ptr: *const ()) {
+                let arc = unsafe { Arc::from_raw(ptr as *const AtomicBool) };
+                arc.store(true, Ordering::SeqCst);
+                std::mem::forget(arc);
+            }
+            unsafe fn drop_waker(ptr: *const ()) {
+                drop(unsafe { Arc::from_raw(ptr as *const AtomicBool) });
+            }
+            static VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+            unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(flag) as *const (), &VTABLE)) }
+        }
+
+        // Simulate poll_connection #1 acquiring a thread-local slot, releasing
+        // the connection lock before run_pending(), and a migrated poll #2
+        // registering its waker before poll #1's send_local_sync completes.
+        let (tx, mut rx) = acquire_thread_reply_slot().expect("thread slot");
+        let StreamReplySender::Local(tx) = tx else {
+            unreachable!();
+        };
+        let StreamReplyReceiver::Local(ref mut rx_local) = rx else {
+            unreachable!();
+        };
+
+        // Poll #2 on another task/poll_id registers its waker while HTTP_POLL=true.
+        let woken = Arc::new(AtomicBool::new(false));
+        let waker = flag_waker(Arc::clone(&woken));
+        let mut cx = Context::from_waker(&waker);
+        CURRENT_LOCAL_POLL_ID.set(200);
+        HTTP_POLL.set(true);
+        assert!(Pin::new(&mut *rx_local).poll(&mut cx).is_pending());
+        HTTP_POLL.set(false);
+
+        // Poll #1 finishes run_pending() with poll_id=100 and send_local_sync:
+        // must NOT skip waking poll #2!
+        CURRENT_LOCAL_POLL_ID.set(100);
+        DELIVERED.set(Some(None));
+        assert!(tx.send_inner(Ok(sample_output(200)), true).is_ok());
+        DELIVERED.set(None);
+        CURRENT_LOCAL_POLL_ID.set(0);
+
+        assert!(
+            woken.load(Ordering::SeqCst),
+            "migrated poll waker must be woken when poll_id differs"
+        );
+        let ready = rx
+            .try_take_ready()
+            .expect("value ready")
+            .expect("channel ok")
+            .expect("status ok");
+        assert_eq!(ready.status, 200);
     }
 }

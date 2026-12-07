@@ -23,11 +23,24 @@ use tokio::sync::mpsc;
 
 thread_local! {
     static EXECUTOR_ACTIVE_REQUESTS: Cell<usize> = const { Cell::new(0) };
+    static EXECUTOR_LAST_ACTIVITY_MS: Cell<u64> = const { Cell::new(0) };
 }
 
 #[inline]
 pub(in crate::service) fn executor_is_busy() -> bool {
     EXECUTOR_ACTIVE_REQUESTS.get() > 0
+}
+
+#[inline]
+pub(in crate::service) fn executor_recently_busy(within_ms: u64) -> bool {
+    if EXECUTOR_ACTIVE_REQUESTS.get() > 0 {
+        return true;
+    }
+    let last = EXECUTOR_LAST_ACTIVITY_MS.get();
+    if last == 0 {
+        return false;
+    }
+    crate::ops::process_mono_ms(std::time::Instant::now()).saturating_sub(last) < within_ms
 }
 
 pub(in crate::service) struct ExecutorRequestGuard;
@@ -43,7 +56,11 @@ impl ExecutorRequestGuard {
 impl Drop for ExecutorRequestGuard {
     #[inline]
     fn drop(&mut self) {
-        EXECUTOR_ACTIVE_REQUESTS.set(EXECUTOR_ACTIVE_REQUESTS.get().saturating_sub(1));
+        let next = EXECUTOR_ACTIVE_REQUESTS.get().saturating_sub(1);
+        EXECUTOR_ACTIVE_REQUESTS.set(next);
+        if next == 0 {
+            EXECUTOR_LAST_ACTIVITY_MS.set(crate::ops::process_mono_ms(std::time::Instant::now()));
+        }
     }
 }
 
@@ -267,6 +284,19 @@ impl IsolateExecutorPool {
             .iter()
             .filter(|slot| slot.active_isolates > 0)
             .count()
+    }
+
+    /// Number of distinct workers currently hosting at least one live isolate
+    /// across all executor threads.
+    pub(super) fn distinct_live_workers(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        let mut names = std::collections::HashSet::new();
+        for slot in &state.slots {
+            for worker in slot.worker_counts.keys() {
+                names.insert(worker.as_ref());
+            }
+        }
+        names.len()
     }
 
     /// Returns `true` if any active executor thread hosts a JS isolate of a

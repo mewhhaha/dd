@@ -13,6 +13,7 @@ return (() => {
   const slot = p.Symbol("request state");
   const body = p.Symbol("request body");
   const mime = p.Symbol("request MIME");
+  const consumedBodyMarker = p.Symbol("consumed request body");
   const modes = {
     cache: ["default", "no-store", "reload", "no-cache", "force-cache", "only-if-cached"],
     credentials: ["omit", "same-origin", "include"],
@@ -121,13 +122,15 @@ return (() => {
     if (s.makeBody) {
       const raw = s.makeBody;
       s.makeBody = null;
-      s.body = typeof raw === "string"
-        ? B.fromUtf8String(raw)
-        : typeof raw === "function"
-          ? B.extractBody(raw()).body
-          : p.ObjectPrototypeIsPrototypeOf(B.InnerBody.prototype, raw)
-            ? raw
-            : B.fromOwnedBytes(raw);
+      s.body = raw === consumedBodyMarker
+        ? new B.InnerBody({ body: new p.Uint8Array(), consumed: true })
+        : typeof raw === "string"
+          ? B.fromUtf8String(raw)
+          : typeof raw === "function"
+            ? B.extractBody(raw()).body
+            : p.ObjectPrototypeIsPrototypeOf(B.InnerBody.prototype, raw)
+              ? raw
+              : B.fromOwnedBytes(raw);
     }
     return s.body;
   }
@@ -272,6 +275,43 @@ return (() => {
   const urlStateWitness = typeof borrowUrlState === "function" ? defaults("", "GET") : undefined;
   const requestParent = p.ObjectGetPrototypeOf(requestPrototype);
   const requestUrlGetter = p.ObjectGetOwnPropertyDescriptor(requestPrototype, "url").get;
+  if (urlStateWitness !== undefined) {
+    const baseJson = requestPrototype.json;
+    const baseText = requestPrototype.text;
+    const baseBodyUsed = p.ObjectGetOwnPropertyDescriptor(requestPrototype, "bodyUsed").get;
+    const fastBodyMethods = {
+      json() {
+        const s = borrowUrlState(4, this, requestPrototype, brand, slot, urlStateWitness);
+        if (s !== undefined && s.body === null && typeof s.makeBody === "string") {
+          const raw = s.makeBody;
+          s.makeBody = consumedBodyMarker;
+          try {
+            return p.PromiseResolve(p.JSONParse(raw));
+          } catch (error) {
+            return p.PromiseReject(error);
+          }
+        }
+        return p.ReflectApply(baseJson, this, arguments);
+      },
+      text() {
+        const s = borrowUrlState(4, this, requestPrototype, brand, slot, urlStateWitness);
+        if (s !== undefined && s.body === null && typeof s.makeBody === "string") {
+          const raw = s.makeBody;
+          s.makeBody = consumedBodyMarker;
+          return p.PromiseResolve(raw);
+        }
+        return p.ReflectApply(baseText, this, arguments);
+      },
+      get bodyUsed() {
+        const s = borrowUrlState(4, this, requestPrototype, brand, slot, urlStateWitness);
+        if (s !== undefined && s.body === null) {
+          return s.makeBody === consumedBodyMarker;
+        }
+        return p.ReflectApply(baseBodyUsed, this, []);
+      },
+    };
+    p.ObjectDefineProperties(requestPrototype, p.ObjectGetOwnPropertyDescriptors(fastBodyMethods));
+  }
 
   // The host-side proof admits a normal, bodyless HTTP(S) request. This probe
   // checks that replacing the Request with its URL has no intervening effects

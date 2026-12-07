@@ -773,8 +773,7 @@ pub fn dispatch_worker_request(
             if let Some(parts) = crate::web::scan_canonical_http_url_fast(&request.url) {
                 http_url = true;
                 remember_url = cache_enabled
-                    && request.url.len() <= 512
-                    && parts.p3 == parts.p4
+                    && request.url.len() <= 256
                     && parts.p4 == request.url.len()
                     && request.url.capacity() <= 1024;
             } else {

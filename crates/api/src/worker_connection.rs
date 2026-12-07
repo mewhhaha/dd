@@ -23,6 +23,7 @@ const SMALL_WRITE_CAPACITY: usize = 256;
 pub(super) struct Affinity {
     target: OnceLock<(String, String)>,
     phase: AtomicU8,
+    same_host_responses: AtomicU8,
     lane_epoch: AtomicU64,
     changed: tokio::sync::Notify,
     worker_reactor: Mutex<Option<(u64, Handle)>>,
@@ -33,6 +34,7 @@ impl Affinity {
         Arc::new(Self {
             target: OnceLock::new(),
             phase: AtomicU8::new(HOME),
+            same_host_responses: AtomicU8::new(0),
             lane_epoch: AtomicU64::new(0),
             changed: Default::default(),
             worker_reactor: Mutex::new(None),
@@ -73,29 +75,34 @@ impl Affinity {
     }
 
     pub(super) fn responded(&self) {
-        if self.phase.load(Ordering::Relaxed) == HOME
-            && self.target.get().is_some()
-            && self
-                .phase
-                .compare_exchange(HOME, OFFER, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-        {
-            self.changed.notify_one();
+        if self.phase.load(Ordering::Relaxed) == HOME && self.target.get().is_some() {
+            // Require two consecutive responses to the same host before
+            // migrating the socket onto a single-worker executor lane so
+            // multi-host keep-alive connections never thrash dup/epoll setup.
+            let prev = self.same_host_responses.fetch_add(1, Ordering::Relaxed);
+            if prev >= 1
+                && self
+                    .phase
+                    .compare_exchange(HOME, OFFER, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                self.changed.notify_one();
+            }
         }
     }
 
-    fn return_home(&self) -> bool {
-        let returned = self
+    fn reoffer_local(&self) -> bool {
+        let reoffered = self
             .phase
-            .compare_exchange(LOCAL, HOME, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(LOCAL, OFFER, Ordering::AcqRel, Ordering::Acquire)
             .is_ok();
-        if returned {
+        if reoffered {
             self.worker_reactor
                 .lock()
                 .expect("worker reactor mutex poisoned")
                 .take();
         }
-        returned
+        reoffered
     }
 
     fn reclaim(&self) {
@@ -398,12 +405,16 @@ pub(super) async fn serve<F: Future<Output = ()> + Send + 'static>(
     let _owner = ConnectionOwner(driver.clone());
     let home = || poll_fn(|cx| driver.poll(cx, &affinity, None));
     let mut empty_lease_attempts = 0u8;
+    let mut immediate_offer = false;
 
     loop {
-        tokio::select! {
-            () = home() => return,
-            () = affinity.changed.notified() => {}
+        if !immediate_offer {
+            tokio::select! {
+                () = home() => return,
+                () = affinity.changed.notified() => {}
+            }
         }
+        immediate_offer = false;
         if affinity.phase.load(Ordering::Acquire) == RECLAIMED {
             break;
         }
@@ -451,9 +462,11 @@ pub(super) async fn serve<F: Future<Output = ()> + Send + 'static>(
         lease.ensure_probe(&driver.home);
         let d = driver.clone();
         let a = affinity.clone();
+        let conn_id = Arc::as_ptr(&a) as u64;
         let mut local = handle.spawn(async move {
             tracing::debug!(target:"dd_connection_affinity",thread=?std::thread::current().name(),"polling HTTP on worker");
             poll_fn(|cx| runtime::worker_http::poll_connection(
+                conn_id,
                 cx,
                 |cx| d.poll(cx, &a, Some(epoch)),
                 |retirement| d.wait_for_retirement(retirement),
@@ -502,13 +515,16 @@ pub(super) async fn serve<F: Future<Output = ()> + Send + 'static>(
                 break;
             }
             LocalExit::Reoffer => {
-                let returned = affinity.return_home();
+                // Immediately re-lease onto the newly scaled isolate lane without
+                // bouncing through an extra request on the home executor.
+                let reoffered = affinity.reoffer_local();
                 drop(stop_local);
                 drop(lease);
                 tracing::debug!(target:"dd_connection_affinity", worker = %worker, "rebalancing connection across worker lanes");
-                if !returned {
+                if !reoffered {
                     break;
                 }
+                immediate_offer = true;
                 continue;
             }
             LocalExit::Reclaim => {

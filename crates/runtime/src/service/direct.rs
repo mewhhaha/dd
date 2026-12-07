@@ -599,6 +599,7 @@ pub(in crate::service) struct DirectPool {
     pub(in crate::service) enabled: AtomicBool,
     pub(in crate::service) scale_up_allowed: bool,
     scale_up_requested: AtomicBool,
+    local_contended: AtomicBool,
     busy_streak: AtomicU32,
     pub(in crate::service) isolates: Box<[Arc<DirectIsolate>]>,
 }
@@ -633,6 +634,7 @@ impl DirectPool {
             enabled: AtomicBool::new(true),
             scale_up_allowed,
             scale_up_requested: AtomicBool::new(false),
+            local_contended: AtomicBool::new(false),
             busy_streak: AtomicU32::new(0),
             isolates: isolates.into_boxed_slice(),
         }
@@ -738,8 +740,10 @@ impl DirectPool {
                 profile_memory_atomic: false,
                 direct_reply: Some(reply_handle),
             };
+            let local_saturated = local_isolate.take_local_saturated();
             local_isolate.schedule(payload);
-            let request_scale_up = self.maybe_trigger_scale_up(prev_inflight);
+            let request_scale_up =
+                self.maybe_trigger_scale_up_local(prev_inflight, local_saturated);
             return Ok(DirectDispatchSuccess {
                 isolate: direct_isolate,
                 request_scale_up,
@@ -818,6 +822,77 @@ impl DirectPool {
         self.dispatch_remote_entered(runtime_request_id, request, ready, dispatched_at, now_ms)
     }
 
+    /// Dispatches a bodyless, headerless service-binding request ONLY when a
+    /// parked sibling JS isolate for this worker is available on the current
+    /// executor thread. Returns `None` on any miss without allocating request
+    /// strings so the caller can fall back to the full async op.
+    pub(in crate::service) fn try_dispatch_local_only(
+        &self,
+        runtime_request_id: CompactToken,
+        method: &str,
+        url: &str,
+        ready: StreamReplySender,
+    ) -> Option<DirectDispatchSuccess> {
+        if !self.enabled.load(Ordering::Acquire)
+            || self.isolates.is_empty()
+            || !matches!(
+                method,
+                "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+            )
+            || tracing::enabled!(Level::DEBUG)
+            || tracing::enabled!(target: "runtime::service::dispatch::pool", Level::DEBUG)
+        {
+            return None;
+        }
+        let (local_isolate, direct_isolate) =
+            local_execution::available_service_direct(&self.worker_name, self.generation)?;
+        if direct_isolate.sender.capacity() != direct_isolate.sender.max_capacity() {
+            return None;
+        }
+        let dispatched_at = Instant::now();
+        let now_ms = crate::ops::process_mono_ms(dispatched_at);
+        let prev_inflight = direct_isolate.try_enter(self.max_inflight, now_ms)?;
+        if !self.enabled.load(Ordering::SeqCst) {
+            direct_isolate.rollback_enter();
+            return None;
+        }
+        let completion_token = next_runtime_token_compact("done");
+        let reply_handle = DirectReplyHandle::new(
+            ready,
+            Arc::clone(&direct_isolate),
+            dispatched_at,
+            self.request_wall_timeout,
+        );
+        let request = WorkerInvocation {
+            method: method.to_owned(),
+            url: url.to_owned(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            request_id: String::new(),
+        };
+        let payload = IsolateExecutePayload {
+            wasm_cancel: None,
+            runtime_request_id,
+            completion_token,
+            request_context: None,
+            request,
+            request_body: None,
+            stream_response: true,
+            memory_call: None,
+            memory_route: None,
+            dispatched_at,
+            profile_memory_atomic: false,
+            direct_reply: Some(reply_handle),
+        };
+        local_execution::schedule_service_direct(local_isolate, payload);
+        let request_scale_up = self.maybe_trigger_scale_up(prev_inflight);
+        Some(DirectDispatchSuccess {
+            isolate: direct_isolate,
+            request_scale_up,
+            deferred_local: true,
+        })
+    }
+
     #[allow(clippy::result_large_err)]
     fn dispatch_remote_entered(
         &self,
@@ -889,8 +964,27 @@ impl DirectPool {
     }
 
     #[inline]
+    fn maybe_trigger_scale_up_local(&self, prev_inflight: usize, local_saturated: bool) -> bool {
+        if prev_inflight > 0 {
+            return self.maybe_trigger_scale_up(prev_inflight);
+        }
+        if local_saturated && self.scale_up_allowed {
+            self.local_contended.store(true, Ordering::Release);
+            !self.scale_up_requested.swap(true, Ordering::AcqRel)
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    pub(in crate::service) fn take_local_contended(&self) -> bool {
+        self.local_contended.swap(false, Ordering::AcqRel)
+    }
+
+    #[inline]
     pub(in crate::service) fn clear_scale_up_requested(&self) {
         self.busy_streak.store(0, Ordering::Relaxed);
+        self.local_contended.store(false, Ordering::Release);
         self.scale_up_requested.store(false, Ordering::Release);
     }
 

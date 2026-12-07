@@ -2745,6 +2745,78 @@ function _makeAsyncOp(opId, name) {
     return _PromiseReject(new _Error(`unknown wire envelope status ${status}`));
   };
   _ObjectDefineProperty(fn, "name", { value: name, configurable: true });
+  if (name === "op_service_binding_fetch") {
+    _ObjectDefineProperty(fn, "registerMapped", {
+      __proto__: null,
+      value(id, onResolve, onReject, ctx) {
+        let resolveFn, rejectFn;
+        const p = new _Promise((res, rej) => { resolveFn = res; rejectFn = rej; });
+        _call(_MapSet, _pendingAsyncOps, id, {
+          resolve: resolveFn,
+          reject: rejectFn,
+          onResolve,
+          onReject,
+          ctx,
+        });
+        return p;
+      },
+    });
+    _ObjectDefineProperty(fn, "startMapped", {
+      __proto__: null,
+      value(onResolve, onReject, ctx, a0, a1, a2, a3, a4, a5, a6) {
+        if (!useBinary
+            && typeof a0 === "string" && typeof a1 === "string" && typeof a2 === "string"
+            && typeof a3 === "number" && typeof a4 === "number"
+            && typeof a5 === "number" && typeof a6 === "number") {
+          let resp;
+          try {
+            resp = start_async_str3_u32_4(opId, a0, a1, a2, a3, a4, a5, a6);
+          } catch (e) {
+            return _PromiseReject(e);
+          }
+          const tag = resp[0];
+          if (tag === "p") {
+            const id = _Number(_call(_StrSlice, resp, 1)) >>> 0;
+            let resolveFn, rejectFn;
+            const p = new _Promise((res, rej) => { resolveFn = res; rejectFn = rej; });
+            _call(_MapSet, _pendingAsyncOps, id, {
+              resolve: resolveFn,
+              reject: rejectFn,
+              onResolve,
+              onReject,
+              ctx,
+            });
+            return p;
+          }
+          if (tag === "e") {
+            const err = _decodeStrErr(resp);
+            if (onReject) {
+              try {
+                return _PromiseResolve(onReject(err, ctx));
+              } catch (e) {
+                return _PromiseReject(e);
+              }
+            }
+            return _PromiseReject(err);
+          }
+          if (tag !== "F" && tag !== "B") {
+            try {
+              const val = _decodeStrValue(resp);
+              return _PromiseResolve(onResolve ? onResolve(val, ctx) : val);
+            } catch (e) {
+              return _PromiseReject(e);
+            }
+          }
+        }
+        return _call(
+          _PromiseThen,
+          fn(a0, a1, a2, a3, a4, a5, a6),
+          onResolve ? (v) => onResolve(v, ctx) : undefined,
+          onReject ? (e) => onReject(e, ctx) : undefined,
+        );
+      },
+    });
+  }
   return fn;
 }
 
@@ -2872,27 +2944,51 @@ export function __dd_settle_async(pendingId, envBytes, rawBytes) {
   if (!rec) return;
   _call(_MapDelete, _pendingAsyncOps, pendingId);
   if (rawBytes === 1) {
-    rec.resolve(envBytes);
+    try {
+      rec.resolve(rec.onResolve ? rec.onResolve(envBytes, rec.ctx) : envBytes);
+    } catch (e) {
+      rec.reject(e);
+    }
     return;
   }
   const env = _decodeEnvelope(envBytes);
   if (env.ok) {
-    rec.resolve(env.value);
+    try {
+      rec.resolve(rec.onResolve ? rec.onResolve(env.value, rec.ctx) : env.value);
+    } catch (e) {
+      rec.reject(e);
+    }
+  } else if (rec.onReject) {
+    try {
+      rec.resolve(rec.onReject(env.error, rec.ctx));
+    } catch (e) {
+      rec.reject(e);
+    }
   } else {
     rec.reject(env.error);
   }
 }
 
-export function __dd_settle_async_str(pendingId, resp) {
+export function __dd_settle_async_str(pendingId, resp, rawString) {
   const rec = _call(_MapGet, _pendingAsyncOps, pendingId);
   if (!rec) return;
   _call(_MapDelete, _pendingAsyncOps, pendingId);
-  if (resp[0] === "e") {
-    rec.reject(_decodeStrErr(resp));
+  if (rawString !== 1 && resp[0] === "e") {
+    const err = _decodeStrErr(resp);
+    if (rec.onReject) {
+      try {
+        rec.resolve(rec.onReject(err, rec.ctx));
+      } catch (e) {
+        rec.reject(e);
+      }
+    } else {
+      rec.reject(err);
+    }
     return;
   }
   try {
-    rec.resolve(_decodeStrValue(resp));
+    const val = rawString === 1 ? resp : _decodeStrValue(resp);
+    rec.resolve(rec.onResolve ? rec.onResolve(val, rec.ctx) : val);
   } catch (e) {
     rec.reject(e);
   }

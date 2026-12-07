@@ -14,7 +14,7 @@ use crate::state::AppState;
 use common::{ErrorBody, ErrorKind, PlatformError, WorkerInvocation};
 use http::StatusCode;
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
@@ -199,41 +199,32 @@ const MAX_CACHED_ROUTES: usize = 64;
 
 struct RouteCache {
     catalog_version: u64,
-    entries: Vec<(String, runtime::PublicWorkerRoute)>,
+    last: Option<(String, runtime::PublicWorkerRoute)>,
+    by_host: HashMap<String, runtime::PublicWorkerRoute>,
 }
 
 impl RouteCache {
     fn new() -> Self {
         Self {
             catalog_version: 0,
-            entries: Vec::new(),
+            last: None,
+            by_host: HashMap::new(),
         }
     }
 
-    fn promote(&mut self, host: &str, catalog_version: u64) -> bool {
+    fn get(&mut self, host: &str, catalog_version: u64) -> Option<&runtime::PublicWorkerRoute> {
         if self.catalog_version != catalog_version {
-            self.entries.clear();
+            self.last = None;
+            self.by_host.clear();
             self.catalog_version = catalog_version;
-            return false;
+            return None;
         }
-        if let Some((first_host, _)) = self.entries.first()
-            && first_host == host
+        if let Some((ref last_host, ref route)) = self.last
+            && last_host == host
         {
-            return true;
+            return Some(route);
         }
-        let Some(pos) = self.entries.iter().position(|(cached, _)| cached == host) else {
-            return false;
-        };
-        self.entries[..=pos].rotate_right(1);
-        true
-    }
-
-    fn front(&self) -> &runtime::PublicWorkerRoute {
-        &self
-            .entries
-            .first()
-            .expect("cached route populated above")
-            .1
+        self.by_host.get(host)
     }
 
     fn insert(
@@ -243,14 +234,21 @@ impl RouteCache {
         route: runtime::PublicWorkerRoute,
     ) -> &runtime::PublicWorkerRoute {
         if self.catalog_version != catalog_version {
-            self.entries.clear();
+            self.last = None;
+            self.by_host.clear();
             self.catalog_version = catalog_version;
         }
-        if self.entries.len() >= MAX_CACHED_ROUTES {
-            self.entries.pop();
+        if self.last.is_none() && self.by_host.is_empty() {
+            self.last = Some((host.to_owned(), route));
+            return &self.last.as_ref().expect("populated last route").1;
         }
-        self.entries.insert(0, (host.to_owned(), route));
-        &self.entries[0].1
+        if let Some((prev_host, prev_route)) = self.last.take() {
+            self.by_host.insert(prev_host, prev_route);
+        }
+        if self.by_host.len() >= MAX_CACHED_ROUTES {
+            self.by_host.clear();
+        }
+        self.by_host.entry(host.to_owned()).or_insert(route)
     }
 }
 
@@ -265,6 +263,8 @@ pub(super) async fn serve_public_connection(
     let mut write_buf: Vec<u8> = Vec::new();
     let mut handled_requests: u64 = 0;
     let mut route_cache = RouteCache::new();
+    let mut idle_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut body_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     loop {
         read_buf.clear();
@@ -287,6 +287,7 @@ pub(super) async fn serve_public_connection(
             &mut read_buf,
             MAX_FAST_HEADER_BYTES + 1,
             first_byte_timeout,
+            &mut idle_sleep,
         )
         .await
         {
@@ -442,8 +443,11 @@ pub(super) async fn serve_public_connection(
         };
 
         let catalog_version = state.runtime.route_catalog_version();
-        let route = if route_cache.promote(parsed.host, catalog_version) {
-            route_cache.front()
+        let has_cached_route = route_cache.get(parsed.host, catalog_version).is_some();
+        let route = if has_cached_route {
+            route_cache
+                .get(parsed.host, catalog_version)
+                .expect("cached route checked above")
         } else {
             let Ok(worker_name) =
                 parse_worker_from_host_cow(parsed.host, &state.public_base_domain)
@@ -532,8 +536,14 @@ pub(super) async fn serve_public_connection(
         // Release borrows on `read_buf` before reading any remaining body bytes
         // or awaiting worker execution.
         if read_buf.len() < total_len {
-            match read_remaining_body(&mut stream, &mut read_buf, total_len, BODY_READ_TIMEOUT)
-                .await
+            match read_remaining_body(
+                &mut stream,
+                &mut read_buf,
+                total_len,
+                BODY_READ_TIMEOUT,
+                &mut body_sleep,
+            )
+            .await
             {
                 Ok(true) => {}
                 Ok(false) => return,
@@ -680,23 +690,30 @@ async fn read_remaining_body(
     read_buf: &mut Vec<u8>,
     total_len: usize,
     timeout: Duration,
+    sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>,
 ) -> io::Result<bool> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    let fut = async {
-        while read_buf.len() < total_len {
-            let remaining = total_len - read_buf.len();
-            match read_capped(stream, read_buf, remaining).await {
-                Ok(0) => return Ok(false),
-                Ok(_) => {}
-                Err(error) => return Err(error),
+    let mut deadline: Option<tokio::time::Instant> = None;
+    while read_buf.len() < total_len {
+        let remaining = total_len - read_buf.len();
+        let remaining_timeout = match deadline {
+            Some(d) => match d.checked_duration_since(tokio::time::Instant::now()) {
+                Some(dur) if !dur.is_zero() => dur,
+                _ => return Ok(false),
+            },
+            None => timeout,
+        };
+        match read_capped_with_timeout(stream, read_buf, remaining, remaining_timeout, sleep)
+            .await?
+        {
+            Some(0) | None => return Ok(false),
+            Some(_) => {
+                if read_buf.len() < total_len && deadline.is_none() {
+                    deadline = Some(tokio::time::Instant::now() + timeout);
+                }
             }
         }
-        Ok(true)
-    };
-    match tokio::time::timeout_at(deadline, fut).await {
-        Ok(res) => res,
-        Err(_) => Ok(false),
     }
+    Ok(true)
 }
 
 async fn read_capped(
@@ -733,12 +750,14 @@ async fn read_capped(
 }
 
 /// Reads up to `max_additional` bytes with a deadline, avoiding arming a Tokio
-/// timer when data is already ready on the first poll.
+/// timer when data is already ready on the first poll and reusing a single
+/// connection-local `Sleep` allocation across keep-alive reads.
 async fn read_capped_with_timeout(
     stream: &mut LaneTcpStream,
     read_buf: &mut Vec<u8>,
     max_additional: usize,
     timeout: Duration,
+    sleep: &mut Option<Pin<Box<tokio::time::Sleep>>>,
 ) -> io::Result<Option<usize>> {
     if max_additional == 0 {
         return Ok(Some(0));
@@ -748,7 +767,7 @@ async fn read_capped_with_timeout(
     if read_buf.capacity() - start_len < want {
         read_buf.reserve(want);
     }
-    let mut sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut armed = false;
     poll_fn(|cx| {
         let spare = read_buf.spare_capacity_mut();
         let cap = spare.len().min(max_additional);
@@ -764,7 +783,25 @@ async fn read_capped_with_timeout(
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
             Poll::Pending => {
-                let timer = sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+                let timer = match sleep.as_mut() {
+                    Some(existing) => {
+                        if !armed {
+                            let target = tokio::time::Instant::now() + timeout;
+                            let prev = existing.deadline();
+                            if prev > target
+                                || target.saturating_duration_since(prev) >= Duration::from_secs(1)
+                            {
+                                existing.as_mut().reset(target);
+                            }
+                            armed = true;
+                        }
+                        existing
+                    }
+                    None => {
+                        armed = true;
+                        sleep.insert(Box::pin(tokio::time::sleep(timeout)))
+                    }
+                };
                 if timer.as_mut().poll(cx).is_ready() {
                     Poll::Ready(Ok(None))
                 } else {

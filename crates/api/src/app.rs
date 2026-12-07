@@ -220,6 +220,7 @@ async fn serve_listener(
     }
     let admission = Arc::new(Semaphore::new(max_connections));
     let active_connections = Arc::new(AtomicUsize::new(0));
+    let public_conn_epoch = Arc::new(AtomicU64::new(0));
     let reclaimed_catalog_version = Arc::new(AtomicU64::new(0));
     loop {
         let permit = Arc::clone(&admission)
@@ -270,6 +271,8 @@ async fn serve_listener(
                 let runtime = state.runtime.clone();
                 let connection_affinity = affinity.clone();
                 let active_guard = ActiveConnectionGuard::new(Arc::clone(&active_connections));
+                let conn_epoch = Arc::clone(&public_conn_epoch);
+                conn_epoch.fetch_add(1, Ordering::AcqRel);
                 let idle_connections = Arc::clone(&active_connections);
                 let reclaimed_version = Arc::clone(&reclaimed_catalog_version);
                 let connection = async move {
@@ -282,60 +285,38 @@ async fn serve_listener(
                     )
                     .await;
                     drop(permit);
-                    // Once all public connections drain after a deploy, reclaim cold
-                    // Hyper/control-plane `.text` once so idle PSS stays minimal without
-                    // faulting hot serving `.text` on the first post-deploy request.
+                    // Defer idle page reclamation until the server stays genuinely
+                    // idle for 120 ms so back-to-back connection bursts never hit
+                    // synchronous `madvise(MADV_DONTNEED)` page-fault stalls while
+                    // resting PSS still drops well before 250 ms.
                     let remaining = active_guard.finish();
                     let catalog_version = state.runtime.route_catalog_version();
                     if remaining == 0
                         && catalog_version > 0
                         && state.operations.active_requests() == 0
                     {
-                        static LAST_IDLE_TRIM_MS: AtomicU64 = AtomicU64::new(0);
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0);
-                        let catalog_changed = reclaimed_version
-                            .swap(catalog_version, Ordering::AcqRel)
-                            != catalog_version;
-                        let prev_trim = LAST_IDLE_TRIM_MS.load(Ordering::Relaxed);
-                        let trim_due = catalog_changed
-                            || (now_ms.saturating_sub(prev_trim) >= 250
-                                && LAST_IDLE_TRIM_MS
-                                    .compare_exchange(
-                                        prev_trim,
-                                        now_ms,
-                                        Ordering::AcqRel,
-                                        Ordering::Relaxed,
-                                    )
-                                    .is_ok());
-                        if catalog_changed {
-                            LAST_IDLE_TRIM_MS.store(now_ms, Ordering::Release);
-                        }
-                        if trim_due {
-                            runtime::reclaim_idle_bootstrap_snapshots(Some(
-                                std::time::Duration::from_millis(150),
+                        let close_epoch = conn_epoch.load(Ordering::Acquire);
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                            if conn_epoch.load(Ordering::Acquire) != close_epoch
+                                || idle_connections.load(Ordering::Acquire) != 0
+                                || state.operations.active_requests() != 0
+                            {
+                                return;
+                            }
+                            let _ = runtime::reclaim_idle_bootstrap_snapshots(Some(
+                                std::time::Duration::from_millis(100),
                             ));
                             runtime::reclaim_process_allocator_pages();
-                            if catalog_changed {
+                            let current_version = state.runtime.route_catalog_version();
+                            if current_version > 0
+                                && reclaimed_version.swap(current_version, Ordering::AcqRel)
+                                    != current_version
+                            {
                                 runtime::reclaim_cold_host_text_pages();
                             }
-                            // If a burst of cold starts happened within the last 150 ms, schedule a
-                            // single deferred idle sweep so resting PSS still drops once the burst ends.
-                            let state = state.clone();
-                            tokio::spawn(async move {
-                                tokio::time::sleep(std::time::Duration::from_millis(160)).await;
-                                if idle_connections.load(Ordering::Acquire) == 0
-                                    && state.operations.active_requests() == 0
-                                {
-                                    let _ = runtime::reclaim_idle_bootstrap_snapshots(Some(
-                                        std::time::Duration::from_millis(150),
-                                    ));
-                                    runtime::reclaim_process_allocator_pages();
-                                }
-                            });
-                        }
+                        });
                     }
                 };
                 tokio::spawn(worker_connection::serve(runtime, affinity, connection));

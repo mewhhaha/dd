@@ -1,7 +1,9 @@
 use futures_util::task::AtomicWaker;
 use std::any::{Any, TypeId, type_name};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
+use std::rc::Rc;
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -65,6 +67,7 @@ pub struct OpState {
     /// Wakes the runtime's event loop. Anything that makes progress possible
     /// outside an op future (a queue the loop drains, for instance) wakes it.
     pub waker: Arc<AtomicWaker>,
+    next_pending_id: Rc<Cell<u32>>,
 }
 
 impl Default for OpState {
@@ -78,7 +81,23 @@ impl OpState {
         Self {
             values: HashMap::with_hasher(BuildTypeIdHasher),
             waker,
+            next_pending_id: Rc::new(Cell::new(1)),
         }
+    }
+
+    pub(crate) fn shared_pending_id_counter(&self) -> Rc<Cell<u32>> {
+        Rc::clone(&self.next_pending_id)
+    }
+
+    pub(crate) fn set_next_pending_id(&self, next: u32) {
+        self.next_pending_id.set(next.max(1));
+    }
+
+    /// Allocates the next unique pending async op ID for this runtime.
+    pub fn alloc_pending_id(&self) -> u32 {
+        let id = self.next_pending_id.get();
+        self.next_pending_id.set(id.wrapping_add(1).max(1));
+        id
     }
 
     pub fn put<T: 'static>(&mut self, value: T) {

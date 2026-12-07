@@ -23,6 +23,15 @@ const releaseLateServiceReply = (late) => {
 };
 
 const parseServiceFetchReply = (raw, method) => {
+  const first = StringPrototypeCharCodeAt(raw, 0);
+  if (first <= 3) {
+    markFrozenClockPending();
+    const knownCt = SERVICE_KNOWN_CONTENT_TYPES[first] ?? null;
+    if (method === "HEAD") {
+      return preparedBodyResponse(200, knownCt !== null ? [["content-type", knownCt]] : [], 0, true, undefined);
+    }
+    return preparedBodyResponse(200, knownCt, 0, false, StringPrototypeSlice(raw, 1));
+  }
   const sep = StringPrototypeIndexOf(raw, "\0");
   const end = sep >= 0 ? sep : raw.length;
   const c1 = StringPrototypeIndexOf(raw, ",");
@@ -54,6 +63,32 @@ const parseServiceFetchReply = (raw, method) => {
     inlineText,
   );
 };
+
+const parseServiceFetchReplyGet = (raw) => {
+  const first = StringPrototypeCharCodeAt(raw, 0);
+  if (first <= 3) {
+    markFrozenClockPending();
+    return preparedBodyResponse(
+      200,
+      SERVICE_KNOWN_CONTENT_TYPES[first] ?? null,
+      0,
+      false,
+      StringPrototypeSlice(raw, 1),
+    );
+  }
+  return parseServiceFetchReply(raw, "GET");
+};
+const parseServiceFetchReplyHead = (raw) => parseServiceFetchReply(raw, "HEAD");
+const handleServiceFetchReject = (error, currentContext) => {
+  syncFrozenTime();
+  if (currentContext !== null && currentContext.aborted) {
+    throw currentContext.abortReason;
+  }
+  throw error;
+};
+const startMappedServiceFetch = op_service_binding_fetch.startMapped;
+const registerMappedServiceFetch = op_service_binding_fetch.registerMapped;
+const localStartServiceFetch = op_service_binding_fetch_local_start.fast;
 
 const invokeServiceBindingFetchWithSignal = async (
   bindingName,
@@ -140,6 +175,51 @@ const invokeServiceBindingFetch = (
       currentContext,
     );
   }
+  if (
+    requestBodyHandle === 0
+    && localStartServiceFetch !== undefined
+    && registerMappedServiceFetch !== undefined
+  ) {
+    const localId = localStartServiceFetch(
+      bindingName,
+      method,
+      url,
+      requestContextHandle,
+      0,
+    );
+    if (localId > 0) {
+      const onResolve = method === "GET"
+        ? parseServiceFetchReplyGet
+        : method === "HEAD"
+          ? parseServiceFetchReplyHead
+          : (raw) => parseServiceFetchReply(raw, method);
+      return registerMappedServiceFetch(
+        localId,
+        onResolve,
+        handleServiceFetchReject,
+        currentContext,
+      );
+    }
+  }
+  if (startMappedServiceFetch !== undefined) {
+    const onResolve = method === "GET"
+      ? parseServiceFetchReplyGet
+      : method === "HEAD"
+        ? parseServiceFetchReplyHead
+        : (raw) => parseServiceFetchReply(raw, method);
+    return startMappedServiceFetch(
+      onResolve,
+      handleServiceFetchReject,
+      currentContext,
+      bindingName,
+      method,
+      url,
+      requestContextHandle,
+      0,
+      requestBodyHandle,
+      0,
+    );
+  }
   let pending;
   try {
     pending = op_service_binding_fetch(
@@ -157,13 +237,7 @@ const invokeServiceBindingFetch = (
   return PromisePrototypeThen(
     pending,
     (raw) => parseServiceFetchReply(raw, method),
-    (error) => {
-      syncFrozenTime();
-      if (currentContext !== null && currentContext.aborted) {
-        throw currentContext.abortReason;
-      }
-      throw error;
-    },
+    (error) => handleServiceFetchReject(error, currentContext),
   );
 };
 
@@ -186,44 +260,54 @@ const invokeServiceBindingFetchNormalized = async (bindingName, inputValue, init
   }
 };
 
-const createServiceBinding = (bindingName, targetWorker) => ObjectFreeze({
-  worker: targetWorker,
-  fetch(inputValue, initValue = undefined) {
-    if (typeof inputValue === "string" && initValue === undefined) {
-      let url;
-      try {
-        url = isFastCanonicalHttpUrl(inputValue)
-          ? inputValue
-          : URLPrototypeGetHref(new URL(inputValue, "http://worker"));
-      } catch (error) {
-        return PromiseReject(error);
+const createServiceBinding = (bindingName, targetWorker) => {
+  let lastFastUrl = "";
+  return ObjectFreeze({
+    worker: targetWorker,
+    fetch(inputValue, initValue = undefined) {
+      if (typeof inputValue === "string" && initValue === undefined) {
+        let url;
+        if (inputValue === lastFastUrl && lastFastUrl.length > 0) {
+          url = inputValue;
+        } else {
+          try {
+            url = isFastCanonicalHttpUrl(inputValue)
+              ? inputValue
+              : URLPrototypeGetHref(new URL(inputValue, "http://worker"));
+          } catch (error) {
+            return PromiseReject(error);
+          }
+          if (!StringPrototypeStartsWith(url, "http:") && !StringPrototypeStartsWith(url, "https:")) {
+            return PromiseReject(new TypeError("fetch requires an http(s) URL in this runtime"));
+          }
+          if (url === inputValue && url.length <= 256) {
+            lastFastUrl = url;
+          }
+        }
+        let current;
+        try {
+          current = currentRequestContext();
+        } catch (error) {
+          return PromiseReject(error);
+        }
+        if (current.aborted) {
+          return PromiseReject(current.abortReason);
+        }
+        return invokeServiceBindingFetch(
+          bindingName,
+          "GET",
+          url,
+          EMPTY_HEADERS,
+          0,
+          activeRequestContextHandle(current),
+          null,
+          current,
+        );
       }
-      if (!StringPrototypeStartsWith(url, "http:") && !StringPrototypeStartsWith(url, "https:")) {
-        return PromiseReject(new TypeError("fetch requires an http(s) URL in this runtime"));
-      }
-      let current;
-      try {
-        current = currentRequestContext();
-      } catch (error) {
-        return PromiseReject(error);
-      }
-      if (current.aborted) {
-        return PromiseReject(current.abortReason);
-      }
-      return invokeServiceBindingFetch(
-        bindingName,
-        "GET",
-        url,
-        EMPTY_HEADERS,
-        0,
-        activeRequestContextHandle(current),
-        null,
-        current,
-      );
-    }
-    return invokeServiceBindingFetchNormalized(bindingName, inputValue, initValue);
-  },
-});
+      return invokeServiceBindingFetchNormalized(bindingName, inputValue, initValue);
+    },
+  });
+};
 
 const defineLazyValue = (target, propertyName, factory) => {
   let initialized = false;

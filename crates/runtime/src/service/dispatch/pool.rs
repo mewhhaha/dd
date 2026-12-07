@@ -278,11 +278,12 @@ impl WorkerManager {
                     !matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
                         && !pool.deployment_config.service_bindings.is_empty()
                 });
-            let oversubscribed = if has_js_service_bindings {
-                self.executor_pool.occupied_slot_count() >= host_parallelism
-            } else {
-                global_used >= host_parallelism
-            };
+            let oversubscribed = self.executor_pool.distinct_live_workers() > host_parallelism
+                && if has_js_service_bindings {
+                    self.executor_pool.occupied_slot_count() >= host_parallelism
+                } else {
+                    global_used >= host_parallelism
+                };
             let min_inflight_to_scale = if oversubscribed { 4 } else { 2 };
             let should_hint_scale_up = global_used < self.config.max_global_isolates
                 && self
@@ -405,12 +406,21 @@ impl WorkerManager {
                 !matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
                     && !pool.deployment_config.service_bindings.is_empty()
             });
-        let oversubscribed = if has_js_service_bindings {
-            self.executor_pool.occupied_slot_count() >= host_parallelism
-        } else {
-            global_used >= host_parallelism
-        };
+        let oversubscribed = self.executor_pool.distinct_live_workers() > host_parallelism
+            && if has_js_service_bindings {
+                self.executor_pool.occupied_slot_count() >= host_parallelism
+            } else {
+                global_used >= host_parallelism
+            };
+        let active_lane_conns = self.worker_http_lanes.active_connections(worker_name);
+        let local_contended = self
+            .direct_pool
+            .load()
+            .as_ref()
+            .is_some_and(|pool| pool.take_local_contended());
         let max_isolates = self.config.max_isolates_per_worker;
+        const SCALE_UP_COOLDOWN: Duration = Duration::from_millis(35);
+        let now = Instant::now();
         let should_spawn = self
             .workers
             .get(worker_name)
@@ -430,6 +440,13 @@ impl WorkerManager {
                 if regular_count < self.config.min_isolates {
                     return true;
                 }
+                if pool.queue.is_empty()
+                    && pool
+                        .last_scale_up_at
+                        .is_some_and(|last| now.saturating_duration_since(last) < SCALE_UP_COOLDOWN)
+                {
+                    return false;
+                }
                 let total_inflight: usize = pool
                     .isolates
                     .iter()
@@ -441,7 +458,12 @@ impl WorkerManager {
                     !pool.queue.is_empty()
                         || total_inflight >= regular_count.saturating_mul(4).max(4)
                 } else {
-                    total_inflight >= regular_count
+                    let lane_demand = if local_contended {
+                        active_lane_conns
+                    } else {
+                        0
+                    };
+                    lane_demand > regular_count || total_inflight >= regular_count
                 }
             });
         if should_spawn {
@@ -454,6 +476,9 @@ impl WorkerManager {
                 )
                 .is_ok()
             {
+                if let Some(pool) = self.get_pool_mut(worker_name, generation) {
+                    pool.last_scale_up_at = Some(now);
+                }
                 self.pair_co_located_service_callees(worker_name, generation);
             } else {
                 clear_hint(&self.direct_pool);
@@ -542,30 +567,36 @@ impl WorkerManager {
             .unwrap_or(2)
             .max(2);
         let max_isolates = self.config.max_isolates_per_worker.min(host_parallelism);
-        let should_pair = self.workers.get(worker_name).is_some_and(|entry| {
-            if entry.current_generation != generation {
-                return false;
+        let mut spawned_any = false;
+        loop {
+            if self.regular_isolate_slots_used() >= self.config.max_global_isolates {
+                break;
             }
-            let Some(pool) = entry.pools.get(&generation) else {
-                return false;
-            };
-            if pool.retired_at.is_some()
-                || pool.has_starting_isolate()
-                || matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
-            {
-                return false;
+            let should_pair = self.workers.get(worker_name).is_some_and(|entry| {
+                if entry.current_generation != generation {
+                    return false;
+                }
+                let Some(pool) = entry.pools.get(&generation) else {
+                    return false;
+                };
+                if pool.retired_at.is_some()
+                    || matches!(pool.source, crate::ops::WorkerSource::Wasm(_))
+                {
+                    return false;
+                }
+                let callee_regular_count = pool
+                    .isolates
+                    .iter()
+                    .filter(|isolate| !isolate.internal_rescue)
+                    .count();
+                callee_regular_count >= 1
+                    && callee_regular_count < max_isolates
+                    && self.executor_pool.has_any_unpaired_js_caller(worker_name)
+            });
+            if !should_pair {
+                break;
             }
-            let callee_regular_count = pool
-                .isolates
-                .iter()
-                .filter(|isolate| !isolate.internal_rescue)
-                .count();
-            callee_regular_count >= 1
-                && callee_regular_count < max_isolates
-                && self.executor_pool.has_any_unpaired_js_caller(worker_name)
-        });
-        if should_pair
-            && self
+            if self
                 .spawn_isolate(
                     worker_name,
                     generation,
@@ -573,7 +604,13 @@ impl WorkerManager {
                     IsolateSpawnPolicy::WithinGlobalBudget,
                 )
                 .is_ok()
-        {
+            {
+                spawned_any = true;
+            } else {
+                break;
+            }
+        }
+        if spawned_any {
             self.pair_co_located_service_callees(worker_name, generation);
         }
     }

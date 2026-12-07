@@ -328,6 +328,7 @@ pub(super) struct WorkerPool {
     pub(super) isolate_indices: HashMap<u64, usize>,
     pub(super) stats: PoolStats,
     pub(super) queue_warn_level: usize,
+    pub(super) last_scale_up_at: Option<Instant>,
 }
 
 impl WorkerPool {

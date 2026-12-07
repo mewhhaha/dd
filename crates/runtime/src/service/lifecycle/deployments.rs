@@ -211,6 +211,7 @@ impl WorkerManager {
                 isolate_indices: HashMap::new(),
                 stats: PoolStats::default(),
                 queue_warn_level: 0,
+                last_scale_up_at: None,
             };
 
         Ok(pool)

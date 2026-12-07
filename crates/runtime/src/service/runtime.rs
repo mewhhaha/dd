@@ -837,6 +837,9 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             runtime: Box::new(js_runtime),
                             gc_reclaimed_while_idle: false,
                         };
+                        let gc_sleep = tokio::time::sleep(super::local_execution::IDLE_GC_DELAY);
+                        tokio::pin!(gc_sleep);
+                        let mut gc_sleep_armed = true;
                         loop {
                             match vm_state {
                                 IsolateVmState::Awake {
@@ -888,6 +891,16 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             let res =
                                                 pump_event_loop_once(&mut runtime, &event_loop_waker);
                                             let ran = scope.finish_and_drain();
+                                            let res = match res {
+                                                Ok(()) => crate::ops::drain_deferred_local_service_fetches(
+                                                    &mut runtime,
+                                                )
+                                                .map(|_| ())
+                                                .map_err(|error| {
+                                                    PlatformError::runtime(error.to_string())
+                                                }),
+                                                Err(err) => Err(err),
+                                            };
                                             (res, ran)
                                         } else {
                                             (Ok(()), false)
@@ -932,7 +945,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                     }
 
                                     if made_progress {
-                                        local_isolate.clear_activity();
+                                        local_isolate.defer_gc();
                                         vm_state = IsolateVmState::Awake {
                                             runtime,
                                             gc_reclaimed_while_idle: false,
@@ -1036,21 +1049,28 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                             Collect,
                                             IdleHibernate,
                                         }
-                                        let wait = local_isolate.gc_wait();
                                         let idle_hib_delay = if gc_reclaimed_while_idle {
                                             idle_hibernate_after
                                         } else {
                                             None
                                         };
+                                        if !gc_reclaimed_while_idle && !gc_sleep_armed {
+                                            gc_sleep.as_mut().reset(
+                                                tokio::time::Instant::now()
+                                                    + local_isolate.gc_wait(),
+                                            );
+                                            gc_sleep_armed = true;
+                                        }
                                         let parked = super::local_execution::ParkedRuntime::new(
                                             Some(&local_isolate),
                                             runtime,
                                             !gc_reclaimed_while_idle,
                                         );
                                         let turn = tokio::select! {
+                                            biased;
                                             command = command_rx.recv() => IdleTurn::Command(command),
                                             _ = event_loop_notify.notified() => IdleTurn::Event,
-                                            _ = async { tokio::time::sleep(wait).await },
+                                            _ = &mut gc_sleep,
                                                 if !gc_reclaimed_while_idle => IdleTurn::Collect,
                                             _ = async {
                                                 if let Some(delay) = idle_hib_delay {
@@ -1078,7 +1098,7 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                         match turn {
                                             IdleTurn::Command(command) => {
                                                 gc_reclaimed_while_idle = false;
-                                                local_isolate.clear_activity();
+                                                local_isolate.defer_gc();
                                                 let Some(command) = command else {
                                                     return;
                                                 };
@@ -1103,8 +1123,9 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                                                 local_isolate.clear_activity();
                                             }
                                             IdleTurn::Collect => {
+                                                gc_sleep_armed = false;
                                                 if local_isolate.can_collect() {
-                                                    if super::executor::executor_is_busy() {
+                                                    if super::executor::executor_recently_busy(50) {
                                                         // Defer GC when sibling isolates on this shared
                                                         // executor thread are actively serving requests so
                                                         // idle reclamation never adds tail latency.
@@ -1545,6 +1566,10 @@ async fn handle_isolate_command(
                 let _ = scope.finish_and_drain();
                 err
             };
+            if launch_error.is_none() {
+                crate::ops::drain_deferred_local_service_fetches(js_runtime)
+                    .map_err(|error| PlatformError::runtime(error.to_string()))?;
+            }
             if let Some(error) = launch_error {
                 let _ = event_tx.send(error).await;
             }

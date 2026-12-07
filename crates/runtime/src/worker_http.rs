@@ -75,11 +75,12 @@ impl WorkerRetirement {
 }
 
 pub fn poll_connection(
+    conn_id: u64,
     cx: &mut std::task::Context<'_>,
     poll: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<()>,
     retire: impl FnOnce(WorkerRetirement),
 ) -> std::task::Poll<()> {
-    crate::service::local_execution::poll_connection(cx, poll, retire)
+    crate::service::local_execution::poll_connection(conn_id, cx, poll, retire)
 }
 
 struct WorkerLaneEntry {
@@ -354,6 +355,25 @@ impl WorkerHttpLanes {
         let len = entry.lanes.len();
         entry.topology.send_replace(len);
         WorkerLaneGuard { lane }
+    }
+
+    pub(crate) fn active_connections(&self, worker: &str) -> usize {
+        let Ok(map) = self.inner.lock() else {
+            return 0;
+        };
+        let Some(entry) = map.get(worker) else {
+            return 0;
+        };
+        let mut total = 0usize;
+        for weak in &entry.lanes {
+            if let Some(lane) = weak.upgrade()
+                && !*lane.retired_tx.borrow()
+                && !lane.stalled.load(Ordering::Acquire)
+            {
+                total = total.saturating_add(lane.active_connections.load(Ordering::Acquire));
+            }
+        }
+        total
     }
 
     pub(crate) fn lease(&self, worker: &str) -> Option<WorkerLaneLease> {

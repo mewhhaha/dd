@@ -260,6 +260,7 @@ const {
   op_response_write,
   op_service_binding_abort,
   op_service_binding_fetch,
+  op_service_binding_fetch_local_start,
   op_time_sleep,
   op_worker_deployment_take,
 } = core.ops;

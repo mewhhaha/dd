@@ -75,6 +75,7 @@ use self::kv_ops::*;
 pub(crate) use self::memory_ops::clear_memory_handles;
 use self::memory_ops::*;
 pub(crate) use self::memory_types::*;
+pub(crate) use self::request_control_ops::drain_deferred_local_service_fetches;
 use self::request_control_ops::*;
 pub(crate) use self::request_control_types::*;
 use self::request_ops::*;
@@ -365,6 +366,9 @@ pub(crate) fn runtime_ops() -> Vec<OpDecl> {
         op_async!(op_http_response_take_bytes),
         op_sync!(op_http_response_close),
         op_async!(op_service_binding_fetch),
+        op_sync!(op_service_binding_fetch_local_start).with_fast_sync(FastSyncOp::Str3U32x2(
+            op_service_binding_fetch_local_start_fast,
+        )),
         op_sync!(op_service_binding_abort),
         op_sync!(op_cache_match_hot).with_fast_sync(FastSyncOp::Str3U32x2(cache_match_fast)),
         op_sync!(op_cache_hit_materialize),
