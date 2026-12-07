@@ -1,6 +1,6 @@
 {
   "name": "@mewhhaha/dd",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "description": "Platform selector for the dd dev runtime binary",
   "main": "./index.cjs",
   "exports": {
