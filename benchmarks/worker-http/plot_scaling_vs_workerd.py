@@ -213,7 +213,7 @@ def main():
   <line x1="32" y1="74" x2="948" y2="74" stroke="#e2e8f0" stroke-width="1"/>
 {chr(10).join(kpi_svg)}
 {chr(10).join(panels)}
-  <text x="32" y="646" font-size="10.5" fill="#64748b">Default settings for both runtimes: dd multiplexes 48 separate Wasmtime stores across an 8-thread executor pool (1 Host-routed listener);</text>
+  <text x="32" y="646" font-size="10.5" fill="#64748b">Default settings for both runtimes: dd multiplexes 48 separate Wasmtime stores on an on-demand N:M executor pool (up to 8 threads, 1 Host-routed listener);</text>
   <text x="32" y="663" font-size="10.5" fill="#64748b">workerd runs 48 services on 48 direct sockets. After 5s idle, dd hibernates parked workers to 79.9 MiB in RAM (41.4 MiB on disk), waking in ~27–30 ms.</text>
 </svg>
 """

@@ -175,7 +175,10 @@ def start_origin_server(delay_ms: int = 15):
             self.wfile.write(raw_resp)
             self.wfile.flush()
 
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    class OriginHTTPServer(ThreadingHTTPServer):
+        request_queue_size = 128
+
+    srv = OriginHTTPServer(("127.0.0.1", 0), Handler)
     port = srv.server_address[1]
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
