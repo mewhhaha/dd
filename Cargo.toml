@@ -147,10 +147,10 @@ opt-level = 2
 opt-level = 2
 
 [patch.crates-io]
-boa_ast = { git = "https://github.com/mewhhaha/scriptw.git", rev = "988ee1578f5eeb1d0364a2342b775d425abb40ca" }
-boa_parser = { git = "https://github.com/mewhhaha/scriptw.git", rev = "988ee1578f5eeb1d0364a2342b775d425abb40ca" }
-regress = { git = "https://github.com/mewhhaha/scriptw.git", rev = "988ee1578f5eeb1d0364a2342b775d425abb40ca" }
-timezone_provider = { git = "https://github.com/mewhhaha/scriptw.git", rev = "988ee1578f5eeb1d0364a2342b775d425abb40ca" }
+boa_ast = { git = "https://github.com/mewhhaha/scriptw.git", rev = "684e6b057184e21f64fdfc7462a42a385255dfe6" }
+boa_parser = { git = "https://github.com/mewhhaha/scriptw.git", rev = "684e6b057184e21f64fdfc7462a42a385255dfe6" }
+regress = { git = "https://github.com/mewhhaha/scriptw.git", rev = "684e6b057184e21f64fdfc7462a42a385255dfe6" }
+timezone_provider = { git = "https://github.com/mewhhaha/scriptw.git", rev = "684e6b057184e21f64fdfc7462a42a385255dfe6" }
 
 [profile.dev-runtime]
 inherits = "release"
