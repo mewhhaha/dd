@@ -313,7 +313,7 @@ def main():
   <rect x="0.5" y="0.5" width="979" height="767" rx="14" fill="#ffffff" stroke="#e2e8f0"/>
 
   <text x="32" y="38" font-size="22" font-weight="700" fill="#0f172a">dd worker scaling &amp; concurrency</text>
-  <text x="32" y="58" font-size="11.5" fill="#64748b">Linux x86-64 · Ryzen 7 7800X3D · 3 rotated rounds (medians) · release builds · taskset -c 4-11 · Dec 6, 2026</text>
+  <text x="32" y="58" font-size="11.5" fill="#64748b">Linux x86-64 · Ryzen 7 7800X3D · 3 rotated rounds (medians) · dist vs baseline · taskset -c 4-11 · Dec 7, 2026</text>
   <rect x="596" y="21" width="12" height="12" rx="3" fill="#0f766e"/>
   <text x="614" y="31" font-size="11.5" font-weight="600" fill="#0f172a">dd (current)</text>
   <rect x="748" y="21" width="12" height="12" rx="3" fill="#64748b"/>

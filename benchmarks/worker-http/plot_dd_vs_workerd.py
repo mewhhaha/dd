@@ -187,7 +187,7 @@ def main():
             497, 482, "Binary footprint (Linux x86-64)", "lower is better",
             [
                 {"label": "Runtime", "dd": 24.1, "w": 149.4, "dd_str": "24.1 MiB", "w_str": "149.4 MiB", "badge": "-84%"},
-                {"label": "All-in-one", "dd": 112.3, "w": 149.4, "dd_str": "112.3 MiB", "w_str": "149.4 MiB", "badge": "-25%"},
+                {"label": "All-in-one", "dd": 112.4, "w": 149.4, "dd_str": "112.4 MiB", "w_str": "149.4 MiB", "badge": "-25%"},
             ],
             shared_max=155.0,
         ),
@@ -202,7 +202,7 @@ def main():
   <rect x="0.5" y="0.5" width="979" height="681" rx="14" fill="#ffffff" stroke="#e2e8f0"/>
 
   <text x="32" y="38" font-size="22" font-weight="700" fill="#0f172a">dd vs workerd</text>
-  <text x="32" y="58" font-size="11.5" fill="#64748b">Linux x86-64 · Ryzen 7 7800X3D · 8 rotated rounds · 400 HTTP/1.1 req/route · taskset -c 4-7 · Dec 6, 2026</text>
+  <text x="32" y="58" font-size="11.5" fill="#64748b">Linux x86-64 · Ryzen 7 7800X3D · 8 rotated rounds · 400 HTTP/1.1 req/route · taskset -c 4-7 · Dec 7, 2026</text>
   <rect x="572" y="21" width="12" height="12" rx="3" fill="#0f766e"/>
   <text x="590" y="31" font-size="11.5" font-weight="600" fill="#0f172a">dd (dist, Scriptw + wtime)</text>
   <rect x="786" y="21" width="12" height="12" rx="3" fill="#64748b"/>
@@ -211,7 +211,7 @@ def main():
 {chr(10).join(kpi_svg)}
 {chr(10).join(panels)}
   <text x="32" y="646" font-size="10.5" fill="#64748b">Measured with benchmarks/worker-http/run.py (dist profile, default settings, auto-precompiled JS, lazy Web APIs, 1 MiB GC heap, pooled executors).</text>
-  <text x="32" y="663" font-size="10.5" fill="#64748b">Runtime-only dist-small binary is 24.1 MiB (+ 60.4 MiB companion assets); all-in-one dist dd_server (fat LTO + zstd bootstrap) is 112.3 MiB.</text>
+  <text x="32" y="663" font-size="10.5" fill="#64748b">Runtime-only dist-small binary is 24.1 MiB (+ 60.4 MiB companion assets); all-in-one dist dd_server (fat LTO + zstd bootstrap) is 112.4 MiB.</text>
 </svg>
 """
     args.output.write_text(svg)

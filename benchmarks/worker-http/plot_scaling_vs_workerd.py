@@ -205,7 +205,7 @@ def main():
   <rect x="0.5" y="0.5" width="979" height="681" rx="14" fill="#ffffff" stroke="#e2e8f0"/>
 
   <text x="32" y="38" font-size="22" font-weight="700" fill="#0f172a">dd vs workerd · scaling &amp; concurrency</text>
-  <text x="32" y="58" font-size="11.5" fill="#64748b">Linux x86-64 · Ryzen 7 7800X3D · 3 rotated rounds (medians) · taskset -c 4-11 · Dec 6, 2026</text>
+  <text x="32" y="58" font-size="11.5" fill="#64748b">Linux x86-64 · Ryzen 7 7800X3D · 3 rotated rounds (medians) · taskset -c 4-11 · Dec 7, 2026</text>
   <rect x="572" y="21" width="12" height="12" rx="3" fill="#0f766e"/>
   <text x="590" y="31" font-size="11.5" font-weight="600" fill="#0f172a">dd (dist, multi-core pool)</text>
   <rect x="786" y="21" width="12" height="12" rx="3" fill="#64748b"/>
@@ -214,7 +214,7 @@ def main():
 {chr(10).join(kpi_svg)}
 {chr(10).join(panels)}
   <text x="32" y="646" font-size="10.5" fill="#64748b">Default settings for both runtimes: dd multiplexes 48 separate Wasmtime stores across an 8-thread executor pool (1 Host-routed listener);</text>
-  <text x="32" y="663" font-size="10.5" fill="#64748b">workerd runs 48 services on 48 direct sockets. After 5s idle, dd hibernates parked workers to 80.7 MiB in RAM (40.7 MiB on disk), waking in ~24–25 ms.</text>
+  <text x="32" y="663" font-size="10.5" fill="#64748b">workerd runs 48 services on 48 direct sockets. After 5s idle, dd hibernates parked workers to 80.9 MiB in RAM (40.7 MiB on disk), waking in ~24.5–25 ms.</text>
 </svg>
 """
     args.output.write_text(svg)
