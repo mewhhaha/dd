@@ -186,8 +186,8 @@ def main():
         draw_panel(
             497, 482, "Binary footprint (Linux x86-64)", "lower is better",
             [
-                {"label": "Runtime", "dd": 23.5, "w": 149.4, "dd_str": "23.5 MiB", "w_str": "149.4 MiB", "badge": "-84%"},
-                {"label": "All-in-one", "dd": 85.1, "w": 149.4, "dd_str": "85.1 MiB", "w_str": "149.4 MiB", "badge": "-43%"},
+                {"label": "Runtime", "dd": 23.6, "w": 149.4, "dd_str": "23.6 MiB", "w_str": "149.4 MiB", "badge": "-84%"},
+                {"label": "All-in-one", "dd": 60.1, "w": 149.4, "dd_str": "60.1 MiB", "w_str": "149.4 MiB", "badge": "-60%"},
             ],
             shared_max=155.0,
         ),
@@ -211,7 +211,7 @@ def main():
 {chr(10).join(kpi_svg)}
 {chr(10).join(panels)}
   <text x="32" y="646" font-size="10.5" fill="#64748b">Measured with benchmarks/worker-http/run.py (dist profile, default settings, auto-precompiled JS, lazy Web APIs, 1 MiB GC heap, pooled executors).</text>
-  <text x="32" y="663" font-size="10.5" fill="#64748b">Runtime-only dist-small binary is 23.5 MiB (+ 47.3 MiB companion assets); all-in-one dist dd_server (fat LTO + zstd bootstrap) is 85.1 MiB.</text>
+  <text x="32" y="663" font-size="10.5" fill="#64748b">Runtime-only dist-small binary is 23.6 MiB (+ 47.2 MiB companion assets); all-in-one dist dd_server (fat LTO + zstd-19 runtime &amp; bootstrap) is 60.1 MiB.</text>
 </svg>
 """
     args.output.write_text(svg)
