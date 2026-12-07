@@ -15,56 +15,56 @@
   <line x1="32" y1="74" x2="948" y2="74" stroke="#e2e8f0" stroke-width="1"/>
   <rect x="32.0" y="88" width="218.5" height="66" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
   <text x="46.0" y="108" font-size="9.5" font-weight="700" letter-spacing="0.4" fill="#64748b">48 WORKERS (DEFAULT, C=8)</text>
-  <text x="46.0" y="133" font-size="21" font-weight="700" fill="#0f172a">15.0k /s</text>
+  <text x="46.0" y="133" font-size="21" font-weight="700" fill="#0f172a">14.8k /s</text>
   <rect x="170.5" y="114" width="68.0" height="20" rx="10" fill="#ccfbf1"/>
-  <text x="204.5" y="127.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">7.0× RPS</text>
+  <text x="204.5" y="127.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">6.6× RPS</text>
   <text x="46.0" y="147" font-size="10" fill="#64748b">vs 2.2k /s · 20 threads</text>
   <rect x="264.5" y="88" width="218.5" height="66" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
   <text x="278.5" y="108" font-size="9.5" font-weight="700" letter-spacing="0.4" fill="#64748b">POST /ECHO MEDIAN</text>
-  <text x="278.5" y="133" font-size="21" font-weight="700" fill="#0f172a">64 µs</text>
+  <text x="278.5" y="133" font-size="21" font-weight="700" fill="#0f172a">59 µs</text>
   <rect x="386.6" y="114" width="84.4" height="20" rx="10" fill="#ccfbf1"/>
-  <text x="428.8" y="127.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">4.7× faster</text>
-  <text x="278.5" y="147" font-size="10" fill="#64748b">vs 300 µs · 14.4k req/s</text>
+  <text x="428.8" y="127.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">5.0× faster</text>
+  <text x="278.5" y="147" font-size="10" fill="#64748b">vs 296 µs · 15.7k req/s</text>
   <rect x="497.0" y="88" width="218.5" height="66" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
   <text x="511.0" y="108" font-size="9.5" font-weight="700" letter-spacing="0.4" fill="#64748b">SERVICE BINDING (C=8)</text>
-  <text x="511.0" y="133" font-size="21" font-weight="700" fill="#0f172a">21.2k /s</text>
+  <text x="511.0" y="133" font-size="21" font-weight="700" fill="#0f172a">21.7k /s</text>
   <rect x="635.5" y="114" width="68.0" height="20" rx="10" fill="#ccfbf1"/>
-  <text x="669.5" y="127.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">3.8× RPS</text>
-  <text x="511.0" y="147" font-size="10" fill="#64748b">p50 300 vs 1,233 µs</text>
+  <text x="669.5" y="127.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">3.9× RPS</text>
+  <text x="511.0" y="147" font-size="10" fill="#64748b">p50 313 vs 1,244 µs</text>
   <rect x="729.5" y="88" width="218.5" height="66" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
   <text x="743.5" y="108" font-size="9.5" font-weight="700" letter-spacing="0.4" fill="#64748b">48-WORKER RESTORE BOOT</text>
-  <text x="743.5" y="133" font-size="21" font-weight="700" fill="#0f172a">173 ms</text>
+  <text x="743.5" y="133" font-size="21" font-weight="700" fill="#0f172a">160 ms</text>
   <rect x="851.6" y="114" width="84.4" height="20" rx="10" fill="#ccfbf1"/>
-  <text x="893.8" y="127.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">4.1× faster</text>
-  <text x="743.5" y="147" font-size="10" fill="#64748b">vs 709 ms · deploy -31%</text>
+  <text x="893.8" y="127.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f766e">4.3× faster</text>
+  <text x="743.5" y="147" font-size="10" fill="#64748b">vs 694 ms · deploy -43%</text>
   <rect x="32.0" y="170.0" width="451.0" height="188.0" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
   <text x="48.0" y="194.0" font-size="13" font-weight="700" fill="#0f172a">POST &amp; service binding · median (µs)</text>
   <text x="467.0" y="193.0" text-anchor="end" font-size="10.5" fill="#64748b">lower is better</text>
   <line x1="48.0" y1="203.0" x2="467.0" y2="203.0" stroke="#e2e8f0" stroke-width="1"/>
   <line x1="138.0" y1="210.0" x2="138.0" y2="346.0" stroke="#cbd5e1" stroke-width="1"/>
   <text x="128.0" y="233.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">POST seq</text>
-  <rect x="138.0" y="214.0" width="9.0" height="13" rx="3" fill="#0f766e"/>
-  <text x="154.0" y="224.5" font-size="11" font-weight="700" fill="#0f172a">64 µs</text>
+  <rect x="138.0" y="214.0" width="8.3" height="13" rx="3" fill="#0f766e"/>
+  <text x="153.3" y="224.5" font-size="11" font-weight="700" fill="#0f172a">59 µs</text>
   <rect x="419.0" y="212.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="443.0" y="224.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">4.7×</text>
-  <rect x="138.0" y="231.0" width="42.4" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="187.4" y="241.5" font-size="10.5" fill="#475569">300 µs</text>
+  <text x="443.0" y="224.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">5.0×</text>
+  <rect x="138.0" y="231.0" width="41.4" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="186.4" y="241.5" font-size="10.5" fill="#475569">296 µs</text>
   <line x1="48.0" y1="254.0" x2="467.0" y2="254.0" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
   <text x="128.0" y="281.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">Svc seq</text>
-  <rect x="138.0" y="262.0" width="11.5" height="13" rx="3" fill="#0f766e"/>
-  <text x="156.5" y="272.5" font-size="11" font-weight="700" fill="#0f172a">81 µs</text>
+  <rect x="138.0" y="262.0" width="10.5" height="13" rx="3" fill="#0f766e"/>
+  <text x="155.5" y="272.5" font-size="11" font-weight="700" fill="#0f172a">75 µs</text>
   <rect x="419.0" y="260.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="443.0" y="272.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">5.0×</text>
-  <rect x="138.0" y="279.0" width="57.6" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="202.6" y="289.5" font-size="10.5" fill="#475569">408 µs</text>
+  <text x="443.0" y="272.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">4.9×</text>
+  <rect x="138.0" y="279.0" width="51.2" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="196.2" y="289.5" font-size="10.5" fill="#475569">366 µs</text>
   <line x1="48.0" y1="302.0" x2="467.0" y2="302.0" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
   <text x="128.0" y="329.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">Svc c=8</text>
-  <rect x="138.0" y="310.0" width="42.3" height="13" rx="3" fill="#0f766e"/>
-  <text x="187.3" y="320.5" font-size="11" font-weight="700" fill="#0f172a">300 µs</text>
+  <rect x="138.0" y="310.0" width="43.8" height="13" rx="3" fill="#0f766e"/>
+  <text x="188.8" y="320.5" font-size="11" font-weight="700" fill="#0f172a">313 µs</text>
   <rect x="419.0" y="308.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="443.0" y="320.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">4.1×</text>
+  <text x="443.0" y="320.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">4.0×</text>
   <rect x="138.0" y="327.0" width="174.0" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="319.0" y="337.5" font-size="10.5" fill="#475569">1,233 µs</text>
+  <text x="319.0" y="337.5" font-size="10.5" fill="#475569">1,244 µs</text>
   <rect x="497.0" y="170.0" width="451.0" height="188.0" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
   <text x="513.0" y="194.0" font-size="13" font-weight="700" fill="#0f172a">Concurrency &amp; density throughput (req/s)</text>
   <text x="932.0" y="193.0" text-anchor="end" font-size="10.5" fill="#64748b">higher is better</text>
@@ -72,123 +72,123 @@
   <line x1="603.0" y1="210.0" x2="603.0" y2="346.0" stroke="#cbd5e1" stroke-width="1"/>
   <text x="593.0" y="233.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">48w c=8</text>
   <rect x="603.0" y="214.0" width="174.0" height="13" rx="3" fill="#0f766e"/>
-  <text x="784.0" y="224.5" font-size="11" font-weight="700" fill="#0f172a">15,000</text>
+  <text x="784.0" y="224.5" font-size="11" font-weight="700" fill="#0f172a">14,764</text>
   <rect x="884.0" y="212.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="908.0" y="224.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">7.0×</text>
-  <rect x="603.0" y="231.0" width="25.0" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="635.0" y="241.5" font-size="10.5" fill="#475569">2,156</text>
+  <text x="908.0" y="224.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">6.6×</text>
+  <rect x="603.0" y="231.0" width="26.3" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="636.3" y="241.5" font-size="10.5" fill="#475569">2,229</text>
   <line x1="513.0" y1="254.0" x2="932.0" y2="254.0" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
   <text x="593.0" y="281.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">Heavy cap=2</text>
   <rect x="603.0" y="262.0" width="174.0" height="13" rx="3" fill="#0f766e"/>
-  <text x="784.0" y="272.5" font-size="11" font-weight="700" fill="#0f172a">1,361</text>
+  <text x="784.0" y="272.5" font-size="11" font-weight="700" fill="#0f172a">1,183</text>
   <rect x="884.0" y="260.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="908.0" y="272.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">1.4×</text>
-  <rect x="603.0" y="279.0" width="122.5" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="732.5" y="289.5" font-size="10.5" fill="#475569">958</text>
+  <text x="908.0" y="272.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">1.1×</text>
+  <rect x="603.0" y="279.0" width="154.1" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="764.1" y="289.5" font-size="10.5" fill="#475569">1,048</text>
   <line x1="513.0" y1="302.0" x2="932.0" y2="302.0" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
   <text x="593.0" y="329.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">I/O 1-iso</text>
   <rect x="603.0" y="310.0" width="174.0" height="13" rx="3" fill="#0f766e"/>
-  <text x="784.0" y="320.5" font-size="11" font-weight="700" fill="#0f172a">1,823</text>
+  <text x="784.0" y="320.5" font-size="11" font-weight="700" fill="#0f172a">1,844</text>
   <rect x="884.0" y="308.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="908.0" y="320.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">7.3×</text>
-  <rect x="603.0" y="327.0" width="23.7" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="633.7" y="337.5" font-size="10.5" fill="#475569">249</text>
+  <text x="908.0" y="320.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">7.5×</text>
+  <rect x="603.0" y="327.0" width="23.3" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="633.3" y="337.5" font-size="10.5" fill="#475569">247</text>
   <rect x="32.0" y="372.0" width="451.0" height="188.0" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
   <text x="48.0" y="396.0" font-size="13" font-weight="700" fill="#0f172a">48-worker deploy &amp; restart restore (ms)</text>
   <text x="467.0" y="395.0" text-anchor="end" font-size="10.5" fill="#64748b">lower is better</text>
   <line x1="48.0" y1="405.0" x2="467.0" y2="405.0" stroke="#e2e8f0" stroke-width="1"/>
   <line x1="138.0" y1="412.0" x2="138.0" y2="548.0" stroke="#cbd5e1" stroke-width="1"/>
   <text x="128.0" y="435.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">Deploy (def)</text>
-  <rect x="138.0" y="416.0" width="119.4" height="13" rx="3" fill="#0f766e"/>
-  <text x="264.4" y="426.5" font-size="11" font-weight="700" fill="#0f172a">505 ms</text>
+  <rect x="138.0" y="416.0" width="99.8" height="13" rx="3" fill="#0f766e"/>
+  <text x="244.8" y="426.5" font-size="11" font-weight="700" fill="#0f172a">489 ms</text>
   <rect x="419.0" y="414.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="443.0" y="426.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-31%</text>
+  <text x="443.0" y="426.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-43%</text>
   <rect x="138.0" y="433.0" width="174.0" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="319.0" y="443.5" font-size="10.5" fill="#475569">736 ms</text>
+  <text x="319.0" y="443.5" font-size="10.5" fill="#475569">852 ms</text>
   <line x1="48.0" y1="456.0" x2="467.0" y2="456.0" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
   <text x="128.0" y="483.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">Deploy cap=8</text>
-  <rect x="138.0" y="464.0" width="118.3" height="13" rx="3" fill="#0f766e"/>
-  <text x="263.3" y="474.5" font-size="11" font-weight="700" fill="#0f172a">500 ms</text>
+  <rect x="138.0" y="464.0" width="96.5" height="13" rx="3" fill="#0f766e"/>
+  <text x="241.5" y="474.5" font-size="11" font-weight="700" fill="#0f172a">472 ms</text>
   <rect x="419.0" y="462.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="443.0" y="474.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-30%</text>
-  <rect x="138.0" y="481.0" width="169.6" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="314.6" y="491.5" font-size="10.5" fill="#475569">717 ms</text>
+  <text x="443.0" y="474.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-34%</text>
+  <rect x="138.0" y="481.0" width="146.1" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="291.1" y="491.5" font-size="10.5" fill="#475569">715 ms</text>
   <line x1="48.0" y1="504.0" x2="467.0" y2="504.0" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
   <text x="128.0" y="531.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">Restore boot</text>
-  <rect x="138.0" y="512.0" width="40.9" height="13" rx="3" fill="#0f766e"/>
-  <text x="185.9" y="522.5" font-size="11" font-weight="700" fill="#0f172a">173 ms</text>
+  <rect x="138.0" y="512.0" width="32.6" height="13" rx="3" fill="#0f766e"/>
+  <text x="177.6" y="522.5" font-size="11" font-weight="700" fill="#0f172a">160 ms</text>
   <rect x="419.0" y="510.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="443.0" y="522.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">4.1×</text>
-  <rect x="138.0" y="529.0" width="167.8" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="312.8" y="539.5" font-size="10.5" fill="#475569">709 ms</text>
+  <text x="443.0" y="522.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">4.3×</text>
+  <rect x="138.0" y="529.0" width="141.7" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="286.7" y="539.5" font-size="10.5" fill="#475569">694 ms</text>
   <rect x="497.0" y="372.0" width="451.0" height="188.0" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
   <text x="513.0" y="396.0" font-size="13" font-weight="700" fill="#0f172a">Tail latency p99 under load (ms)</text>
   <text x="932.0" y="395.0" text-anchor="end" font-size="10.5" fill="#64748b">lower is better</text>
   <line x1="513.0" y1="405.0" x2="932.0" y2="405.0" stroke="#e2e8f0" stroke-width="1"/>
   <line x1="603.0" y1="412.0" x2="603.0" y2="548.0" stroke="#cbd5e1" stroke-width="1"/>
   <text x="593.0" y="435.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">48w def c=8</text>
-  <rect x="603.0" y="416.0" width="31.5" height="13" rx="3" fill="#0f766e"/>
-  <text x="641.5" y="426.5" font-size="11" font-weight="700" fill="#0f172a">1.42 ms</text>
+  <rect x="603.0" y="416.0" width="21.3" height="13" rx="3" fill="#0f766e"/>
+  <text x="631.3" y="426.5" font-size="11" font-weight="700" fill="#0f172a">1.40 ms</text>
   <rect x="884.0" y="414.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="908.0" y="426.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-82%</text>
+  <text x="908.0" y="426.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-88%</text>
   <rect x="603.0" y="433.0" width="174.0" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="784.0" y="443.5" font-size="10.5" fill="#475569">7.87 ms</text>
+  <text x="784.0" y="443.5" font-size="10.5" fill="#475569">11.42 ms</text>
   <line x1="513.0" y1="456.0" x2="932.0" y2="456.0" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
   <text x="593.0" y="483.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">48w cap=8</text>
-  <rect x="603.0" y="464.0" width="153.1" height="13" rx="3" fill="#0f766e"/>
-  <text x="763.1" y="474.5" font-size="11" font-weight="700" fill="#0f172a">6.92 ms</text>
-  <rect x="884.0" y="462.0" width="48.0" height="18" rx="9" fill="#fef3c7"/>
-  <text x="908.0" y="474.5" text-anchor="middle" font-size="10" font-weight="700" fill="#92400e">+12%</text>
-  <rect x="603.0" y="481.0" width="136.9" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="746.9" y="491.5" font-size="10.5" fill="#475569">6.19 ms</text>
+  <rect x="603.0" y="464.0" width="93.6" height="13" rx="3" fill="#0f766e"/>
+  <text x="703.6" y="474.5" font-size="11" font-weight="700" fill="#0f172a">6.15 ms</text>
+  <rect x="884.0" y="462.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
+  <text x="908.0" y="474.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">0%</text>
+  <rect x="603.0" y="481.0" width="93.5" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="703.5" y="491.5" font-size="10.5" fill="#475569">6.14 ms</text>
   <line x1="513.0" y1="504.0" x2="932.0" y2="504.0" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
   <text x="593.0" y="531.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">Svc c=8</text>
-  <rect x="603.0" y="512.0" width="23.8" height="13" rx="3" fill="#0f766e"/>
-  <text x="633.8" y="522.5" font-size="11" font-weight="700" fill="#0f172a">1.08 ms</text>
+  <rect x="603.0" y="512.0" width="16.2" height="13" rx="3" fill="#0f766e"/>
+  <text x="626.2" y="522.5" font-size="11" font-weight="700" fill="#0f172a">1.06 ms</text>
   <rect x="884.0" y="510.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
   <text x="908.0" y="522.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-81%</text>
-  <rect x="603.0" y="529.0" width="127.3" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="737.3" y="539.5" font-size="10.5" fill="#475569">5.76 ms</text>
+  <rect x="603.0" y="529.0" width="85.8" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="695.8" y="539.5" font-size="10.5" fill="#475569">5.63 ms</text>
   <rect x="32.0" y="574.0" width="451.0" height="142.0" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
   <text x="48.0" y="598.0" font-size="13" font-weight="700" fill="#0f172a">Single-isolate I/O &amp; heavy-init p50 (ms)</text>
   <text x="467.0" y="597.0" text-anchor="end" font-size="10.5" fill="#64748b">lower is better</text>
   <line x1="48.0" y1="607.0" x2="467.0" y2="607.0" stroke="#e2e8f0" stroke-width="1"/>
   <line x1="138.0" y1="614.0" x2="138.0" y2="704.0" stroke="#cbd5e1" stroke-width="1"/>
   <text x="128.0" y="637.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">Heavy cap=2</text>
-  <rect x="138.0" y="618.0" width="140.4" height="13" rx="3" fill="#0f766e"/>
-  <text x="285.4" y="628.5" font-size="11" font-weight="700" fill="#0f172a">2.63 ms</text>
+  <rect x="138.0" y="618.0" width="142.2" height="13" rx="3" fill="#0f766e"/>
+  <text x="287.2" y="628.5" font-size="11" font-weight="700" fill="#0f172a">2.75 ms</text>
   <rect x="419.0" y="616.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
   <text x="443.0" y="628.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">1.2×</text>
   <rect x="138.0" y="635.0" width="174.0" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="319.0" y="645.5" font-size="10.5" fill="#475569">3.25 ms</text>
+  <text x="319.0" y="645.5" font-size="10.5" fill="#475569">3.36 ms</text>
   <line x1="48.0" y1="658.0" x2="467.0" y2="658.0" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
   <text x="128.0" y="685.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">I/O c=32 1-iso</text>
-  <rect x="138.0" y="666.0" width="21.7" height="13" rx="3" fill="#0f766e"/>
-  <text x="166.7" y="676.5" font-size="11" font-weight="700" fill="#0f172a">15.7 ms</text>
+  <rect x="138.0" y="666.0" width="21.4" height="13" rx="3" fill="#0f766e"/>
+  <text x="166.4" y="676.5" font-size="11" font-weight="700" fill="#0f172a">15.5 ms</text>
   <rect x="419.0" y="664.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="443.0" y="676.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">8.0×</text>
+  <text x="443.0" y="676.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">8.1×</text>
   <rect x="138.0" y="683.0" width="174.0" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="319.0" y="693.5" font-size="10.5" fill="#475569">125.6 ms</text>
+  <text x="319.0" y="693.5" font-size="10.5" fill="#475569">126.1 ms</text>
   <rect x="497.0" y="574.0" width="451.0" height="142.0" rx="10" fill="#f8fafc" stroke="#e2e8f0"/>
   <text x="513.0" y="598.0" font-size="13" font-weight="700" fill="#0f172a">Memory density · 48 workers (cap=8)</text>
   <text x="932.0" y="597.0" text-anchor="end" font-size="10.5" fill="#64748b">lower is better</text>
   <line x1="513.0" y1="607.0" x2="932.0" y2="607.0" stroke="#e2e8f0" stroke-width="1"/>
   <line x1="603.0" y1="614.0" x2="603.0" y2="704.0" stroke="#cbd5e1" stroke-width="1"/>
   <text x="593.0" y="637.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">Active PSS</text>
-  <rect x="603.0" y="618.0" width="161.3" height="13" rx="3" fill="#0f766e"/>
-  <text x="771.3" y="628.5" font-size="11" font-weight="700" fill="#0f172a">92.1 MiB</text>
+  <rect x="603.0" y="618.0" width="155.0" height="13" rx="3" fill="#0f766e"/>
+  <text x="765.0" y="628.5" font-size="11" font-weight="700" fill="#0f172a">89.4 MiB</text>
   <rect x="884.0" y="616.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="908.0" y="628.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-7%</text>
+  <text x="908.0" y="628.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-11%</text>
   <rect x="603.0" y="635.0" width="174.0" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="784.0" y="645.5" font-size="10.5" fill="#475569">99.4 MiB</text>
+  <text x="784.0" y="645.5" font-size="10.5" fill="#475569">100.3 MiB</text>
   <line x1="513.0" y1="658.0" x2="932.0" y2="658.0" stroke="#e2e8f0" stroke-width="0.7" stroke-dasharray="3,3"/>
   <text x="593.0" y="685.0" text-anchor="end" font-size="11" font-weight="600" fill="#475569">Idle PSS</text>
-  <rect x="603.0" y="666.0" width="119.5" height="13" rx="3" fill="#0f766e"/>
-  <text x="729.5" y="676.5" font-size="11" font-weight="700" fill="#0f172a">68.3 MiB</text>
+  <rect x="603.0" y="666.0" width="116.7" height="13" rx="3" fill="#0f766e"/>
+  <text x="726.7" y="676.5" font-size="11" font-weight="700" fill="#0f172a">67.3 MiB</text>
   <rect x="884.0" y="664.0" width="48.0" height="18" rx="9" fill="#ccfbf1"/>
-  <text x="908.0" y="676.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-25%</text>
-  <rect x="603.0" y="683.0" width="158.4" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
-  <text x="768.4" y="693.5" font-size="10.5" fill="#475569">90.5 MiB</text>
+  <text x="908.0" y="676.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">-26%</text>
+  <rect x="603.0" y="683.0" width="157.5" height="13" rx="3" fill="#64748b" fill-opacity="0.78"/>
+  <text x="767.5" y="693.5" font-size="10.5" fill="#475569">90.8 MiB</text>
   <text x="32" y="736" font-size="10.5" fill="#64748b">Key changes: multiplexed isolate executors with scale-up hysteresis, packed POST + DirectPool, co-located deferred service bindings,</text>
   <text x="32" y="753" font-size="10.5" fill="#64748b">single-entry async settlement, lazy Web APIs, debounced allocator trim, idle hibernation, auto-precompiled JS, and warm heavy-init snapshots.</text>
 </svg>
