@@ -57,6 +57,7 @@ signature = "3.0.0"
 spki = { version = "0.8.1", features = ["alloc"] }
 thiserror.workspace = true
 x25519-dalek = "3.0.0"
+zstd.workspace = true
 
 [features]
 default = ["js-compiler", "embed-bootstrap"]
@@ -67,7 +68,8 @@ otel = ["dep:tracing-opentelemetry", "dep:opentelemetry"]
 
 [build-dependencies]
 dd_v8 = { path = "../dd_v8", default-features = false, features = ["js-compiler"] }
-sha2 = "0.10.9"
+sha2 = "0.11.0"
+zstd.workspace = true
 
 [dev-dependencies]
 serial_test.workspace = true

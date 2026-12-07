@@ -774,9 +774,13 @@ fn run_service_direct(local_isolate: LocalIsolate, command: IsolateExecutePayloa
         runtime: Option<Box<dd_v8::JsRuntime>>,
         prev_delivered: Option<Option<Instant>>,
         prev_depth: u8,
+        prev_suppress_wake: bool,
     }
     impl Drop for ReturnServiceRuntime<'_> {
         fn drop(&mut self) {
+            if let Some(rt) = self.runtime.as_ref() {
+                rt.set_suppress_sync_wake(self.prev_suppress_wake);
+            }
             assert!(self.isolate.runtime.replace(self.runtime.take()).is_none());
             DELIVERED.set(self.prev_delivered);
             LOCAL_SERVICE_DEPTH.set(self.prev_depth);
@@ -790,11 +794,13 @@ fn run_service_direct(local_isolate: LocalIsolate, command: IsolateExecutePayloa
         }
     }
 
+    let prev_suppress_wake = runtime.set_suppress_sync_wake(true);
     let mut lease = ReturnServiceRuntime {
         isolate,
         runtime: Some(runtime),
         prev_delivered,
         prev_depth,
+        prev_suppress_wake,
     };
     let runtime = lease.runtime.as_mut().expect("parked service runtime");
     let launch_error = {
@@ -906,9 +912,13 @@ fn run_pending() -> LocalTurn {
     struct ReturnRuntime<'a> {
         isolate: &'a Isolate,
         runtime: Option<Box<dd_v8::JsRuntime>>,
+        prev_suppress_wake: bool,
     }
     impl Drop for ReturnRuntime<'_> {
         fn drop(&mut self) {
+            if let Some(rt) = self.runtime.as_ref() {
+                rt.set_suppress_sync_wake(self.prev_suppress_wake);
+            }
             assert!(self.isolate.runtime.replace(self.runtime.take()).is_none());
             DELIVERED.set(None);
             if std::thread::panicking() {
@@ -920,9 +930,14 @@ fn run_pending() -> LocalTurn {
             }
         }
     }
+    let runtime_box = isolate.runtime.take();
+    let prev_suppress_wake = runtime_box
+        .as_ref()
+        .is_some_and(|rt| rt.set_suppress_sync_wake(true));
     let mut lease = ReturnRuntime {
         isolate,
-        runtime: isolate.runtime.take(),
+        runtime: runtime_box,
+        prev_suppress_wake,
     };
     let runtime = lease.runtime.as_mut().expect("parked runtime");
     DELIVERED.set(Some(None));

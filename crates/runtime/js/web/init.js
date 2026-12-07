@@ -137,6 +137,7 @@ const { Headers, iterableHeaders } = core.loadExtScript("ext:web/headers.js");
 const { fromHostRequest, peekRequestProjection, requestBlob, Request, takeStaticRequest, tryPeekFastCacheRequest } = core.loadExtScript("ext:web/request.js");
 const {
   createCachedPreparedResponse,
+  createInlineTextResponse,
   defaultHtmlResponseHeader,
   defaultJsonResponseHeader,
   defaultTextResponseHeader,
@@ -156,7 +157,7 @@ const {
   tryTakeDefaultResponseText,
   tryTakeStaticResponseBody,
 } = core.loadExtScript("ext:web/response.js");
-const { InnerBody, fromString } = core.loadExtScript("ext:web/body.js");
+const { InnerBody, fromUtf8String } = core.loadExtScript("ext:web/body.js");
 const {
   op_cache_hit_drop,
   op_cache_hit_materialize,
@@ -529,14 +530,23 @@ function consumeCachedPreparedResponse(payload) {
 // Rust until JS reads the stream, or forward zero-copy into responses,
 // cache.put, and outbound fetch/service calls.
 function preparedBodyResponse(status, headers, bodyHandle, nullBody = false, inlineText = undefined) {
+  const handle = bodyHandle > 0 ? bodyHandle : 0;
+  if (
+    !nullBody
+    && !nullBodyStatus(status)
+    && typeof inlineText === "string"
+    && (headers === null || typeof headers === "string")
+  ) {
+    if (handle > 0) op_http_body_drop(handle);
+    return createInlineTextResponse(status, headers, inlineText);
+  }
   const inner = newInnerResponse(status, "");
   inner.headerList = ArrayIsArray(headers) ? headers : [];
-  const handle = bodyHandle > 0 ? bodyHandle : 0;
   if (nullBody || nullBodyStatus(status)) {
     if (handle > 0) op_http_body_drop(handle);
   } else if (typeof inlineText === "string") {
     if (handle > 0) op_http_body_drop(handle);
-    inner.body = fromString(inlineText);
+    inner.body = fromUtf8String(inlineText);
   } else if (handle > 0) {
     inner.body = createPreparedInnerBody(handle);
   } else {

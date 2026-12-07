@@ -15,18 +15,15 @@ const PRECOMPILED_BOOTSTRAP_FILE_SHA256: &[u8; 32] =
     include_bytes!(concat!(env!("OUT_DIR"), "/dd_bootstrap.wtmn.sha256"));
 
 #[cfg(feature = "embed-bootstrap")]
-#[repr(C, align(65536))]
-struct PageAligned<T: ?Sized>(T);
-
+static PRECOMPILED_BOOTSTRAP_ZSTD: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/dd_bootstrap.wtmn.zst"));
 #[cfg(feature = "embed-bootstrap")]
-static PRECOMPILED_BOOTSTRAP_STORAGE: PageAligned<
-    [u8; include_bytes!(concat!(env!("OUT_DIR"), "/dd_bootstrap.wtmn")).len()],
-> = PageAligned(*include_bytes!(concat!(
+const PRECOMPILED_BOOTSTRAP_FILE_LEN: u64 = u64::from_le_bytes(*include_bytes!(concat!(
     env!("OUT_DIR"),
-    "/dd_bootstrap.wtmn"
+    "/dd_bootstrap.wtmn.len"
 )));
 #[cfg(feature = "embed-bootstrap")]
-const PRECOMPILED_BOOTSTRAP_BYTES: &[u8] = &PRECOMPILED_BOOTSTRAP_STORAGE.0;
+static EMBEDDED_BOOTSTRAP_FALLBACK: OnceLock<&'static [u8]> = OnceLock::new();
 
 static ASSETS_DIR: OnceLock<PathBuf> = OnceLock::new();
 static ASSETS_CONFIG_LOCK: Mutex<()> = Mutex::new(());
@@ -146,16 +143,33 @@ pub(crate) fn register_bootstrap_bundle() -> Result<()> {
     #[cfg(feature = "embed-bootstrap")]
     {
         debug_assert_eq!(
-            PRECOMPILED_BOOTSTRAP_BYTES.is_empty(),
+            PRECOMPILED_BOOTSTRAP_ZSTD.is_empty(),
             PRECOMPILED_BOOTSTRAP_FILE_SHA256 == &[0; 32],
         );
-        // SAFETY: `PRECOMPILED_BOOTSTRAP_BYTES` is embedded from `build.rs`'s
-        // `precompile_snapshot_bundle` output for this exact build.
-        unsafe {
-            dd_v8::register_precompiled_bundle(
-                *PRECOMPILED_BOOTSTRAP_SHA256,
-                PRECOMPILED_BOOTSTRAP_BYTES,
-            );
+        if PRECOMPILED_BOOTSTRAP_ZSTD.is_empty()
+            || dd_v8::has_precompiled_bundle(*PRECOMPILED_BOOTSTRAP_SHA256)
+        {
+            return Ok(());
+        }
+        if let Some(cached_path) = materialize_embedded_bootstrap_file() {
+            // SAFETY: `cached_path` holds the verified decompressed output of
+            // `build.rs`'s `precompile_snapshot_bundle` for this exact build,
+            // and `dd_v8` re-verifies its open file descriptor against
+            // `PRECOMPILED_BOOTSTRAP_FILE_SHA256` before mapping it read-only.
+            unsafe {
+                dd_v8::register_precompiled_bundle_file(
+                    *PRECOMPILED_BOOTSTRAP_SHA256,
+                    cached_path,
+                    *PRECOMPILED_BOOTSTRAP_FILE_SHA256,
+                );
+            }
+        } else {
+            let bytes = decompressed_embedded_bootstrap_fallback()?;
+            // SAFETY: `bytes` are the verified decompressed output of `build.rs`'s
+            // `precompile_snapshot_bundle` for this exact build.
+            unsafe {
+                dd_v8::register_precompiled_bundle(*PRECOMPILED_BOOTSTRAP_SHA256, bytes);
+            }
         }
     }
     #[cfg(not(feature = "embed-bootstrap"))]
@@ -172,4 +186,202 @@ pub(crate) fn register_bootstrap_bundle() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "embed-bootstrap")]
+fn sha256_hex(bytes: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(feature = "embed-bootstrap")]
+fn embedded_bootstrap_cache_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(xdg).join("dd").join("bootstrap"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        roots.push(
+            PathBuf::from(home)
+                .join(".cache")
+                .join("dd")
+                .join("bootstrap"),
+        );
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(meta) = std::fs::metadata("/proc/self") {
+        use std::os::unix::fs::MetadataExt;
+        roots.push(
+            std::env::temp_dir()
+                .join(format!("dd-bootstrap-cache-{}", meta.uid()))
+                .join("bootstrap"),
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    roots.push(std::env::temp_dir().join("dd-bootstrap-cache"));
+    roots
+}
+
+#[cfg(feature = "embed-bootstrap")]
+fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "cache path is not a regular directory",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(self_meta) = std::fs::metadata("/proc/self")
+                && meta.uid() != self_meta.uid()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "cache directory is owned by another user",
+                ));
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(path)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "embed-bootstrap")]
+fn cached_bootstrap_looks_valid(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.len() != PRECOMPILED_BOOTSTRAP_FILE_LEN
+        || meta.len() == 0
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(self_meta) = std::fs::metadata("/proc/self")
+            && meta.uid() != self_meta.uid()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(feature = "embed-bootstrap")]
+fn materialize_embedded_bootstrap_file() -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let digest_hex = sha256_hex(PRECOMPILED_BOOTSTRAP_FILE_SHA256);
+
+    for root in embedded_bootstrap_cache_roots() {
+        let dir = root.join(&digest_hex);
+        if ensure_private_dir(&dir).is_err() {
+            continue;
+        }
+        let target = dir.join(BOOTSTRAP_ASSET_FILENAME);
+        if cached_bootstrap_looks_valid(&target) {
+            return Some(target);
+        }
+
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = dir.join(format!(
+            ".{BOOTSTRAP_ASSET_FILENAME}.{}.{seq}.tmp",
+            std::process::id()
+        ));
+        let Ok(temp_file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        else {
+            continue;
+        };
+
+        struct HashingWriter<W> {
+            inner: W,
+            hasher: Sha256,
+        }
+        impl<W: Write> Write for HashingWriter<W> {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = self.inner.write(buf)?;
+                self.hasher.update(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        let mut writer = HashingWriter {
+            inner: std::io::BufWriter::with_capacity(256 * 1024, temp_file),
+            hasher: Sha256::new(),
+        };
+        let decode_ok = zstd::stream::copy_decode(PRECOMPILED_BOOTSTRAP_ZSTD, &mut writer)
+            .and_then(|()| writer.flush())
+            .is_ok();
+        let HashingWriter { inner, hasher } = writer;
+        drop(inner);
+        let actual = hasher.finalize();
+
+        if !decode_ok || actual.as_slice() != PRECOMPILED_BOOTSTRAP_FILE_SHA256 {
+            let _ = std::fs::remove_file(&temp_path);
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o444));
+        }
+        if std::fs::rename(&temp_path, &target).is_ok() {
+            return Some(target);
+        }
+        let _ = std::fs::remove_file(&temp_path);
+        if cached_bootstrap_looks_valid(&target) {
+            return Some(target);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "embed-bootstrap")]
+fn decompressed_embedded_bootstrap_fallback() -> Result<&'static [u8]> {
+    if let Some(&bytes) = EMBEDDED_BOOTSTRAP_FALLBACK.get() {
+        return Ok(bytes);
+    }
+    use sha2::{Digest, Sha256};
+    let decoded = zstd::stream::decode_all(PRECOMPILED_BOOTSTRAP_ZSTD).map_err(|error| {
+        PlatformError::internal(format!("failed to decompress embedded bootstrap: {error}"))
+    })?;
+    if Sha256::digest(&decoded).as_slice() != PRECOMPILED_BOOTSTRAP_FILE_SHA256 {
+        return Err(PlatformError::internal(
+            "decompressed embedded bootstrap failed SHA-256 verification",
+        ));
+    }
+    let leaked: &'static [u8] = Box::leak(decoded.into_boxed_slice());
+    let _ = EMBEDDED_BOOTSTRAP_FALLBACK.set(leaked);
+    Ok(EMBEDDED_BOOTSTRAP_FALLBACK.get().copied().unwrap_or(leaked))
 }

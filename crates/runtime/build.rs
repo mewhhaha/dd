@@ -76,6 +76,8 @@ fn precompile_bootstrap_bundle(execute_worker_js: &str) {
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR should be set"));
     let wtmn_path = out_dir.join("dd_bootstrap.wtmn");
+    let wtmn_zst_path = out_dir.join("dd_bootstrap.wtmn.zst");
+    let wtmn_len_path = out_dir.join("dd_bootstrap.wtmn.len");
     let sha_path = out_dir.join("dd_bootstrap.sha256");
     let file_sha_path = out_dir.join("dd_bootstrap.wtmn.sha256");
 
@@ -83,6 +85,8 @@ fn precompile_bootstrap_bundle(execute_worker_js: &str) {
     let target = env::var("TARGET").unwrap_or_default();
     if host != target || env::var_os("DD_SKIP_PRECOMPILE_BOOTSTRAP").is_some() {
         fs::write(&wtmn_path, []).expect("write empty precompiled bootstrap placeholder");
+        fs::write(&wtmn_zst_path, []).expect("write empty compressed bootstrap placeholder");
+        fs::write(&wtmn_len_path, 0u64.to_le_bytes()).expect("write placeholder bootstrap len");
         fs::write(&sha_path, [0u8; 32]).expect("write placeholder bootstrap sha256");
         fs::write(&file_sha_path, [0u8; 32]).expect("write placeholder bootstrap file sha256");
         return;
@@ -140,6 +144,19 @@ fn precompile_bootstrap_bundle(execute_worker_js: &str) {
     let (sha256, bytes) = dd_v8::precompile_snapshot_bundle(&bundle_src)
         .expect("precompile dd runtime bootstrap snapshot bundle");
     fs::write(&wtmn_path, &bytes).expect("write precompiled dd bootstrap image");
+    let zstd_level = if env::var("PROFILE").as_deref() == Ok("debug") {
+        3
+    } else {
+        19
+    };
+    let compressed = if bytes.is_empty() {
+        Vec::new()
+    } else {
+        zstd::bulk::compress(&bytes, zstd_level).expect("compress precompiled dd bootstrap image")
+    };
+    fs::write(&wtmn_zst_path, &compressed).expect("write compressed dd bootstrap image");
+    fs::write(&wtmn_len_path, (bytes.len() as u64).to_le_bytes())
+        .expect("write precompiled dd bootstrap length");
     fs::write(&sha_path, sha256).expect("write precompiled dd bootstrap sha256");
     fs::write(&file_sha_path, Sha256::digest(&bytes))
         .expect("write precompiled dd bootstrap file sha256");

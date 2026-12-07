@@ -18,7 +18,16 @@ return (() => {
   const empty = new p.Uint8Array();
   const RECORD = p.ObjectFreeze(p.ObjectCreate(null));
   const defaults = { __proto__: null, status: 200, statusText: "" };
-  function ResponseState(inner, guard, text, contentType, status, statusText, flatHeaders) {
+  function ResponseState(
+    inner,
+    guard,
+    text,
+    contentType,
+    status,
+    statusText,
+    flatHeaders,
+    cleanUtf8 = false,
+  ) {
     this.inner = inner;
     this.guard = guard;
     this.headers = null;
@@ -27,6 +36,7 @@ return (() => {
     this.status = status;
     this.statusText = statusText;
     this.flatHeaders = flatHeaders;
+    this.cleanUtf8 = cleanUtf8;
   }
   ResponseState.prototype = RECORD;
   function CachedPreparedState(status, flatHeaders, bodyHandle, nullBody, materialize, cacheHitHandle = 0) {
@@ -89,6 +99,31 @@ return (() => {
   }
   function fromInnerResponse(inner, guard) {
     return wrap(idl.createBranded(Response), inner, guard, null, null);
+  }
+  function isCleanUtf8Fast(value) {
+    const len = value.length;
+    if (len === 0) return true;
+    if (len > 16384) return false;
+    if (p.StringPrototypeCharCodeAt(value, 0) === 0xfeff) return false;
+    for (let i = 0; i < len; i++) {
+      const c = p.StringPrototypeCharCodeAt(value, i);
+      if (c >= 0xd800 && c <= 0xdfff) return false;
+    }
+    return true;
+  }
+  function createInlineTextResponse(status, contentType, text) {
+    let ct = null;
+    let flat = "";
+    if (contentType === textType || contentType === jsonType || contentType === htmlType) {
+      ct = contentType;
+      flat = null;
+    } else if (typeof contentType === "string" && contentType.length > 0) {
+      flat = "content-type\0" + contentType;
+    }
+    return new Response(
+      cachedInit,
+      new ResponseState(null, "response", text, ct, status, "", flat, true),
+    );
   }
   function createCachedPreparedResponse(status, flatHeaders, bodyHandle, nullBody, materialize, cacheHitHandle = 0) {
     return new Response(
@@ -369,6 +404,7 @@ return (() => {
             s.status,
             s.statusText,
             s.flatHeaders,
+            s.cleanUtf8,
           ),
         );
       }
@@ -405,6 +441,57 @@ return (() => {
   }
   idl.configureInterface(Response);
   B.mixinBody(Response.prototype, body, mime);
+  const mixinBodyText = Response.prototype.text;
+  const mixinBodyJson = Response.prototype.json;
+  p.ObjectDefineProperties(
+    Response.prototype,
+    p.ObjectGetOwnPropertyDescriptors({
+      text() {
+        try {
+          const s = state(this);
+          if (s.inner === null && s.materialize === undefined) {
+            const raw = s.text;
+            if (raw === consumedText) {
+              return p.PromiseReject(new p.TypeError("Body already used"));
+            }
+            if (typeof raw === "string") {
+              if (s.cleanUtf8 || isCleanUtf8Fast(raw)) {
+                s.text = consumedText;
+                return p.PromiseResolve(raw);
+              }
+            } else if (raw === null) {
+              return p.PromiseResolve("");
+            }
+          }
+        } catch (error) {
+          return p.PromiseReject(error);
+        }
+        return p.ReflectApply(mixinBodyText, this, []);
+      },
+      json() {
+        try {
+          const s = state(this);
+          if (s.inner === null && s.materialize === undefined) {
+            const raw = s.text;
+            if (raw === consumedText) {
+              return p.PromiseReject(new p.TypeError("Body already used"));
+            }
+            if (typeof raw === "string") {
+              if (s.cleanUtf8 || isCleanUtf8Fast(raw)) {
+                s.text = consumedText;
+                return p.PromiseResolve(p.JSONParse(raw));
+              }
+            } else if (raw === null) {
+              return p.PromiseReject(new p.SyntaxError("Unexpected end of JSON input"));
+            }
+          }
+        } catch (error) {
+          return p.PromiseReject(error);
+        }
+        return p.ReflectApply(mixinBodyJson, this, []);
+      },
+    }),
+  );
   c.Response = idl.createInterfaceConverter("Response", Response.prototype);
   const responsePrototype = Response.prototype;
   const borrowResponseState = core.ops.__asyncContextAccessor;
@@ -512,6 +599,7 @@ return (() => {
   return {
     Response,
     createCachedPreparedResponse,
+    createInlineTextResponse,
     defaultTextResponseHeader: textHeader,
     defaultJsonResponseHeader: jsonHeader,
     defaultHtmlResponseHeader: htmlHeader,

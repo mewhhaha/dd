@@ -28,7 +28,8 @@ use scriptw_engine::{
     JsValue as ScriptwJsValue, NativeCompilationPolicy, RealmBuilder, WasmStoreState,
     configure_wasm_runtime,
 };
-use std::cell::RefCell;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
@@ -1017,7 +1018,7 @@ pub struct PendingIoTicket {
     /// Runtime-local pending op identifier matching the suspended JS Promise.
     pub id: u32,
     /// Name of the async op (matching `OpDecl::name`).
-    pub op_name: String,
+    pub op_name: Cow<'static, str>,
     /// Decoded wire arguments passed by JavaScript when the op was invoked.
     pub args: Vec<WireValue>,
 }
@@ -1173,6 +1174,7 @@ struct RuntimeState {
     pending_meta: RefCell<HashMap<u32, PendingIoTicket>>,
     next_pending_id: RefCell<u32>,
     waker: Arc<AtomicWaker>,
+    suppress_sync_wake: Cell<bool>,
     loader: Rc<dyn ModuleLoader>,
     modules: RefCell<ModuleMap>,
     precompiled_worker: RefCell<Option<Arc<CompiledPrecompiledWorker>>>,
@@ -1630,6 +1632,7 @@ impl JsRuntime {
             pending_meta: RefCell::new(HashMap::new()),
             next_pending_id: RefCell::new(1),
             waker,
+            suppress_sync_wake: Cell::new(false),
             loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
             modules: RefCell::new(module_map),
             precompiled_worker: RefCell::new(worker_snapshot.0.precompiled_worker.clone()),
@@ -1701,6 +1704,7 @@ impl JsRuntime {
             pending_meta: RefCell::new(HashMap::new()),
             next_pending_id: RefCell::new(1),
             waker,
+            suppress_sync_wake: Cell::new(false),
             loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
             modules: RefCell::new(ModuleMap::default()),
             precompiled_worker: RefCell::new(None),
@@ -2705,6 +2709,14 @@ impl JsRuntime {
         self.state.pending_meta.borrow().len()
     }
 
+    /// Suppresses immediate `AtomicWaker::wake()` notifications when async ops
+    /// are queued during an inline synchronous local turn that drains pending
+    /// local work and notifies explicitly if any I/O remains unsettled.
+    #[inline]
+    pub fn set_suppress_sync_wake(&self, suppress: bool) -> bool {
+        self.state.suppress_sync_wake.replace(suppress)
+    }
+
     /// Returns `true` when this runtime can currently be serialized via
     /// [`Self::hibernate`] (live VM, not terminated, no snapshot recorder, and
     /// no DevTools inspector or live external buffer views).
@@ -2863,7 +2875,7 @@ impl JsRuntime {
             .pending_meta
             .borrow()
             .iter()
-            .map(|(&id, t)| (id, t.op_name.clone()))
+            .map(|(&id, t)| (id, t.op_name.as_ref().to_owned()))
             .collect();
         let mut detached_futures: Vec<DetachedPendingOp> =
             std::mem::take(&mut *self.state.pending_ops.borrow_mut())
@@ -3192,7 +3204,11 @@ impl JsRuntime {
             let wire_bytes = read_exact(body, &mut pos, wire_len)?;
             let args = decode_wire_args(wire_bytes, decode_budget)
                 .map_err(|e| Error::new(format!("hibernation pending op args decode: {e}")))?;
-            let ticket = PendingIoTicket { id, op_name, args };
+            let ticket = PendingIoTicket {
+                id,
+                op_name: Cow::Owned(op_name),
+                args,
+            };
             pending_meta.insert(id, ticket.clone());
             pending_ops.push(ticket);
         }
@@ -3253,6 +3269,7 @@ impl JsRuntime {
             pending_meta: RefCell::new(pending_meta),
             next_pending_id: RefCell::new(next_pending_id),
             waker,
+            suppress_sync_wake: Cell::new(false),
             loader: module_loader.unwrap_or_else(|| Rc::new(NoModules)),
             modules: RefCell::new(module_map),
             precompiled_worker: RefCell::new(None),
@@ -3442,6 +3459,7 @@ impl JsRuntime {
                         pending_meta: RefCell::new(HashMap::new()),
                         next_pending_id: RefCell::new(1),
                         waker,
+                        suppress_sync_wake: Cell::new(false),
                         loader: Rc::new(NoModules),
                         modules: RefCell::new(ModuleMap::default()),
                         precompiled_worker: RefCell::new(None),
@@ -4124,7 +4142,7 @@ fn register_dd_foreigns(
                 id,
                 PendingIoTicket {
                     id,
-                    op_name: op.name.to_owned(),
+                    op_name: Cow::Borrowed(op.name),
                     args: decoded,
                 },
             );
@@ -4132,7 +4150,9 @@ fn register_dd_foreigns(
                 .pending_ops
                 .borrow_mut()
                 .push(PendingOp { id, future: fut });
-            state.waker.wake();
+            if !state.suppress_sync_wake.get() {
+                state.waker.wake();
+            }
             Ok(ForeignValue::Bytes(encode_pending_envelope(id)))
         })
         .map_err(|e| Error::new(format!("register_foreign start_async: {e}")))?;
@@ -4252,7 +4272,7 @@ fn register_dd_foreigns(
                 id,
                 PendingIoTicket {
                     id,
-                    op_name: op.name.to_owned(),
+                    op_name: Cow::Borrowed(op.name),
                     args: decoded,
                 },
             );
@@ -4260,7 +4280,9 @@ fn register_dd_foreigns(
                 .pending_ops
                 .borrow_mut()
                 .push(PendingOp { id, future: fut });
-            state.waker.wake();
+            if !state.suppress_sync_wake.get() {
+                state.waker.wake();
+            }
             Ok(ForeignValue::StringUtf16(encode_str_pending(id)))
         })
         .map_err(|e| Error::new(format!("register_foreign start_async_str: {e}")))?;
@@ -4292,7 +4314,7 @@ fn register_dd_foreigns(
     fn dispatch_async_direct(
         state: &RuntimeState,
         op_id: usize,
-        decoded: &[WireValue],
+        decoded: &mut [WireValue],
     ) -> Vec<u16> {
         if !wire_args_within_budget(decoded, state.max_op_argument_bytes) {
             return encode_str_err(&OpError::type_error("op argument is too large"));
@@ -4330,15 +4352,20 @@ fn register_dd_foreigns(
             id,
             PendingIoTicket {
                 id,
-                op_name: op.name.to_owned(),
-                args: decoded.to_vec(),
+                op_name: Cow::Borrowed(op.name),
+                args: decoded
+                    .iter_mut()
+                    .map(|value| std::mem::replace(value, WireValue::Undefined))
+                    .collect(),
             },
         );
         state
             .pending_ops
             .borrow_mut()
             .push(PendingOp { id, future: fut });
-        state.waker.wake();
+        if !state.suppress_sync_wake.get() {
+            state.waker.wake();
+        }
         encode_str_pending(id)
     }
 

@@ -9,7 +9,9 @@ use crate::runtime::shared_engine;
 use scriptw_engine::{DynamicFunctionKind, EmbeddedRuntime, PrecompiledDynamicFunction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+#[cfg(feature = "js-compiler")]
+use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 
@@ -67,6 +69,16 @@ pub struct CompiledPrecompiledWorker {
     pub(crate) sealed_graph: bool,
 }
 
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 /// Computes the deployment graph identity from normalized paths, protocol
 /// kind tags and decoded source bytes. The identity is part of module URLs.
 #[doc(hidden)]
@@ -84,7 +96,7 @@ pub fn server_module_graph_id<'a>(
         digest.update(code);
         digest.update([0xff]);
     }
-    format!("{:x}", digest.finalize())
+    hex_lower(&digest.finalize())
 }
 
 #[cfg(feature = "js-compiler")]
@@ -158,7 +170,7 @@ pub fn precompile_worker_bundle(
                 digest.update(name.as_bytes());
                 digest.update([0]);
                 digest.update(body.as_bytes());
-                let key = format!("ddpw#{:x}", digest.finalize());
+                let key = format!("ddpw#{}", hex_lower(&digest.finalize()));
                 let mut arguments = ["", "", "", "", "", ""];
                 arguments[..5].copy_from_slice(&FACTORY_PARAMS);
                 let mut key_arguments = arguments;
@@ -526,7 +538,7 @@ fn compile_source_worker_in_memory(
                 digest.update(name.as_bytes());
                 digest.update([0]);
                 digest.update(body.as_bytes());
-                let key = format!("ddpw#{:x}", digest.finalize());
+                let key = format!("ddpw#{}", hex_lower(&digest.finalize()));
                 let mut arguments = ["", "", "", "", "", ""];
                 arguments[..5].copy_from_slice(&FACTORY_PARAMS);
                 let mut key_arguments = arguments;

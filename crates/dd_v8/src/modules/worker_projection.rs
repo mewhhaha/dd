@@ -16,10 +16,11 @@ use boa_interner::{Interner, Sym};
 
 use super::MAX_FETCH_PROJECTION_SOURCE_BYTES;
 
-/// Finds an ordinary or async default worker `fetch(request[, env])` method whose
-/// only observation of its request formal is a leading Get of `request.url`
-/// (optionally wrapped in `new URL(request.url)`). The span identifies the method's
-/// exact source for the install-time callable check.
+/// Finds an ordinary or async default worker `fetch([request[, env]])` method
+/// that either never references its request parameter (or takes 0 parameters)
+/// or whose only observation of its request formal is a leading Get of
+/// `request.url` (optionally wrapped in `new URL(request.url)`). The span
+/// identifies the method's exact source for the install-time callable check.
 pub(super) fn projectable_fetch_source(module: &Module, interner: &Interner) -> Option<LinearSpan> {
     let exported = module.items().items().iter().find_map(|item| {
         let ModuleItem::ExportDeclaration(export) = item else {
@@ -54,8 +55,20 @@ pub(super) fn projectable_fetch_source(module: &Module, interner: &Interner) -> 
     }
 
     let params = method.parameters().as_ref();
-    if params.is_empty() || params.len() > 2 {
+    if params.len() > 2 {
         return None;
+    }
+    let statements = method.body().statements();
+    if params.is_empty() {
+        let mut observation = ZeroRequestObservation {
+            forbidden_param: None,
+        };
+        for statement in statements {
+            if statement.visit_with(&mut observation).is_break() {
+                return None;
+            }
+        }
+        return Some(span);
     }
     let parameter = &params[0];
     if parameter.is_rest_param() || parameter.init().is_some() {
@@ -78,19 +91,18 @@ pub(super) fn projectable_fetch_source(module: &Module, interner: &Interner) -> 
         }
     }
 
-    let statements = method.body().statements();
-    let expression = match statements.first()? {
-        StatementListItem::Statement(first) => match first.as_ref() {
-            Statement::If(conditional) => conditional.cond(),
-            Statement::Return(result) => result.target()?,
+    let leading_expr = statements.first().and_then(|first| match first {
+        StatementListItem::Statement(stmt) => match stmt.as_ref() {
+            Statement::If(conditional) => Some(conditional.cond()),
+            Statement::Return(result) => result.target(),
             Statement::Var(var_decl) => {
                 let first_var = var_decl.0.as_ref().first()?;
                 if !matches!(first_var.binding(), Binding::Identifier(_)) {
                     return None;
                 }
-                first_var.init()?
+                first_var.init()
             }
-            _ => return None,
+            _ => None,
         },
         StatementListItem::Declaration(decl) => match decl.as_ref() {
             Declaration::Lexical(
@@ -100,26 +112,39 @@ pub(super) fn projectable_fetch_source(module: &Module, interner: &Interner) -> 
                 if !matches!(first_var.binding(), Binding::Identifier(_)) {
                     return None;
                 }
-                first_var.init()?
+                first_var.init()
             }
-            _ => return None,
+            _ => None,
         },
+    });
+    if let Some((reference, url_ctor_ref)) =
+        leading_expr.and_then(|expr| leading_url_receiver(expr, parameter.sym(), interner))
+    {
+        let mut observation = SoleParameterObservation {
+            reference,
+            url_ctor_ref,
+            seen: false,
+        };
+        // Visit nested uses and binding declarations as well. A shadowing
+        // occurrence declines admission, which keeps the proof independent of
+        // scope reconstruction and closure creation.
+        for statement in statements {
+            if statement.visit_with(&mut observation).is_break() {
+                return None;
+            }
+        }
+        return observation.seen.then_some(span);
+    }
+
+    let mut zero_obs = ZeroRequestObservation {
+        forbidden_param: Some(parameter.sym()),
     };
-    let (reference, url_ctor_ref) = leading_url_receiver(expression, parameter.sym(), interner)?;
-    let mut observation = SoleParameterObservation {
-        reference,
-        url_ctor_ref,
-        seen: false,
-    };
-    // Visit nested uses and binding declarations as well. A shadowing
-    // occurrence declines admission, which keeps the proof independent of
-    // scope reconstruction and closure creation.
     for statement in statements {
-        if statement.visit_with(&mut observation).is_break() {
+        if statement.visit_with(&mut zero_obs).is_break() {
             return None;
         }
     }
-    observation.seen.then_some(span)
+    Some(span)
 }
 
 fn leading_url_receiver<'ast>(
@@ -162,6 +187,39 @@ fn leading_url_receiver<'ast>(
                 is_direct_callee = false;
             }
             _ => return None,
+        }
+    }
+}
+
+struct ZeroRequestObservation {
+    forbidden_param: Option<Sym>,
+}
+
+impl<'ast> Visitor<'ast> for ZeroRequestObservation {
+    type BreakTy = ();
+
+    fn visit_identifier(&mut self, node: &'ast Identifier) -> ControlFlow<Self::BreakTy> {
+        if matches!(node.sym(), Sym::ARGUMENTS | Sym::EVAL)
+            || self.forbidden_param == Some(node.sym())
+        {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn visit_statement(&mut self, statement: &'ast Statement) -> ControlFlow<Self::BreakTy> {
+        match statement {
+            Statement::Debugger | Statement::With(_) => ControlFlow::Break(()),
+            _ => statement.visit_with(self),
+        }
+    }
+
+    fn visit_expression(&mut self, expression: &'ast Expression) -> ControlFlow<Self::BreakTy> {
+        match expression {
+            Expression::PropertyAccess(PropertyAccess::Super(_))
+            | Expression::SuperCall(_)
+            | Expression::NewTarget(_) => ControlFlow::Break(()),
+            _ => expression.visit_with(self),
         }
     }
 }
@@ -240,6 +298,9 @@ mod tests {
             "export default { async fetch(r) { return r.url; } };",
             "export default { fetch(r, env) { return r.url; } };",
             "export default { async fetch(r, env) { const url = new URL(r.url); return env.KV.get(url.pathname); } };",
+            "export default { fetch() { return new Response('ok'); } };",
+            "export default { async fetch() { return new Response('ok'); } };",
+            "export default { async fetch(_req, env) { return env.BACKEND.fetch('http://backend/ping'); } };",
         ] {
             assert!(admitted_source(source).is_some(), "{source}");
         }
@@ -248,6 +309,10 @@ mod tests {
     #[test]
     fn declines_before_an_observable_request_can_escape() {
         for source in [
+            "export default { fetch() { return arguments[0]; } };",
+            "export default { fetch() { return eval('arguments'); } };",
+            "export default { fetch(_req, env) { return arguments[0]; } };",
+            "export default { fetch(_req, env) { return env.forward(_req); } };",
             "export default { fetch(r) { if (r.url) return r; } };",
             "export default { fetch(r) { if (r.url) return () => r; } };",
             "export default { fetch(r) { if (r.url) return (r) => r.url; } };",

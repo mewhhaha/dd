@@ -481,9 +481,9 @@ pub async fn load_worker_source(runtime: &mut JsRuntime, source: &WorkerSource) 
     // while large dev/framework bundles (e.g. 394 KiB Effect.ts in
     // `dd_dev_runtime` or multi-module raw uploads) should start immediately
     // via `load_worker` instead of blocking deploy on full AOT compilation.
-    const AUTO_PRECOMPILE_MAX_SOURCE_BYTES: usize = 64 * 1024;
     #[cfg(feature = "js-compiler")]
     let auto_precompile_eligible = {
+        const AUTO_PRECOMPILE_MAX_SOURCE_BYTES: usize = 64 * 1024;
         let is_dev_runtime = runtime
             .op_state()
             .borrow()

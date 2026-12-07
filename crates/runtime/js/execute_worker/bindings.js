@@ -22,7 +22,40 @@ const releaseLateServiceReply = (late) => {
   if (b > 0) op_http_body_drop(b);
 };
 
-const invokeServiceBindingFetch = async (
+const parseServiceFetchReply = (raw, method) => {
+  const sep = StringPrototypeIndexOf(raw, "\0");
+  const end = sep >= 0 ? sep : raw.length;
+  const c1 = StringPrototypeIndexOf(raw, ",");
+  const c2 = StringPrototypeIndexOf(raw, ",", c1 + 1);
+  const c3 = StringPrototypeIndexOf(raw, ",", c2 + 1);
+  const c4 = StringPrototypeIndexOf(raw, ",", c3 + 1);
+  const c5 = StringPrototypeIndexOf(raw, ",", c4 + 1);
+  const status = Number(StringPrototypeSlice(raw, 0, c1));
+  const responseHeadersHandle = toHandle(Number(StringPrototypeSlice(raw, c1 + 1, c2)));
+  const knownContentType = Number(StringPrototypeSlice(raw, c2 + 1, c3));
+  const bodyHandle = toHandle(Number(StringPrototypeSlice(raw, c3 + 1, c4)));
+  const boundaryNowMs = Number(StringPrototypeSlice(raw, c4 + 1, c5));
+  const boundaryPerfMs = Number(StringPrototypeSlice(raw, c5 + 1, end));
+  const inlineText = sep >= 0 ? StringPrototypeSlice(raw, sep + 1) : undefined;
+  setTime(boundaryNowMs, boundaryPerfMs);
+  const nullBody = method === "HEAD" || status === 101 || status === 204 || status === 205 || status === 304;
+  const knownCt = SERVICE_KNOWN_CONTENT_TYPES[knownContentType] ?? null;
+  if (responseHeadersHandle === 0 && typeof inlineText === "string" && !nullBody) {
+    return preparedBodyResponse(status, knownCt, bodyHandle, false, inlineText);
+  }
+  const headers = responseHeadersHandle > 0
+    ? op_http_headers_take(responseHeadersHandle)
+    : (knownCt !== null ? [["content-type", knownCt]] : []);
+  return preparedBodyResponse(
+    status,
+    headers,
+    bodyHandle,
+    nullBody,
+    inlineText,
+  );
+};
+
+const invokeServiceBindingFetchWithSignal = async (
   bindingName,
   method,
   url,
@@ -82,32 +115,55 @@ const invokeServiceBindingFetch = async (
     if (callId > 0) activeServiceFetchIds.delete(callId);
     if (signal) AbortSignalPrototypeRemoveEventListener(signal, "abort", onAbort);
   }
-  const sep = StringPrototypeIndexOf(raw, "\0");
-  const end = sep >= 0 ? sep : raw.length;
-  const c1 = StringPrototypeIndexOf(raw, ",");
-  const c2 = StringPrototypeIndexOf(raw, ",", c1 + 1);
-  const c3 = StringPrototypeIndexOf(raw, ",", c2 + 1);
-  const c4 = StringPrototypeIndexOf(raw, ",", c3 + 1);
-  const c5 = StringPrototypeIndexOf(raw, ",", c4 + 1);
-  const status = Number(StringPrototypeSlice(raw, 0, c1));
-  const responseHeadersHandle = toHandle(Number(StringPrototypeSlice(raw, c1 + 1, c2)));
-  const knownContentType = Number(StringPrototypeSlice(raw, c2 + 1, c3));
-  const bodyHandle = toHandle(Number(StringPrototypeSlice(raw, c3 + 1, c4)));
-  const boundaryNowMs = Number(StringPrototypeSlice(raw, c4 + 1, c5));
-  const boundaryPerfMs = Number(StringPrototypeSlice(raw, c5 + 1, end));
-  const inlineText = sep >= 0 ? StringPrototypeSlice(raw, sep + 1) : undefined;
-  setTime(boundaryNowMs, boundaryPerfMs);
-  const nullBody = method === "HEAD" || status === 101 || status === 204 || status === 205 || status === 304;
-  const knownCt = SERVICE_KNOWN_CONTENT_TYPES[knownContentType];
-  const headers = responseHeadersHandle > 0
-    ? op_http_headers_take(responseHeadersHandle)
-    : (knownCt !== null && knownCt !== undefined ? [["content-type", knownCt]] : []);
-  return preparedBodyResponse(
-    status,
-    headers,
-    bodyHandle,
-    nullBody,
-    inlineText,
+  return parseServiceFetchReply(raw, method);
+};
+
+const invokeServiceBindingFetch = (
+  bindingName,
+  method,
+  url,
+  requestHeaders,
+  requestBodyHandle,
+  requestContextHandle,
+  signal,
+  currentContext = null,
+) => {
+  if (signal || (ArrayIsArray(requestHeaders) && requestHeaders.length > 0)) {
+    return invokeServiceBindingFetchWithSignal(
+      bindingName,
+      method,
+      url,
+      requestHeaders,
+      requestBodyHandle,
+      requestContextHandle,
+      signal,
+      currentContext,
+    );
+  }
+  let pending;
+  try {
+    pending = op_service_binding_fetch(
+      bindingName,
+      method,
+      url,
+      requestContextHandle,
+      0,
+      requestBodyHandle,
+      0,
+    );
+  } catch (error) {
+    return PromiseReject(error);
+  }
+  return PromisePrototypeThen(
+    pending,
+    (raw) => parseServiceFetchReply(raw, method),
+    (error) => {
+      syncFrozenTime();
+      if (currentContext !== null && currentContext.aborted) {
+        throw currentContext.abortReason;
+      }
+      throw error;
+    },
   );
 };
 
