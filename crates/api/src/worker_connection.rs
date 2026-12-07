@@ -5,7 +5,7 @@
 use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -23,7 +23,7 @@ const SMALL_WRITE_CAPACITY: usize = 256;
 pub(super) struct Affinity {
     target: OnceLock<(String, String)>,
     phase: AtomicU8,
-    same_host_responses: AtomicU8,
+    multi_host: AtomicBool,
     lane_epoch: AtomicU64,
     changed: tokio::sync::Notify,
     worker_reactor: Mutex<Option<(u64, Handle)>>,
@@ -34,7 +34,7 @@ impl Affinity {
         Arc::new(Self {
             target: OnceLock::new(),
             phase: AtomicU8::new(HOME),
-            same_host_responses: AtomicU8::new(0),
+            multi_host: AtomicBool::new(false),
             lane_epoch: AtomicU64::new(0),
             changed: Default::default(),
             worker_reactor: Mutex::new(None),
@@ -48,7 +48,7 @@ impl Affinity {
         }
         if let Some((bound_host, _)) = self.target.get() {
             if !host.eq_ignore_ascii_case(bound_host) {
-                self.reclaim();
+                self.multi_host.store(true, Ordering::Release);
             }
             return;
         }
@@ -75,19 +75,14 @@ impl Affinity {
     }
 
     pub(super) fn responded(&self) {
-        if self.phase.load(Ordering::Relaxed) == HOME && self.target.get().is_some() {
-            // Require two consecutive responses to the same host before
-            // migrating the socket onto a single-worker executor lane so
-            // multi-host keep-alive connections never thrash dup/epoll setup.
-            let prev = self.same_host_responses.fetch_add(1, Ordering::Relaxed);
-            if prev >= 1
-                && self
-                    .phase
-                    .compare_exchange(HOME, OFFER, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
-                self.changed.notify_one();
-            }
+        if self.phase.load(Ordering::Relaxed) == HOME
+            && self.target.get().is_some()
+            && self
+                .phase
+                .compare_exchange(HOME, OFFER, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.changed.notify_one();
         }
     }
 
@@ -421,11 +416,16 @@ pub(super) async fn serve<F: Future<Output = ()> + Send + 'static>(
         if affinity.phase.load(Ordering::Acquire) != OFFER {
             continue;
         }
-        let Some((_, worker)) = affinity.target.get() else {
-            affinity.reclaim();
-            break;
+        let (worker, maybe_lease) = if affinity.multi_host.load(Ordering::Acquire) {
+            ("*", runtime.lease_any_worker_http_lane())
+        } else {
+            let Some((_, worker)) = affinity.target.get() else {
+                affinity.reclaim();
+                break;
+            };
+            (worker.as_str(), runtime.lease_worker_http_lane(worker))
         };
-        let Some(mut lease) = runtime.lease_worker_http_lane(worker) else {
+        let Some(mut lease) = maybe_lease else {
             empty_lease_attempts = empty_lease_attempts.saturating_add(1);
             if empty_lease_attempts >= MAX_EMPTY_LEASE_ATTEMPTS {
                 // Worker has no eligible JS HTTP lane (e.g. pure Wasm) or all
@@ -460,17 +460,22 @@ pub(super) async fn serve<F: Future<Output = ()> + Send + 'static>(
             break;
         }
         lease.ensure_probe(&driver.home);
+        let progress = lease.progress_counter();
         let d = driver.clone();
         let a = affinity.clone();
         let conn_id = Arc::as_ptr(&a) as u64;
         let mut local = handle.spawn(async move {
             tracing::debug!(target:"dd_connection_affinity",thread=?std::thread::current().name(),"polling HTTP on worker");
-            poll_fn(|cx| runtime::worker_http::poll_connection(
-                conn_id,
-                cx,
-                |cx| d.poll(cx, &a, Some(epoch)),
-                |retirement| d.wait_for_retirement(retirement),
-            ))
+            poll_fn(|cx| {
+                let res = runtime::worker_http::poll_connection(
+                    conn_id,
+                    cx,
+                    |cx| d.poll(cx, &a, Some(epoch)),
+                    |retirement| d.wait_for_retirement(retirement),
+                );
+                progress.fetch_add(1, Ordering::Relaxed);
+                res
+            })
             .await
         });
         let stop_local = StopLocal(local.abort_handle());

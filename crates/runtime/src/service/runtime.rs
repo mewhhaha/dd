@@ -821,6 +821,19 @@ pub(super) fn spawn_isolate_thread(start: IsolateThreadStart) -> Result<IsolateH
                             return;
                         }
 
+                        // When a scaled-out JS caller with service bindings starts on
+                        // a fresh executor thread while existing lanes already serve
+                        // live connections, yield so any co-located callee queued on
+                        // this `LocalSet` finishes booting before connections
+                        // rebalance onto this lane (preventing a startup stall).
+                        if !deployment_config.service_bindings.is_empty()
+                            && worker_http_lanes.active_connections(&worker_name) > 0
+                        {
+                            for _ in 0..3 {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+
                         let _worker_http_lane = worker_http_lanes.ready(&worker_name);
                         let local_isolate = super::local_execution::LocalIsolate::new(
                             &worker_name,

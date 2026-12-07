@@ -12,18 +12,60 @@
 //! thread pool with zero thread-churn overhead.
 
 use common::{PlatformError, Result};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Instant;
 use tokio::runtime::Builder;
 use tokio::sync::mpsc;
+
+const MAX_PACKED_IDLE_ISOLATES_PER_SLOT: usize = 64;
+const EXECUTOR_SATURATION_WINDOW_NS: u64 = 8_000_000;
+const EXECUTOR_SATURATION_FAST_WINDOW_NS: u64 = 4_000_000;
+const EXECUTOR_SATURATION_STALE_WINDOW_NS: u64 = 50_000_000;
+const EXECUTOR_SATURATION_DECAY_MS: u64 = 100;
+
+struct ExecutorSlotActivity {
+    active_requests: AtomicUsize,
+    last_activity_ms: AtomicU64,
+    saturated: AtomicBool,
+}
+
+impl ExecutorSlotActivity {
+    fn new() -> Self {
+        Self {
+            active_requests: AtomicUsize::new(0),
+            last_activity_ms: AtomicU64::new(0),
+            saturated: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn is_saturated(&self, now_ms: u64) -> bool {
+        if self.active_requests.load(Ordering::Acquire) >= 2 {
+            return true;
+        }
+        if !self.saturated.load(Ordering::Acquire) {
+            return false;
+        }
+        let last = self.last_activity_ms.load(Ordering::Acquire);
+        last != 0 && now_ms.saturating_sub(last) < EXECUTOR_SATURATION_DECAY_MS
+    }
+}
 
 thread_local! {
     static EXECUTOR_ACTIVE_REQUESTS: Cell<usize> = const { Cell::new(0) };
     static EXECUTOR_LAST_ACTIVITY_MS: Cell<u64> = const { Cell::new(0) };
+    static CURRENT_SLOT_ACTIVITY: RefCell<Option<Arc<ExecutorSlotActivity>>> =
+        const { RefCell::new(None) };
+    static EXECUTOR_WINDOW_START: Cell<Option<Instant>> = const { Cell::new(None) };
+    static EXECUTOR_BUSY_START: Cell<Option<Instant>> = const { Cell::new(None) };
+    static EXECUTOR_WINDOW_BUSY_NS: Cell<u64> = const { Cell::new(0) };
+    static EXECUTOR_WINDOW_REQS: Cell<u32> = const { Cell::new(0) };
 }
 
 #[inline]
@@ -40,7 +82,7 @@ pub(in crate::service) fn executor_recently_busy(within_ms: u64) -> bool {
     if last == 0 {
         return false;
     }
-    crate::ops::process_mono_ms(std::time::Instant::now()).saturating_sub(last) < within_ms
+    crate::ops::process_mono_ms(Instant::now()).saturating_sub(last) < within_ms
 }
 
 pub(in crate::service) struct ExecutorRequestGuard;
@@ -48,7 +90,20 @@ pub(in crate::service) struct ExecutorRequestGuard;
 impl ExecutorRequestGuard {
     #[inline]
     pub(in crate::service) fn enter() -> Self {
-        EXECUTOR_ACTIVE_REQUESTS.set(EXECUTOR_ACTIVE_REQUESTS.get().saturating_add(1));
+        let prev = EXECUTOR_ACTIVE_REQUESTS.get();
+        EXECUTOR_ACTIVE_REQUESTS.set(prev.saturating_add(1));
+        if prev == 0 {
+            let now = Instant::now();
+            EXECUTOR_BUSY_START.set(Some(now));
+            if EXECUTOR_WINDOW_START.get().is_none() {
+                EXECUTOR_WINDOW_START.set(Some(now));
+            }
+        }
+        CURRENT_SLOT_ACTIVITY.with_borrow(|activity| {
+            if let Some(activity) = activity {
+                activity.active_requests.fetch_add(1, Ordering::AcqRel);
+            }
+        });
         Self
     }
 }
@@ -59,7 +114,56 @@ impl Drop for ExecutorRequestGuard {
         let next = EXECUTOR_ACTIVE_REQUESTS.get().saturating_sub(1);
         EXECUTOR_ACTIVE_REQUESTS.set(next);
         if next == 0 {
-            EXECUTOR_LAST_ACTIVITY_MS.set(crate::ops::process_mono_ms(std::time::Instant::now()));
+            let now = Instant::now();
+            let now_ms = crate::ops::process_mono_ms(now);
+            EXECUTOR_LAST_ACTIVITY_MS.set(now_ms);
+            let req_busy_ns = EXECUTOR_BUSY_START.take().map_or(0, |start| {
+                now.saturating_duration_since(start)
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64
+            });
+            let total_busy = EXECUTOR_WINDOW_BUSY_NS.get().saturating_add(req_busy_ns);
+            let reqs = EXECUTOR_WINDOW_REQS.get().saturating_add(1);
+            let window_start = EXECUTOR_WINDOW_START.get().unwrap_or(now);
+            let window_ns = now
+                .saturating_duration_since(window_start)
+                .as_nanos()
+                .min(u128::from(u64::MAX)) as u64;
+
+            let updated_saturation = if window_ns > EXECUTOR_SATURATION_STALE_WINDOW_NS {
+                EXECUTOR_WINDOW_START.set(Some(now));
+                EXECUTOR_WINDOW_BUSY_NS.set(req_busy_ns);
+                EXECUTOR_WINDOW_REQS.set(1);
+                Some(false)
+            } else if window_ns >= EXECUTOR_SATURATION_WINDOW_NS
+                || (reqs >= 16 && window_ns >= EXECUTOR_SATURATION_FAST_WINDOW_NS)
+            {
+                let saturated = total_busy.saturating_mul(2) >= window_ns;
+                EXECUTOR_WINDOW_START.set(Some(now));
+                EXECUTOR_WINDOW_BUSY_NS.set(0);
+                EXECUTOR_WINDOW_REQS.set(0);
+                Some(saturated)
+            } else {
+                EXECUTOR_WINDOW_BUSY_NS.set(total_busy);
+                EXECUTOR_WINDOW_REQS.set(reqs);
+                None
+            };
+
+            CURRENT_SLOT_ACTIVITY.with_borrow(|activity| {
+                if let Some(activity) = activity {
+                    activity.active_requests.fetch_sub(1, Ordering::AcqRel);
+                    activity.last_activity_ms.store(now_ms, Ordering::Release);
+                    if let Some(saturated) = updated_saturation {
+                        activity.saturated.store(saturated, Ordering::Release);
+                    }
+                }
+            });
+        } else {
+            CURRENT_SLOT_ACTIVITY.with_borrow(|activity| {
+                if let Some(activity) = activity {
+                    activity.active_requests.fetch_sub(1, Ordering::AcqRel);
+                }
+            });
         }
     }
 }
@@ -69,6 +173,7 @@ type LocalSpawnFn = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send
 struct ExecutorSlot {
     sender: Option<mpsc::UnboundedSender<LocalSpawnFn>>,
     thread: Option<thread::JoinHandle<()>>,
+    activity: Arc<ExecutorSlotActivity>,
     active_isolates: usize,
     worker_counts: HashMap<Arc<str>, usize>,
     js_worker_counts: HashMap<Arc<str>, usize>,
@@ -79,6 +184,7 @@ impl ExecutorSlot {
         Self {
             sender: None,
             thread: None,
+            activity: Arc::new(ExecutorSlotActivity::new()),
             active_isolates: 0,
             worker_counts: HashMap::new(),
             js_worker_counts: HashMap::new(),
@@ -231,7 +337,8 @@ impl IsolateExecutorPool {
             }
             let slot_idx = select_slot(&mut state, &worker_arc, is_js, co_locate_with);
             if state.slots[slot_idx].sender.is_none() {
-                let (tx, handle) = spawn_executor_thread(slot_idx)?;
+                let activity = Arc::clone(&state.slots[slot_idx].activity);
+                let (tx, handle) = spawn_executor_thread(slot_idx, activity)?;
                 state.slots[slot_idx].sender = Some(tx);
                 state.slots[slot_idx].thread = Some(handle);
             }
@@ -392,8 +499,40 @@ fn select_slot(
         }
     }
 
-    // 2. Next, if any unspawned slot remains, spawn a new OS executor thread so
-    //    concurrent isolates fan out 1:1 across available CPU cores.
+    // 2. Pack distinct idle/light JS workers onto an already-spawned quiet slot
+    //    that does not already host `worker` or any pure-Wasm worker (whose
+    //    synchronous execution can block co-located JS tasks), avoiding eager
+    //    OS thread fan-out when dozens of light tenants start up. Same-worker
+    //    scale-out or saturated slots skip straight to step 3 to expand across
+    //    CPU cores on demand.
+    if is_js {
+        let now_ms = crate::ops::process_mono_ms(Instant::now());
+        let mut best_quiet: Option<(usize, usize)> = None;
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            let slot = &state.slots[idx];
+            let js_isolates: usize = slot.js_worker_counts.values().sum();
+            let has_pure_wasm = slot.active_isolates > js_isolates;
+            if slot.sender.is_none()
+                || has_pure_wasm
+                || slot.worker_counts.contains_key(worker)
+                || slot.active_isolates >= MAX_PACKED_IDLE_ISOLATES_PER_SLOT
+                || slot.activity.is_saturated(now_ms)
+            {
+                continue;
+            }
+            let load = slot.active_isolates;
+            if best_quiet.is_none_or(|(_, best_load)| load < best_load) {
+                best_quiet = Some((idx, load));
+            }
+        }
+        if let Some((idx, _)) = best_quiet {
+            return idx;
+        }
+    }
+
+    // 3. Next, if any unspawned slot remains, spawn a new OS executor thread so
+    //    same-worker scale-out and CPU-busy workloads fan out 1:1 across cores.
     for offset in 0..len {
         let idx = (start + offset) % len;
         if state.slots[idx].sender.is_none() {
@@ -421,12 +560,16 @@ fn select_slot(
 
 fn spawn_executor_thread(
     slot_idx: usize,
+    activity: Arc<ExecutorSlotActivity>,
 ) -> Result<(mpsc::UnboundedSender<LocalSpawnFn>, thread::JoinHandle<()>)> {
     let (tx, mut rx) = mpsc::unbounded_channel::<LocalSpawnFn>();
     let handle = thread::Builder::new()
         .name(format!("dd-isolate-exec-{slot_idx}"))
         .stack_size(16 * 1024 * 1024)
         .spawn(move || {
+            CURRENT_SLOT_ACTIVITY.with_borrow_mut(|slot| {
+                *slot = Some(activity);
+            });
             let runtime = Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -442,6 +585,9 @@ fn spawn_executor_thread(
                     })
                     .await;
                 local_set.await;
+            });
+            CURRENT_SLOT_ACTIVITY.with_borrow_mut(|slot| {
+                slot.take();
             });
         })
         .map_err(|error| PlatformError::internal(format!("spawning isolate executor: {error}")))?;

@@ -991,11 +991,56 @@ function _encodeWireVal(w, rootVal, startDepth) {
 }
 
 const _emptyArgsWire = new _Uint8Array([0, 0, 0, 0]);
+const _emptyU8 = new _Uint8Array(0);
+const _DIRECT_BYTES_FLAG = 0x40000000;
+const _STAGE_BYTES_RESET = 0x7ffffffd;
+const _STAGE_BYTES_PUSH = 0x7ffffffe;
+const _DIRECT_BYTES_CHUNK = 16 * 1024 * 1024;
 const _wireScratchAB = new _ArrayBuffer(4096);
 const _wireScratch = new _Uint8Array(_wireScratchAB);
 const _wireScratchDV = new _DataView(_wireScratchAB);
 const _sharedWireBuf = new _WireBuf(256 * 1024 * 1024);
 let _sharedWireBufBusy = false;
+
+function _dispatchDirectBytes(dispatchFn, opId, parts) {
+  const len = parts.len;
+  if (len > _maxOpArgBytes) {
+    throw new _TypeError("op argument is too large");
+  }
+  if (len === 0 || !parts.buf) {
+    return dispatchFn(_DIRECT_BYTES_FLAG | opId, _emptyU8);
+  }
+  if (len <= _DIRECT_BYTES_CHUNK) {
+    let view;
+    try {
+      view = new _Uint8Array(parts.buf, parts.off, len);
+    } catch {
+      view = _emptyU8;
+    }
+    return dispatchFn(_DIRECT_BYTES_FLAG | opId, view);
+  }
+  call_sync(_STAGE_BYTES_RESET, _emptyU8);
+  try {
+    for (let pos = 0; pos < len; pos += _DIRECT_BYTES_CHUNK) {
+      const chunkLen = _MathMin(_DIRECT_BYTES_CHUNK, len - pos);
+      let chunk;
+      try {
+        chunk = new _Uint8Array(parts.buf, parts.off + pos, chunkLen);
+      } catch {
+        call_sync(_STAGE_BYTES_RESET, _emptyU8);
+        return dispatchFn(_DIRECT_BYTES_FLAG | opId, _emptyU8);
+      }
+      const pushRes = call_sync(_STAGE_BYTES_PUSH, chunk);
+      if (pushRes.length > 0) {
+        return pushRes;
+      }
+    }
+    return dispatchFn(_DIRECT_BYTES_FLAG | opId, _emptyU8);
+  } catch (e) {
+    try { call_sync(_STAGE_BYTES_RESET, _emptyU8); } catch {}
+    throw e;
+  }
+}
 
 function _tryFastEncodeLeaf(buf, dv, pos, val, limit) {
   if (val === undefined) {
@@ -2633,6 +2678,12 @@ function _makeSyncOp(opId, name) {
       if (n === 0) {
         return _decodeSyncResult(call_sync(opId, _emptyArgsWire));
       }
+      if (n === 1) {
+        const parts = _bufferViewParts(arguments[0]);
+        if (parts !== null) {
+          return _decodeSyncResult(_dispatchDirectBytes(call_sync, opId, parts));
+        }
+      }
       const limit = _MathMin(4096, _maxOpArgBytes);
       const buf = _wireScratch;
       const dv = _wireScratchDV;
@@ -2702,9 +2753,21 @@ function _makeAsyncOp(opId, name) {
     }
     let envBytes;
     try {
-      let wire = null;
       if (n === 0) {
-        wire = _emptyArgsWire;
+        envBytes = start_async(opId, _emptyArgsWire);
+      } else if (n === 1) {
+        const parts = _bufferViewParts(arguments[0]);
+        if (parts !== null) {
+          envBytes = _dispatchDirectBytes(start_async, opId, parts);
+        } else {
+          const limit = _MathMin(4096, _maxOpArgBytes);
+          const buf = _wireScratch;
+          const dv = _wireScratchDV;
+          _call(_DVSetUint32, dv, 0, 1, true);
+          const p = _tryFastEncodeLeaf(buf, dv, 4, arguments[0], limit);
+          const wire = p >= 0 ? _call(_TASubarray, buf, 0, p) : _encodeWireArgs([arguments[0]]);
+          envBytes = start_async(opId, wire);
+        }
       } else {
         const limit = _MathMin(4096, _maxOpArgBytes);
         const buf = _wireScratch;
@@ -2715,6 +2778,7 @@ function _makeAsyncOp(opId, name) {
           p = _tryFastEncodeLeaf(buf, dv, p, arguments[i], limit);
           if (p < 0) break;
         }
+        let wire;
         if (p >= 0) {
           wire = _call(_TASubarray, buf, 0, p);
         } else {
@@ -2722,8 +2786,8 @@ function _makeAsyncOp(opId, name) {
           for (let i = 0; i < n; i++) args[i] = arguments[i];
           wire = _encodeWireArgs(args);
         }
+        envBytes = start_async(opId, wire);
       }
-      envBytes = start_async(opId, wire);
     } catch (e) {
       return _PromiseReject(e);
     }
@@ -2826,16 +2890,8 @@ function _makeRawBufferOp(opId, name) {
     let envBytes;
     if (parts === null) {
       envBytes = call_sync(opId, _encodeWireArgs([0]));
-    } else if (parts.len === 0 || !parts.buf) {
-      envBytes = call_sync(opId, _encodeWireArgs([1, new _Uint8Array(0)]));
     } else {
-      let view;
-      try {
-        view = new _Uint8Array(parts.buf, parts.off, parts.len);
-      } catch {
-        view = new _Uint8Array(0);
-      }
-      envBytes = call_sync(opId, _encodeWireArgs([1, view]));
+      envBytes = _dispatchDirectBytes(call_sync, opId, parts);
     }
     const env = _decodeEnvelope(envBytes);
     if (!env.ok) throw env.error;

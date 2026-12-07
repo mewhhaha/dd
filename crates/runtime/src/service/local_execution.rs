@@ -18,7 +18,7 @@ thread_local! {
     static CURRENT_CONN_ID: Cell<u64> = const { Cell::new(0) };
     static NEXT_LOCAL_POLL_ID: Cell<u64> = const { Cell::new(1) };
     static CURRENT_LOCAL_POLL_ID: Cell<u64> = const { Cell::new(0) };
-    static IDLE: RefCell<Vec<LocalIsolate>> = const { RefCell::new(Vec::new()) };
+    static IDLE: RefCell<HashMap<Arc<str>, Vec<LocalIsolate>>> = RefCell::new(HashMap::new());
     static PENDING_LOCAL: RefCell<Option<LocalIsolate>> = const { RefCell::new(None) };
     static DELIVERED: Cell<Option<Option<Instant>>> = const { Cell::new(None) };
     static ALLOW_LOCAL_SERVICE: Cell<bool> = const { Cell::new(false) };
@@ -499,7 +499,7 @@ impl LocalIsolate {
         }))
     }
 
-    /// Consumes the saturation flag set when an 8-request local window on this
+    /// Consumes the saturation flag set when a 12-request local window on this
     /// single-threaded isolate lane exceeded 75% busy duty cycle across multiple
     /// distinct connections.
     #[inline]
@@ -576,11 +576,19 @@ pub(super) struct ParkedRuntime {
 
 fn remove_from_idle(target: &LocalIsolate) {
     IDLE.with_borrow_mut(|idle| {
-        if let Some(pos) = idle
-            .iter()
-            .position(|entry| Rc::ptr_eq(&entry.0, &target.0))
-        {
-            idle.swap_remove(pos);
+        let remove_key = if let Some(bucket) = idle.get_mut(&target.0.worker) {
+            if let Some(pos) = bucket
+                .iter()
+                .position(|entry| Rc::ptr_eq(&entry.0, &target.0))
+            {
+                bucket.swap_remove(pos);
+            }
+            bucket.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            idle.remove(&target.0.worker);
         }
     });
     PENDING_LOCAL.with_borrow_mut(|pending| {
@@ -604,8 +612,11 @@ impl ParkedRuntime {
             isolate.0.awaiting_isolate.set(false);
             assert!(isolate.0.runtime.replace(Some(runtime)).is_none());
             IDLE.with_borrow_mut(|idle| {
-                debug_assert!(!idle.iter().any(|entry| Rc::ptr_eq(&entry.0, &isolate.0)));
-                idle.push(isolate.clone());
+                let bucket = idle
+                    .entry(Arc::clone(&isolate.0.worker))
+                    .or_insert_with(|| Vec::with_capacity(1));
+                debug_assert!(!bucket.iter().any(|entry| Rc::ptr_eq(&entry.0, &isolate.0)));
+                bucket.push(isolate.clone());
             });
             Self {
                 isolate: Some(isolate.clone()),
@@ -643,17 +654,15 @@ pub(super) fn available(worker: &str, generation: u64, id: u64) -> Option<LocalI
         return None;
     }
     IDLE.with_borrow(|idle| {
-        idle.iter()
-            .find(|isolate| {
-                let isolate = &isolate.0;
-                isolate.worker.as_ref() == worker
-                    && isolate.generation == generation
-                    && isolate.id == id
-                    && !isolate.awaiting_isolate.get()
-                    && isolate.runtime.borrow().is_some()
-                    && isolate.pending_events.borrow().is_empty()
-            })
-            .cloned()
+        idle.get(worker)?.iter().find_map(|isolate| {
+            let inner = &isolate.0;
+            (inner.generation == generation
+                && inner.id == id
+                && !inner.awaiting_isolate.get()
+                && inner.runtime.borrow().is_some()
+                && inner.pending_events.borrow().is_empty())
+            .then(|| isolate.clone())
+        })
     })
 }
 
@@ -665,10 +674,9 @@ pub(super) fn available_direct(
         return None;
     }
     IDLE.with_borrow(|idle| {
-        for isolate in idle.iter() {
+        for isolate in idle.get(worker)? {
             let inner = &isolate.0;
-            if inner.worker.as_ref() == worker
-                && inner.generation == generation
+            if inner.generation == generation
                 && !inner.awaiting_isolate.get()
                 && inner.runtime.borrow().is_some()
                 && inner.pending_events.borrow().is_empty()
@@ -731,10 +739,9 @@ pub(super) fn available_service_direct(
         return None;
     }
     IDLE.with_borrow(|idle| {
-        for isolate in idle.iter() {
+        for isolate in idle.get(worker)? {
             let inner = &isolate.0;
-            if inner.worker.as_ref() == worker
-                && inner.generation == generation
+            if inner.generation == generation
                 && !inner.awaiting_isolate.get()
                 && inner.runtime.borrow().is_some()
                 && inner.pending_events.borrow().is_empty()
@@ -1126,7 +1133,7 @@ fn run_pending() -> LocalTurn {
                     .sat_switches
                     .get()
                     .saturating_add(u8::from(prev_conn != 0 && prev_conn != conn_id));
-                if samples >= 16 {
+                if samples >= 12 {
                     let saturated = switches >= 4
                         && total_busy.saturating_mul(4) >= total_window.saturating_mul(3);
                     if saturated {

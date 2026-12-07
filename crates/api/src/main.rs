@@ -180,7 +180,19 @@ struct Cli {
 
 fn main() -> Result<()> {
     runtime::configure_process_allocator();
+    let default_tokio_workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(2)
+        .div_ceil(2)
+        .clamp(2, 4);
+    let tokio_workers = std::env::var("DD_TOKIO_WORKER_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|&count| count > 0)
+        .unwrap_or(default_tokio_workers);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(tokio_workers)
+        .thread_keep_alive(std::time::Duration::from_millis(250))
         .enable_all()
         .build()
         .map_err(|error| PlatformError::internal(format!("tokio runtime init failed: {error}")))?;

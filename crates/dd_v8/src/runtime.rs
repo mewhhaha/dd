@@ -1184,6 +1184,7 @@ struct RuntimeState {
     inspector: Arc<OnceLock<InspectorHandle>>,
     last_wire_out: RefCell<Vec<u8>>,
     pending_bytes_fallback: RefCell<Option<Vec<u8>>>,
+    staged_bytes: RefCell<Vec<u8>>,
 }
 
 impl RuntimeState {
@@ -1643,6 +1644,7 @@ impl JsRuntime {
             inspector: Arc::clone(&inspector_handle),
             last_wire_out: RefCell::new(Vec::new()),
             pending_bytes_fallback: RefCell::new(None),
+            staged_bytes: RefCell::new(Vec::new()),
         });
 
         let (embedded, _, _) = resolve_embedded_runtime(&state.ops, startup_snapshot, ext_scripts)?;
@@ -1717,6 +1719,7 @@ impl JsRuntime {
             inspector: Arc::clone(&inspector_handle),
             last_wire_out: RefCell::new(Vec::new()),
             pending_bytes_fallback: RefCell::new(None),
+            staged_bytes: RefCell::new(Vec::new()),
         });
 
         if will_snapshot {
@@ -3343,6 +3346,7 @@ impl JsRuntime {
             inspector: Arc::clone(&inspector_handle),
             last_wire_out: RefCell::new(Vec::new()),
             pending_bytes_fallback: RefCell::new(None),
+            staged_bytes: RefCell::new(Vec::new()),
         });
 
         let (mut vm, interrupt, retained) = restore_vm_from_embedded_snapshot(
@@ -3535,6 +3539,7 @@ impl JsRuntime {
                         inspector,
                         last_wire_out: RefCell::new(Vec::new()),
                         pending_bytes_fallback: RefCell::new(None),
+                        staged_bytes: RefCell::new(Vec::new()),
                     });
                     if let Ok((test_vm, _)) =
                         instantiate_vm_and_capture(&bg_runtime, &state, bg_max_heap, &bg_snap)
@@ -4123,42 +4128,93 @@ fn register_dd_foreigns(
                     });
                 return Ok(ForeignValue::Bytes(bytes));
             }
+            if op_id == 0x7fff_fffd {
+                state.staged_bytes.borrow_mut().clear();
+                return Ok(ForeignValue::Bytes(Vec::new()));
+            }
+            if op_id == 0x7fff_fffe {
+                let mut staged = state.staged_bytes.borrow_mut();
+                if staged.len().saturating_add(arg_bytes.len()) > state.max_op_argument_bytes {
+                    staged.clear();
+                    return Ok(ForeignValue::Bytes(encode_err_envelope(
+                        &OpError::type_error("op argument is too large"),
+                    )));
+                }
+                staged.extend_from_slice(arg_bytes);
+                return Ok(ForeignValue::Bytes(Vec::new()));
+            }
+            let direct_bytes = (op_id & 0x4000_0000) != 0;
+            let op_id = op_id & !0x4000_0000;
             let Some(op) = state.ops.get(op_id) else {
+                if direct_bytes {
+                    state.staged_bytes.borrow_mut().clear();
+                }
                 return Ok(ForeignValue::Bytes(encode_err_envelope(&OpError::new(
                     format!("unknown op id {op_id}"),
                 ))));
             };
-            let decoded = match decode_wire_args(arg_bytes, state.max_op_argument_bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    return Ok(ForeignValue::Bytes(encode_err_envelope(&OpError::from(e))));
-                }
-            };
-            let result = match &op.kind {
-                OpKind::Sync(f) => f(&state.op_state, &decoded),
-                OpKind::RawBuffer(f) => {
-                    let is_buf = matches!(decoded.first(), Some(WireValue::I32(1)));
-                    let buf_bytes = if is_buf {
-                        match decoded.get(1) {
-                            Some(WireValue::Bytes(b)) => Some(b.to_vec()),
-                            _ => Some(Vec::new()),
+            let result = if direct_bytes {
+                let mut bytes = std::mem::take(&mut *state.staged_bytes.borrow_mut());
+                if bytes.len().saturating_add(arg_bytes.len()) > state.max_op_argument_bytes {
+                    Err(OpError::type_error("op argument is too large"))
+                } else {
+                    if !arg_bytes.is_empty() {
+                        bytes.extend_from_slice(arg_bytes);
+                    }
+                    match &op.kind {
+                        OpKind::Sync(f) => {
+                            let decoded = [WireValue::Bytes(bytes::Bytes::from(bytes))];
+                            f(&state.op_state, &decoded)
                         }
-                    } else {
-                        None
-                    };
-                    let mut raw = RawBuffer::from_bytes(buf_bytes);
-                    match f(&state.op_state, &mut raw) {
-                        Ok(ret) => {
-                            let wb = match raw.take_writeback() {
-                                Some(b) => WireValue::Bytes(b.into()),
-                                None => WireValue::Null,
-                            };
-                            Ok(WireValue::Array(vec![ret, wb]))
+                        OpKind::RawBuffer(f) => {
+                            let mut raw = RawBuffer::from_bytes(Some(bytes));
+                            match f(&state.op_state, &mut raw) {
+                                Ok(ret) => {
+                                    let wb = match raw.take_writeback() {
+                                        Some(b) => WireValue::Bytes(b.into()),
+                                        None => WireValue::Null,
+                                    };
+                                    Ok(WireValue::Array(vec![ret, wb]))
+                                }
+                                Err(e) => Err(e),
+                            }
                         }
-                        Err(e) => Err(e),
+                        _ => Err(OpError::new(format!("op {} is not synchronous", op.name))),
                     }
                 }
-                _ => Err(OpError::new(format!("op {} is not synchronous", op.name))),
+            } else {
+                let decoded = match decode_wire_args(arg_bytes, state.max_op_argument_bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Ok(ForeignValue::Bytes(encode_err_envelope(&OpError::from(e))));
+                    }
+                };
+                match &op.kind {
+                    OpKind::Sync(f) => f(&state.op_state, &decoded),
+                    OpKind::RawBuffer(f) => {
+                        let is_buf = matches!(decoded.first(), Some(WireValue::I32(1)));
+                        let buf_bytes = if is_buf {
+                            match decoded.get(1) {
+                                Some(WireValue::Bytes(b)) => Some(b.to_vec()),
+                                _ => Some(Vec::new()),
+                            }
+                        } else {
+                            None
+                        };
+                        let mut raw = RawBuffer::from_bytes(buf_bytes);
+                        match f(&state.op_state, &mut raw) {
+                            Ok(ret) => {
+                                let wb = match raw.take_writeback() {
+                                    Some(b) => WireValue::Bytes(b.into()),
+                                    None => WireValue::Null,
+                                };
+                                Ok(WireValue::Array(vec![ret, wb]))
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    _ => Err(OpError::new(format!("op {} is not synchronous", op.name))),
+                }
             };
             let out = match result {
                 Ok(v) => encode_ok_envelope(&v),
@@ -4188,15 +4244,33 @@ fn register_dd_foreigns(
             // SAFETY: Synchronous call inside `&mut JsRuntime`.
             let state = unsafe { &*state_ptr };
             let op_id = *op_id_f as usize;
+            let direct_bytes = (op_id & 0x4000_0000) != 0;
+            let op_id = op_id & !0x4000_0000;
             let Some(op) = state.ops.get(op_id) else {
+                if direct_bytes {
+                    state.staged_bytes.borrow_mut().clear();
+                }
                 return Ok(ForeignValue::Bytes(encode_err_envelope(&OpError::new(
                     format!("unknown op id {op_id}"),
                 ))));
             };
-            let decoded = match decode_wire_args(arg_bytes, state.max_op_argument_bytes) {
-                Ok(v) => v,
-                Err(e) => {
-                    return Ok(ForeignValue::Bytes(encode_err_envelope(&OpError::from(e))));
+            let decoded = if direct_bytes {
+                let mut bytes = std::mem::take(&mut *state.staged_bytes.borrow_mut());
+                if bytes.len().saturating_add(arg_bytes.len()) > state.max_op_argument_bytes {
+                    return Ok(ForeignValue::Bytes(encode_err_envelope(
+                        &OpError::type_error("op argument is too large"),
+                    )));
+                }
+                if !arg_bytes.is_empty() {
+                    bytes.extend_from_slice(arg_bytes);
+                }
+                vec![WireValue::Bytes(bytes::Bytes::from(bytes))]
+            } else {
+                match decode_wire_args(arg_bytes, state.max_op_argument_bytes) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Ok(ForeignValue::Bytes(encode_err_envelope(&OpError::from(e))));
+                    }
                 }
             };
             let mut fut = match &op.kind {

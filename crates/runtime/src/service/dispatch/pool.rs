@@ -420,14 +420,16 @@ impl WorkerManager {
             .is_some_and(|pool| pool.take_local_contended());
         let max_isolates = self.config.max_isolates_per_worker;
         const SCALE_UP_COOLDOWN: Duration = Duration::from_millis(35);
+        const BURST_SCALE_UP_COOLDOWN: Duration = Duration::from_millis(4);
+        let global_remaining = self.config.max_global_isolates.saturating_sub(global_used);
         let now = Instant::now();
-        let should_spawn = self
+        let spawn_count = self
             .workers
             .get(worker_name)
             .and_then(|entry| entry.pools.get(&generation))
-            .is_some_and(|pool| {
+            .map_or(0, |pool| {
                 if pool.retired_at.is_some() || pool.has_starting_isolate() {
-                    return false;
+                    return 0;
                 }
                 let regular_count = pool
                     .isolates
@@ -435,17 +437,10 @@ impl WorkerManager {
                     .filter(|isolate| !isolate.internal_rescue)
                     .count();
                 if regular_count >= max_isolates {
-                    return false;
+                    return 0;
                 }
                 if regular_count < self.config.min_isolates {
-                    return true;
-                }
-                if pool.queue.is_empty()
-                    && pool
-                        .last_scale_up_at
-                        .is_some_and(|last| now.saturating_duration_since(last) < SCALE_UP_COOLDOWN)
-                {
-                    return false;
+                    return (self.config.min_isolates - regular_count).min(global_remaining);
                 }
                 let total_inflight: usize = pool
                     .isolates
@@ -455,27 +450,80 @@ impl WorkerManager {
                     .sum::<usize>()
                     .saturating_add(pool.queue.len());
                 if oversubscribed {
-                    !pool.queue.is_empty()
+                    if pool.queue.is_empty()
+                        && pool.last_scale_up_at.is_some_and(|last| {
+                            now.saturating_duration_since(last) < SCALE_UP_COOLDOWN
+                        })
+                    {
+                        return 0;
+                    }
+                    if !pool.queue.is_empty()
                         || total_inflight >= regular_count.saturating_mul(4).max(4)
+                    {
+                        1
+                    } else {
+                        0
+                    }
                 } else {
                     let lane_demand = if local_contended {
                         active_lane_conns
                     } else {
                         0
                     };
-                    lane_demand > regular_count || total_inflight >= regular_count
+                    if lane_demand <= regular_count && total_inflight < regular_count {
+                        return 0;
+                    }
+                    let desired = lane_demand
+                        .max(total_inflight)
+                        .max(regular_count + 1)
+                        .min(max_isolates);
+                    if desired <= regular_count {
+                        return 0;
+                    }
+                    let burst_cap = host_parallelism.min(max_isolates);
+                    let burst_desired = desired.min(burst_cap);
+                    let deep_backlog = !pool.queue.is_empty()
+                        || total_inflight >= regular_count.saturating_mul(4).max(12);
+                    let burst =
+                        deep_backlog && burst_desired >= regular_count.saturating_mul(2).max(2);
+                    let cooldown = if burst {
+                        BURST_SCALE_UP_COOLDOWN
+                    } else {
+                        SCALE_UP_COOLDOWN
+                    };
+                    if pool.queue.is_empty()
+                        && pool
+                            .last_scale_up_at
+                            .is_some_and(|last| now.saturating_duration_since(last) < cooldown)
+                    {
+                        return 0;
+                    }
+                    let step = if burst {
+                        (burst_desired - regular_count).min(regular_count.max(2))
+                    } else {
+                        1
+                    };
+                    step.min(max_isolates - regular_count).min(global_remaining)
                 }
             });
-        if should_spawn {
-            if self
-                .spawn_isolate(
-                    worker_name,
-                    generation,
-                    event_tx.clone(),
-                    IsolateSpawnPolicy::WithinGlobalBudget,
-                )
-                .is_ok()
-            {
+        if spawn_count > 0 {
+            let mut spawned_any = false;
+            for _ in 0..spawn_count {
+                if self
+                    .spawn_isolate(
+                        worker_name,
+                        generation,
+                        event_tx.clone(),
+                        IsolateSpawnPolicy::WithinGlobalBudget,
+                    )
+                    .is_ok()
+                {
+                    spawned_any = true;
+                } else {
+                    break;
+                }
+            }
+            if spawned_any {
                 if let Some(pool) = self.get_pool_mut(worker_name, generation) {
                     pool.last_scale_up_at = Some(now);
                 }

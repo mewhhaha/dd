@@ -960,7 +960,7 @@ impl DirectPool {
             .busy_streak
             .fetch_add(1, Ordering::Relaxed)
             .saturating_add(1);
-        (prev_inflight >= 2 || streak >= 3) && !self.scale_up_requested.swap(true, Ordering::AcqRel)
+        (prev_inflight >= 4 || streak >= 6) && !self.scale_up_requested.swap(true, Ordering::AcqRel)
     }
 
     #[inline]

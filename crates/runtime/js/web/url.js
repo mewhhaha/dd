@@ -9,18 +9,26 @@ return (() => {
   const usv = idl.converters.USVString;
   const slice = p.StringPrototypeSlice;
   const floor = p.MathFloor;
-  const urlSelf = p.Symbol("URL self");
-  const urlHref = p.Symbol("URL href");
-  const urlPacked = p.Symbol("URL packed");
-  const urlPath = p.Symbol("URL pathname");
-  const urlParams = p.Symbol("URL searchParams");
+  const urlSlot = p.Symbol("URL state");
   const initPacked = p.Symbol("parsed packed URL");
   const initRecord = p.Symbol("parsed record URL");
+  const RECORD = p.ObjectFreeze(p.ObjectCreate(null));
 
-  // 4-slot scalar cache for static canonical ASCII URLs without query/hash.
+  function UrlState(owner, href, packed, path, query) {
+    this.owner = owner;
+    this.href = href;
+    this.packed = packed;
+    this.path = path;
+    this.query = query;
+    this.params = null;
+  }
+  UrlState.prototype = RECORD;
+
+  // 4-slot scalar cache for static canonical ASCII URLs without hash.
   const fastUrlKeys = [null, null, null, null];
   const fastUrlPacked = [-1, -1, -1, -1];
   const fastUrlPaths = [null, null, null, null];
+  const fastUrlQueries = [null, null, null, null];
   let fastUrlNext = 0;
 
   // Scratch slots for URL.parse internal construction without adding extra
@@ -28,17 +36,16 @@ return (() => {
   let pendingHref = "";
   let pendingPacked = -1;
   let pendingPath = null;
+  let pendingQuery = null;
 
-  function assertUrl(self) {
-    if (
-      self === null
-      || (typeof self !== "object" && typeof self !== "function")
-      || self[urlSelf] !== self
-    ) {
-      const err = new p.TypeError('Value of "this" must be of type URL');
-      err.code = "ERR_INVALID_THIS";
-      throw err;
+  function urlState(self) {
+    if (self !== null && (typeof self === "object" || typeof self === "function")) {
+      const st = self[urlSlot];
+      if (st !== undefined && st.owner === self) return st;
     }
+    const err = new p.TypeError('Value of "this" must be of type URL');
+    err.code = "ERR_INVALID_THIS";
+    throw err;
   }
 
   function parseSlow(input, base) {
@@ -47,22 +54,25 @@ return (() => {
   }
 
   function updateUrlQuery(url, query) {
-    const rec = op_url_record(9, url[urlHref], query);
-    url[urlHref] = rec.href;
-    url[urlPacked] = rec;
-    url[urlPath] = null;
+    const st = url[urlSlot];
+    const rec = op_url_record(9, st.href, query);
+    st.href = rec.href;
+    st.packed = rec;
+    st.path = null;
+    st.query = null;
   }
 
   function setComponent(self, mode, value) {
-    assertUrl(self);
+    const st = urlState(self);
     value = usv(value);
-    const record = op_url_record(mode, self[urlHref], value);
+    const record = op_url_record(mode, st.href, value);
     if (record !== null) {
-      self[urlHref] = record.href;
-      self[urlPacked] = record;
-      self[urlPath] = null;
-      if (mode === 9 && self[urlParams] !== null) {
-        params.resetSearchParams(self[urlParams], slice(record.search, 1), false, false);
+      st.href = record.href;
+      st.packed = record;
+      st.path = null;
+      st.query = null;
+      if (mode === 9 && st.params !== null) {
+        params.resetSearchParams(st.params, slice(record.search, 1), false, false);
       }
     }
   }
@@ -73,61 +83,49 @@ return (() => {
         idl.requiredArguments(arguments.length, 1, "Failed to construct 'URL'");
       }
       if (input === initPacked) {
-        this[urlSelf] = this;
-        this[urlHref] = pendingHref;
-        this[urlPacked] = pendingPacked;
-        this[urlPath] = pendingPath;
-        this[urlParams] = null;
+        this[urlSlot] = new UrlState(this, pendingHref, pendingPacked, pendingPath, pendingQuery);
         return;
       }
       if (input === initRecord) {
-        this[urlSelf] = this;
-        this[urlHref] = base.href;
-        this[urlPacked] = base;
-        this[urlPath] = null;
-        this[urlParams] = null;
+        this[urlSlot] = new UrlState(this, base.href, base, null, null);
         return;
       }
       if (base === undefined && typeof input === "string") {
         for (let i = 0; i < 4; i++) {
           if (fastUrlKeys[i] === input) {
-            this[urlSelf] = this;
-            this[urlHref] = input;
-            this[urlPacked] = fastUrlPacked[i];
-            this[urlPath] = fastUrlPaths[i];
-            this[urlParams] = null;
+            this[urlSlot] = new UrlState(
+              this,
+              input,
+              fastUrlPacked[i],
+              fastUrlPaths[i],
+              fastUrlQueries[i],
+            );
             return;
           }
         }
         const fast = parseUrlFast(input);
         if (fast >= 0) {
-          this[urlSelf] = this;
-          this[urlHref] = input;
-          this[urlPacked] = fast;
           const p3 = (fast >>> 12) & 1023;
           const p4 = (fast >>> 22) & 1023;
           if (input.length <= 256 && p4 === input.length) {
             const path = slice(input, (fast >>> 2) & 1023, p3);
-            this[urlPath] = path;
+            const query = p4 > p3 ? slice(input, p3 + 1, p4) : "";
             fastUrlKeys[fastUrlNext] = input;
             fastUrlPacked[fastUrlNext] = fast;
             fastUrlPaths[fastUrlNext] = path;
+            fastUrlQueries[fastUrlNext] = query;
             fastUrlNext = (fastUrlNext + 1) & 3;
+            this[urlSlot] = new UrlState(this, input, fast, path, query);
           } else {
-            this[urlPath] = null;
+            this[urlSlot] = new UrlState(this, input, fast, null, null);
           }
-          this[urlParams] = null;
           return;
         }
       }
       const str = usv(input);
       const record = base === undefined ? op_url_record(0, str, "") : op_url_record(1, str, usv(base));
       if (record === null) throw new p.TypeError("Invalid URL: '" + str + "'");
-      this[urlSelf] = this;
-      this[urlHref] = record.href;
-      this[urlPacked] = record;
-      this[urlPath] = null;
-      this[urlParams] = null;
+      this[urlSlot] = new UrlState(this, record.href, record, null, null);
     }
     static parse(input, base = undefined) {
       idl.requiredArguments(arguments.length, 1, "URL.parse");
@@ -137,6 +135,7 @@ return (() => {
             pendingHref = input;
             pendingPacked = fastUrlPacked[i];
             pendingPath = fastUrlPaths[i];
+            pendingQuery = fastUrlQueries[i];
             return new URL(initPacked);
           }
         }
@@ -145,6 +144,7 @@ return (() => {
           pendingHref = input;
           pendingPacked = fast;
           pendingPath = null;
+          pendingQuery = null;
           return new URL(initPacked);
         }
       }
@@ -162,22 +162,22 @@ return (() => {
       return parseSlow(input, base) !== null;
     }
     get href() {
-      assertUrl(this);
-      return this[urlHref];
+      return urlState(this).href;
     }
     set href(value) {
-      assertUrl(this);
+      const st = urlState(this);
       value = usv(value);
       const fast = parseUrlFast(value);
       if (fast >= 0) {
-        this[urlHref] = value;
-        this[urlPacked] = fast;
-        this[urlPath] = null;
-        if (this[urlParams] !== null) {
+        st.href = value;
+        st.packed = fast;
+        st.path = null;
+        st.query = null;
+        if (st.params !== null) {
           const p3 = (fast >>> 12) & 1023;
           const p4 = (fast >>> 22) & 1023;
           params.resetSearchParams(
-            this[urlParams],
+            st.params,
             p4 > p3 ? slice(value, p3 + 1, p4) : "",
             (fast & 1) === 1,
             true,
@@ -187,24 +187,25 @@ return (() => {
       }
       const record = op_url_record(0, value, "");
       if (record === null) throw new p.TypeError("Invalid URL: '" + value + "'");
-      this[urlHref] = record.href;
-      this[urlPacked] = record;
-      this[urlPath] = null;
-      if (this[urlParams] !== null) {
-        params.resetSearchParams(this[urlParams], slice(record.search, 1), false, false);
+      st.href = record.href;
+      st.packed = record;
+      st.path = null;
+      st.query = null;
+      if (st.params !== null) {
+        params.resetSearchParams(st.params, slice(record.search, 1), false, false);
       }
     }
     get origin() {
-      assertUrl(this);
-      const k = this[urlPacked];
-      return typeof k === "number" ? slice(this[urlHref], 0, (k >>> 2) & 1023) : k.origin;
+      const st = urlState(this);
+      const k = st.packed;
+      return typeof k === "number" ? slice(st.href, 0, (k >>> 2) & 1023) : k.origin;
     }
     get hash() {
-      assertUrl(this);
-      const k = this[urlPacked];
+      const st = urlState(this);
+      const k = st.packed;
       if (typeof k === "number") {
         const p4 = (k >>> 22) & 1023;
-        return p4 < this[urlHref].length ? slice(this[urlHref], p4) : "";
+        return p4 < st.href.length ? slice(st.href, p4) : "";
       }
       return k.hash;
     }
@@ -212,41 +213,41 @@ return (() => {
       setComponent(this, 2, value);
     }
     get host() {
-      assertUrl(this);
-      const k = this[urlPacked];
+      const st = urlState(this);
+      const k = st.packed;
       return typeof k === "number"
-        ? slice(this[urlHref], 7 + ((k >>> 1) & 1), (k >>> 2) & 1023)
+        ? slice(st.href, 7 + ((k >>> 1) & 1), (k >>> 2) & 1023)
         : k.host;
     }
     set host(value) {
       setComponent(this, 3, value);
     }
     get hostname() {
-      assertUrl(this);
-      const k = this[urlPacked];
+      const st = urlState(this);
+      const k = st.packed;
       return typeof k === "number"
-        ? slice(this[urlHref], 7 + ((k >>> 1) & 1), floor(k / 4294967296))
+        ? slice(st.href, 7 + ((k >>> 1) & 1), floor(k / 4294967296))
         : k.hostname;
     }
     set hostname(value) {
       setComponent(this, 4, value);
     }
     get password() {
-      assertUrl(this);
-      const k = this[urlPacked];
+      const st = urlState(this);
+      const k = st.packed;
       return typeof k === "number" ? "" : k.password;
     }
     set password(value) {
       setComponent(this, 5, value);
     }
     get pathname() {
-      assertUrl(this);
-      const path = this[urlPath];
+      const st = urlState(this);
+      const path = st.path;
       if (path !== null) return path;
-      const k = this[urlPacked];
+      const k = st.packed;
       if (typeof k === "number") {
-        const p = slice(this[urlHref], (k >>> 2) & 1023, (k >>> 12) & 1023);
-        this[urlPath] = p;
+        const p = slice(st.href, (k >>> 2) & 1023, (k >>> 12) & 1023);
+        st.path = p;
         return p;
       }
       return k.pathname;
@@ -255,12 +256,12 @@ return (() => {
       setComponent(this, 6, value);
     }
     get port() {
-      assertUrl(this);
-      const k = this[urlPacked];
+      const st = urlState(this);
+      const k = st.packed;
       if (typeof k === "number") {
         const p1 = floor(k / 4294967296);
         const p2 = (k >>> 2) & 1023;
-        return p2 > p1 ? slice(this[urlHref], p1 + 1, p2) : "";
+        return p2 > p1 ? slice(st.href, p1 + 1, p2) : "";
       }
       return k.port;
     }
@@ -268,20 +269,20 @@ return (() => {
       setComponent(this, 7, value);
     }
     get protocol() {
-      assertUrl(this);
-      const k = this[urlPacked];
+      const st = urlState(this);
+      const k = st.packed;
       return typeof k === "number" ? ((k >>> 1) & 1 ? "https:" : "http:") : k.protocol;
     }
     set protocol(value) {
       setComponent(this, 8, value);
     }
     get search() {
-      assertUrl(this);
-      const k = this[urlPacked];
+      const st = urlState(this);
+      const k = st.packed;
       if (typeof k === "number") {
         const p3 = (k >>> 12) & 1023;
         const p4 = (k >>> 22) & 1023;
-        return p4 > p3 ? slice(this[urlHref], p3, p4) : "";
+        return p4 > p3 ? slice(st.href, p3, p4) : "";
       }
       return k.search;
     }
@@ -289,37 +290,38 @@ return (() => {
       setComponent(this, 9, value);
     }
     get username() {
-      assertUrl(this);
-      const k = this[urlPacked];
+      const st = urlState(this);
+      const k = st.packed;
       return typeof k === "number" ? "" : k.username;
     }
     set username(value) {
       setComponent(this, 10, value);
     }
     get searchParams() {
-      assertUrl(this);
-      let sp = this[urlParams];
+      const st = urlState(this);
+      let sp = st.params;
       if (sp === null) {
-        const k = this[urlPacked];
+        const k = st.packed;
         if (typeof k === "number") {
-          const p3 = (k >>> 12) & 1023;
-          const p4 = (k >>> 22) & 1023;
-          const q = p4 > p3 ? slice(this[urlHref], p3 + 1, p4) : "";
+          let q = st.query;
+          if (q === null) {
+            const p3 = (k >>> 12) & 1023;
+            const p4 = (k >>> 22) & 1023;
+            q = p4 > p3 ? slice(st.href, p3 + 1, p4) : "";
+          }
           sp = params.bindSearchParams(q, this, updateUrlQuery, (k & 1) === 1, true);
         } else {
           sp = params.bindSearchParams(slice(k.search, 1), this, updateUrlQuery, false, false);
         }
-        this[urlParams] = sp;
+        st.params = sp;
       }
       return sp;
     }
     toString() {
-      assertUrl(this);
-      return this[urlHref];
+      return urlState(this).href;
     }
     toJSON() {
-      assertUrl(this);
-      return this[urlHref];
+      return urlState(this).href;
     }
     [privateCustomInspect](inspect, options) {
       return inspect(

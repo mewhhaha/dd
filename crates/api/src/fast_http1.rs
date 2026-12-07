@@ -195,12 +195,66 @@ enum HeaderRead {
     Error(io::Error),
 }
 
-const MAX_CACHED_ROUTES: usize = 64;
+const MAX_CACHED_ROUTES: usize = 256;
+
+struct ThreadRouteCache {
+    catalog_version: u64,
+    base_domain: String,
+    by_host: HashMap<String, runtime::PublicWorkerRoute>,
+}
+
+impl ThreadRouteCache {
+    fn new() -> Self {
+        Self {
+            catalog_version: 0,
+            base_domain: String::new(),
+            by_host: HashMap::new(),
+        }
+    }
+
+    fn sync(&mut self, catalog_version: u64, base_domain: &str) {
+        if self.catalog_version != catalog_version || self.base_domain != base_domain {
+            self.by_host.clear();
+            self.catalog_version = catalog_version;
+            if self.base_domain != base_domain {
+                self.base_domain.clear();
+                self.base_domain.push_str(base_domain);
+            }
+        }
+    }
+
+    fn get(
+        &mut self,
+        host: &str,
+        catalog_version: u64,
+        base_domain: &str,
+    ) -> Option<runtime::PublicWorkerRoute> {
+        self.sync(catalog_version, base_domain);
+        self.by_host.get(host).cloned()
+    }
+
+    fn insert(
+        &mut self,
+        host: &str,
+        catalog_version: u64,
+        base_domain: &str,
+        route: runtime::PublicWorkerRoute,
+    ) {
+        self.sync(catalog_version, base_domain);
+        if self.by_host.len() >= MAX_CACHED_ROUTES {
+            self.by_host.clear();
+        }
+        self.by_host.entry(host.to_owned()).or_insert(route);
+    }
+}
+
+thread_local! {
+    static THREAD_ROUTE_CACHE: RefCell<ThreadRouteCache> = RefCell::new(ThreadRouteCache::new());
+}
 
 struct RouteCache {
     catalog_version: u64,
     last: Option<(String, runtime::PublicWorkerRoute)>,
-    by_host: HashMap<String, runtime::PublicWorkerRoute>,
 }
 
 impl RouteCache {
@@ -208,14 +262,12 @@ impl RouteCache {
         Self {
             catalog_version: 0,
             last: None,
-            by_host: HashMap::new(),
         }
     }
 
-    fn get(&mut self, host: &str, catalog_version: u64) -> Option<&runtime::PublicWorkerRoute> {
+    fn get_last(&mut self, host: &str, catalog_version: u64) -> Option<&runtime::PublicWorkerRoute> {
         if self.catalog_version != catalog_version {
             self.last = None;
-            self.by_host.clear();
             self.catalog_version = catalog_version;
             return None;
         }
@@ -224,31 +276,25 @@ impl RouteCache {
         {
             return Some(route);
         }
-        self.by_host.get(host)
+        None
     }
 
-    fn insert(
+    fn set_last(
         &mut self,
         host: &str,
         catalog_version: u64,
         route: runtime::PublicWorkerRoute,
     ) -> &runtime::PublicWorkerRoute {
-        if self.catalog_version != catalog_version {
-            self.last = None;
-            self.by_host.clear();
-            self.catalog_version = catalog_version;
+        self.catalog_version = catalog_version;
+        match &mut self.last {
+            Some((saved_host, saved_route)) => {
+                saved_host.clear();
+                saved_host.push_str(host);
+                *saved_route = route;
+            }
+            slot => *slot = Some((host.to_owned(), route)),
         }
-        if self.last.is_none() && self.by_host.is_empty() {
-            self.last = Some((host.to_owned(), route));
-            return &self.last.as_ref().expect("populated last route").1;
-        }
-        if let Some((prev_host, prev_route)) = self.last.take() {
-            self.by_host.insert(prev_host, prev_route);
-        }
-        if self.by_host.len() >= MAX_CACHED_ROUTES {
-            self.by_host.clear();
-        }
-        self.by_host.entry(host.to_owned()).or_insert(route)
+        &self.last.as_ref().expect("populated last route").1
     }
 }
 
@@ -443,11 +489,15 @@ pub(super) async fn serve_public_connection(
         };
 
         let catalog_version = state.runtime.route_catalog_version();
-        let has_cached_route = route_cache.get(parsed.host, catalog_version).is_some();
-        let route = if has_cached_route {
+        let has_last_route = route_cache.get_last(parsed.host, catalog_version).is_some();
+        let route = if has_last_route {
             route_cache
-                .get(parsed.host, catalog_version)
+                .get_last(parsed.host, catalog_version)
                 .expect("cached route checked above")
+        } else if let Some(shared_route) = THREAD_ROUTE_CACHE
+            .with_borrow_mut(|cache| cache.get(parsed.host, catalog_version, &state.public_base_domain))
+        {
+            route_cache.set_last(parsed.host, catalog_version, shared_route)
         } else {
             let Ok(worker_name) =
                 parse_worker_from_host_cow(parsed.host, &state.public_base_domain)
@@ -477,7 +527,15 @@ pub(super) async fn serve_public_connection(
                 )
                 .await;
             };
-            route_cache.insert(parsed.host, catalog_version, route)
+            THREAD_ROUTE_CACHE.with_borrow_mut(|cache| {
+                cache.insert(
+                    parsed.host,
+                    catalog_version,
+                    &state.public_base_domain,
+                    route.clone(),
+                );
+            });
+            route_cache.set_last(parsed.host, catalog_version, route)
         };
 
         if route.is_cache_enabled() {

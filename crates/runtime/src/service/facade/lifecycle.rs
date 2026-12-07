@@ -413,6 +413,10 @@ impl RuntimeService {
         self.worker_http_lanes.lease(worker)
     }
 
+    pub fn lease_any_worker_http_lane(&self) -> Option<crate::worker_http::WorkerLaneLease> {
+        self.worker_http_lanes.lease_any()
+    }
+
     async fn restore_workers_from_store(&self) -> Result<()> {
         if !self.storage.worker_store_enabled {
             return Ok(());
