@@ -321,7 +321,7 @@ dependencies = [
 
 [[package]]
 name = "dd_v8"
-version = "0.1.16"
+version = "0.1.17"
 dependencies = [
  "boa_ast",
  "boa_interner",
