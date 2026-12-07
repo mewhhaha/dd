@@ -12,11 +12,16 @@ def esc(text: str) -> str:
     )
 
 
+def pct_lower_better(cur: float, base: float) -> tuple[str, bool]:
+    pct = round((cur - base) / base * 100)
+    return (f"+{pct}%" if pct > 0 else f"{pct}%", pct <= 2)
+
+
 def pill(x_right: float, y: float, label: str, positive: bool = True) -> str:
     width = max(48.0, len(label) * 6.4 + 14.0)
     x = x_right - width
-    bg = "#ccfbf1" if positive else "#e2e8f0"
-    fg = "#0f766e" if positive else "#475569"
+    bg = "#ccfbf1" if positive else "#fef3c7"
+    fg = "#0f766e" if positive else "#92400e"
     return (
         f'  <rect x="{x:.1f}" y="{y:.1f}" width="{width:.1f}" height="18" rx="9" fill="{bg}"/>\n'
         f'  <text x="{x + width / 2:.1f}" y="{y + 12.5:.1f}" text-anchor="middle" '
@@ -191,7 +196,8 @@ def main():
                     "base": b["multi_default"]["deploy_ms"],
                     "cur_str": f"{c['multi_default']['deploy_ms']:.0f} ms",
                     "base_str": f"{b['multi_default']['deploy_ms']:.0f} ms",
-                    "badge": f"{round((c['multi_default']['deploy_ms'] - b['multi_default']['deploy_ms']) / b['multi_default']['deploy_ms'] * 100)}%",
+                    "badge": pct_lower_better(c["multi_default"]["deploy_ms"], b["multi_default"]["deploy_ms"])[0],
+                    "positive": pct_lower_better(c["multi_default"]["deploy_ms"], b["multi_default"]["deploy_ms"])[1],
                 },
                 {
                     "label": "Deploy cap=8",
@@ -199,7 +205,8 @@ def main():
                     "base": b["multi_cap8"]["deploy_ms"],
                     "cur_str": f"{c['multi_cap8']['deploy_ms']:.0f} ms",
                     "base_str": f"{b['multi_cap8']['deploy_ms']:.0f} ms",
-                    "badge": f"{round((c['multi_cap8']['deploy_ms'] - b['multi_cap8']['deploy_ms']) / b['multi_cap8']['deploy_ms'] * 100)}%",
+                    "badge": pct_lower_better(c["multi_cap8"]["deploy_ms"], b["multi_cap8"]["deploy_ms"])[0],
+                    "positive": pct_lower_better(c["multi_cap8"]["deploy_ms"], b["multi_cap8"]["deploy_ms"])[1],
                 },
                 {
                     "label": "Restore boot",
@@ -221,7 +228,8 @@ def main():
                     "base": b["multi_default"]["churn"]["p99_us"] / 1000.0,
                     "cur_str": f"{c['multi_default']['churn']['p99_us'] / 1000.0:.2f} ms",
                     "base_str": f"{b['multi_default']['churn']['p99_us'] / 1000.0:.2f} ms",
-                    "badge": f"{round((c['multi_default']['churn']['p99_us'] - b['multi_default']['churn']['p99_us']) / b['multi_default']['churn']['p99_us'] * 100)}%",
+                    "badge": pct_lower_better(c["multi_default"]["churn"]["p99_us"], b["multi_default"]["churn"]["p99_us"])[0],
+                    "positive": pct_lower_better(c["multi_default"]["churn"]["p99_us"], b["multi_default"]["churn"]["p99_us"])[1],
                 },
                 {
                     "label": "48w cap=8",
@@ -229,7 +237,8 @@ def main():
                     "base": b["multi_cap8"]["churn"]["p99_us"] / 1000.0,
                     "cur_str": f"{c['multi_cap8']['churn']['p99_us'] / 1000.0:.2f} ms",
                     "base_str": f"{b['multi_cap8']['churn']['p99_us'] / 1000.0:.2f} ms",
-                    "badge": f"{round((c['multi_cap8']['churn']['p99_us'] - b['multi_cap8']['churn']['p99_us']) / b['multi_cap8']['churn']['p99_us'] * 100)}%",
+                    "badge": pct_lower_better(c["multi_cap8"]["churn"]["p99_us"], b["multi_cap8"]["churn"]["p99_us"])[0],
+                    "positive": pct_lower_better(c["multi_cap8"]["churn"]["p99_us"], b["multi_cap8"]["churn"]["p99_us"])[1],
                 },
                 {
                     "label": "Svc c=8",
@@ -237,7 +246,8 @@ def main():
                     "base": b["svc_binding_c8"]["p99_us"] / 1000.0,
                     "cur_str": f"{c['svc_binding_c8']['p99_us'] / 1000.0:.2f} ms",
                     "base_str": f"{b['svc_binding_c8']['p99_us'] / 1000.0:.2f} ms",
-                    "badge": f"{round((c['svc_binding_c8']['p99_us'] - b['svc_binding_c8']['p99_us']) / b['svc_binding_c8']['p99_us'] * 100)}%",
+                    "badge": pct_lower_better(c["svc_binding_c8"]["p99_us"], b["svc_binding_c8"]["p99_us"])[0],
+                    "positive": pct_lower_better(c["svc_binding_c8"]["p99_us"], b["svc_binding_c8"]["p99_us"])[1],
                 },
             ],
             shared_max=max(
@@ -277,7 +287,8 @@ def main():
                     "base": b["multi_cap8"]["active_pss_mib"],
                     "cur_str": f"{c['multi_cap8']['active_pss_mib']:.1f} MiB",
                     "base_str": f"{b['multi_cap8']['active_pss_mib']:.1f} MiB",
-                    "badge": f"{round((c['multi_cap8']['active_pss_mib'] - b['multi_cap8']['active_pss_mib']) / b['multi_cap8']['active_pss_mib'] * 100)}%",
+                    "badge": pct_lower_better(c["multi_cap8"]["active_pss_mib"], b["multi_cap8"]["active_pss_mib"])[0],
+                    "positive": pct_lower_better(c["multi_cap8"]["active_pss_mib"], b["multi_cap8"]["active_pss_mib"])[1],
                 },
                 {
                     "label": "Idle PSS",
@@ -285,7 +296,8 @@ def main():
                     "base": b["multi_cap8"]["idle_pss_mib"],
                     "cur_str": f"{c['multi_cap8']['idle_pss_mib']:.1f} MiB",
                     "base_str": f"{b['multi_cap8']['idle_pss_mib']:.1f} MiB",
-                    "badge": f"{round((c['multi_cap8']['idle_pss_mib'] - b['multi_cap8']['idle_pss_mib']) / b['multi_cap8']['idle_pss_mib'] * 100)}%",
+                    "badge": pct_lower_better(c["multi_cap8"]["idle_pss_mib"], b["multi_cap8"]["idle_pss_mib"])[0],
+                    "positive": pct_lower_better(c["multi_cap8"]["idle_pss_mib"], b["multi_cap8"]["idle_pss_mib"])[1],
                 },
             ],
             shared_max=max(b["multi_cap8"]["active_pss_mib"], b["multi_cap8"]["idle_pss_mib"]),
