@@ -5230,9 +5230,11 @@ pub fn reclaim_cold_file_backed_pages() {
 }
 
 /// Releases resident page-table entries only for the host executable's own
-/// `.text` VMA (containing this function) after one-time host operations such
-/// as ControlStore/Turso deployment writes, leaving warm guest/runtime
-/// `dd_bootstrap.wtmn` and `scriptw-runtime` VMAs resident.
+/// clean read-only VMAs (`.text` and `.rodata`) and the compiler-only
+/// `scriptw-runtime-package.bin` mapping after one-time host operations such
+/// as ControlStore/Turso deployment writes and JS compilation, leaving warm
+/// guest/runtime `bootstrap.wtmn`, `scriptw-runtime.so`, and `intl-data.pack`
+/// VMAs resident.
 pub fn reclaim_cold_host_text_pages() {
     reclaim_clean_file_backed_vmas(true);
 }
@@ -5324,11 +5326,7 @@ fn reclaim_clean_file_backed_vmas(host_text_only: bool) {
                 let _dev = cols.next();
                 let inode = cols.next().unwrap_or("0");
                 let path = cols.collect::<Vec<_>>().join(" ");
-                let is_clean_ro_private = if host_text_only {
-                    perms == "r-xp"
-                } else {
-                    perms == "r-xp" || perms == "r--p"
-                };
+                let is_clean_ro_private = perms == "r-xp" || perms == "r--p";
                 let is_real_file =
                     inode != "0" && path.starts_with('/') && !path.ends_with(" (deleted)");
                 if is_clean_ro_private
@@ -5374,12 +5372,15 @@ fn reclaim_clean_file_backed_vmas(host_text_only: bool) {
             host_exe_path.as_deref() == Some(path)
                 || path.ends_with("/bootstrap.wtmn")
                 || path.ends_with("/scriptw-runtime.so")
+                || path.ends_with("/scriptw-runtime-package.bin")
                 || path.ends_with("/intl-data.pack")
         };
 
         for (start, len, path, is_self_text) in ranges {
             let allowed = if host_text_only {
                 is_self_text
+                    || host_exe_path.as_deref() == Some(path.as_str())
+                    || path.ends_with("/scriptw-runtime-package.bin")
             } else {
                 is_lifetime_pinned_asset(&path)
             };

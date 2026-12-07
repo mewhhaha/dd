@@ -367,7 +367,6 @@ impl RuntimeService {
                     .await?;
             }
             if !matches!(persistence, DeploymentPersistence::Restore) {
-                dd_v8::reclaim_process_allocator_pages();
                 reclaim_deploy_host_text_pages_debounced();
             }
             let (reply, receive) = oneshot::channel();
@@ -479,19 +478,44 @@ impl RuntimeService {
 }
 
 fn reclaim_deploy_host_text_pages_debounced() {
-    const DEPLOY_TEXT_RECLAIM_INTERVAL_MS: u64 = 1_000;
+    const DEPLOY_RECLAIM_LEADING_INTERVAL_MS: u64 = 2_000;
+    const DEPLOY_RECLAIM_TRAILING_DELAY_MS: u64 = 150;
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static LAST_RECLAIM_MS: AtomicU64 = AtomicU64::new(0);
+    static DEPLOY_GEN: AtomicU64 = AtomicU64::new(0);
+
+    let generation = DEPLOY_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let now_ms = START
         .get_or_init(std::time::Instant::now)
         .elapsed()
         .as_millis() as u64;
     let last_ms = LAST_RECLAIM_MS.load(Ordering::Relaxed);
-    if (last_ms == 0 || now_ms.saturating_sub(last_ms) >= DEPLOY_TEXT_RECLAIM_INTERVAL_MS)
+    if now_ms.saturating_sub(last_ms) >= DEPLOY_RECLAIM_LEADING_INTERVAL_MS
         && LAST_RECLAIM_MS
             .compare_exchange(last_ms, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
     {
+        dd_v8::reclaim_process_allocator_pages();
+        dd_v8::reclaim_cold_host_text_pages();
+    }
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                DEPLOY_RECLAIM_TRAILING_DELAY_MS,
+            ))
+            .await;
+            if DEPLOY_GEN.load(Ordering::Acquire) != generation {
+                return;
+            }
+            let _ = tokio::task::spawn_blocking(|| {
+                dd_v8::reclaim_process_allocator_pages();
+                dd_v8::reclaim_cold_host_text_pages();
+            })
+            .await;
+        });
+    } else {
+        dd_v8::reclaim_process_allocator_pages();
         dd_v8::reclaim_cold_host_text_pages();
     }
 }

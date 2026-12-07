@@ -147,10 +147,10 @@ opt-level = 2
 opt-level = 2
 
 [patch.crates-io]
-boa_ast = { git = "https://github.com/mewhhaha/scriptw.git", rev = "684e6b057184e21f64fdfc7462a42a385255dfe6" }
-boa_parser = { git = "https://github.com/mewhhaha/scriptw.git", rev = "684e6b057184e21f64fdfc7462a42a385255dfe6" }
-regress = { git = "https://github.com/mewhhaha/scriptw.git", rev = "684e6b057184e21f64fdfc7462a42a385255dfe6" }
-timezone_provider = { git = "https://github.com/mewhhaha/scriptw.git", rev = "684e6b057184e21f64fdfc7462a42a385255dfe6" }
+boa_ast = { git = "https://github.com/mewhhaha/scriptw.git", rev = "2452b9075a445e4f9e34b721b2ebec563daf6b0b" }
+boa_parser = { git = "https://github.com/mewhhaha/scriptw.git", rev = "2452b9075a445e4f9e34b721b2ebec563daf6b0b" }
+regress = { git = "https://github.com/mewhhaha/scriptw.git", rev = "2452b9075a445e4f9e34b721b2ebec563daf6b0b" }
+timezone_provider = { git = "https://github.com/mewhhaha/scriptw.git", rev = "2452b9075a445e4f9e34b721b2ebec563daf6b0b" }
 
 [profile.dev-runtime]
 inherits = "release"
@@ -170,6 +170,92 @@ lto = "fat"
 opt-level = 3
 panic = "abort"
 strip = "symbols"
+
+# Keep hot serving crates (dd_server, runtime, dd_v8, wtime-aot-host,
+# scriptw-engine, hyper, tokio, simd-json, serde_json) at opt-level = 3 while
+# size-optimizing cold compiler, storage, ICU, CLI, TLS, and telemetry crates.
+[profile.dist.package.boa_ast]
+opt-level = "z"
+[profile.dist.package.boa_interner]
+opt-level = "z"
+[profile.dist.package.boa_parser]
+opt-level = "z"
+[profile.dist.package.boa_string]
+opt-level = "z"
+[profile.dist.package.clap]
+opt-level = "z"
+[profile.dist.package.clap_builder]
+opt-level = "z"
+[profile.dist.package.icu_calendar]
+opt-level = "z"
+[profile.dist.package.icu_collator]
+opt-level = "z"
+[profile.dist.package.icu_collections]
+opt-level = "z"
+[profile.dist.package.icu_list]
+opt-level = "z"
+[profile.dist.package.icu_locale]
+opt-level = "z"
+[profile.dist.package.icu_locale_core]
+opt-level = "z"
+[profile.dist.package.icu_locale_fallback]
+opt-level = "z"
+[profile.dist.package.icu_normalizer]
+opt-level = "z"
+[profile.dist.package.icu_properties]
+opt-level = "z"
+[profile.dist.package.icu_provider]
+opt-level = "z"
+[profile.dist.package.icu_provider_adapters]
+opt-level = "z"
+[profile.dist.package.icu_provider_blob]
+opt-level = "z"
+[profile.dist.package.icu_segmenter]
+opt-level = "z"
+[profile.dist.package.opentelemetry]
+opt-level = "z"
+[profile.dist.package.opentelemetry-http]
+opt-level = "z"
+[profile.dist.package.opentelemetry-otlp]
+opt-level = "z"
+[profile.dist.package.opentelemetry_sdk]
+opt-level = "z"
+[profile.dist.package.regress]
+opt-level = "z"
+[profile.dist.package.rustls]
+opt-level = "z"
+[profile.dist.package.scriptw-aot-wasm]
+opt-level = "z"
+[profile.dist.package.scriptw-front]
+opt-level = "z"
+[profile.dist.package.scriptw-intl]
+opt-level = "z"
+[profile.dist.package.scriptw-ir]
+opt-level = "z"
+[profile.dist.package.scriptw-runtime]
+opt-level = "z"
+[profile.dist.package.tracing-opentelemetry]
+opt-level = "z"
+[profile.dist.package.turso]
+opt-level = "z"
+[profile.dist.package.turso_core]
+opt-level = "z"
+[profile.dist.package.turso_parser]
+opt-level = "z"
+[profile.dist.package.turso_sdk_kit]
+opt-level = "z"
+[profile.dist.package.turso_sync_engine]
+opt-level = "z"
+[profile.dist.package.turso_sync_sdk_kit]
+opt-level = "z"
+[profile.dist.package.wtime-aot]
+opt-level = "z"
+[profile.dist.package.wtime-decode]
+opt-level = "z"
+[profile.dist.package.wtime-types]
+opt-level = "z"
+[profile.dist.package.wtime-validate]
+opt-level = "z"
 
 [profile.dist-small]
 inherits = "dist"

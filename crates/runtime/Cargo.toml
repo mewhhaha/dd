@@ -62,7 +62,7 @@ zstd.workspace = true
 [features]
 default = ["js-compiler", "embed-bootstrap"]
 js-compiler = ["dd_v8/js-compiler"]
-embed-bootstrap = []
+embed-bootstrap = ["dd_v8/compressed-runtime-images"]
 external-assets = ["dd_v8/external-assets"]
 otel = ["dep:tracing-opentelemetry", "dep:opentelemetry"]
 
