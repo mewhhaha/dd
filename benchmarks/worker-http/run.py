@@ -111,7 +111,8 @@ def serve(name, bins, work):
                         raise
                     time.sleep(0.1)
             if is_dd:
-                subprocess.run([bins["cli"], "--server", "http://" + private, "deploy", "hello",
+                cli = bins.get("baseline-cli", bins["cli"]) if name == "baseline-dd" else bins["cli"]
+                subprocess.run([cli, "--server", "http://" + private, "deploy", "hello",
                                 "worker.js", "--public"], cwd=work, env=env, check=True,
                                stdout=log, stderr=log, timeout=60)
             conn = http.client.HTTPConnection("127.0.0.1", public, timeout=20)
@@ -167,7 +168,8 @@ def main():
     for tool in ["dd", "cli", "workerd"]:
         parser.add_argument("--" + tool, required=True)
     parser.add_argument("--celld")
-    parser.add_argument("--baseline-dd", help="optional second dd server using the same deploy CLI")
+    parser.add_argument("--baseline-dd", help="optional second dd server")
+    parser.add_argument("--baseline-cli", help="deploy CLI for --baseline-dd (defaults to --cli)")
     parser.add_argument("--thread-cpu", action="store_true", help="sample Linux server thread CPU time")
     parser.add_argument("--warmup", type=int, default=50, help="warmup requests per route")
     parser.add_argument("--requests", type=int, default=300)
@@ -176,8 +178,10 @@ def main():
     args = parser.parse_args()
     if min(args.requests, args.rounds) < 1 or args.warmup < 0:
         parser.error("requests and rounds must be positive, and warmup must be nonnegative")
+    if args.baseline_cli and not args.baseline_dd:
+        parser.error("--baseline-cli requires --baseline-dd")
     bins = {}
-    for tool in ["dd", "cli", "workerd", "celld", "baseline-dd"]:
+    for tool in ["dd", "cli", "workerd", "celld", "baseline-dd", "baseline-cli"]:
         value = getattr(args, tool.replace("-", "_"))
         if value is None:
             continue
