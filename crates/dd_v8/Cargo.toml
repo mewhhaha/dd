@@ -28,8 +28,8 @@ boa_interner = { version = "0.21.1", optional = true }
 boa_parser = { version = "0.21.1", features = ["annex-b"], optional = true }
 bytes.workspace = true
 futures-util.workspace = true
-scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "c58fba550ef93f7ae4874c423baeab5158ff754c", default-features = false, features = ["native-host-only"] }
-scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "c58fba550ef93f7ae4874c423baeab5158ff754c", default-features = false }
+scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "a52c0865abcfb944be4d25a0691d15535f5e3eae", default-features = false, features = ["native-host-only"] }
+scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "a52c0865abcfb944be4d25a0691d15535f5e3eae", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11.0"
@@ -38,8 +38,8 @@ wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtim
 zstd.workspace = true
 
 [build-dependencies]
-scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "c58fba550ef93f7ae4874c423baeab5158ff754c", features = ["native-host-only"] }
-scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "c58fba550ef93f7ae4874c423baeab5158ff754c" }
+scriptw-engine = { git = "https://github.com/mewhhaha/scriptw.git", rev = "a52c0865abcfb944be4d25a0691d15535f5e3eae", features = ["native-host-only"] }
+scriptw-ir = { git = "https://github.com/mewhhaha/scriptw.git", rev = "a52c0865abcfb944be4d25a0691d15535f5e3eae" }
 wasmtime = { package = "wtime-aot-host", git = "https://github.com/mewhhaha/wtime.git", rev = "dd42e745d32f1d63ec9139d58401c9d80f8826b3" }
 
 [dev-dependencies]
