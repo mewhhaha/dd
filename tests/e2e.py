@@ -1,0 +1,750 @@
+#!/usr/bin/env python3
+"""End-to-end integration test suite for the Goose rewrite of `dd`.
+
+Exercises `out/dd_server` and `out/dd` CLI across:
+- Control plane auth, health/readiness/metrics, admin drain/resume/checkpoint
+- Deploying & invoking example workers (hello, router, memory, cache, cache-vary, wait-until-kv)
+- Static assets + `_headers` custom header matching
+- Pure-Wasm workers (`dd_alloc` + `dd_handle` and `dd_alloc` + `dd_fetch`)
+- ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`)
+- Service bindings (JS -> JS and JS -> pure-Wasm)
+- WebCrypto (SHA-256, HMAC-SHA256, AES-GCM, randomUUID, getRandomValues)
+- Structured memory values (Date, Map, Set, Uint8Array, BigInt)
+- RFC 6455 WebSockets (`tx.accept()` + `wake(event)` text/binary/close)
+- Scoped deploy tokens on public `/v1/deploy` (allow, capability denial, revoke)
+- Deployment lifecycle (`list-deployments`, `inspect-deployment`, `rollback`, `undeploy`)
+"""
+
+import argparse
+import base64
+import hashlib
+import http.client
+import json
+import os
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def http_req(
+    port: int,
+    method: str,
+    path: str,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+) -> tuple[int, dict[str, str], bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        resp = conn.getresponse()
+        data = resp.read()
+        hdrs = {k.lower(): v for k, v in resp.getheaders()}
+        return resp.status, hdrs, data
+    finally:
+        conn.close()
+
+
+def run_cli(
+    cli_bin: str,
+    server_url: str,
+    token: str,
+    args: list[str],
+    expect_ok: bool = True,
+) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env["DD_PRIVATE_TOKEN"] = token
+    proc = subprocess.run(
+        [cli_bin, "--server", server_url, *args],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if expect_ok and proc.returncode != 0:
+        raise AssertionError(
+            f"CLI failed ({proc.returncode}): {args}\nstdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+    return proc
+
+
+def leb_u32(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def wasm_section(sec_id: int, payload: bytes) -> bytes:
+    return bytes([sec_id]) + leb_u32(len(payload)) + payload
+
+
+def wasm_vec(items: list[bytes]) -> bytes:
+    return leb_u32(len(items)) + b"".join(items)
+
+
+def wasm_str(s: str) -> bytes:
+    b = s.encode("utf-8")
+    return leb_u32(len(b)) + b
+
+
+def build_pure_wasm_handle_worker() -> bytes:
+    """Minimal pure-Wasm worker exporting memory, dd_alloc(i32)->i32, dd_handle(i32,i32)->i64.
+    Writes static response "wasm-handle-ok" at offset 64 and returns (len << 32) | 64.
+    """
+    msg = b"wasm-handle-ok"
+    # Types: 0=(i32)->(i32), 1=(i32,i32)->(i64)
+    t0 = b"\x60\x01\x7f\x01\x7f"
+    t1 = b"\x60\x02\x7f\x7f\x01\x7e"
+    type_sec = wasm_section(1, wasm_vec([t0, t1]))
+    func_sec = wasm_section(3, wasm_vec([b"\x00", b"\x01"]))
+    mem_sec = wasm_section(5, wasm_vec([b"\x00\x01"]))  # min 1 page
+    exp_sec = wasm_section(
+        7,
+        wasm_vec(
+            [
+                wasm_str("memory") + b"\x02\x00",
+                wasm_str("dd_alloc") + b"\x00\x00",
+                wasm_str("dd_handle") + b"\x00\x01",
+            ]
+        ),
+    )
+    # fn 0: dd_alloc -> i32.const 256
+    f0 = b"\x00\x41\x80\x02\x0b"
+    # fn 1: dd_handle -> i64.const ((len << 32) | 64)
+    packed = (len(msg) << 32) | 64
+    # signed LEB128 for i64
+    leb = bytearray()
+    v = packed
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0):
+            leb.append(b)
+            break
+        leb.append(b | 0x80)
+    f1 = b"\x00\x42" + bytes(leb) + b"\x0b"
+    code_sec = wasm_section(
+        10,
+        wasm_vec([leb_u32(len(f0)) + f0, leb_u32(len(f1)) + f1]),
+    )
+    # Data segment at offset 64: active mem 0, i32.const 64, end
+    data_seg = b"\x00\x41\xc0\x00\x0b" + leb_u32(len(msg)) + msg
+    data_sec = wasm_section(11, wasm_vec([data_seg]))
+    return b"\x00asm\x01\x00\x00\x00" + type_sec + func_sec + mem_sec + exp_sec + code_sec + data_sec
+
+
+def build_pure_wasm_fetch_worker() -> bytes:
+    """Minimal pure-Wasm worker exporting memory, dd_alloc(i32)->i32, dd_fetch(i32,i32)->i64.
+    Returns binary HTTP frame: status=201, 1 header ("x-wasm":"yes"), body="wasm-fetch-ok".
+    """
+    k = b"x-wasm"
+    v = b"yes"
+    body = b"wasm-fetch-ok"
+    frame = (
+        struct.pack("<III", 201, 1, len(body))
+        + struct.pack("<II", len(k), len(v))
+        + k
+        + v
+        + body
+    )
+    t0 = b"\x60\x01\x7f\x01\x7f"
+    t1 = b"\x60\x02\x7f\x7f\x01\x7e"
+    type_sec = wasm_section(1, wasm_vec([t0, t1]))
+    func_sec = wasm_section(3, wasm_vec([b"\x00", b"\x01"]))
+    mem_sec = wasm_section(5, wasm_vec([b"\x00\x01"]))
+    exp_sec = wasm_section(
+        7,
+        wasm_vec(
+            [
+                wasm_str("memory") + b"\x02\x00",
+                wasm_str("dd_alloc") + b"\x00\x00",
+                wasm_str("dd_fetch") + b"\x00\x01",
+            ]
+        ),
+    )
+    f0 = b"\x00\x41\x80\x02\x0b"
+    packed = (len(frame) << 32) | 64
+    leb = bytearray()
+    val = packed
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if (val == 0 and (b & 0x40) == 0) or (val == -1 and (b & 0x40) != 0):
+            leb.append(b)
+            break
+        leb.append(b | 0x80)
+    f1 = b"\x00\x42" + bytes(leb) + b"\x0b"
+    code_sec = wasm_section(
+        10,
+        wasm_vec([leb_u32(len(f0)) + f0, leb_u32(len(f1)) + f1]),
+    )
+    data_seg = b"\x00\x41\xc0\x00\x0b" + leb_u32(len(frame)) + frame
+    data_sec = wasm_section(11, wasm_vec([data_seg]))
+    return b"\x00asm\x01\x00\x00\x00" + type_sec + func_sec + mem_sec + exp_sec + code_sec + data_sec
+
+
+def build_add_wasm_module() -> bytes:
+    """Tiny Wasm module exporting add(i32, i32) -> i32 for CompiledWasm ES import test."""
+    t0 = b"\x60\x02\x7f\x7f\x01\x7f"
+    type_sec = wasm_section(1, wasm_vec([t0]))
+    func_sec = wasm_section(3, wasm_vec([b"\x00"]))
+    exp_sec = wasm_section(7, wasm_vec([wasm_str("add") + b"\x00\x00"]))
+    # local.get 0, local.get 1, i32.add, end
+    body = b"\x00\x20\x00\x20\x01\x6a\x0b"
+    code_sec = wasm_section(10, wasm_vec([leb_u32(len(body)) + body]))
+    return b"\x00asm\x01\x00\x00\x00" + type_sec + func_sec + exp_sec + code_sec
+
+
+def ws_encode_client_frame(opcode: int, payload: bytes) -> bytes:
+    mask = b"\x12\x34\x56\x78"
+    out = bytearray()
+    out.append(0x80 | (opcode & 0x0F))
+    n = len(payload)
+    if n < 126:
+        out.append(0x80 | n)
+    elif n < 65536:
+        out.append(0x80 | 126)
+        out.extend(struct.pack("!H", n))
+    else:
+        out.append(0x80 | 127)
+        out.extend(struct.pack("!Q", n))
+    out.extend(mask)
+    for i, b in enumerate(payload):
+        out.append(b ^ mask[i & 3])
+    return bytes(out)
+
+
+def ws_recv_frame(sock: socket.socket) -> tuple[int, bytes]:
+    def recv_exact(n: int) -> bytes:
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("unexpected EOF on websocket")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    hdr = recv_exact(2)
+    opcode = hdr[0] & 0x0F
+    length = hdr[1] & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", recv_exact(2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", recv_exact(8))[0]
+    payload = recv_exact(length)
+    return opcode, payload
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--server", default=str(ROOT / "out" / "dd_server"))
+    parser.add_argument("--cli", default=str(ROOT / "out" / "dd"))
+    args = parser.parse_args()
+
+    pub_port = free_port()
+    priv_port = free_port()
+    priv_url = f"http://127.0.0.1:{priv_port}"
+    pub_url = f"http://127.0.0.1:{pub_port}"
+    admin_token = "e2e-admin-secret"
+
+    with tempfile.TemporaryDirectory(prefix="dd-e2e-") as tmp:
+        tmp_path = Path(tmp)
+        data_dir = tmp_path / "data"
+        log_path = tmp_path / "server.log"
+        log_f = open(log_path, "w+")
+
+        proc = subprocess.Popen(
+            [
+                args.server,
+                "--bind-public-addr",
+                f"127.0.0.1:{pub_port}",
+                "--bind-private-addr",
+                f"127.0.0.1:{priv_port}",
+                "--private-token",
+                admin_token,
+                "--public-base-domain",
+                "example.com",
+                "--data-dir",
+                str(data_dir),
+            ],
+            stdout=log_f,
+            stderr=log_f,
+        )
+
+        try:
+            # Wait for /readyz
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                try:
+                    st, _, _ = http_req(priv_port, "GET", "/readyz")
+                    if st == 200:
+                        break
+                except OSError:
+                    pass
+                if proc.poll() is not None:
+                    log_f.seek(0)
+                    raise RuntimeError(f"dd_server exited early:\n{log_f.read()}")
+                time.sleep(0.05)
+            else:
+                log_f.seek(0)
+                raise RuntimeError(f"dd_server did not become ready:\n{log_f.read()}")
+
+            # 1. Health, metrics, unauthorized deploy check
+            st, _, body = http_req(pub_port, "GET", "/healthz")
+            assert st == 200 and json.loads(body).get("ok") is True, (st, body)
+            st, _, body = http_req(
+                priv_port, "GET", "/metrics", {"Authorization": f"Bearer {admin_token}"}
+            )
+            assert st == 200 and b"dd_" in body, (st, body)
+            st, _, _ = http_req(
+                priv_port, "POST", "/v1/deploy", {"content-type": "application/json"}, b"{}"
+            )
+            assert st == 401, f"expected 401 unauthorized, got {st}"
+            print("PASS 1/10: healthz, readyz, metrics, auth enforcement")
+
+            # 2. Deploy & invoke hello.js + router.js via CLI
+            res = run_cli(
+                args.cli, priv_url, admin_token, ["deploy", "hello", "examples/hello.js", "--public"]
+            )
+            hello_v1 = json.loads(res.stdout)["deployment_id"]
+            st, _, body = http_req(pub_port, "GET", "/", {"Host": "hello.example.com"})
+            assert st == 200 and b"hello" in body.lower(), (st, body)
+            inv = run_cli(args.cli, priv_url, admin_token, ["invoke", "hello", "--path", "/"])
+            assert "hello" in inv.stdout.lower(), inv.stdout
+
+            run_cli(
+                args.cli, priv_url, admin_token, ["deploy", "router", "examples/router.js", "--public"]
+            )
+            st, _, body = http_req(
+                pub_port, "POST", "/echo", {"Host": "router.example.com"}, b"ping-pong"
+            )
+            assert st == 200 and body == b"ping-pong", (st, body)
+            st, _, _ = http_req(pub_port, "PUT", "/nope", {"Host": "router.example.com"})
+            assert st == 404, st
+            print("PASS 2/10: CLI deploy/invoke + public Host routing (hello, router)")
+
+            # 3. Memory + structured values (Date, Map, Set, Uint8Array, BigInt) + waitUntil KV
+            run_cli(
+                args.cli,
+                priv_url,
+                admin_token,
+                ["deploy", "mem", "examples/memory.js", "--public", "--memory-binding", "USER_MEMORY"],
+            )
+            st, _, body = http_req(pub_port, "GET", "/?user=alice", {"Host": "mem.example.com"})
+            assert st == 200 and json.loads(body)["ok"] is True, (st, body)
+
+            struct_src = tmp_path / "struct_worker.js"
+            struct_src.write_text(
+                """
+export default {
+  async fetch(request, env) {
+    const stub = env.M.get("k1");
+    if (request.method === "POST") {
+      await stub.atomic(tx => {
+        tx.put("rich", {
+          d: new Date(1700000000000),
+          m: new Map([["a", 1], ["b", 2]]),
+          s: new Set(["x", "y"]),
+          u: new Uint8Array([1, 2, 3, 255]),
+          bi: 9007199254740993123n,
+        });
+      });
+      return new Response("stored");
+    }
+    const v = await stub.read(tx => tx.get("rich"));
+    return Response.json({
+      dateMs: v.d instanceof Date ? v.d.getTime() : -1,
+      mapSize: v.m instanceof Map ? v.m.size : -1,
+      mapB: v.m.get("b"),
+      setHasY: v.s instanceof Set && v.s.has("y"),
+      u8: v.u instanceof Uint8Array ? Array.from(v.u) : [],
+      bi: typeof v.bi === "bigint" ? v.bi.toString() : "",
+    });
+  },
+};
+"""
+            )
+            run_cli(
+                args.cli,
+                priv_url,
+                admin_token,
+                ["deploy", "struct-mem", str(struct_src), "--public", "--memory-binding", "M"],
+            )
+            st, _, _ = http_req(pub_port, "POST", "/", {"Host": "struct-mem.example.com"})
+            assert st == 200
+            st, _, body = http_req(pub_port, "GET", "/", {"Host": "struct-mem.example.com"})
+            assert st == 200
+            sv = json.loads(body)
+            assert sv == {
+                "dateMs": 1700000000000,
+                "mapSize": 2,
+                "mapB": 2,
+                "setHasY": True,
+                "u8": [1, 2, 3, 255],
+                "bi": "9007199254740993123",
+            }, sv
+
+            run_cli(
+                args.cli,
+                priv_url,
+                admin_token,
+                ["deploy", "wu", "examples/wait-until-kv.js", "--public", "--kv-binding", "MY_KV"],
+            )
+            st, _, _ = http_req(
+                pub_port, "GET", "/queue", {"Host": "wu.example.com", "x-request-id": "req-42"}
+            )
+            assert st in (200, 202), st
+            st, _, body = http_req(
+                pub_port, "GET", "/status", {"Host": "wu.example.com", "x-request-id": "req-42"}
+            )
+            assert st == 200 and body == b"done", (st, body)
+            print("PASS 3/10: Memory structured values (Date/Map/Set/Uint8Array/BigInt) + waitUntil KV")
+
+            # 4. Cache API + Cache-Vary
+            run_cli(
+                args.cli,
+                priv_url,
+                admin_token,
+                ["deploy", "cache-demo", "examples/cache.js", "--public", "--cache"],
+            )
+            st, _, b1 = http_req(pub_port, "GET", "/item", {"Host": "cache-demo.example.com"})
+            st2, _, b2 = http_req(pub_port, "GET", "/item", {"Host": "cache-demo.example.com"})
+            assert st == 200 and st2 == 200 and b1 == b"fresh: /item" and b2 == b1
+
+            run_cli(
+                args.cli,
+                priv_url,
+                admin_token,
+                ["deploy", "cache-vary", "examples/cache-vary.js", "--public"],
+            )
+            _, _, fr = http_req(
+                pub_port, "GET", "/greet", {"Host": "cache-vary.example.com", "Accept-Language": "fr"}
+            )
+            _, _, es = http_req(
+                pub_port, "GET", "/greet", {"Host": "cache-vary.example.com", "Accept-Language": "es"}
+            )
+            _, _, fr2 = http_req(
+                pub_port, "GET", "/greet", {"Host": "cache-vary.example.com", "Accept-Language": "fr"}
+            )
+            assert fr == b"salut" and es == b"hola" and fr2 == b"salut", (fr, es, fr2)
+            print("PASS 4/10: Cache API + Vary header negotiation")
+
+            # 5. Static assets + `_headers` + worker route
+            run_cli(
+                args.cli,
+                priv_url,
+                admin_token,
+                [
+                    "deploy",
+                    "site",
+                    "examples/static-assets-site/worker.js",
+                    "--public",
+                    "--assets-dir",
+                    "examples/static-assets-site/assets",
+                ],
+            )
+            st, hdrs, body = http_req(pub_port, "GET", "/styles.css", {"Host": "site.example.com"})
+            assert st == 200 and "text/css" in hdrs.get("content-type", ""), (st, hdrs)
+            assert "cache-control" in hdrs, hdrs
+            st, _, body = http_req(pub_port, "GET", "/api/time", {"Host": "site.example.com"})
+            assert st == 200 and b"now" in body, (st, body)
+            print("PASS 5/10: Static assets + `_headers` rules + worker fallback")
+
+            # 6. Pure-Wasm workers (dd_handle and dd_fetch)
+            wasm_handle_path = tmp_path / "handle.wasm"
+            wasm_handle_path.write_bytes(build_pure_wasm_handle_worker())
+            run_cli(
+                args.cli, priv_url, admin_token, ["deploy", "wasm-h", str(wasm_handle_path), "--public"]
+            )
+            st, _, body = http_req(pub_port, "POST", "/", {"Host": "wasm-h.example.com"}, b"in")
+            assert st == 200 and body == b"wasm-handle-ok", (st, body)
+
+            wasm_fetch_path = tmp_path / "fetch.wasm"
+            wasm_fetch_path.write_bytes(build_pure_wasm_fetch_worker())
+            run_cli(
+                args.cli, priv_url, admin_token, ["deploy", "wasm-f", str(wasm_fetch_path), "--public"]
+            )
+            st, hdrs, body = http_req(pub_port, "GET", "/x", {"Host": "wasm-f.example.com"})
+            assert st == 201 and hdrs.get("x-wasm") == "yes" and body == b"wasm-fetch-ok", (
+                st,
+                hdrs,
+                body,
+            )
+            print("PASS 6/10: Pure-Wasm workers (dd_handle & dd_fetch ABI)")
+
+            # 7. ES multi-module graph (ESModule + Json + Text + Data + CompiledWasm) + Service bindings (JS->JS & JS->Wasm)
+            helper_js = tmp_path / "helper.js"
+            helper_js.write_text("export function greet(x) { return 'hi:' + x; }\n")
+            data_json = tmp_path / "cfg.json"
+            data_json.write_text('{"ver":7}')
+            note_txt = tmp_path / "note.txt"
+            note_txt.write_text("hello-text")
+            raw_bin = tmp_path / "raw.bin"
+            raw_bin.write_bytes(b"\x01\x02\x03\x04")
+            add_wasm = tmp_path / "add.wasm"
+            add_wasm.write_bytes(build_add_wasm_module())
+            multi_entry = tmp_path / "multi.js"
+            multi_entry.write_text(
+                """
+import { greet } from "./helper.js";
+import cfg from "./cfg.json";
+import note from "./note.txt";
+import raw from "./raw.bin";
+import addMod from "./add.wasm";
+
+export default {
+  async fetch(request, env) {
+    const inst = await WebAssembly.instantiate(addMod);
+    const sum = inst.exports.add(19, 23);
+    const jsSvc = await (await env.JS_SVC.fetch("http://internal/")).text();
+    const wasmSvc = await (await env.WASM_SVC.fetch("http://internal/x")).text();
+    return Response.json({
+      greet: greet("goose"),
+      ver: cfg.ver,
+      note,
+      rawLen: raw.byteLength,
+      sum,
+      jsSvc: jsSvc.trim(),
+      wasmSvc,
+    });
+  },
+};
+"""
+            )
+            run_cli(
+                args.cli,
+                priv_url,
+                admin_token,
+                [
+                    "deploy",
+                    "multi",
+                    str(multi_entry),
+                    "--public",
+                    "--server-module",
+                    f"esmodule:helper.js={helper_js}",
+                    "--server-module",
+                    f"json:cfg.json={data_json}",
+                    "--server-module",
+                    f"text:note.txt={note_txt}",
+                    "--server-module",
+                    f"data:raw.bin={raw_bin}",
+                    "--server-module",
+                    f"wasm:add.wasm={add_wasm}",
+                    "--service-binding",
+                    "JS_SVC=hello",
+                    "--service-binding",
+                    "WASM_SVC=wasm-f",
+                ],
+            )
+            st, _, body = http_req(pub_port, "GET", "/", {"Host": "multi.example.com"})
+            assert st == 200, (st, body)
+            mv = json.loads(body)
+            assert mv["greet"] == "hi:goose"
+            assert mv["ver"] == 7
+            assert mv["note"] == "hello-text"
+            assert mv["rawLen"] == 4
+            assert mv["sum"] == 42
+            assert "hello" in mv["jsSvc"].lower()
+            assert mv["wasmSvc"] == "wasm-fetch-ok"
+            print("PASS 7/10: ES multi-module graph (JS/JSON/Text/Data/Wasm) + JS & Wasm service bindings")
+
+            # 8. WebCrypto + RFC 6455 WebSockets
+            crypto_ws = tmp_path / "crypto_ws.js"
+            crypto_ws.write_text(
+                """
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname === "/ws") {
+      return env.WS_MEM.get("room1").atomic(tx => tx.accept(request).response);
+    }
+    const enc = new TextEncoder();
+    const dec = new TextDecoder();
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("abc")));
+    const digestHex = Array.from(digest).map(b => b.toString(16).padStart(2, "0")).join("");
+
+    const hkey = await crypto.subtle.importKey("raw", enc.encode("secret"), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+    const sig = await crypto.subtle.sign("HMAC", hkey, enc.encode("payload"));
+    const verified = await crypto.subtle.verify("HMAC", hkey, sig, enc.encode("payload"));
+
+    const akey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, akey, enc.encode("secret-msg"));
+    const pt = dec.decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, akey, ct));
+
+    return Response.json({ digestHex, verified, pt, uuidLen: crypto.randomUUID().length });
+  },
+  async wake(event) {
+    if (event.type !== "socketmessage") return;
+    await event.stub.atomic(tx => {
+      if (event.data === "bye") tx.sockets.close(event.handle, 1000, "done");
+      else tx.sockets.send(event.handle, event.data);
+    });
+  },
+};
+"""
+            )
+            run_cli(
+                args.cli,
+                priv_url,
+                admin_token,
+                ["deploy", "cws", str(crypto_ws), "--public", "--memory-binding", "WS_MEM"],
+            )
+            st, _, body = http_req(pub_port, "GET", "/crypto", {"Host": "cws.example.com"})
+            assert st == 200, (st, body)
+            cv = json.loads(body)
+            assert cv["digestHex"] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", cv
+            assert cv["verified"] is True and cv["pt"] == "secret-msg" and cv["uuidLen"] == 36, cv
+
+            # Raw RFC 6455 WebSocket handshake + text + binary + close
+            ws_sock = socket.create_connection(("127.0.0.1", pub_port), timeout=5)
+            try:
+                key = base64.b64encode(b"0123456789abcdef").decode()
+                hs = (
+                    "GET /ws HTTP/1.1\r\n"
+                    "Host: cws.example.com\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {key}\r\n"
+                    "Sec-WebSocket-Version: 13\r\n\r\n"
+                ).encode()
+                ws_sock.sendall(hs)
+                resp_hdr = b""
+                while b"\r\n\r\n" not in resp_hdr:
+                    resp_hdr += ws_sock.recv(4096)
+                assert b"101 Switching Protocols" in resp_hdr, resp_hdr
+                expected_accept = base64.b64encode(
+                    hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+                ).decode()
+                assert expected_accept.encode() in resp_hdr, resp_hdr
+
+                ws_sock.sendall(ws_encode_client_frame(1, b"hello-ws"))
+                op, data = ws_recv_frame(ws_sock)
+                assert op == 1 and data == b"hello-ws", (op, data)
+
+                ws_sock.sendall(ws_encode_client_frame(2, b"\x00\x7f\xff"))
+                op, data = ws_recv_frame(ws_sock)
+                assert op == 2 and data == b"\x00\x7f\xff", (op, data)
+
+                ws_sock.sendall(ws_encode_client_frame(1, b"bye"))
+                op, data = ws_recv_frame(ws_sock)
+                assert op == 8 and struct.unpack("!H", data[:2])[0] == 1000 and data[2:] == b"done", (
+                    op,
+                    data,
+                )
+            finally:
+                ws_sock.close()
+            print("PASS 8/10: WebCrypto (SHA-256/HMAC/AES-GCM/UUID) + RFC 6455 WebSockets")
+
+            # 9. Scoped deploy tokens on public /v1/deploy + capability denial + revocation
+            mint = json.loads(
+                run_cli(
+                    args.cli,
+                    priv_url,
+                    admin_token,
+                    ["mint-token", "--id", "tok-e2e", "--worker", "scoped-w", "--public"],
+                ).stdout
+            )
+            scoped_tok = mint["token"]
+            run_cli(
+                args.cli, pub_url, scoped_tok, ["deploy", "scoped-w", "examples/hello.js", "--public"]
+            )
+            st, _, body = http_req(pub_port, "GET", "/", {"Host": "scoped-w.example.com"})
+            assert st == 200 and b"hello" in body.lower()
+
+            # Disallowed worker must be rejected (403)
+            denied = run_cli(
+                args.cli,
+                pub_url,
+                scoped_tok,
+                ["deploy", "forbidden-w", "examples/hello.js", "--public"],
+                expect_ok=False,
+            )
+            assert denied.returncode != 0
+            toks = json.loads(run_cli(args.cli, priv_url, admin_token, ["list-tokens"]).stdout)
+            assert any(t["id"] == "tok-e2e" for t in toks["tokens"]), toks
+            run_cli(args.cli, priv_url, admin_token, ["delete-token", "tok-e2e"])
+            revoked = run_cli(
+                args.cli,
+                pub_url,
+                scoped_tok,
+                ["deploy", "scoped-w", "examples/hello.js", "--public"],
+                expect_ok=False,
+            )
+            assert revoked.returncode != 0
+            print("PASS 9/10: Scoped deploy tokens (allow, capability denial, list, revoke)")
+
+            # 10. Rollback, inspect, undeploy, admin checkpoint/drain/resume
+            hello_v2_src = tmp_path / "hello_v2.js"
+            hello_v2_src.write_text('export default { fetch() { return new Response("v2"); } };\n')
+            run_cli(args.cli, priv_url, admin_token, ["deploy", "hello", str(hello_v2_src), "--public"])
+            st, _, body = http_req(pub_port, "GET", "/", {"Host": "hello.example.com"})
+            assert st == 200 and body == b"v2", (st, body)
+
+            deps = json.loads(
+                run_cli(args.cli, priv_url, admin_token, ["list-deployments", "--worker", "hello"]).stdout
+            )
+            assert len(deps["deployments"]) >= 2, deps
+            insp = json.loads(
+                run_cli(args.cli, priv_url, admin_token, ["inspect-deployment", hello_v1]).stdout
+            )
+            assert insp["deployment"]["deployment_id"] == hello_v1, insp
+
+            run_cli(args.cli, priv_url, admin_token, ["rollback", "hello", hello_v1])
+            st, _, body = http_req(pub_port, "GET", "/", {"Host": "hello.example.com"})
+            assert st == 200 and b"hello" in body.lower(), (st, body)
+
+            run_cli(args.cli, priv_url, admin_token, ["undeploy", "hello"])
+            st, _, _ = http_req(pub_port, "GET", "/", {"Host": "hello.example.com"})
+            assert st == 404, st
+
+            auth_hdr = {"Authorization": f"Bearer {admin_token}"}
+            st, _, _ = http_req(priv_port, "POST", "/v1/admin/checkpoint", auth_hdr)
+            assert st == 200, st
+            st, _, _ = http_req(priv_port, "POST", "/v1/admin/drain", auth_hdr)
+            assert st == 200, st
+            st, _, _ = http_req(priv_port, "GET", "/readyz")
+            assert st == 503, f"expected 503 while draining, got {st}"
+            st, _, _ = http_req(priv_port, "POST", "/v1/admin/resume", auth_hdr)
+            assert st == 200, st
+            st, _, _ = http_req(priv_port, "GET", "/readyz")
+            assert st == 200, st
+            print("PASS 10/10: list/inspect/rollback/undeploy + admin checkpoint/drain/resume")
+            print("\nALL 10 E2E SUITES PASSED!")
+        except Exception:
+            log_f.flush()
+            log_f.seek(0)
+            sys.stderr.write("\n--- dd_server stderr/stdout ---\n" + log_f.read() + "\n---\n")
+            raise
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGTERM)
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            log_f.close()
+
+
+if __name__ == "__main__":
+    main()

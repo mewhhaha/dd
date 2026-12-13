@@ -1,0 +1,8 @@
+dd
+Copyright (c) mewhhaha
+
+This repository includes adapted components from the following project:
+
+- Goose ES202x + WebAssembly VM (`src/es_*.goose`) and TypedArray prelude
+  Adapted from `mewhhaha/kitesurf-goose` / `mewhhaha/goose-surf`
+  License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)

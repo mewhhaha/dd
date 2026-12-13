@@ -20,7 +20,7 @@ run_dd_cli() {
   if [ -n "${DD_CLI_BIN:-}" ]; then
     "$DD_CLI_BIN" "$@"
   else
-    cargo run -p cli -- "$@"
+    ./out/dd "$@"
   fi
 }
 

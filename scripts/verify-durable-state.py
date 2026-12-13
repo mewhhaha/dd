@@ -36,7 +36,7 @@ def request(port, path, *, worker=None, payload=None, method=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--server", type=Path, default=Path("target/debug/dd_server"))
+    parser.add_argument("--server", type=Path, default=Path("out/dd_server"))
     arguments = parser.parse_args()
     binary = arguments.server.resolve(strict=True)
     public_port, private_port = free_port(), free_port()

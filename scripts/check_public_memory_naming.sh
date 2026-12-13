@@ -33,12 +33,9 @@ while IFS= read -r line; do
   content="${line#*:}"
   content="${content#*:}"
   content="${content#"${content%%[![:space:]]*}"}"
-  # Only rejection fixtures and the offline converter may name the retired type.
-  # Match entire source lines so other code in those files remains checked.
+  # Only explicit rejection fixtures may name the retired type.
   case "${line%%:*}:$content" in
-    './crates/cli/src/args.rs:"--actor-binding",') continue ;;
-    './crates/common/src/lib.rs:{ "type": "actor", "binding": "ROOMS" }') continue ;;
-    './crates/storage/src/convert.rs:Some("memory" | "actor")') continue ;;
+    *) ;;
   esac
   unexpected+=("$line")
 done <<< "$matches"

@@ -1,0 +1,1065 @@
+// Complete persistent storage layer in Goose backed by local Turso (`dd_db_*`).
+// Implements:
+//   - Control DB (`control.db`): deployments, active generations, rollback, deploy tokens
+//   - 32 fixed State Shards (`state/shard-00.db` .. `shard-31.db`):
+//     write-last KV + keyed Memory transactions with persisted version floors,
+//     idempotency command replay, and durable outbox
+//   - Response Cache DB (`cache.db`): Cache API and deployment-scoped front cache
+
+import std;
+import os;
+import json;
+import base64;
+import dd_common;
+import dd_crypto;
+import dd_host_api;
+
+const STATE_SHARDS: i64 = 32;
+
+// --- Parameterized SQL encoding ---
+root struct SqlParams {
+    count: i64 = 0,
+    buf: u8[>..] = [],
+}
+
+fn sqlp_reset(p: SqlParams&) {
+    p.count = 0;
+    p.buf.clear();
+    put_u32_le(p.buf, 0);
+}
+
+fn sqlp_finish(p: SqlParams&) -> const u8[:] {
+    if p.buf.len < 4 {
+        put_u32_le(p.buf, 0);
+    }
+    let c: u32 = p.count as! u32;
+    p.buf[0] = (c & 0xff) as! u8;
+    p.buf[1] = ((c >> 8) & 0xff) as! u8;
+    p.buf[2] = ((c >> 16) & 0xff) as! u8;
+    p.buf[3] = ((c >> 24) & 0xff) as! u8;
+    return p.buf[..];
+}
+
+fn sqlp_null(p: SqlParams&) {
+    if p.buf.len < 4 { sqlp_reset(p); }
+    p.buf.push(0);
+    p.count += 1;
+}
+
+fn sqlp_i64(p: SqlParams&, v: i64) {
+    if p.buf.len < 4 { sqlp_reset(p); }
+    p.buf.push(1);
+    put_i64_le(p.buf, v);
+    p.count += 1;
+}
+
+fn sqlp_text(p: SqlParams&, s: const u8[:]) {
+    if p.buf.len < 4 { sqlp_reset(p); }
+    p.buf.push(3);
+    put_bytes_u32(p.buf, s);
+    p.count += 1;
+}
+
+fn sqlp_blob(p: SqlParams&, b: const u8[:]) {
+    if p.buf.len < 4 { sqlp_reset(p); }
+    p.buf.push(4);
+    put_bytes_u32(p.buf, b);
+    p.count += 1;
+}
+
+// --- Framed SQL row reader ---
+struct CellRef {
+    tag: u8 = 0,
+    off: i64 = 0,
+    len: i64 = 0,
+    int_val: i64 = 0,
+}
+
+root struct SqlResult {
+    row_count: i64 = 0,
+    col_count: i64 = 0,
+    raw: u8[>..] = [],
+    cells: CellRef[>..] = [],
+}
+
+fn sql_query(db: i64, sql: const u8[:], p: SqlParams&, res: SqlResult&) -> bool {
+    res.row_count = 0;
+    res.col_count = 0;
+    res.raw.clear();
+    res.cells.clear();
+    let rc = dd_db_query(db, sql, sqlp_finish(p), res.raw);
+    if rc < 0 { return false; }
+    if res.raw.len < 8 { return true; }
+    res.row_count = get_u32_le(res.raw[..], 0);
+    res.col_count = get_u32_le(res.raw[..], 4);
+    var off: i64 = 8;
+    let total = res.row_count * res.col_count;
+    for _ in total {
+        if off >= res.raw.len { return false; }
+        let tag = res.raw[off];
+        off += 1;
+        if tag == 0 {
+            res.cells.push(CellRef { tag: 0, off: 0, len: 0, int_val: 0 });
+        } else if tag == 1 {
+            let v = get_i64_le(res.raw[..], off);
+            off += 8;
+            res.cells.push(CellRef { tag: 1, off: 0, len: 0, int_val: v });
+        } else if tag == 2 {
+            let v_off = off;
+            off += 8;
+            res.cells.push(CellRef { tag: 2, off: v_off, len: 8, int_val: 0 });
+        } else if tag == 3 || tag == 4 {
+            let slen: i64 = get_u32_le(res.raw[..], off);
+            off += 4;
+            res.cells.push(CellRef { tag: tag, off: off, len: slen, int_val: 0 });
+            off += slen;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn sql_cell(res: const SqlResult&, row: i64, col: i64) -> CellRef {
+    return res.cells[row * res.col_count + col];
+}
+
+fn sql_cell_bytes(res: const SqlResult&, row: i64, col: i64) -> const u8[:] {
+    let c = sql_cell(res, row, col);
+    return res.raw[c.off..c.off + c.len];
+}
+
+fn sql_cell_i64(res: const SqlResult&, row: i64, col: i64) -> i64 {
+    return sql_cell(res, row, col).int_val;
+}
+
+fn sql_cell_is_null(res: const SqlResult&, row: i64, col: i64) -> bool {
+    return sql_cell(res, row, col).tag == 0;
+}
+
+// --- Storage root state ---
+root struct DdStorage {
+    data_dir: u8[>..] = [],
+    control_db: i64 = -1,
+    cache_db: i64 = -1,
+    shard_dbs: i64[32] = [-1; 32],
+    shard_versions: i64[32] = [0; 32],
+    memory_mode: bool = false,
+    ready: bool = false,
+    committed_commands: i64 = 0,
+    storage_retries: i64 = 0,
+}
+
+fn now_unix_ms() -> i64 {
+    return time_ns() / 1000000;
+}
+
+fn now_unix_s() -> i64 {
+    return time_ns() / 1000000000;
+}
+
+fn storage_init(st: DdStorage&, dir: const u8[:], in_memory: bool) -> bool {
+    st.data_dir.clear();
+    st.data_dir.append(dir);
+    st.memory_mode = in_memory;
+    st.ready = false;
+    for i in STATE_SHARDS {
+        st.shard_dbs[i] = -1;
+        st.shard_versions[i] = 0;
+    }
+
+    var ctrl_path: u8[>..] = [];
+    var cache_path: u8[>..] = [];
+    if in_memory {
+        ctrl_path.append(":memory:");
+        cache_path.append(":memory:");
+    } else {
+        if dir.len > 0 {
+            let _mk = make_dir(dir);
+            ctrl_path.append(dir);
+            ctrl_path.push('/');
+            cache_path.append(dir);
+            cache_path.push('/');
+        }
+        ctrl_path.append("control.db");
+        cache_path.append("cache.db");
+    }
+
+    st.control_db = dd_db_open(ctrl_path[..]);
+    if st.control_db < 0 { return false; }
+    if !init_control_schema(st.control_db) { return false; }
+
+    st.cache_db = dd_db_open(cache_path[..]);
+    if st.cache_db < 0 { return false; }
+    if !init_cache_schema(st.cache_db) { return false; }
+
+    st.ready = true;
+    return true;
+}
+
+fn init_control_schema(db: i64) -> bool {
+    var p = SqlParams {};
+    sqlp_reset(p);
+    if dd_db_exec(db, "CREATE TABLE IF NOT EXISTS deployments (deployment_id TEXT PRIMARY KEY, worker_name TEXT NOT NULL, source TEXT NOT NULL, config_json TEXT NOT NULL, assets_json TEXT NOT NULL, server_modules_json TEXT NOT NULL, asset_headers TEXT, created_at_ms INTEGER NOT NULL, temporary INTEGER NOT NULL DEFAULT 0, expires_at_ms INTEGER)", sqlp_finish(p)) < 0 {
+        return false;
+    }
+    if dd_db_exec(db, "CREATE TABLE IF NOT EXISTS active_deployments (worker_name TEXT PRIMARY KEY, deployment_id TEXT NOT NULL, updated_at_ms INTEGER NOT NULL)", sqlp_finish(p)) < 0 {
+        return false;
+    }
+    if dd_db_exec(db, "CREATE TABLE IF NOT EXISTS deploy_tokens (id TEXT PRIMARY KEY, name TEXT, token_hash TEXT NOT NULL UNIQUE, created_at_unix INTEGER NOT NULL, expires_at_unix INTEGER, max_uses INTEGER, uses INTEGER NOT NULL DEFAULT 0, last_used_at_unix INTEGER, capabilities_json TEXT NOT NULL)", sqlp_finish(p)) < 0 {
+        return false;
+    }
+    return true;
+}
+
+fn init_cache_schema(db: i64) -> bool {
+    var p = SqlParams {};
+    sqlp_reset(p);
+    if dd_db_exec(db, "CREATE TABLE IF NOT EXISTS cache_entries (namespace TEXT NOT NULL, cache_key TEXT NOT NULL, status INTEGER NOT NULL, headers_json TEXT NOT NULL, body BLOB NOT NULL, vary TEXT NOT NULL, expires_at_ms INTEGER, updated_at_ms INTEGER NOT NULL, PRIMARY KEY(namespace, cache_key))", sqlp_finish(p)) < 0 {
+        return false;
+    }
+    return true;
+}
+
+fn init_state_shard_schema(db: i64) -> bool {
+    var p = SqlParams {};
+    sqlp_reset(p);
+    if dd_db_exec(db, "CREATE TABLE IF NOT EXISTS state_floor (singleton INTEGER PRIMARY KEY, version INTEGER NOT NULL)", sqlp_finish(p)) < 0 { return false; }
+    if dd_db_exec(db, "INSERT INTO state_floor (singleton, version) VALUES (1, 0) ON CONFLICT(singleton) DO NOTHING", sqlp_finish(p)) < 0 { return false; }
+    if dd_db_exec(db, "CREATE TABLE IF NOT EXISTS worker_kv (worker TEXT NOT NULL, binding TEXT NOT NULL, key TEXT NOT NULL, value BLOB NOT NULL, encoding TEXT NOT NULL, deleted INTEGER NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(worker, binding, key))", sqlp_finish(p)) < 0 { return false; }
+    if dd_db_exec(db, "CREATE TABLE IF NOT EXISTS memory_state (worker TEXT NOT NULL, binding TEXT NOT NULL, entity_key TEXT NOT NULL, item_key TEXT NOT NULL, value BLOB NOT NULL, encoding TEXT NOT NULL, deleted INTEGER NOT NULL, version INTEGER NOT NULL, PRIMARY KEY(worker, binding, entity_key, item_key))", sqlp_finish(p)) < 0 { return false; }
+    if dd_db_exec(db, "CREATE TABLE IF NOT EXISTS memory_meta (worker TEXT NOT NULL, binding TEXT NOT NULL, entity_key TEXT NOT NULL, max_version INTEGER NOT NULL, owner_epoch INTEGER NOT NULL, PRIMARY KEY(worker, binding, entity_key))", sqlp_finish(p)) < 0 { return false; }
+    if dd_db_exec(db, "CREATE TABLE IF NOT EXISTS memory_commands (worker TEXT NOT NULL, binding TEXT NOT NULL, entity_key TEXT NOT NULL, idempotency_key TEXT NOT NULL, result_blob BLOB NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(worker, binding, entity_key, idempotency_key))", sqlp_finish(p)) < 0 { return false; }
+    if dd_db_exec(db, "CREATE TABLE IF NOT EXISTS memory_outbox (worker TEXT NOT NULL, binding TEXT NOT NULL, entity_key TEXT NOT NULL, effect_id TEXT NOT NULL, revision INTEGER NOT NULL, ordinal INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL, payload_blob BLOB NOT NULL, status TEXT NOT NULL, attempt_count INTEGER NOT NULL, next_attempt_at_ms INTEGER NOT NULL, PRIMARY KEY(worker, binding, entity_key, effect_id))", sqlp_finish(p)) < 0 { return false; }
+    return true;
+}
+
+fn ensure_state_shard(st: DdStorage&, idx: i64) -> i64 {
+    if idx < 0 || idx >= STATE_SHARDS { return -1; }
+    if st.shard_dbs[idx] >= 0 { return st.shard_dbs[idx]; }
+    var path: u8[>..] = [];
+    if st.memory_mode {
+        path.append(":memory:");
+    } else {
+        if st.data_dir.len > 0 {
+            path.append(st.data_dir[..]);
+            path.push('/');
+        }
+        path.append("state/shard-");
+        if idx < 10 { path.push('0'); }
+        format_int(path, idx);
+        path.append(".db");
+    }
+    let db = dd_db_open(path[..]);
+    if db < 0 { return -1; }
+    if !init_state_shard_schema(db) {
+        dd_db_close(db);
+        return -1;
+    }
+    // Load persisted monotonic version floor across all tables so restarts never regress.
+    var floor_v: i64 = 0;
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(p);
+    if sql_query(db, "SELECT version FROM state_floor WHERE singleton = 1", p, res) && res.row_count > 0 {
+        let v = sql_cell_i64(res, 0, 0);
+        if v > floor_v { floor_v = v; }
+    }
+    sqlp_reset(p);
+    if sql_query(db, "SELECT COALESCE(MAX(version), 0) FROM worker_kv", p, res) && res.row_count > 0 {
+        let v = sql_cell_i64(res, 0, 0);
+        if v > floor_v { floor_v = v; }
+    }
+    sqlp_reset(p);
+    if sql_query(db, "SELECT COALESCE(MAX(version), 0) FROM memory_state", p, res) && res.row_count > 0 {
+        let v = sql_cell_i64(res, 0, 0);
+        if v > floor_v { floor_v = v; }
+    }
+    sqlp_reset(p);
+    if sql_query(db, "SELECT COALESCE(MAX(max_version), 0) FROM memory_meta", p, res) && res.row_count > 0 {
+        let v = sql_cell_i64(res, 0, 0);
+        if v > floor_v { floor_v = v; }
+    }
+    st.shard_dbs[idx] = db;
+    st.shard_versions[idx] = floor_v;
+    return db;
+}
+
+fn shard_bump_floor(st: DdStorage&, idx: i64, db: i64) -> i64 {
+    let next_v = st.shard_versions[idx] + 1;
+    var p = SqlParams {};
+    sqlp_reset(p);
+    sqlp_i64(p, next_v);
+    sqlp_i64(p, next_v);
+    let rc = dd_db_exec(db, "UPDATE state_floor SET version = ? WHERE singleton = 1 AND version < ?", sqlp_finish(p));
+    if rc < 0 { return -1; }
+    st.shard_versions[idx] = next_v;
+    return next_v;
+}
+
+// --- Control store operations ---
+fn ctrl_save_deployment(
+    st: DdStorage&,
+    worker: const u8[:],
+    source: const u8[:],
+    config_json: const u8[:],
+    assets_json: const u8[:],
+    server_modules_json: const u8[:],
+    has_asset_headers: bool,
+    asset_headers: const u8[:],
+    temporary: bool,
+    expires_at_ms: i64,
+    out_dep_id: u8[>..]&,
+) -> bool {
+    var dep_id: u8[>..] = [];
+    uuid_v4(dep_id);
+    let now_ms = now_unix_ms();
+
+    var p = SqlParams {};
+    sqlp_reset(p);
+    if dd_db_exec(st.control_db, "BEGIN IMMEDIATE", sqlp_finish(p)) < 0 { return false; }
+
+    sqlp_reset(p);
+    sqlp_text(p, dep_id[..]);
+    sqlp_text(p, worker);
+    sqlp_text(p, source);
+    sqlp_text(p, config_json);
+    sqlp_text(p, assets_json);
+    sqlp_text(p, server_modules_json);
+    if has_asset_headers { sqlp_text(p, asset_headers); } else { sqlp_null(p); }
+    sqlp_i64(p, now_ms);
+    sqlp_i64(p, if temporary { 1 } else { 0 });
+    if temporary && expires_at_ms > 0 { sqlp_i64(p, expires_at_ms); } else { sqlp_null(p); }
+    if dd_db_exec(st.control_db, "INSERT INTO deployments (deployment_id, worker_name, source, config_json, assets_json, server_modules_json, asset_headers, created_at_ms, temporary, expires_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", sqlp_finish(p)) < 0 {
+        sqlp_reset(p);
+        let _r = dd_db_exec(st.control_db, "ROLLBACK", sqlp_finish(p));
+        return false;
+    }
+
+    sqlp_reset(p);
+    sqlp_text(p, worker);
+    sqlp_text(p, dep_id[..]);
+    sqlp_i64(p, now_ms);
+    if dd_db_exec(st.control_db, "INSERT INTO active_deployments (worker_name, deployment_id, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(worker_name) DO UPDATE SET deployment_id = excluded.deployment_id, updated_at_ms = excluded.updated_at_ms", sqlp_finish(p)) < 0 {
+        sqlp_reset(p);
+        let _r = dd_db_exec(st.control_db, "ROLLBACK", sqlp_finish(p));
+        return false;
+    }
+
+    sqlp_reset(p);
+    if dd_db_exec(st.control_db, "COMMIT", sqlp_finish(p)) < 0 {
+        sqlp_reset(p);
+        let _r = dd_db_exec(st.control_db, "ROLLBACK", sqlp_finish(p));
+        return false;
+    }
+
+    out_dep_id.append(dep_id[..]);
+    return true;
+}
+
+fn ctrl_undeploy(st: DdStorage&, worker: const u8[:]) -> i64 {
+    var p = SqlParams {};
+    sqlp_reset(p);
+    sqlp_text(p, worker);
+    return dd_db_exec(st.control_db, "DELETE FROM active_deployments WHERE worker_name = ?", sqlp_finish(p));
+}
+
+fn ctrl_rollback(st: DdStorage&, worker: const u8[:], deployment_id: const u8[:]) -> i64 {
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(p);
+    sqlp_text(p, deployment_id);
+    sqlp_text(p, worker);
+    if !sql_query(st.control_db, "SELECT deployment_id FROM deployments WHERE deployment_id = ? AND worker_name = ?", p, res) {
+        return -1;
+    }
+    if res.row_count == 0 { return 0; }
+    let now_ms = now_unix_ms();
+    sqlp_reset(p);
+    sqlp_text(p, worker);
+    sqlp_text(p, deployment_id);
+    sqlp_i64(p, now_ms);
+    if dd_db_exec(st.control_db, "INSERT INTO active_deployments (worker_name, deployment_id, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(worker_name) DO UPDATE SET deployment_id = excluded.deployment_id, updated_at_ms = excluded.updated_at_ms", sqlp_finish(p)) < 0 {
+        return -1;
+    }
+    return 1;
+}
+
+fn ctrl_list_deployments_json(st: DdStorage&, worker_filter: const u8[:], out: u8[>..]&) -> bool {
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(p);
+    var ok = false;
+    if worker_filter.len > 0 {
+        sqlp_text(p, worker_filter);
+        ok = sql_query(st.control_db, "SELECT d.worker_name, d.deployment_id, d.created_at_ms, CASE WHEN a.deployment_id = d.deployment_id THEN 1 ELSE 0 END, d.temporary, d.expires_at_ms FROM deployments d LEFT JOIN active_deployments a ON a.worker_name = d.worker_name WHERE d.worker_name = ? ORDER BY d.created_at_ms DESC", p, res);
+    } else {
+        ok = sql_query(st.control_db, "SELECT d.worker_name, d.deployment_id, d.created_at_ms, CASE WHEN a.deployment_id = d.deployment_id THEN 1 ELSE 0 END, d.temporary, d.expires_at_ms FROM deployments d LEFT JOIN active_deployments a ON a.worker_name = d.worker_name ORDER BY d.created_at_ms DESC", p, res);
+    }
+    if !ok { return false; }
+    out.append("{\"ok\":true,\"deployments\":[");
+    for r in res.row_count {
+        if r > 0 { out.push(','); }
+        out.append("{\"worker\":");
+        json::format_string(out, sql_cell_bytes(res, r, 0));
+        out.append(",\"deployment_id\":");
+        json::format_string(out, sql_cell_bytes(res, r, 1));
+        out.append(",\"created_at_ms\":");
+        format_int(out, sql_cell_i64(res, r, 2));
+        out.append(",\"active\":");
+        json::format_bool(out, sql_cell_i64(res, r, 3) != 0);
+        out.append(",\"temporary\":");
+        json::format_bool(out, sql_cell_i64(res, r, 4) != 0);
+        out.append(",\"expires_at_ms\":");
+        if sql_cell_is_null(res, r, 5) { out.append("null"); }
+        else { format_int(out, sql_cell_i64(res, r, 5)); }
+        out.push('}');
+    }
+    out.append("]}");
+    return true;
+}
+
+fn ctrl_get_deployment_json(st: DdStorage&, deployment_id: const u8[:], out: u8[>..]&) -> i64 {
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(p);
+    sqlp_text(p, deployment_id);
+    if !sql_query(st.control_db, "SELECT d.worker_name, d.deployment_id, d.created_at_ms, CASE WHEN a.deployment_id = d.deployment_id THEN 1 ELSE 0 END, d.temporary, d.expires_at_ms, d.source, d.config_json, d.assets_json, d.server_modules_json, d.asset_headers FROM deployments d LEFT JOIN active_deployments a ON a.worker_name = d.worker_name WHERE d.deployment_id = ?", p, res) {
+        return -1;
+    }
+    if res.row_count == 0 { return 0; }
+    out.append("{\"ok\":true,\"deployment\":{\"worker\":");
+    json::format_string(out, sql_cell_bytes(res, 0, 0));
+    out.append(",\"deployment_id\":");
+    json::format_string(out, sql_cell_bytes(res, 0, 1));
+    out.append(",\"created_at_ms\":");
+    format_int(out, sql_cell_i64(res, 0, 2));
+    out.append(",\"active\":");
+    json::format_bool(out, sql_cell_i64(res, 0, 3) != 0);
+    out.append(",\"temporary\":");
+    json::format_bool(out, sql_cell_i64(res, 0, 4) != 0);
+    out.append(",\"expires_at_ms\":");
+    if sql_cell_is_null(res, 0, 5) { out.append("null"); }
+    else { format_int(out, sql_cell_i64(res, 0, 5)); }
+    out.append(",\"source\":");
+    json::format_string(out, sql_cell_bytes(res, 0, 6));
+    out.append(",\"config\":");
+    out.append(sql_cell_bytes(res, 0, 7));
+    out.append(",\"assets\":");
+    out.append(sql_cell_bytes(res, 0, 8));
+    out.append(",\"server_modules\":");
+    out.append(sql_cell_bytes(res, 0, 9));
+    out.append(",\"asset_headers\":");
+    if sql_cell_is_null(res, 0, 10) { out.append("null"); }
+    else { json::format_string(out, sql_cell_bytes(res, 0, 10)); }
+    out.append("}}");
+    return 1;
+}
+
+fn ctrl_load_active_deployments(st: DdStorage&, res: SqlResult&) -> bool {
+    var p = SqlParams {};
+    sqlp_reset(p);
+    return sql_query(st.control_db, "SELECT d.worker_name, d.deployment_id, d.source, d.config_json, d.assets_json, d.server_modules_json, d.asset_headers, d.temporary, d.expires_at_ms FROM active_deployments a INNER JOIN deployments d ON a.deployment_id = d.deployment_id", p, res);
+}
+
+// --- Deploy Token operations ---
+fn ctrl_insert_token(
+    st: DdStorage&,
+    id: const u8[:],
+    has_name: bool,
+    name: const u8[:],
+    token_hash: const u8[:],
+    created_at_unix: i64,
+    has_exp: bool,
+    expires_at_unix: i64,
+    has_max: bool,
+    max_uses: i64,
+    caps_json: const u8[:],
+) -> i64 {
+    var p = SqlParams {};
+    sqlp_reset(p);
+    sqlp_text(p, id);
+    if has_name { sqlp_text(p, name); } else { sqlp_null(p); }
+    sqlp_text(p, token_hash);
+    sqlp_i64(p, created_at_unix);
+    if has_exp { sqlp_i64(p, expires_at_unix); } else { sqlp_null(p); }
+    if has_max { sqlp_i64(p, max_uses); } else { sqlp_null(p); }
+    sqlp_text(p, caps_json);
+    return dd_db_exec(st.control_db, "INSERT INTO deploy_tokens (id, name, token_hash, created_at_unix, expires_at_unix, max_uses, uses, last_used_at_unix, capabilities_json) VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?)", sqlp_finish(p));
+}
+
+fn format_token_row_json(res: const SqlResult&, r: i64, out: u8[>..]&) {
+    out.append("{\"id\":");
+    json::format_string(out, sql_cell_bytes(res, r, 0));
+    out.append(",\"name\":");
+    if sql_cell_is_null(res, r, 1) { out.append("null"); }
+    else { json::format_string(out, sql_cell_bytes(res, r, 1)); }
+    out.append(",\"created_at_unix\":");
+    format_int(out, sql_cell_i64(res, r, 2));
+    out.append(",\"expires_at_unix\":");
+    if sql_cell_is_null(res, r, 3) { out.append("null"); }
+    else { format_int(out, sql_cell_i64(res, r, 3)); }
+    out.append(",\"max_uses\":");
+    if sql_cell_is_null(res, r, 4) { out.append("null"); }
+    else { format_int(out, sql_cell_i64(res, r, 4)); }
+    out.append(",\"uses\":");
+    format_int(out, sql_cell_i64(res, r, 5));
+    out.append(",\"last_used_at_unix\":");
+    if sql_cell_is_null(res, r, 6) { out.append("null"); }
+    else { format_int(out, sql_cell_i64(res, r, 6)); }
+    out.append(",\"capabilities\":");
+    out.append(sql_cell_bytes(res, r, 7));
+    out.push('}');
+}
+
+fn ctrl_list_tokens_json(st: DdStorage&, out: u8[>..]&) -> bool {
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(p);
+    if !sql_query(st.control_db, "SELECT id, name, created_at_unix, expires_at_unix, max_uses, uses, last_used_at_unix, capabilities_json FROM deploy_tokens ORDER BY created_at_unix DESC", p, res) {
+        return false;
+    }
+    out.append("{\"ok\":true,\"tokens\":[");
+    for r in res.row_count {
+        if r > 0 { out.push(','); }
+        format_token_row_json(res, r, out);
+    }
+    out.append("]}");
+    return true;
+}
+
+fn ctrl_get_token_json(st: DdStorage&, id: const u8[:], out: u8[>..]&) -> i64 {
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(p);
+    sqlp_text(p, id);
+    if !sql_query(st.control_db, "SELECT id, name, created_at_unix, expires_at_unix, max_uses, uses, last_used_at_unix, capabilities_json FROM deploy_tokens WHERE id = ?", p, res) {
+        return -1;
+    }
+    if res.row_count == 0 { return 0; }
+    out.append("{\"ok\":true,\"token\":");
+    format_token_row_json(res, 0, out);
+    out.push('}');
+    return 1;
+}
+
+fn ctrl_delete_token(st: DdStorage&, id: const u8[:]) -> i64 {
+    var p = SqlParams {};
+    sqlp_reset(p);
+    sqlp_text(p, id);
+    return dd_db_exec(st.control_db, "DELETE FROM deploy_tokens WHERE id = ?", sqlp_finish(p));
+}
+
+fn ctrl_find_token_by_hash(st: DdStorage&, hash: const u8[:], res: SqlResult&) -> bool {
+    var p = SqlParams {};
+    sqlp_reset(p);
+    sqlp_text(p, hash);
+    return sql_query(st.control_db, "SELECT id, expires_at_unix, max_uses, uses, capabilities_json FROM deploy_tokens WHERE token_hash = ?", p, res);
+}
+
+fn ctrl_consume_token(st: DdStorage&, id: const u8[:], now_s: i64) -> bool {
+    var p = SqlParams {};
+    sqlp_reset(p);
+    sqlp_i64(p, now_s);
+    sqlp_text(p, id);
+    let n = dd_db_exec(st.control_db, "UPDATE deploy_tokens SET uses = uses + 1, last_used_at_unix = ? WHERE id = ? AND (max_uses IS NULL OR uses < max_uses)", sqlp_finish(p));
+    return n > 0;
+}
+
+// --- Sharded KV operations (write-last monotonic versions) ---
+fn state_kv_get(st: DdStorage&, worker: const u8[:], binding: const u8[:], key: const u8[:], val_out: u8[>..]&, enc_out: u8[>..]&) -> i64 {
+    let idx = state_shard_index(worker, binding, key);
+    let db = ensure_state_shard(st, idx);
+    if db < 0 { return -1; }
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(p);
+    sqlp_text(p, worker);
+    sqlp_text(p, binding);
+    sqlp_text(p, key);
+    if !sql_query(db, "SELECT value, encoding, deleted FROM worker_kv WHERE worker = ? AND binding = ? AND key = ?", p, res) {
+        return -1;
+    }
+    if res.row_count == 0 { return 0; }
+    if sql_cell_i64(res, 0, 2) != 0 { return 0; }
+    val_out.append(sql_cell_bytes(res, 0, 0));
+    enc_out.append(sql_cell_bytes(res, 0, 1));
+    return 1;
+}
+
+fn state_kv_put(st: DdStorage&, worker: const u8[:], binding: const u8[:], key: const u8[:], val: const u8[:], enc: const u8[:]) -> bool {
+    let idx = state_shard_index(worker, binding, key);
+    let db = ensure_state_shard(st, idx);
+    if db < 0 { return false; }
+    var p = SqlParams {};
+    sqlp_reset(p);
+    if dd_db_exec(db, "BEGIN IMMEDIATE", sqlp_finish(p)) < 0 { return false; }
+    let ver = shard_bump_floor(st, idx, db);
+    if ver < 0 {
+        sqlp_reset(p);
+        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+        return false;
+    }
+    sqlp_reset(p);
+    sqlp_text(p, worker);
+    sqlp_text(p, binding);
+    sqlp_text(p, key);
+    sqlp_blob(p, val);
+    sqlp_text(p, enc);
+    sqlp_i64(p, ver);
+    if dd_db_exec(db, "INSERT INTO worker_kv (worker, binding, key, value, encoding, deleted, version) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT(worker, binding, key) DO UPDATE SET value = excluded.value, encoding = excluded.encoding, deleted = 0, version = excluded.version WHERE excluded.version >= worker_kv.version", sqlp_finish(p)) < 0 {
+        sqlp_reset(p);
+        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+        return false;
+    }
+    sqlp_reset(p);
+    if dd_db_exec(db, "COMMIT", sqlp_finish(p)) < 0 {
+        sqlp_reset(p);
+        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+        return false;
+    }
+    st.committed_commands += 1;
+    return true;
+}
+
+fn state_kv_delete(st: DdStorage&, worker: const u8[:], binding: const u8[:], key: const u8[:]) -> bool {
+    let idx = state_shard_index(worker, binding, key);
+    let db = ensure_state_shard(st, idx);
+    if db < 0 { return false; }
+    var p = SqlParams {};
+    sqlp_reset(p);
+    if dd_db_exec(db, "BEGIN IMMEDIATE", sqlp_finish(p)) < 0 { return false; }
+    let ver = shard_bump_floor(st, idx, db);
+    if ver < 0 {
+        sqlp_reset(p);
+        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+        return false;
+    }
+    sqlp_reset(p);
+    sqlp_text(p, worker);
+    sqlp_text(p, binding);
+    sqlp_text(p, key);
+    sqlp_blob(p, "");
+    sqlp_text(p, "json");
+    sqlp_i64(p, ver);
+    if dd_db_exec(db, "INSERT INTO worker_kv (worker, binding, key, value, encoding, deleted, version) VALUES (?, ?, ?, ?, ?, 1, ?) ON CONFLICT(worker, binding, key) DO UPDATE SET value = excluded.value, deleted = 1, version = excluded.version WHERE excluded.version >= worker_kv.version", sqlp_finish(p)) < 0 {
+        sqlp_reset(p);
+        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+        return false;
+    }
+    sqlp_reset(p);
+    if dd_db_exec(db, "COMMIT", sqlp_finish(p)) < 0 {
+        sqlp_reset(p);
+        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+        return false;
+    }
+    st.committed_commands += 1;
+    return true;
+}
+
+struct KeySpan {
+    off: i64 = 0,
+    len: i64 = 0,
+}
+
+fn cmp_bytes(a: const u8[:], b: const u8[:]) -> i64 {
+    let n = if a.len < b.len { a.len } else { b.len };
+    for i in n {
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+    }
+    if a.len < b.len { return -1; }
+    if a.len > b.len { return 1; }
+    return 0;
+}
+
+fn state_kv_list_json(st: DdStorage&, worker: const u8[:], binding: const u8[:], prefix: const u8[:], limit: i64, cursor: const u8[:], out: u8[>..]&) -> bool {
+    var kbuf: u8[>..] = [];
+    var keys: KeySpan[>..] = [];
+    var p = SqlParams {};
+    var res = SqlResult {};
+    for s in STATE_SHARDS {
+        // Avoid creating empty shard files on disk during list if shard doesn't exist yet.
+        if !st.memory_mode && st.shard_dbs[s] < 0 {
+            var spath: u8[>..] = [];
+            if st.data_dir.len > 0 { spath.append(st.data_dir[..]); spath.push('/'); }
+            spath.append("state/shard-");
+            if s < 10 { spath.push('0'); }
+            format_int(spath, s);
+            spath.append(".db");
+            if !file_exists(spath[..]) { continue; }
+        } else if st.memory_mode && st.shard_dbs[s] < 0 {
+            continue;
+        }
+        let db = ensure_state_shard(st, s);
+        if db < 0 { return false; }
+        sqlp_reset(p);
+        sqlp_text(p, worker);
+        sqlp_text(p, binding);
+        if !sql_query(db, "SELECT key FROM worker_kv WHERE worker = ? AND binding = ? AND deleted = 0 ORDER BY key ASC", p, res) {
+            return false;
+        }
+        for r in res.row_count {
+            let k = sql_cell_bytes(res, r, 0);
+            if prefix.len > 0 && !ascii_starts_with(k, prefix) { continue; }
+            if cursor.len > 0 && cmp_bytes(k, cursor) <= 0 { continue; }
+            let off = kbuf.len;
+            kbuf.append(k);
+            keys.push(KeySpan { off: off, len: k.len });
+        }
+    }
+    // Insertion sort merged keys globally (bytewise ascending).
+    for i in 1..keys.len {
+        let cur = keys[i];
+        var j = i - 1;
+        while j >= 0 && cmp_bytes(kbuf[keys[j].off..keys[j].off + keys[j].len], kbuf[cur.off..cur.off + cur.len]) > 0 {
+            keys[j + 1] = keys[j];
+            j -= 1;
+        }
+        keys[j + 1] = cur;
+    }
+    var lim = limit;
+    if lim <= 0 || lim > 1000 { lim = 1000; }
+    let has_more = keys.len > lim;
+    let take = if has_more { lim } else { keys.len };
+    out.append("{\"keys\":[");
+    for i in take {
+        if i > 0 { out.push(','); }
+        let sp = keys[i];
+        out.append("{\"name\":");
+        json::format_string(out, kbuf[sp.off..sp.off + sp.len]);
+        out.push('}');
+    }
+    out.append("],\"list_complete\":");
+    json::format_bool(out, !has_more);
+    if has_more && take > 0 {
+        let last = keys[take - 1];
+        out.append(",\"cursor\":");
+        json::format_string(out, kbuf[last.off..last.off + last.len]);
+    }
+    out.push('}');
+    return true;
+}
+
+// --- Keyed Memory operations (atomic transactions, read snapshots, idempotency, outbox) ---
+fn state_mem_load_snapshot_json(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity_key: const u8[:], out: u8[>..]&) -> bool {
+    let idx = state_shard_index(worker, binding, entity_key);
+    let db = ensure_state_shard(st, idx);
+    if db < 0 { return false; }
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(p);
+    sqlp_text(p, worker);
+    sqlp_text(p, binding);
+    sqlp_text(p, entity_key);
+    if !sql_query(db, "SELECT item_key, value, encoding FROM memory_state WHERE worker = ? AND binding = ? AND entity_key = ? AND deleted = 0 ORDER BY item_key ASC", p, res) {
+        return false;
+    }
+    out.push('[');
+    for r in res.row_count {
+        if r > 0 { out.push(','); }
+        out.append("{\"k\":");
+        json::format_string(out, sql_cell_bytes(res, r, 0));
+        out.append(",\"v\":");
+        json::format_string(out, sql_cell_bytes(res, r, 1));
+        out.append(",\"e\":");
+        json::format_string(out, sql_cell_bytes(res, r, 2));
+        out.push('}');
+    }
+    out.push(']');
+    return true;
+}
+
+fn state_mem_get_command(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity_key: const u8[:], idem_key: const u8[:], out_blob: u8[>..]&) -> i64 {
+    let idx = state_shard_index(worker, binding, entity_key);
+    let db = ensure_state_shard(st, idx);
+    if db < 0 { return -1; }
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(p);
+    sqlp_text(p, worker);
+    sqlp_text(p, binding);
+    sqlp_text(p, entity_key);
+    sqlp_text(p, idem_key);
+    if !sql_query(db, "SELECT result_blob FROM memory_commands WHERE worker = ? AND binding = ? AND entity_key = ? AND idempotency_key = ?", p, res) {
+        return -1;
+    }
+    if res.row_count == 0 { return 0; }
+    out_blob.append(sql_cell_bytes(res, 0, 0));
+    return 1;
+}
+
+// Commit a staged memory batch atomically inside a single `BEGIN IMMEDIATE ... COMMIT` transaction.
+// `ops_json`: JSON array of `{"op":"put","k":"...","v":"...","e":"..."}` or `{"op":"del","k":"..."}`.
+// `outbox_json`: JSON array of `{"id":"...","kind":"...","payload":"..."}`.
+// Returns: 1 = committed, 2 = replayed existing idempotency result into `replay_out`, 0 = error.
+fn state_mem_commit(
+    st: DdStorage&,
+    worker: const u8[:],
+    binding: const u8[:],
+    entity_key: const u8[:],
+    ops_json: const u8[:],
+    has_idem: bool,
+    idem_key: const u8[:],
+    idem_result_blob: const u8[:],
+    outbox_json: const u8[:],
+    replay_out: u8[>..]&,
+) -> i64 {
+    let idx = state_shard_index(worker, binding, entity_key);
+    let db = ensure_state_shard(st, idx);
+    if db < 0 { return 0; }
+
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(p);
+    if dd_db_exec(db, "BEGIN IMMEDIATE", sqlp_finish(p)) < 0 { return 0; }
+
+    // Check idempotency key inside the exclusive transaction.
+    if has_idem && idem_key.len > 0 {
+        sqlp_reset(p);
+        sqlp_text(p, worker);
+        sqlp_text(p, binding);
+        sqlp_text(p, entity_key);
+        sqlp_text(p, idem_key);
+        if !sql_query(db, "SELECT result_blob FROM memory_commands WHERE worker = ? AND binding = ? AND entity_key = ? AND idempotency_key = ?", p, res) {
+            sqlp_reset(p);
+            let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+            return 0;
+        }
+        if res.row_count > 0 {
+            replay_out.append(sql_cell_bytes(res, 0, 0));
+            sqlp_reset(p);
+            let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+            return 2;
+        }
+    }
+
+    let ver = shard_bump_floor(st, idx, db);
+    if ver < 0 {
+        sqlp_reset(p);
+        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+        return 0;
+    }
+
+    // Apply staged mutations from ops_json.
+    if ops_json.len > 2 {
+        var doc: json::Node[>..] = [];
+        var dec: u8[>..] = [];
+        let root, err = json::parse(ops_json, doc, dec);
+        if err.len == 0 && root {
+            var cur .= root.first;
+            while cur {
+                let op_n = json::member(cur, "op");
+                let k_n = json::member(cur, "k");
+                if op_n && k_n {
+                    let op_s, ok_op = json::as_string(op_n);
+                    let k_s, ok_k = json::as_string(k_n);
+                    if ok_op && ok_k {
+                        if op_s == "put" {
+                            let v_n = json::member(cur, "v");
+                            let e_n = json::member(cur, "e");
+                            var v_s: u8[>..] = [];
+                            var e_s: u8[>..] = [];
+                            if v_n { let vs, okv = json::as_string(v_n); if okv { v_s.append(vs); } }
+                            if e_n { let es, oke = json::as_string(e_n); if oke { e_s.append(es); } }
+                            if e_s.len == 0 { e_s.append("v1"); }
+                            sqlp_reset(p);
+                            sqlp_text(p, worker);
+                            sqlp_text(p, binding);
+                            sqlp_text(p, entity_key);
+                            sqlp_text(p, k_s);
+                            sqlp_blob(p, v_s[..]);
+                            sqlp_text(p, e_s[..]);
+                            sqlp_i64(p, ver);
+                            if dd_db_exec(db, "INSERT INTO memory_state (worker, binding, entity_key, item_key, value, encoding, deleted, version) VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(worker, binding, entity_key, item_key) DO UPDATE SET value = excluded.value, encoding = excluded.encoding, deleted = 0, version = excluded.version", sqlp_finish(p)) < 0 {
+                                sqlp_reset(p);
+                                let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+                                return 0;
+                            }
+                        } else if op_s == "del" {
+                            sqlp_reset(p);
+                            sqlp_text(p, worker);
+                            sqlp_text(p, binding);
+                            sqlp_text(p, entity_key);
+                            sqlp_text(p, k_s);
+                            if dd_db_exec(db, "DELETE FROM memory_state WHERE worker = ? AND binding = ? AND entity_key = ? AND item_key = ?", sqlp_finish(p)) < 0 {
+                                sqlp_reset(p);
+                                let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+                                return 0;
+                            }
+                        }
+                    }
+                }
+                cur .= cur.next;
+            }
+        }
+    }
+
+    // Update memory_meta version floor.
+    sqlp_reset(p);
+    sqlp_text(p, worker);
+    sqlp_text(p, binding);
+    sqlp_text(p, entity_key);
+    sqlp_i64(p, ver);
+    if dd_db_exec(db, "INSERT INTO memory_meta (worker, binding, entity_key, max_version, owner_epoch) VALUES (?, ?, ?, ?, 1) ON CONFLICT(worker, binding, entity_key) DO UPDATE SET max_version = excluded.max_version", sqlp_finish(p)) < 0 {
+        sqlp_reset(p);
+        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+        return 0;
+    }
+
+    // Store idempotency result atomically in the same transaction.
+    if has_idem && idem_key.len > 0 {
+        sqlp_reset(p);
+        sqlp_text(p, worker);
+        sqlp_text(p, binding);
+        sqlp_text(p, entity_key);
+        sqlp_text(p, idem_key);
+        sqlp_blob(p, idem_result_blob);
+        sqlp_i64(p, ver);
+        if dd_db_exec(db, "INSERT INTO memory_commands (worker, binding, entity_key, idempotency_key, result_blob, revision) VALUES (?, ?, ?, ?, ?, ?)", sqlp_finish(p)) < 0 {
+            sqlp_reset(p);
+            let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+            return 0;
+        }
+    }
+
+    // Persist durable outbox effects in the same transaction.
+    if outbox_json.len > 2 {
+        var odoc: json::Node[>..] = [];
+        var odec: u8[>..] = [];
+        let oroot, oerr = json::parse(outbox_json, odoc, odec);
+        if oerr.len == 0 && oroot {
+            var ord: i64 = 0;
+            let now_ms = now_unix_ms();
+            var cur .= oroot.first;
+            while cur {
+                let id_n = json::member(cur, "id");
+                let kind_n = json::member(cur, "kind");
+                let pay_n = json::member(cur, "payload");
+                if id_n && kind_n && pay_n {
+                    let id_s, ok1 = json::as_string(id_n);
+                    let kind_s, ok2 = json::as_string(kind_n);
+                    let pay_s, ok3 = json::as_string(pay_n);
+                    if ok1 && ok2 && ok3 {
+                        sqlp_reset(p);
+                        sqlp_text(p, worker);
+                        sqlp_text(p, binding);
+                        sqlp_text(p, entity_key);
+                        sqlp_text(p, id_s);
+                        sqlp_i64(p, ver);
+                        sqlp_i64(p, ord);
+                        sqlp_text(p, kind_s);
+                        sqlp_blob(p, pay_s);
+                        sqlp_text(p, "pending");
+                        sqlp_i64(p, 0);
+                        sqlp_i64(p, now_ms);
+                        let _ins = dd_db_exec(db, "INSERT INTO memory_outbox (worker, binding, entity_key, effect_id, revision, ordinal, kind, payload_blob, status, attempt_count, next_attempt_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", sqlp_finish(p));
+                        ord += 1;
+                    }
+                }
+                cur .= cur.next;
+            }
+        }
+    }
+
+    sqlp_reset(p);
+    if dd_db_exec(db, "COMMIT", sqlp_finish(p)) < 0 {
+        sqlp_reset(p);
+        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+        return 0;
+    }
+    st.committed_commands += 1;
+    return 1;
+}
+
+// --- Cache store operations ---
+fn cache_get_json(st: DdStorage&, ns: const u8[:], key: const u8[:], out: u8[>..]&) -> i64 {
+    let now_ms = now_unix_ms();
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(p);
+    sqlp_text(p, ns);
+    sqlp_text(p, key);
+    if !sql_query(st.cache_db, "SELECT status, headers_json, body, vary, expires_at_ms FROM cache_entries WHERE namespace = ? AND cache_key = ?", p, res) {
+        return -1;
+    }
+    if res.row_count == 0 { return 0; }
+    if !sql_cell_is_null(res, 0, 4) {
+        let exp = sql_cell_i64(res, 0, 4);
+        if exp <= now_ms {
+            sqlp_reset(p);
+            sqlp_text(p, ns);
+            sqlp_text(p, key);
+            let _d = dd_db_exec(st.cache_db, "DELETE FROM cache_entries WHERE namespace = ? AND cache_key = ?", sqlp_finish(p));
+            return 0;
+        }
+    }
+    var b64: u8[>..] = [];
+    base64::encode(b64, sql_cell_bytes(res, 0, 2));
+    out.append("{\"status\":");
+    format_int(out, sql_cell_i64(res, 0, 0));
+    out.append(",\"headers\":");
+    out.append(sql_cell_bytes(res, 0, 1));
+    out.append(",\"body_b64\":");
+    json::format_string(out, b64[..]);
+    out.append(",\"vary\":");
+    json::format_string(out, sql_cell_bytes(res, 0, 3));
+    out.push('}');
+    return 1;
+}
+
+fn cache_put(st: DdStorage&, ns: const u8[:], key: const u8[:], status: i64, headers_json: const u8[:], body: const u8[:], vary: const u8[:], expires_at_ms: i64) -> bool {
+    let now_ms = now_unix_ms();
+    var p = SqlParams {};
+    sqlp_reset(p);
+    sqlp_text(p, ns);
+    sqlp_text(p, key);
+    sqlp_i64(p, status);
+    sqlp_text(p, headers_json);
+    sqlp_blob(p, body);
+    sqlp_text(p, vary);
+    if expires_at_ms > 0 { sqlp_i64(p, expires_at_ms); } else { sqlp_null(p); }
+    sqlp_i64(p, now_ms);
+    return dd_db_exec(st.cache_db, "INSERT INTO cache_entries (namespace, cache_key, status, headers_json, body, vary, expires_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(namespace, cache_key) DO UPDATE SET status = excluded.status, headers_json = excluded.headers_json, body = excluded.body, vary = excluded.vary, expires_at_ms = excluded.expires_at_ms, updated_at_ms = excluded.updated_at_ms", sqlp_finish(p)) >= 0;
+}
+
+fn cache_delete(st: DdStorage&, ns: const u8[:], key: const u8[:]) -> bool {
+    var p = SqlParams {};
+    sqlp_reset(p);
+    sqlp_text(p, ns);
+    sqlp_text(p, key);
+    let n = dd_db_exec(st.cache_db, "DELETE FROM cache_entries WHERE namespace = ? AND cache_key = ?", sqlp_finish(p));
+    return n > 0;
+}
+
+fn storage_checkpoint_json(st: DdStorage&, out: u8[>..]&) -> bool {
+    let ctrl_ok = st.control_db >= 0 && dd_db_checkpoint(st.control_db) == 0;
+    let cache_ok = st.cache_db >= 0 && dd_db_checkpoint(st.cache_db) == 0;
+    var shards_ok: i64 = 0;
+    for i in STATE_SHARDS {
+        if st.shard_dbs[i] >= 0 {
+            if dd_db_checkpoint(st.shard_dbs[i]) == 0 {
+                shards_ok += 1;
+            }
+        }
+    }
+    out.append("{\"ok\":true,\"checkpoint\":{\"state_shards\":");
+    format_int(out, shards_ok);
+    out.append(",\"cache\":");
+    json::format_bool(out, cache_ok);
+    out.append(",\"control\":");
+    json::format_bool(out, ctrl_ok);
+    out.append("}}");
+    return ctrl_ok && cache_ok;
+}
+
+fn storage_close(st: DdStorage&) {
+    if st.control_db >= 0 { dd_db_close(st.control_db); st.control_db = -1; }
+    if st.cache_db >= 0 { dd_db_close(st.cache_db); st.cache_db = -1; }
+    for i in STATE_SHARDS {
+        if st.shard_dbs[i] >= 0 {
+            dd_db_close(st.shard_dbs[i]);
+            st.shard_dbs[i] = -1;
+        }
+    }
+}

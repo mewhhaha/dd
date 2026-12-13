@@ -462,19 +462,17 @@ function runtimeCommand(options) {
   }
   const repoRoot = findRepoRoot(options.cwd ?? process.cwd());
   if (repoRoot) {
-    const debugBinary = resolve(repoRoot, "target/debug/dd_dev_runtime");
-    if (existsSync(debugBinary)) {
+    const gooseBinary = resolve(repoRoot, "out/dd_dev_runtime");
+    if (existsSync(gooseBinary)) {
       return {
-        command: debugBinary,
+        command: gooseBinary,
         args,
         cwd: repoRoot,
       };
     }
-    return {
-      command: "cargo",
-      args: ["run", "--quiet", "-p", "dd_server", "--no-default-features", "--features", "websocket", "--bin", "dd_dev_runtime", "--", ...args],
-      cwd: repoRoot,
-    };
+    throw new Error(
+      "Goose dd_dev_runtime binary not built yet. Run `./build.sh dev` (or `./build.sh`) inside the dd checkout, or set DD_DEV_RUNTIME_BIN.",
+    );
   }
   const packagedBinary = packagedRuntimeBinary();
   if (packagedBinary) {
@@ -524,7 +522,7 @@ function packagedRuntimeBinary() {
 function findRepoRoot(start) {
   let current = resolve(start);
   for (;;) {
-    if (existsSync(resolve(current, "Cargo.toml")) && existsSync(resolve(current, "crates/runtime"))) {
+    if (existsSync(resolve(current, "build.sh")) && existsSync(resolve(current, "src/dd_dev_runtime.goose"))) {
       return current;
     }
     const parent = dirname(current);

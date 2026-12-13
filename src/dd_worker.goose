@@ -1,0 +1,1895 @@
+// Worker runtime in Goose: hosts the pure-Goose ES202x + WebAssembly VM (`es_*.goose`),
+// loads JS and pure-Wasm workers, serves static assets, and bridges KV, Memory,
+// Cache, Service bindings, WebSockets, WebCrypto, console, and outbound fetch.
+
+import std;
+import os;
+import json;
+import base64;
+import es_lib;
+import es_lib2;
+import es_lib3;
+import es_regex;
+import es_run;
+import es_gc;
+import es_typed;
+import es_wasm_run;
+import dd_common;
+import dd_crypto;
+import dd_http;
+import dd_storage;
+import dd_host_api;
+
+const WEB_RUNTIME_JS: const u8[:] = embed_file("dd_web_runtime.js");
+
+struct WorkerEntry {
+    active: bool = false,
+    name_off: i64 = 0,
+    name_len: i64 = 0,
+    dep_off: i64 = 0,
+    dep_len: i64 = 0,
+    key_off: i64 = 0,
+    key_len: i64 = 0,
+    cfg_off: i64 = 0,
+    cfg_len: i64 = 0,
+    assets_off: i64 = 0,
+    assets_len: i64 = 0,
+    hdrs_off: i64 = 0,
+    hdrs_len: i64 = 0,
+    wasm_off: i64 = 0,
+    wasm_len: i64 = 0,
+    is_wasm: bool = false,
+    is_public: bool = false,
+    cache_enabled: bool = false,
+    temporary: bool = false,
+    expires_at_ms: i64 = 0,
+    generation: i64 = 0,
+    listener_handle: i64 = -1,
+    listener_port: i64 = 0,
+    reuse_count: i64 = 0,
+    spawn_count: i64 = 0,
+    inflight_total: i64 = 0,
+}
+
+struct StreamOutAction {
+    stream_id: i64 = 0,
+    kind: i64 = 0, // 1 = resp_meta (JSON), 2 = resp_chunk (raw bytes), 3 = resp_done, 4 = resp_error (text)
+    data_off: i64 = 0,
+    data_len: i64 = 0,
+}
+
+struct WsSessionRec {
+    open: bool = false,
+    id_off: i64 = 0,
+    id_len: i64 = 0,
+    conn_handle: i64 = -1,
+    worker_off: i64 = 0,
+    worker_len: i64 = 0,
+    binding_off: i64 = 0,
+    binding_len: i64 = 0,
+    entity_off: i64 = 0,
+    entity_len: i64 = 0,
+}
+
+struct WsOutAction {
+    conn_handle: i64 = -1,
+    kind: i64 = 0, // 1 = text, 2 = binary, 3 = close
+    code: i64 = 1000,
+    data_off: i64 = 0,
+    data_len: i64 = 0,
+}
+
+struct ConsoleRec {
+    worker_off: i64 = 0,
+    worker_len: i64 = 0,
+    level_off: i64 = 0,
+    level_len: i64 = 0,
+    msg_off: i64 = 0,
+    msg_len: i64 = 0,
+}
+
+root struct DdRuntime {
+    initialized: bool = false,
+    dev_mode: bool = false,
+    str_buf: u8[>..] = [],
+    wasm_buf: u8[>..] = [],
+    workers: WorkerEntry[>..] = [],
+    // WebSocket state
+    ws_buf: u8[>..] = [],
+    ws_sessions: WsSessionRec[>..] = [],
+    ws_pending_conn: i64 = -1,
+    ws_out_buf: u8[>..] = [],
+    ws_out: WsOutAction[>..] = [],
+    // Console capture
+    active_worker_name: u8[>..] = [],
+    console_buf: u8[>..] = [],
+    console_recs: ConsoleRec[>..] = [],
+    // Stats
+    restore_failures: i64 = 0,
+    ws_seq: i64 = 1,
+    // Full-duplex streaming state (used by dd_dev_runtime)
+    next_stream_id: i64 = 1,
+    active_streams: i64 = 0,
+    stream_out_buf: u8[>..] = [],
+    stream_out: StreamOutAction[>..] = [],
+}
+
+var g_storage = DdStorage {};
+var g_rt = DdRuntime {};
+var g_es = Es {};
+
+// --- ES VM required host hooks ---
+fn host_leaf(es: Es&, op: i64, base: i64, argc: i64) -> bool {
+    let _e = es.sp;
+    let _o = op;
+    let _b = base;
+    let _a = argc;
+    return false;
+}
+
+fn host_clock(es: Es&) {
+    es.now_ms = clock_ns() / 1000000;
+}
+
+fn host_now_ms(es: Es&) -> f64 {
+    let _e = es.sp;
+    return (time_ns() as f64) / 1000000.0;
+}
+
+fn console_call(es: Es&, id: i64, ab: i64, argc: i64) {
+    let _e = es.sp;
+    let _i = id;
+    let _a = ab;
+    let _c = argc;
+}
+
+recursive fn host_report(es: Es&, e: Val) {
+    report_uncaught(es, e);
+}
+
+fn rt_push_str(s: const u8[:]) -> i64, i64 {
+    let off = g_rt.str_buf.len;
+    g_rt.str_buf.append(s);
+    return off, s.len;
+}
+
+fn rt_record_console(level: const u8[:], msg: const u8[:]) {
+    let woff = g_rt.console_buf.len;
+    g_rt.console_buf.append(g_rt.active_worker_name[..]);
+    let wlen = g_rt.console_buf.len - woff;
+    let loff = g_rt.console_buf.len;
+    g_rt.console_buf.append(level);
+    let llen = g_rt.console_buf.len - loff;
+    let moff = g_rt.console_buf.len;
+    let capped = if msg.len > 16384 { msg[..16384] } else { msg };
+    g_rt.console_buf.append(capped);
+    let mlen = g_rt.console_buf.len - moff;
+    g_rt.console_recs.push(ConsoleRec {
+        worker_off: woff,
+        worker_len: wlen,
+        level_off: loff,
+        level_len: llen,
+        msg_off: moff,
+        msg_len: mlen,
+    });
+    if !g_rt.dev_mode {
+        var line: u8[>..] = [];
+        line.append("[dd:");
+        if g_rt.active_worker_name.len > 0 { line.append(g_rt.active_worker_name[..]); }
+        else { line.append("worker"); }
+        line.append("] ");
+        line.append(capped);
+        line.push('\n');
+        write_stderr(line[..]);
+    }
+}
+
+fn rt_clear_console() {
+    g_rt.console_buf.clear();
+    g_rt.console_recs.clear();
+}
+
+fn host_init(es: Es&) {
+    let _b = def_fn(es, es.global, "__dd_bridge", 2000, 5);
+    let _m = def_fn(es, es.global, "__dd_compile_module", 2001, 2);
+    // Expose Goose WebAssembly engine intrinsics (1540..1564)
+    let _w0 = def_fn(es, es.global, "__dd_wasm_module", 1540, 3);
+    let _w1 = def_fn(es, es.global, "__dd_wasm_names", 1541, 2);
+    let _w2 = def_fn(es, es.global, "__dd_wasm_bytes", 1542, 3);
+    let _w3 = def_fn(es, es.global, "__dd_wasm_instance", 1543, 2);
+    let _w4 = def_fn(es, es.global, "__dd_wasm_link", 1544, 3);
+    let _w5 = def_fn(es, es.global, "__dd_wasm_start", 1545, 1);
+    let _w6 = def_fn(es, es.global, "__dd_wasm_thing", 1546, 3);
+    let _w7 = def_fn(es, es.global, "__dd_wasm_func", 1547, 2);
+    let _w8 = def_fn(es, es.global, "__dd_wasm_func_of", 1548, 1);
+    let _w9 = def_fn(es, es.global, "__dd_wasm_func_obj", 1549, 1);
+    let _w10 = def_fn(es, es.global, "__dd_wasm_call", 1550, 2);
+    let _w11 = def_fn(es, es.global, "__dd_wasm_global", 1551, 3);
+    let _w12 = def_fn(es, es.global, "__dd_wasm_global_get", 1552, 1);
+    let _w13 = def_fn(es, es.global, "__dd_wasm_global_set", 1553, 2);
+    let _w14 = def_fn(es, es.global, "__dd_wasm_table", 1554, 5);
+    let _w15 = def_fn(es, es.global, "__dd_wasm_table_do", 1555, 4);
+    let _w16 = def_fn(es, es.global, "__dd_wasm_info", 1556, 4);
+    let _w17 = def_fn(es, es.global, "__dd_wasm_mem", 1557, 5);
+    let _w18 = def_fn(es, es.global, "__dd_wasm_mem_buf", 1558, 3);
+    let _w19 = def_fn(es, es.global, "__dd_wasm_mem_grow", 1559, 2);
+    let _w20 = def_fn(es, es.global, "__dd_wasm_hooks", 1564, 4);
+    // Expose Goose TypedArray / ArrayBuffer engine intrinsics (1464..1472, 1500..1505)
+    let tb = obj_new(es, P_OBJECT, OC_PLAIN);
+    let _t0 = def_fn(es, tb, "buffer", 1464, 2);
+    let _t1 = def_fn(es, tb, "bufferLength", 1465, 1);
+    let _t2 = def_fn(es, tb, "typed", 1466, 5);
+    let _t3 = def_fn(es, tb, "typedInfo", 1467, 2);
+    let _t4 = def_fn(es, tb, "bytesCopy", 1468, 5);
+    let _t5 = def_fn(es, tb, "bytesGet", 1469, 4);
+    let _t6 = def_fn(es, tb, "bytesSet", 1470, 5);
+    let _t7 = def_fn(es, tb, "latin1", 1471, 3);
+    let _t8 = def_fn(es, tb, "unlatin1", 1472, 2);
+    let _t9 = def_fn(es, tb, "bufferInfo", 1500, 2);
+    let _t10 = def_fn(es, tb, "bufferMark", 1501, 3);
+    let _t11 = def_fn(es, tb, "bufferResize", 1502, 2);
+    let _t12 = def_fn(es, tb, "detach", 1503, 1);
+    let _t13 = def_fn(es, tb, "move", 1504, 2);
+    let _t14 = def_fn(es, tb, "classOf", 1505, 1);
+    let _t15 = def_fn(es, tb, "utf8Encode", 2010, 2);
+    let _t16 = def_fn(es, tb, "utf8Decode", 2011, 3);
+    let _t17 = def_fn(es, tb, "bytesToBase64", 2012, 3);
+    let _t18 = def_fn(es, tb, "base64ToBytes", 2013, 2);
+    put_prop(es, es.global, atom(es, "__dd_typed"), v_obj(tb), PF_HIDDEN);
+}
+
+fn js_val_to_utf8(es: Es&, v: Val, out: u8[>..]&) {
+    if v.k == VK_STR {
+        str_utf8(es, v.r, out);
+    }
+}
+
+fn dd_module_value(es: Es&, t: i64) -> i64 {
+    let out = array_new(es);
+    let f = make_closure(es, t, -1);
+    el_push(es, out, v_obj(f));
+    var at: i64 = 0;
+    for part in 3 {
+        var width: i64 = 2;
+        if part == 2 { width = 3; }
+        let l = array_new(es);
+        let n = es.mod_out[at];
+        at += 1;
+        for _ in n {
+            let row = array_new(es);
+            for j in width {
+                let x = es.mod_out[at];
+                at += 1;
+                let is_num = (part == 1 && j == 0) || (part == 2 && j == 1);
+                if is_num { el_push(es, row, v_int(x)); }
+                else if x < 0 { el_push(es, row, v_null()); }
+                else { el_push(es, row, v_str(x)); }
+            }
+            el_push(es, l, v_obj(row));
+        }
+        el_push(es, out, v_obj(l));
+    }
+    el_push(es, out, v_bool(es.mod_out[at] == 1));
+    return out;
+}
+
+fn rt_find_worker(name: const u8[:]) -> i64 {
+    for i in g_rt.workers.len {
+        let w = g_rt.workers[i];
+        if !w.active { continue; }
+        if g_rt.str_buf[w.name_off..w.name_off + w.name_len] == name {
+            return i;
+        }
+    }
+    return -1;
+}
+
+fn rt_active_worker_count() -> i64 {
+    var n: i64 = 0;
+    for i in g_rt.workers.len {
+        if g_rt.workers[i].active { n += 1; }
+    }
+    return n;
+}
+
+// --- Static asset lookup ---
+fn rt_lookup_asset(worker_idx: i64, req_path: const u8[:], out_status: i64&, out_headers: u8[>..]&, out_body: u8[>..]&) -> bool {
+    if worker_idx < 0 || worker_idx >= g_rt.workers.len { return false; }
+    let w = g_rt.workers[worker_idx];
+    if w.assets_len <= 2 { return false; }
+    let assets_json = g_rt.str_buf[w.assets_off..w.assets_off + w.assets_len];
+
+    var norm_path: u8[>..] = [];
+    if req_path.len == 0 || req_path == "/" {
+        norm_path.append("/index.html");
+    } else {
+        norm_path.append(req_path);
+    }
+
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, err = json::parse(assets_json, doc, dec);
+    if err.len > 0 || !root { return false; }
+
+    var matched_b64: u8[>..] = [];
+    var matched_path: u8[>..] = [];
+    var cur .= root.first;
+    while cur {
+        let pn = json::member(cur, "path");
+        let cn = json::member(cur, "content_base64");
+        if pn && cn {
+            let ps, okp = json::as_string(pn);
+            let cs, okc = json::as_string(cn);
+            if okp && okc {
+                var cand: u8[>..] = [];
+                if ps.len == 0 || ps[0] != '/' { cand.push('/'); }
+                cand.append(ps);
+                var hit = cand[..] == req_path || cand[..] == norm_path[..];
+                if !hit && ascii_ends_with(req_path, "/") {
+                    var with_idx: u8[>..] = [];
+                    with_idx.append(req_path);
+                    with_idx.append("index.html");
+                    if cand[..] == with_idx[..] { hit = true; }
+                }
+                if hit {
+                    matched_path.append(cand[..]);
+                    matched_b64.append(cs);
+                    break;
+                }
+            }
+        }
+        cur .= cur.next;
+    }
+    if matched_path.len == 0 { return false; }
+
+    if !base64::decode(out_body, matched_b64[..]) { return false; }
+    out_status = 200;
+    out_headers.append("content-type: ");
+    out_headers.append(guess_content_type(matched_path[..]));
+    out_headers.push('\n');
+    if w.hdrs_len > 0 {
+        let rules = g_rt.str_buf[w.hdrs_off..w.hdrs_off + w.hdrs_len];
+        apply_asset_headers(rules, matched_path[..], out_headers);
+    }
+    return true;
+}
+
+// --- Pure-Wasm worker execution (`dd_alloc` + `dd_handle` / `dd_fetch`) ---
+fn rt_run_pure_wasm_worker(
+    worker_idx: i64,
+    method: const u8[:],
+    url: const u8[:],
+    headers_json: const u8[:],
+    body: const u8[:],
+    out_status: i64&,
+    out_headers_json: u8[>..]&,
+    out_body: u8[>..]&,
+    out_err: u8[>..]&,
+) -> bool {
+    let w = g_rt.workers[worker_idx];
+    let wbytes = g_rt.wasm_buf[w.wasm_off..w.wasm_off + w.wasm_len];
+
+    // Load wasm module into `g_es.w_src` (disjoint from JS execution frames).
+    let from = g_es.w_src.len;
+    g_es.w_src.append(wbytes);
+    if g_es.w_tags.len == 0 {
+        g_es.v_lt.clear();
+        g_es.v_lt.push(T_EXTERNREF);
+        let t = w_make_type(g_es, 1);
+        g_es.w_tags.push(t);
+    }
+    let mid = w_module(g_es, from);
+    if mid < 0 {
+        out_err.append("invalid pure-Wasm module: ");
+        out_err.append(g_es.w_msg[..]);
+        return false;
+    }
+    let inst = w_inst_new(g_es, mid);
+    // Link any `dd::log` import as a no-op host function.
+    let m = g_es.w_mods[mid];
+    for i in m.nimps {
+        let imp = g_es.w_imps[m.imps + i];
+        var mname: u8[>..] = [];
+        var fname: u8[>..] = [];
+        str_utf8(g_es, imp.m, mname);
+        str_utf8(g_es, imp.n, fname);
+        if imp.kind == 0 && mname[..] == "dd" && fname[..] == "log" {
+            let ty = imp.idx;
+            let ps, rs = w_type_slots(g_es, ty);
+            let noop = def_fn(g_es, g_es.global, "__dd_wasm_noop", 2002, 2);
+            g_es.w_fns.push(WFn { ty: ty, ps: ps, rs: rs, host: v_obj(noop) });
+            let fid = g_es.w_fns.len - 1;
+            let _ok = w_link(g_es, inst, i, fid);
+        }
+    }
+    if !w_start(g_es, inst) {
+        out_err.append("pure-Wasm start function trapped");
+        return false;
+    }
+
+    var mem_id: i64 = -1;
+    var alloc_fn: i64 = -1;
+    var handle_fn: i64 = -1;
+    var fetch_fn: i64 = -1;
+    let ir = g_es.w_insts[inst];
+    for i in m.nexps {
+        let ex = g_es.w_exps[m.exps + i];
+        var ename: u8[>..] = [];
+        str_utf8(g_es, ex.n, ename);
+        if ex.kind == 2 && ename[..] == "memory" {
+            mem_id = g_es.w_links[ir.mems + ex.idx];
+        } else if ex.kind == 0 && ename[..] == "dd_alloc" {
+            alloc_fn = g_es.w_links[ir.funcs + ex.idx];
+        } else if ex.kind == 0 && ename[..] == "dd_handle" {
+            handle_fn = g_es.w_links[ir.funcs + ex.idx];
+        } else if ex.kind == 0 && ename[..] == "dd_fetch" {
+            fetch_fn = g_es.w_links[ir.funcs + ex.idx];
+        }
+    }
+    if mem_id < 0 || (handle_fn < 0 && fetch_fn < 0) {
+        out_err.append("pure-Wasm worker must export memory and dd_handle or dd_fetch");
+        return false;
+    }
+
+    // Build payload to copy into guest memory.
+    var payload: u8[>..] = [];
+    if fetch_fn >= 0 {
+        put_u32_le(payload, method.len as! u32);
+        put_u32_le(payload, url.len as! u32);
+        put_u32_le(payload, 0);
+        put_u32_le(payload, body.len as! u32);
+        payload.append(method);
+        payload.append(url);
+        payload.append(body);
+        let _hj = headers_json;
+    } else {
+        payload.append(body);
+    }
+
+    let saved_sp = g_es.w_sp;
+    var in_ptr: i64 = 0;
+    if alloc_fn >= 0 && payload.len > 0 {
+        if g_es.w_st.len < saved_sp + 64 { g_es.w_st.resize(saved_sp + 1024, 0); }
+        g_es.w_st[saved_sp] = payload.len as! u64;
+        g_es.w_sp = saved_sp + 1;
+        if !w_call(g_es, alloc_fn) {
+            g_es.w_sp = saved_sp;
+            out_err.append("dd_alloc trapped");
+            return false;
+        }
+        in_ptr = (g_es.w_st[saved_sp] & 0xffffffff) as! i64;
+        g_es.w_sp = saved_sp;
+    }
+
+    // Copy payload into guest Wasm linear memory.
+    let mem_rec = g_es.w_mems[mem_id];
+    let mem_off = mem_rec.start;
+    let mem_len = mem_rec.len;
+    if in_ptr < 0 || in_ptr + payload.len > mem_len {
+        out_err.append("dd_alloc returned out-of-bounds pointer");
+        return false;
+    }
+    for i in payload.len {
+        g_es.bytes[mem_off + in_ptr + i] = payload[i];
+    }
+
+    let target_fn = if fetch_fn >= 0 { fetch_fn } else { handle_fn };
+    if g_es.w_st.len < saved_sp + 64 { g_es.w_st.resize(saved_sp + 1024, 0); }
+    g_es.w_st[saved_sp] = in_ptr as! u64;
+    g_es.w_st[saved_sp + 1] = payload.len as! u64;
+    g_es.w_sp = saved_sp + 2;
+    if !w_call(g_es, target_fn) {
+        g_es.w_sp = saved_sp;
+        out_err.append("pure-Wasm worker execution trapped");
+        return false;
+    }
+    let packed = g_es.w_st[saved_sp];
+    g_es.w_sp = saved_sp;
+    let out_ptr: i64 = (packed & 0xffffffff) as! i64;
+    let out_len: i64 = ((packed >> 32) & 0xffffffff) as! i64;
+    let mem_rec2 = g_es.w_mems[mem_id];
+    let mem_off2 = mem_rec2.start;
+    let mem_len2 = mem_rec2.len;
+    if out_ptr < 0 || out_len < 0 || out_ptr + out_len > mem_len2 {
+        out_err.append("pure-Wasm worker returned out-of-bounds response slice");
+        return false;
+    }
+    let raw_out = g_es.bytes[mem_off2 + out_ptr..mem_off2 + out_ptr + out_len];
+    if fetch_fn >= 0 && raw_out.len >= 12 {
+        let st: i64 = get_u32_le(raw_out, 0);
+        let hcnt: i64 = get_u32_le(raw_out, 4);
+        let blen: i64 = get_u32_le(raw_out, 8);
+        var pos: i64 = 12;
+        out_status = st;
+        out_headers_json.push('[');
+        for hi in hcnt {
+            if pos + 8 > raw_out.len { break; }
+            let klen: i64 = get_u32_le(raw_out, pos);
+            let vlen: i64 = get_u32_le(raw_out, pos + 4);
+            pos += 8;
+            if pos + klen + vlen > raw_out.len { break; }
+            if hi > 0 { out_headers_json.push(','); }
+            out_headers_json.push('[');
+            json::format_string(out_headers_json, raw_out[pos..pos + klen]);
+            out_headers_json.push(',');
+            json::format_string(out_headers_json, raw_out[pos + klen..pos + klen + vlen]);
+            out_headers_json.push(']');
+            pos += klen + vlen;
+        }
+        out_headers_json.push(']');
+        if pos + blen <= raw_out.len {
+            out_body.append(raw_out[pos..pos + blen]);
+        }
+    } else {
+        out_status = 200;
+        out_headers_json.append("[[\"content-type\",\"application/octet-stream\"]]");
+        out_body.append(raw_out);
+    }
+    return true;
+}
+
+// --- Native host bridge called by JS `dd_web_runtime.js` ---
+recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64, construct: bool, nt: Val) -> Val, bool {
+    let _f = f;
+    let _t = this;
+    let _c = construct;
+    let _n = nt;
+    if (id >= 1464 && id <= 1472) || (id >= 1500 && id <= 1505) {
+        return native_bytes(es, id, ab, argc);
+    }
+    if id >= 1540 && id <= 1564 {
+        return native_wasm(es, id, ab, argc);
+    }
+    if id == 2010 {
+        // $.utf8Encode(str, abProto) -> ArrayBuffer
+        let a0 = arg(es, ab, argc, 0);
+        let a1 = arg(es, ab, argc, 1);
+        var raw: u8[>..] = [];
+        js_val_to_utf8(es, a0, raw);
+        let o = buffer_new(es, raw.len, a1.r);
+        let dst = es.objs[o].a;
+        for i in raw.len { es.bytes[dst + i] = raw[i]; }
+        return v_obj(o), true;
+    }
+    if id == 2011 {
+        // $.utf8Decode(ab, off, len) -> string
+        let a0 = arg(es, ab, argc, 0);
+        let a1 = arg(es, ab, argc, 1);
+        let a2 = arg(es, ab, argc, 2);
+        if a0.k != VK_OBJ || es.objs[a0.r].cls != OC_BUFFER { return v_str(A_EMPTY), true; }
+        let base = es.objs[a0.r].a;
+        let blen = es.objs[a0.r].b;
+        var off = a1.n as! i64;
+        var n = a2.n as! i64;
+        if off < 0 { off = 0; }
+        if n < 0 { n = 0; }
+        if off + n > blen { n = blen - off; if n < 0 { n = 0; } }
+        var tmp: u8[>..] = [];
+        tmp.append(es.bytes[base + off..base + off + n]);
+        return fresh_text_result(es, str_new(es, tmp[..])), true;
+    }
+    if id == 2012 {
+        // $.bytesToBase64(ab, off, len) -> string
+        let a0 = arg(es, ab, argc, 0);
+        let a1 = arg(es, ab, argc, 1);
+        let a2 = arg(es, ab, argc, 2);
+        if a0.k != VK_OBJ || es.objs[a0.r].cls != OC_BUFFER { return v_str(A_EMPTY), true; }
+        let base = es.objs[a0.r].a;
+        let blen = es.objs[a0.r].b;
+        var off = a1.n as! i64;
+        var n = a2.n as! i64;
+        if off < 0 { off = 0; }
+        if n < 0 { n = 0; }
+        if off + n > blen { n = blen - off; if n < 0 { n = 0; } }
+        var b64: u8[>..] = [];
+        base64::encode(b64, es.bytes[base + off..base + off + n]);
+        return fresh_text_result(es, str_new(es, b64[..])), true;
+    }
+    if id == 2013 {
+        // $.base64ToBytes(str, abProto) -> ArrayBuffer or null
+        let a0 = arg(es, ab, argc, 0);
+        let a1 = arg(es, ab, argc, 1);
+        var src: u8[>..] = [];
+        js_val_to_utf8(es, a0, src);
+        var clean: u8[>..] = [];
+        for i in src.len {
+            let c = src[i];
+            if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12 { continue; }
+            clean.push(c);
+        }
+        var raw: u8[>..] = [];
+        if clean.len > 0 && !base64::decode(raw, clean[..]) {
+            return v_null(), true;
+        }
+        let o = buffer_new(es, raw.len, a1.r);
+        let dst = es.objs[o].a;
+        for i in raw.len { es.bytes[dst + i] = raw[i]; }
+        return v_obj(o), true;
+    }
+    if id == 2002 {
+        return v_undef(), true;
+    }
+    if id == 2001 {
+        // __dd_compile_module(source, url)
+        let a0 = arg(es, ab, argc, 0);
+        if a0.k != VK_STR { return v_undef(), false; }
+        let start = es.src.len;
+        str_utf8(es, a0.r, es.src);
+        let end = es.src.len;
+        es.compile_world = 0;
+        let tmpl = compile_module_source(es, start, end);
+        if tmpl < 0 { return v_undef(), false; }
+        return v_obj(dd_module_value(es, tmpl)), true;
+    }
+    if id != 2000 { return v_undef(), true; }
+
+    let op = arg(es, ab, argc, 0).n as! i64;
+    let a1 = arg(es, ab, argc, 1);
+    let a2 = arg(es, ab, argc, 2);
+    let a3 = arg(es, ab, argc, 3);
+    let a4 = arg(es, ab, argc, 4);
+
+    if op == 1 {
+        // KV get(worker, binding, key)
+        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
+        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
+        var k: u8[>..] = []; js_val_to_utf8(es, a3, k);
+        var val: u8[>..] = [];
+        var enc: u8[>..] = [];
+        let rc = state_kv_get(g_storage, w[..], b[..], k[..], val, enc);
+        if rc <= 0 { return v_null(), true; }
+        var b64: u8[>..] = [];
+        base64::encode(b64, val[..]);
+        var out: u8[>..] = [];
+        out.append("{\"val_b64\":");
+        json::format_string(out, b64[..]);
+        out.append(",\"enc\":");
+        json::format_string(out, enc[..]);
+        out.push('}');
+        return v_str(str_new(es, out[..])), true;
+    }
+    if op == 2 {
+        // KV put(worker, binding, key, payload_json)
+        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
+        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
+        var k: u8[>..] = []; js_val_to_utf8(es, a3, k);
+        var pay: u8[>..] = []; js_val_to_utf8(es, a4, pay);
+        var doc: json::Node[>..] = [];
+        var dec: u8[>..] = [];
+        let root, err = json::parse(pay[..], doc, dec);
+        if err.len > 0 || !root { return v_bool(false), true; }
+        var val_bytes: u8[>..] = [];
+        var enc_s: u8[>..] = [];
+        let vn = json::member(root, "val_b64");
+        if vn {
+            let vb, okv = json::as_string(vn);
+            if okv { let _d = base64::decode(val_bytes, vb); }
+        }
+        let en = json::member(root, "enc");
+        if en {
+            let es_s, oke = json::as_string(en);
+            if oke { enc_s.append(es_s); }
+        }
+        if enc_s.len == 0 { enc_s.append("text"); }
+        let ok = state_kv_put(g_storage, w[..], b[..], k[..], val_bytes[..], enc_s[..]);
+        return v_bool(ok), true;
+    }
+    if op == 3 {
+        // KV delete(worker, binding, key)
+        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
+        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
+        var k: u8[>..] = []; js_val_to_utf8(es, a3, k);
+        return v_bool(state_kv_delete(g_storage, w[..], b[..], k[..])), true;
+    }
+    if op == 4 {
+        // KV list(worker, binding, opts_json)
+        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
+        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
+        var opts: u8[>..] = []; js_val_to_utf8(es, a3, opts);
+        var prefix: u8[>..] = [];
+        var cursor: u8[>..] = [];
+        var limit: i64 = 1000;
+        var doc: json::Node[>..] = [];
+        var dec: u8[>..] = [];
+        let root, err = json::parse(opts[..], doc, dec);
+        if err.len == 0 && root {
+            let pn = json::member(root, "prefix");
+            if pn { let s, ok = json::as_string(pn); if ok { prefix.append(s); } }
+            let cn = json::member(root, "cursor");
+            if cn { let s, ok = json::as_string(cn); if ok { cursor.append(s); } }
+            let ln = json::member(root, "limit");
+            if ln { let n, ok = json::as_i64(ln); if ok { limit = n; } }
+        }
+        var out: u8[>..] = [];
+        if !state_kv_list_json(g_storage, w[..], b[..], prefix[..], limit, cursor[..], out) {
+            return v_null(), true;
+        }
+        return v_str(str_new(es, out[..])), true;
+    }
+    if op == 5 {
+        // Memory load snapshot(worker, binding, entity)
+        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
+        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
+        var e: u8[>..] = []; js_val_to_utf8(es, a3, e);
+        var out: u8[>..] = [];
+        if !state_mem_load_snapshot_json(g_storage, w[..], b[..], e[..], out) {
+            return v_null(), true;
+        }
+        return v_str(str_new(es, out[..])), true;
+    }
+    if op == 6 {
+        // Memory get idempotency command(worker, binding, entity, idem_key)
+        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
+        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
+        var e: u8[>..] = []; js_val_to_utf8(es, a3, e);
+        var k: u8[>..] = []; js_val_to_utf8(es, a4, k);
+        var blob: u8[>..] = [];
+        let rc = state_mem_get_command(g_storage, w[..], b[..], e[..], k[..], blob);
+        if rc <= 0 { return v_null(), true; }
+        return v_str(str_new(es, blob[..])), true;
+    }
+    if op == 7 {
+        // Memory commit(worker, binding, entity, commit_json)
+        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
+        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
+        var e: u8[>..] = []; js_val_to_utf8(es, a3, e);
+        var pay: u8[>..] = []; js_val_to_utf8(es, a4, pay);
+        var doc: json::Node[>..] = [];
+        var dec: u8[>..] = [];
+        let root, err = json::parse(pay[..], doc, dec);
+        if err.len > 0 || !root { return v_str(str_new(es, "{\"status\":0}")), true; }
+        // Extract ops array slice directly from JSON text or re-serialize ops.
+        var ops_json: u8[>..] = [];
+        ops_json.push('[');
+        let ops_n = json::member(root, "ops");
+        if ops_n {
+            var cur .= ops_n.first;
+            var first = true;
+            while cur {
+                if !first { ops_json.push(','); }
+                first = false;
+                ops_json.append("{\"op\":");
+                let on = json::member(cur, "op");
+                if on { let s, _ok = json::as_string(on); json::format_string(ops_json, s); } else { ops_json.append("\"\""); }
+                ops_json.append(",\"k\":");
+                let kn = json::member(cur, "k");
+                if kn { let s, _ok = json::as_string(kn); json::format_string(ops_json, s); } else { ops_json.append("\"\""); }
+                let vn = json::member(cur, "v");
+                if vn {
+                    ops_json.append(",\"v\":");
+                    let s, _ok = json::as_string(vn);
+                    json::format_string(ops_json, s);
+                }
+                let en = json::member(cur, "e");
+                if en {
+                    ops_json.append(",\"e\":");
+                    let s, _ok = json::as_string(en);
+                    json::format_string(ops_json, s);
+                }
+                ops_json.push('}');
+                cur .= cur.next;
+            }
+        }
+        ops_json.push(']');
+
+        var idem_key: u8[>..] = [];
+        var idem_res: u8[>..] = [];
+        let ikn = json::member(root, "idem_key");
+        if ikn { let s, ok = json::as_string(ikn); if ok { idem_key.append(s); } }
+        let irn = json::member(root, "idem_result");
+        if irn { let s, ok = json::as_string(irn); if ok { idem_res.append(s); } }
+
+        var replay: u8[>..] = [];
+        let st = state_mem_commit(g_storage, w[..], b[..], e[..], ops_json[..], idem_key.len > 0, idem_key[..], idem_res[..], "[]", replay);
+        var out: u8[>..] = [];
+        out.append("{\"status\":");
+        format_int(out, st);
+        if st == 2 {
+            out.append(",\"replay\":");
+            json::format_string(out, replay[..]);
+        }
+        out.push('}');
+        return v_str(str_new(es, out[..])), true;
+    }
+    if op == 8 {
+        // Cache get(ns, key)
+        var ns: u8[>..] = []; js_val_to_utf8(es, a1, ns);
+        var k: u8[>..] = []; js_val_to_utf8(es, a2, k);
+        var out: u8[>..] = [];
+        let rc = cache_get_json(g_storage, ns[..], k[..], out);
+        if rc <= 0 { return v_null(), true; }
+        return v_str(str_new(es, out[..])), true;
+    }
+    if op == 9 {
+        // Cache put(ns, key, payload_json)
+        var ns: u8[>..] = []; js_val_to_utf8(es, a1, ns);
+        var k: u8[>..] = []; js_val_to_utf8(es, a2, k);
+        var pay: u8[>..] = []; js_val_to_utf8(es, a3, pay);
+        var doc: json::Node[>..] = [];
+        var dec: u8[>..] = [];
+        let root, err = json::parse(pay[..], doc, dec);
+        if err.len > 0 || !root { return v_bool(false), true; }
+        var status: i64 = 200;
+        let sn = json::member(root, "status");
+        if sn { let n, ok = json::as_i64(sn); if ok { status = n; } }
+        var vary: u8[>..] = [];
+        let vn = json::member(root, "vary");
+        if vn { let s, ok = json::as_string(vn); if ok { vary.append(s); } }
+        var exp_ms: i64 = 0;
+        let en = json::member(root, "expires_at_ms");
+        if en { let n, ok = json::as_i64(en); if ok { exp_ms = n; } }
+        var body: u8[>..] = [];
+        let bn = json::member(root, "body_b64");
+        if bn { let s, ok = json::as_string(bn); if ok { let _d = base64::decode(body, s); } }
+        // Re-serialize headers object cleanly.
+        var hdr_json: u8[>..] = [];
+        let hn = json::member(root, "headers");
+        if hn {
+            hdr_json.append("{\"pairs\":[");
+            let pairs_n = json::member(hn, "pairs");
+            if pairs_n {
+                var pc .= pairs_n.first;
+                var first = true;
+                while pc {
+                    if !first { hdr_json.push(','); }
+                    first = false;
+                    hdr_json.push('[');
+                    let f0 .= pc.first;
+                    if f0 {
+                        let s0, _ok0 = json::as_string(f0);
+                        json::format_string(hdr_json, s0);
+                        hdr_json.push(',');
+                        let f1 .= f0.next;
+                        if f1 { let s1, _ok1 = json::as_string(f1); json::format_string(hdr_json, s1); }
+                        else { hdr_json.append("\"\""); }
+                    }
+                    hdr_json.push(']');
+                    pc .= pc.next;
+                }
+            }
+            hdr_json.append("],\"__req_vary\":{");
+            let rv = json::member(hn, "__req_vary");
+            if rv {
+                var rc .= rv.first;
+                var first = true;
+                while rc {
+                    if !first { hdr_json.push(','); }
+                    first = false;
+                    json::format_key(hdr_json, rc.key);
+                    let vs, _okv = json::as_string(rc);
+                    json::format_string(hdr_json, vs);
+                    rc .= rc.next;
+                }
+            }
+            hdr_json.append("}}");
+        } else {
+            hdr_json.append("{\"pairs\":[],\"__req_vary\":{}}");
+        }
+        return v_bool(cache_put(g_storage, ns[..], k[..], status, hdr_json[..], body[..], vary[..], exp_ms)), true;
+    }
+    if op == 10 {
+        // Cache delete(ns, key)
+        var ns: u8[>..] = []; js_val_to_utf8(es, a1, ns);
+        var k: u8[>..] = []; js_val_to_utf8(es, a2, k);
+        return v_bool(cache_delete(g_storage, ns[..], k[..])), true;
+    }
+    if op == 11 {
+        // Outbound fetch(req_json)
+        var pay: u8[>..] = []; js_val_to_utf8(es, a1, pay);
+        var doc: json::Node[>..] = [];
+        var dec: u8[>..] = [];
+        let root, err = json::parse(pay[..], doc, dec);
+        if err.len > 0 || !root { return v_str(str_new(es, "{\"error\":\"invalid fetch payload\"}")), true; }
+        var method: u8[>..] = [];
+        var url: u8[>..] = [];
+        var follow = true;
+        var body: u8[>..] = [];
+        let mn = json::member(root, "method");
+        if mn { let s, ok = json::as_string(mn); if ok { method.append(s); } }
+        if method.len == 0 { method.append("GET"); }
+        let un = json::member(root, "url");
+        if un { let s, ok = json::as_string(un); if ok { url.append(s); } }
+        let fn_n = json::member(root, "follow_redirects");
+        if fn_n { let bv, ok = json::as_bool(fn_n); if ok { follow = bv; } }
+        let bn = json::member(root, "body_b64");
+        if bn { let s, ok = json::as_string(bn); if ok { let _d = base64::decode(body, s); } }
+
+        var frame: u8[>..] = [];
+        put_bytes_u32(frame, method[..]);
+        put_bytes_u32(frame, url[..]);
+        put_u32_le(frame, 30000);
+        frame.push(if follow { 1 } else { 0 });
+        var hcount: u32 = 0;
+        let hn = json::member(root, "headers");
+        if hn {
+            var cur .= hn.first;
+            while cur { hcount += 1; cur .= cur.next; }
+        }
+        put_u32_le(frame, hcount);
+        if hn {
+            var cur .= hn.first;
+            while cur {
+                let f0 .= cur.first;
+                if f0 {
+                    let s0, _ok0 = json::as_string(f0);
+                    put_bytes_u32(frame, s0);
+                    let f1 .= f0.next;
+                    if f1 { let s1, _ok1 = json::as_string(f1); put_bytes_u32(frame, s1); }
+                    else { put_bytes_u32(frame, ""); }
+                }
+                cur .= cur.next;
+            }
+        }
+        put_bytes_u32(frame, body[..]);
+
+        var resp_raw: u8[>..] = [];
+        let rc = dd_http_request(frame[..], resp_raw);
+        var out: u8[>..] = [];
+        if rc < 0 {
+            out.append("{\"error\":");
+            json::format_string(out, resp_raw[..]);
+            out.push('}');
+            return v_str(str_new(es, out[..])), true;
+        }
+        var off: i64 = 0;
+        let st: i64 = get_u32_le(resp_raw[..], off); off += 4;
+        let ulen: i64 = get_u32_le(resp_raw[..], off); off += 4;
+        let furl = resp_raw[off..off + ulen]; off += ulen;
+        let rhc: i64 = get_u32_le(resp_raw[..], off); off += 4;
+        out.append("{\"status\":");
+        format_int(out, st);
+        out.append(",\"url\":");
+        json::format_string(out, furl);
+        out.append(",\"headers\":[");
+        for hi in rhc {
+            if hi > 0 { out.push(','); }
+            let klen: i64 = get_u32_le(resp_raw[..], off); off += 4;
+            let kb = resp_raw[off..off + klen]; off += klen;
+            let vlen: i64 = get_u32_le(resp_raw[..], off); off += 4;
+            let vb = resp_raw[off..off + vlen]; off += vlen;
+            out.push('[');
+            json::format_string(out, kb);
+            out.push(',');
+            json::format_string(out, vb);
+            out.push(']');
+        }
+        let rblen: i64 = get_u32_le(resp_raw[..], off); off += 4;
+        let rbody = resp_raw[off..off + rblen];
+        var rb64: u8[>..] = [];
+        base64::encode(rb64, rbody);
+        out.append("],\"body_b64\":");
+        json::format_string(out, rb64[..]);
+        out.push('}');
+        return v_str(str_new(es, out[..])), true;
+    }
+    if op == 12 {
+        // Return target pure-Wasm worker bytecode for JS-side WebAssembly invocation
+        var target: u8[>..] = []; js_val_to_utf8(es, a1, target);
+        let idx = rt_find_worker(target[..]);
+        if idx < 0 { return v_str(str_new(es, "{\"error\":\"target worker not found\"}")), true; }
+        let rec = g_rt.workers[idx];
+        if !rec.is_wasm {
+            return v_str(str_new(es, "{\"error\":\"target worker is not a pure-Wasm worker\"}")), true;
+        }
+        var b64: u8[>..] = [];
+        base64::encode(b64, g_rt.wasm_buf[rec.wasm_off..rec.wasm_off + rec.wasm_len]);
+        var out: u8[>..] = [];
+        out.append("{\"dep_id\":");
+        json::format_string(out, g_rt.str_buf[rec.dep_off..rec.dep_off + rec.dep_len]);
+        out.append(",\"wasm_b64\":");
+        json::format_string(out, b64[..]);
+        out.push('}');
+        return v_str(str_new(es, out[..])), true;
+    }
+    if op == 13 {
+        // Crypto op(sub_op, payload_b64)
+        let sub = a1.n as! i64;
+        var pb64: u8[>..] = []; js_val_to_utf8(es, a2, pb64);
+        var payload: u8[>..] = [];
+        if !base64::decode(payload, pb64[..]) { return v_null(), true; }
+        var raw_out: u8[>..] = [];
+        if dd_crypto_op(sub, payload[..], raw_out) != 0 { return v_null(), true; }
+        var b64: u8[>..] = [];
+        base64::encode(b64, raw_out[..]);
+        return v_str(str_new(es, b64[..])), true;
+    }
+    if op == 14 {
+        // Random bytes(count) -> b64
+        let n = a1.n as! i64;
+        if n <= 0 || n > 65536 { return v_str(str_new(es, "")), true; }
+        var raw: u8[>..] = [];
+        raw.resize(n, 0);
+        let _ok = random_bytes(raw[..]);
+        var b64: u8[>..] = [];
+        base64::encode(b64, raw[..]);
+        return v_str(str_new(es, b64[..])), true;
+    }
+    if op == 15 {
+        // Console log(level, message)
+        var lvl: u8[>..] = []; js_val_to_utf8(es, a1, lvl);
+        var msg: u8[>..] = []; js_val_to_utf8(es, a2, msg);
+        rt_record_console(lvl[..], msg[..]);
+        return v_undef(), true;
+    }
+    if op == 16 {
+        // WebSocket op(sub, a2, a3, a4)
+        var sub: u8[>..] = []; js_val_to_utf8(es, a1, sub);
+        if sub[..] == "accept" {
+            var w: u8[>..] = []; js_val_to_utf8(es, a2, w);
+            var b: u8[>..] = []; js_val_to_utf8(es, a3, b);
+            var ent: u8[>..] = []; js_val_to_utf8(es, a4, ent);
+            var sid: u8[>..] = [];
+            sid.append("ws-");
+            format_int(sid, g_rt.ws_seq);
+            g_rt.ws_seq += 1;
+            let ioff = g_rt.ws_buf.len; g_rt.ws_buf.append(sid[..]);
+            let woff = g_rt.ws_buf.len; g_rt.ws_buf.append(w[..]);
+            let boff = g_rt.ws_buf.len; g_rt.ws_buf.append(b[..]);
+            let eoff = g_rt.ws_buf.len; g_rt.ws_buf.append(ent[..]);
+            g_rt.ws_sessions.push(WsSessionRec {
+                open: true,
+                id_off: ioff, id_len: sid.len,
+                conn_handle: g_rt.ws_pending_conn,
+                worker_off: woff, worker_len: w.len,
+                binding_off: boff, binding_len: b.len,
+                entity_off: eoff, entity_len: ent.len,
+            });
+            return v_str(str_new(es, sid[..])), true;
+        }
+        if sub[..] == "list" {
+            var w: u8[>..] = []; js_val_to_utf8(es, a2, w);
+            var b: u8[>..] = []; js_val_to_utf8(es, a3, b);
+            var ent: u8[>..] = []; js_val_to_utf8(es, a4, ent);
+            var out: u8[>..] = [];
+            out.push('[');
+            var first = true;
+            for i in g_rt.ws_sessions.len {
+                let s = g_rt.ws_sessions[i];
+                if !s.open { continue; }
+                if g_rt.ws_buf[s.worker_off..s.worker_off + s.worker_len] == w[..]
+                    && g_rt.ws_buf[s.binding_off..s.binding_off + s.binding_len] == b[..]
+                    && g_rt.ws_buf[s.entity_off..s.entity_off + s.entity_len] == ent[..] {
+                    if !first { out.push(','); }
+                    first = false;
+                    json::format_string(out, g_rt.ws_buf[s.id_off..s.id_off + s.id_len]);
+                }
+            }
+            out.push(']');
+            return v_str(str_new(es, out[..])), true;
+        }
+        if sub[..] == "send_text" || sub[..] == "send_bin" || sub[..] == "close" {
+            var hid: u8[>..] = []; js_val_to_utf8(es, a2, hid);
+            var d3: u8[>..] = []; js_val_to_utf8(es, a3, d3);
+            var d4: u8[>..] = []; js_val_to_utf8(es, a4, d4);
+            for i in g_rt.ws_sessions.len {
+                let s = g_rt.ws_sessions[i];
+                if !s.open { continue; }
+                if g_rt.ws_buf[s.id_off..s.id_off + s.id_len] == hid[..] {
+                    if sub[..] == "close" {
+                        let code, ok_c = parse_i64_decimal(d3[..]);
+                        let ccode = if ok_c { code } else { 1000 };
+                        let off = g_rt.ws_out_buf.len;
+                        g_rt.ws_out_buf.append(d4[..]);
+                        g_rt.ws_out.push(WsOutAction { conn_handle: s.conn_handle, kind: 3, code: ccode, data_off: off, data_len: d4.len });
+                        g_rt.ws_sessions[i].open = false;
+                    } else if sub[..] == "send_bin" {
+                        var raw: u8[>..] = [];
+                        let _ok = base64::decode(raw, d3[..]);
+                        let off = g_rt.ws_out_buf.len;
+                        g_rt.ws_out_buf.append(raw[..]);
+                        g_rt.ws_out.push(WsOutAction { conn_handle: s.conn_handle, kind: 2, code: 0, data_off: off, data_len: raw.len });
+                    } else {
+                        let off = g_rt.ws_out_buf.len;
+                        g_rt.ws_out_buf.append(d3[..]);
+                        g_rt.ws_out.push(WsOutAction { conn_handle: s.conn_handle, kind: 1, code: 0, data_off: off, data_len: d3.len });
+                    }
+                    break;
+                }
+            }
+            return v_undef(), true;
+        }
+        return v_undef(), true;
+    }
+    if op == 17 {
+        // Asset fetch(worker, path)
+        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
+        var path: u8[>..] = []; js_val_to_utf8(es, a2, path);
+        let idx = rt_find_worker(w[..]);
+        var st: i64 = 404;
+        var hdrs: u8[>..] = [];
+        var body: u8[>..] = [];
+        if idx < 0 || !rt_lookup_asset(idx, path[..], st, hdrs, body) {
+            return v_str(str_new(es, "{\"found\":false}")), true;
+        }
+        var b64: u8[>..] = [];
+        base64::encode(b64, body[..]);
+        var out: u8[>..] = [];
+        out.append("{\"found\":true,\"status\":");
+        format_int(out, st);
+        out.append(",\"headers\":[");
+        var pos: i64 = 0;
+        var first = true;
+        while pos < hdrs.len {
+            var nl = find_byte(hdrs[..], '\n', pos);
+            if nl < 0 { nl = hdrs.len; }
+            let line = ascii_trim(hdrs[pos..nl]);
+            let col = find_byte(line, ':', 0);
+            if col > 0 {
+                if !first { out.push(','); }
+                first = false;
+                out.push('[');
+                json::format_string(out, ascii_trim(line[..col]));
+                out.push(',');
+                json::format_string(out, ascii_trim(line[col + 1..]));
+                out.push(']');
+            }
+            pos = nl + 1;
+        }
+        out.append("],\"body_b64\":");
+        json::format_string(out, b64[..]);
+        out.push('}');
+        return v_str(str_new(es, out[..])), true;
+    }
+    if op == 18 {
+        // Lookup active worker info for service binding
+        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
+        let idx = rt_find_worker(w[..]);
+        if idx < 0 { return v_null(), true; }
+        let entry = g_rt.workers[idx];
+        var out: u8[>..] = [];
+        out.append("{\"is_wasm\":");
+        json::format_bool(out, entry.is_wasm);
+        out.append(",\"key\":");
+        json::format_string(out, g_rt.str_buf[entry.key_off..entry.key_off + entry.key_len]);
+        out.push('}');
+        return v_str(str_new(es, out[..])), true;
+    }
+    if op == 21 {
+        // Streaming response metadata ready: (streamId, meta_json)
+        let sid = a1.n as! i64;
+        var meta: u8[>..] = []; js_val_to_utf8(es, a2, meta);
+        let off = g_rt.stream_out_buf.len;
+        g_rt.stream_out_buf.append(meta[..]);
+        g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: 1, data_off: off, data_len: meta.len });
+        return v_undef(), true;
+    }
+    if op == 22 {
+        // Streaming response body chunk: (streamId, chunk_b64, done_str)
+        let sid = a1.n as! i64;
+        var b64: u8[>..] = []; js_val_to_utf8(es, a2, b64);
+        var done_s: u8[>..] = []; js_val_to_utf8(es, a3, done_s);
+        if done_s[..] == "1" {
+            g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: 3, data_off: 0, data_len: 0 });
+        } else if b64.len > 0 {
+            var raw: u8[>..] = [];
+            let _ok = base64::decode(raw, b64[..]);
+            if raw.len > 0 {
+                let off = g_rt.stream_out_buf.len;
+                g_rt.stream_out_buf.append(raw[..]);
+                g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: 2, data_off: off, data_len: raw.len });
+            }
+        }
+        return v_undef(), true;
+    }
+    if op == 23 {
+        // Streaming fetch settled: (streamId, workerName)
+        var wn: u8[>..] = []; js_val_to_utf8(es, a2, wn);
+        let widx = rt_find_worker(wn[..]);
+        if widx >= 0 && g_rt.workers[widx].inflight_total > 0 {
+            g_rt.workers[widx].inflight_total -= 1;
+        }
+        if g_rt.active_streams > 0 { g_rt.active_streams -= 1; }
+        return v_undef(), true;
+    }
+    if op == 24 {
+        // Streaming fetch error: (streamId, err_msg)
+        let sid = a1.n as! i64;
+        var em: u8[>..] = []; js_val_to_utf8(es, a2, em);
+        let off = g_rt.stream_out_buf.len;
+        g_rt.stream_out_buf.append(em[..]);
+        g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: 4, data_off: off, data_len: em.len });
+        return v_undef(), true;
+    }
+    return v_undef(), true;
+}
+
+// --- Runtime lifecycle & execution ---
+fn rt_init(data_dir: const u8[:], in_memory: bool, dev_mode: bool) -> bool {
+    g_rt.dev_mode = dev_mode;
+    if !storage_init(g_storage, data_dir, in_memory) {
+        return false;
+    }
+    es_init(g_es);
+    g_es.gc_host = true;
+    host_clock(g_es);
+    let _v, ok = run_script_text(g_es, WEB_RUNTIME_JS);
+    if !ok {
+        let mark = g_es.ibuf.len;
+        exception_text(g_es, g_es.exc);
+        write_stderr("dd_worker: failed to initialize web runtime prelude: ");
+        write_stderr(g_es.ibuf[mark..]);
+        write_stderr("\n");
+        g_es.ibuf.resize(mark);
+        return false;
+    }
+    let roots = g_es.objs.len;
+    gc_init(g_es, roots);
+    g_rt.initialized = true;
+    return true;
+}
+
+fn rt_pump_es_until_done() -> bool {
+    var guard_n: i64 = 0;
+    while guard_n < 10000 {
+        run_microtasks(g_es);
+        let done_v, ok_d = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_last_done"));
+        if ok_d && truthy(g_es, done_v) { return true; }
+        // Advance pending JS timers if any.
+        run_event_loop(g_es, 5000);
+        let done_v2, ok_d2 = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_last_done"));
+        if ok_d2 && truthy(g_es, done_v2) { return true; }
+        guard_n += 1;
+        // If there are no active timers left, break to avoid infinite spin.
+        var has_timer = false;
+        for t in g_es.timers { if t.live { has_timer = true; break; } }
+        if !has_timer { break; }
+    }
+    let done_v3, ok_d3 = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_last_done"));
+    return ok_d3 && truthy(g_es, done_v3);
+}
+
+fn rt_read_es_global_str(name: const u8[:], out: u8[>..]&) {
+    let v, ok = get(g_es, v_obj(g_es.global), atom(g_es, name));
+    if ok && v.k == VK_STR {
+        str_utf8(g_es, v.r, out);
+    }
+}
+
+fn rt_activate_worker_in_memory(
+    name: const u8[:],
+    dep_id: const u8[:],
+    source: const u8[:],
+    config_json: const u8[:],
+    assets_json: const u8[:],
+    server_modules_json: const u8[:],
+    asset_headers: const u8[:],
+    temporary: bool,
+    expires_at_ms: i64,
+    err_out: u8[>..]&,
+) -> bool {
+    // Detect pure Wasm worker: empty source + 1 CompiledWasm server module.
+    var is_wasm = false;
+    var wasm_bytes: u8[>..] = [];
+    if ascii_trim(source).len == 0 && server_modules_json.len > 2 {
+        var mdoc: json::Node[>..] = [];
+        var mdec: u8[>..] = [];
+        let mroot, merr = json::parse(server_modules_json, mdoc, mdec);
+        if merr.len == 0 && mroot {
+            let first .= mroot.first;
+            if first && !first.next {
+                let tn = json::member(first, "type");
+                var kind_s: u8[>..] = [];
+                if tn { let s, ok = json::as_string(tn); if ok { kind_s.append(s); } }
+                if kind_s[..] == "CompiledWasm" || kind_s[..] == "wasm" || kind_s[..] == "compiledwasm" {
+                    let cn = json::member(first, "content_base64");
+                    if cn {
+                        let b64, okb = json::as_string(cn);
+                        if okb && base64::decode(wasm_bytes, b64) && wasm_bytes.len >= 8 && wasm_bytes[0] == 0 && wasm_bytes[1] == 'a' && wasm_bytes[2] == 's' && wasm_bytes[3] == 'm' {
+                            is_wasm = true;
+                        } else {
+                            err_out.append("invalid pure-Wasm module binary");
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    var is_public = false;
+    var cache_enabled = false;
+    if config_json.len > 0 {
+        var cdoc: json::Node[>..] = [];
+        var cdec: u8[>..] = [];
+        let croot, cerr = json::parse(config_json, cdoc, cdec);
+        if cerr.len == 0 && croot {
+            let pn = json::member(croot, "public");
+            if pn { let b, ok = json::as_bool(pn); if ok { is_public = b; } }
+            let cn = json::member(croot, "cache");
+            if cn {
+                let en = json::member(cn, "enabled");
+                if en { let b, ok = json::as_bool(en); if ok { cache_enabled = b; } }
+            }
+        }
+    }
+
+    var key: u8[>..] = [];
+    key.append(name);
+    key.push('@');
+    key.append(dep_id);
+
+    if !is_wasm {
+        // Validate & load JS worker into Goose ES VM.
+        host_clock(g_es);
+        let load_fn, ok_fn = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_load_worker"));
+        if !ok_fn || load_fn.k != VK_OBJ {
+            err_out.append("internal error: __dd_load_worker missing");
+            return false;
+        }
+        let base = g_es.sp;
+        push(g_es, load_fn);
+        push(g_es, v_undef());
+        push(g_es, v_str(str_new(g_es, key[..])));
+        push(g_es, v_str(str_new(g_es, source)));
+        push(g_es, v_str(str_new(g_es, config_json)));
+        push(g_es, v_str(str_new(g_es, server_modules_json)));
+        let _r, call_ok = call_at(g_es, base + 2, 4);
+        g_es.sp = base;
+        if !call_ok {
+            err_out.append("failed to invoke worker loader");
+            return false;
+        }
+        let done = rt_pump_es_until_done();
+        var load_err: u8[>..] = [];
+        rt_read_es_global_str("__dd_last_error", load_err);
+        if !done || load_err.len > 0 {
+            if load_err.len > 0 { err_out.append(load_err[..]); }
+            else { err_out.append("worker module failed to initialize"); }
+            return false;
+        }
+    }
+
+    let noff, nlen = rt_push_str(name);
+    let doff, dlen = rt_push_str(dep_id);
+    let koff, klen = rt_push_str(key[..]);
+    let coff, clen = rt_push_str(config_json);
+    let aoff, alen = rt_push_str(assets_json);
+    let hoff, hlen = rt_push_str(asset_headers);
+    let woff = g_rt.wasm_buf.len;
+    if is_wasm { g_rt.wasm_buf.append(wasm_bytes[..]); }
+
+    let existing = rt_find_worker(name);
+    if existing >= 0 {
+        let prev = g_rt.workers[existing];
+        g_rt.workers[existing] = WorkerEntry {
+            active: true,
+            name_off: noff, name_len: nlen,
+            dep_off: doff, dep_len: dlen,
+            key_off: koff, key_len: klen,
+            cfg_off: coff, cfg_len: clen,
+            assets_off: aoff, assets_len: alen,
+            hdrs_off: hoff, hdrs_len: hlen,
+            wasm_off: woff, wasm_len: wasm_bytes.len,
+            is_wasm: is_wasm,
+            is_public: is_public,
+            cache_enabled: cache_enabled,
+            temporary: temporary,
+            expires_at_ms: expires_at_ms,
+            generation: prev.generation + 1,
+            listener_handle: prev.listener_handle,
+            listener_port: prev.listener_port,
+            reuse_count: prev.reuse_count,
+            spawn_count: prev.spawn_count + 1,
+        };
+    } else {
+        g_rt.workers.push(WorkerEntry {
+            active: true,
+            name_off: noff, name_len: nlen,
+            dep_off: doff, dep_len: dlen,
+            key_off: koff, key_len: klen,
+            cfg_off: coff, cfg_len: clen,
+            assets_off: aoff, assets_len: alen,
+            hdrs_off: hoff, hdrs_len: hlen,
+            wasm_off: woff, wasm_len: wasm_bytes.len,
+            is_wasm: is_wasm,
+            is_public: is_public,
+            cache_enabled: cache_enabled,
+            temporary: temporary,
+            expires_at_ms: expires_at_ms,
+            generation: 1,
+            listener_handle: -1,
+            listener_port: 0,
+            reuse_count: 0,
+            spawn_count: 1,
+        });
+    }
+    return true;
+}
+
+fn rt_restore_from_storage() {
+    var res = SqlResult {};
+    if !ctrl_load_active_deployments(g_storage, res) { return; }
+    for r in res.row_count {
+        let wname = sql_cell_bytes(res, r, 0);
+        let dep_id = sql_cell_bytes(res, r, 1);
+        let source = sql_cell_bytes(res, r, 2);
+        let cfg = sql_cell_bytes(res, r, 3);
+        let assets = sql_cell_bytes(res, r, 4);
+        let smods = sql_cell_bytes(res, r, 5);
+        var ahdrs: u8[>..] = [];
+        if !sql_cell_is_null(res, r, 6) { ahdrs.append(sql_cell_bytes(res, r, 6)); }
+        let temp = sql_cell_i64(res, r, 7) != 0;
+        var exp: i64 = 0;
+        if !sql_cell_is_null(res, r, 8) { exp = sql_cell_i64(res, r, 8); }
+        var err: u8[>..] = [];
+        if !rt_activate_worker_in_memory(wname, dep_id, source, cfg, assets, smods, ahdrs[..], temp, exp, err) {
+            g_rt.restore_failures += 1;
+        }
+    }
+}
+
+fn rt_deploy(
+    name: const u8[:],
+    source: const u8[:],
+    config_json: const u8[:],
+    assets_json: const u8[:],
+    server_modules_json: const u8[:],
+    has_asset_headers: bool,
+    asset_headers: const u8[:],
+    temporary: bool,
+    out_dep_id: u8[>..]&,
+    err_out: u8[>..]&,
+) -> i64 {
+    var dep_id: u8[>..] = [];
+    let exp_ms = if temporary { now_unix_ms() + 3600000 } else { 0 };
+    // Validate first by activating under a candidate id, then persist to Turso before finalizing.
+    var cand_id: u8[>..] = [];
+    uuid_v4(cand_id);
+    if !ctrl_save_deployment(g_storage, name, source, config_json, assets_json, server_modules_json, has_asset_headers, asset_headers, temporary, exp_ms, dep_id) {
+        err_out.append("failed to persist deployment");
+        return ERR_STORAGE_UNAVAILABLE;
+    }
+    if !rt_activate_worker_in_memory(name, dep_id[..], source, config_json, assets_json, server_modules_json, asset_headers, temporary, exp_ms, err_out) {
+        return ERR_BAD_REQUEST;
+    }
+    out_dep_id.append(dep_id[..]);
+    return ERR_OK;
+}
+
+fn rt_undeploy(name: const u8[:]) -> bool {
+    let idx = rt_find_worker(name);
+    if idx >= 0 {
+        g_rt.workers[idx].active = false;
+    }
+    let _n = ctrl_undeploy(g_storage, name);
+    return idx >= 0;
+}
+
+fn rt_rollback(name: const u8[:], dep_id: const u8[:], err_out: u8[>..]&) -> i64 {
+    let rc = ctrl_rollback(g_storage, name, dep_id);
+    if rc < 0 { err_out.append("storage rollback failed"); return ERR_STORAGE_UNAVAILABLE; }
+    if rc == 0 { err_out.append("deployment not found"); return ERR_NOT_FOUND; }
+    // Reload this worker's deployment from control.db.
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(p);
+    sqlp_text(p, dep_id);
+    if !sql_query(g_storage.control_db, "SELECT worker_name, deployment_id, source, config_json, assets_json, server_modules_json, asset_headers, temporary, expires_at_ms FROM deployments WHERE deployment_id = ?", p, res) || res.row_count == 0 {
+        err_out.append("deployment missing after rollback");
+        return ERR_INTERNAL;
+    }
+    var ahdrs: u8[>..] = [];
+    if !sql_cell_is_null(res, 0, 6) { ahdrs.append(sql_cell_bytes(res, 0, 6)); }
+    let temp = sql_cell_i64(res, 0, 7) != 0;
+    var exp: i64 = 0;
+    if !sql_cell_is_null(res, 0, 8) { exp = sql_cell_i64(res, 0, 8); }
+    if !rt_activate_worker_in_memory(
+        sql_cell_bytes(res, 0, 0),
+        sql_cell_bytes(res, 0, 1),
+        sql_cell_bytes(res, 0, 2),
+        sql_cell_bytes(res, 0, 3),
+        sql_cell_bytes(res, 0, 4),
+        sql_cell_bytes(res, 0, 5),
+        ahdrs[..],
+        temp,
+        exp,
+        err_out,
+    ) {
+        return ERR_RUNTIME;
+    }
+    return ERR_OK;
+}
+
+// --- Invoke a worker's fetch(request, env, ctx) ---
+fn rt_invoke_fetch(
+    worker_idx: i64,
+    method: const u8[:],
+    full_url: const u8[:],
+    req: const HttpRequest&,
+    conn_handle: i64,
+    out_status: i64&,
+    out_headers: u8[>..]&,
+    out_body: u8[>..]&,
+    out_ws_handle: u8[>..]&,
+    err_out: u8[>..]&,
+) -> bool {
+    let w = g_rt.workers[worker_idx];
+    let wname = g_rt.str_buf[w.name_off..w.name_off + w.name_len];
+    g_rt.workers[worker_idx].reuse_count += 1;
+
+    g_rt.active_worker_name.clear();
+    g_rt.active_worker_name.append(wname);
+    g_rt.ws_pending_conn = conn_handle;
+
+    if w.is_wasm {
+        var rh_json: u8[>..] = [];
+        let ok = rt_run_pure_wasm_worker(worker_idx, method, full_url, "[]", req.body[..], out_status, rh_json, out_body, err_out);
+        if ok {
+            var doc: json::Node[>..] = [];
+            var dec: u8[>..] = [];
+            let root, err = json::parse(rh_json[..], doc, dec);
+            if err.len == 0 && root {
+                var cur .= root.first;
+                while cur {
+                    let f0 .= cur.first;
+                    if f0 {
+                        let k, _ok0 = json::as_string(f0);
+                        let f1 .= f0.next;
+                        if f1 {
+                            let v, _ok1 = json::as_string(f1);
+                            out_headers.append(k);
+                            out_headers.append(": ");
+                            out_headers.append(v);
+                            out_headers.push('\n');
+                        }
+                    }
+                    cur .= cur.next;
+                }
+            }
+        }
+        g_rt.ws_pending_conn = -1;
+        return ok;
+    }
+
+    // Build request JSON payload for JS runtime.
+    var req_json: u8[>..] = [];
+    req_json.append("{\"method\":");
+    json::format_string(req_json, method);
+    req_json.append(",\"url\":");
+    json::format_string(req_json, full_url);
+    req_json.append(",\"headers\":[");
+    var dev_host: u8[>..] = [];
+    let has_dev_host = http_req_header(req, "x-dd-dev-request-host", dev_host) && dev_host.len > 0;
+    var hfirst = true;
+    for i in req.headers.len {
+        let h = req.headers[i];
+        let hn = req.hdr_buf[h.name_off..h.name_off + h.name_len];
+        let hv = req.hdr_buf[h.val_off..h.val_off + h.val_len];
+        // Strip internal dev transport headers (and loopback host when overridden) before passing to worker.
+        if hn == "x-dd-dev-request-url" || hn == "x-dd-dev-request-host" { continue; }
+        if has_dev_host && hn == "host" { continue; }
+        if !hfirst { req_json.push(','); }
+        hfirst = false;
+        req_json.push('[');
+        json::format_string(req_json, hn);
+        req_json.push(',');
+        json::format_string(req_json, hv);
+        req_json.push(']');
+    }
+    if has_dev_host {
+        if !hfirst { req_json.push(','); }
+        req_json.append("[\"host\",");
+        json::format_string(req_json, dev_host[..]);
+        req_json.push(']');
+    }
+    var b64: u8[>..] = [];
+    if req.body.len > 0 { base64::encode(b64, req.body[..]); }
+    req_json.append("],\"body_b64\":");
+    json::format_string(req_json, b64[..]);
+    req_json.push('}');
+
+    host_clock(g_es);
+    let inv_fn, ok_fn = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_invoke_fetch"));
+    if !ok_fn || inv_fn.k != VK_OBJ {
+        err_out.append("internal error: __dd_invoke_fetch missing");
+        g_rt.ws_pending_conn = -1;
+        return false;
+    }
+
+    let wkey = g_rt.str_buf[w.key_off..w.key_off + w.key_len];
+    let base = g_es.sp;
+    push(g_es, inv_fn);
+    push(g_es, v_undef());
+    push(g_es, v_str(str_new(g_es, wkey)));
+    push(g_es, v_str(str_new(g_es, wname)));
+    push(g_es, v_str(str_new(g_es, req_json[..])));
+    push(g_es, v_bool(g_rt.dev_mode));
+    let _r, call_ok = call_at(g_es, base + 2, 4);
+    g_es.sp = base;
+    if !call_ok {
+        err_out.append("failed to invoke worker fetch");
+        g_rt.ws_pending_conn = -1;
+        return false;
+    }
+
+    let done = rt_pump_es_until_done();
+    g_rt.ws_pending_conn = -1;
+
+    var inv_err: u8[>..] = [];
+    rt_read_es_global_str("__dd_last_error", inv_err);
+    if !done || inv_err.len > 0 {
+        if inv_err.len > 0 { err_out.append(inv_err[..]); }
+        else { err_out.append("worker fetch did not settle"); }
+        return false;
+    }
+
+    var res_json: u8[>..] = [];
+    rt_read_es_global_str("__dd_last_result", res_json);
+    var rdoc: json::Node[>..] = [];
+    var rdec: u8[>..] = [];
+    let rroot, rerr = json::parse(res_json[..], rdoc, rdec);
+    if rerr.len > 0 || !rroot {
+        err_out.append("invalid worker response envelope");
+        return false;
+    }
+    let stn = json::member(rroot, "status");
+    out_status = 200;
+    if stn { let n, ok = json::as_i64(stn); if ok { out_status = n; } }
+    let hdn = json::member(rroot, "headers");
+    if hdn {
+        var cur .= hdn.first;
+        while cur {
+            let f0 .= cur.first;
+            if f0 {
+                let k, _ok0 = json::as_string(f0);
+                let f1 .= f0.next;
+                if f1 {
+                    let v, _ok1 = json::as_string(f1);
+                    out_headers.append(k);
+                    out_headers.append(": ");
+                    out_headers.append(v);
+                    out_headers.push('\n');
+                }
+            }
+            cur .= cur.next;
+        }
+    }
+    let bn = json::member(rroot, "body_b64");
+    if bn {
+        let sb64, okb = json::as_string(bn);
+        if okb && sb64.len > 0 { let _d = base64::decode(out_body, sb64); }
+    }
+    let wsn = json::member(rroot, "ws_handle");
+    if wsn {
+        let sh, okw = json::as_string(wsn);
+        if okw && sh.len > 0 { out_ws_handle.append(sh); }
+    }
+    gc_idle(g_es);
+    return true;
+}
+
+// --- Invoke a worker's wake(event) for WebSocket messages & close ---
+fn rt_invoke_ws_wake(conn_handle: i64, ev_type: const u8[:], is_binary: bool, data: const u8[:], close_code: i64, close_reason: const u8[:]) {
+    var sess_idx: i64 = -1;
+    for i in g_rt.ws_sessions.len {
+        let s = g_rt.ws_sessions[i];
+        if s.open && s.conn_handle == conn_handle {
+            sess_idx = i;
+            break;
+        }
+    }
+    if sess_idx < 0 { return; }
+    let s = g_rt.ws_sessions[sess_idx];
+    let wname = g_rt.ws_buf[s.worker_off..s.worker_off + s.worker_len];
+    let bname = g_rt.ws_buf[s.binding_off..s.binding_off + s.binding_len];
+    let ename = g_rt.ws_buf[s.entity_off..s.entity_off + s.entity_len];
+    let hid = g_rt.ws_buf[s.id_off..s.id_off + s.id_len];
+
+    let widx = rt_find_worker(wname);
+    if widx < 0 { return; }
+    let w = g_rt.workers[widx];
+    if w.is_wasm { return; }
+    let wkey = g_rt.str_buf[w.key_off..w.key_off + w.key_len];
+
+    var ev_json: u8[>..] = [];
+    ev_json.append("{\"type\":");
+    json::format_string(ev_json, ev_type);
+    ev_json.append(",\"handle\":");
+    json::format_string(ev_json, hid);
+    ev_json.append(",\"binary\":");
+    json::format_bool(ev_json, is_binary);
+    if is_binary {
+        var b64: u8[>..] = [];
+        base64::encode(b64, data);
+        ev_json.append(",\"data_b64\":");
+        json::format_string(ev_json, b64[..]);
+    } else {
+        ev_json.append(",\"data\":");
+        json::format_string(ev_json, data);
+    }
+    ev_json.append(",\"code\":");
+    format_int(ev_json, close_code);
+    ev_json.append(",\"reason\":");
+    json::format_string(ev_json, close_reason);
+    ev_json.push('}');
+
+    g_rt.active_worker_name.clear();
+    g_rt.active_worker_name.append(wname);
+
+    let wake_fn, ok_fn = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_invoke_wake"));
+    if !ok_fn || wake_fn.k != VK_OBJ { return; }
+    let base = g_es.sp;
+    push(g_es, wake_fn);
+    push(g_es, v_undef());
+    push(g_es, v_str(str_new(g_es, wkey)));
+    push(g_es, v_str(str_new(g_es, wname)));
+    push(g_es, v_str(str_new(g_es, bname)));
+    push(g_es, v_str(str_new(g_es, ename)));
+    push(g_es, v_str(str_new(g_es, ev_json[..])));
+    let _r, _ok = call_at(g_es, base + 2, 5);
+    g_es.sp = base;
+    let _done = rt_pump_es_until_done();
+    if ev_type == "socketclose" {
+        g_rt.ws_sessions[sess_idx].open = false;
+    }
+    gc_idle(g_es);
+}
+
+// --- Worker stats matching `DdRuntimeWorkerStats` contract ---
+fn rt_write_worker_stats_json(worker_idx: i64, out: u8[>..]&) {
+    let w = g_rt.workers[worker_idx];
+    out.append("{\"generation\":"); format_int(out, w.generation);
+    out.append(",\"public\":"); json::format_bool(out, w.is_public);
+    out.append(",\"temporary\":"); json::format_bool(out, w.temporary);
+    out.append(",\"expires_at_ms\":");
+    if w.temporary && w.expires_at_ms > 0 { format_int(out, w.expires_at_ms); } else { out.append("null"); }
+    out.append(",\"queued\":0,\"busy\":"); format_int(out, w.inflight_total);
+    out.append(",\"inflight_total\":"); format_int(out, w.inflight_total);
+    out.append(",\"wait_until_total\":0,\"isolates_total\":1");
+    out.append(",\"hibernated_isolates\":0,\"hibernated_bytes\":0,\"hibernate_count\":0,\"wake_count\":0");
+    out.append(",\"spawn_count\":"); format_int(out, w.spawn_count);
+    out.append(",\"reuse_count\":"); format_int(out, w.reuse_count);
+    out.append(",\"scale_down_count\":0,\"targeted_lane_queued\":0,\"memory_lane_queued\":0,\"general_lane_queued\":0");
+    out.append(",\"memory_active_shards\":0,\"memory_max_shard_depth\":0,\"memory_median_shard_depth\":0");
+    out.append(",\"memory_owner_queues\":0,\"memory_blocked_owner_queues\":0,\"active_memory_leases\":0");
+    out.append(",\"oldest_queue_ms\":0,\"queued_bytes\":0,\"max_queued_requests_per_worker\":1024");
+    out.append(",\"max_global_queued_bytes\":67108864,\"memory_affinity_entries\":0,\"stale_memory_affinity_entries\":0");
+    out.append(",\"pending_memory_outbox_shards\":0,\"memory_affinity_hit_count\":0,\"memory_affinity_miss_no_mapping_count\":0");
+    out.append(",\"memory_affinity_miss_stale_count\":0,\"memory_affinity_miss_saturated_count\":0");
+    out.append(",\"memory_least_loaded_fallback_count\":0,\"memory_atomic_overflow_dispatch_count\":0");
+    out.append(",\"memory_candidate_rejected_owner_lease_count\":0,\"memory_candidate_rejected_isolate_state_count\":0");
+    out.append(",\"memory_candidate_heads_inspected_count\":0,\"memory_dispatch_no_ready_candidate_count\":0");
+    out.append(",\"runtime_ready_work_budget_exhausted_count\":0,\"runtime_max_ready_work_batch_size\":64");
+    out.append(",\"global_isolate_budget\":64,\"global_isolates_total\":"); format_int(out, rt_active_worker_count());
+    out.append(",\"global_isolates_starting\":0,\"global_internal_rescue_isolates\":0,\"global_isolate_slots_available\":64");
+    out.append(",\"scale_up_waiting_pools\":0,\"scale_up_budget_denied_count\":0");
+    out.append(",\"memory_outbox_claim_batch_count\":0,\"memory_outbox_claim_row_count\":0,\"memory_outbox_saturated_batch_count\":0");
+    out.append(",\"memory_outbox_delivery_success_count\":0,\"memory_outbox_delivery_retry_count\":0,\"memory_outbox_terminal_drop_count\":0");
+    out.append(",\"memory_outbox_ack_failure_count\":0,\"memory_outbox_channel_full_count\":0,\"memory_outbox_reschedule_count\":0");
+    out.append(",\"memory_outbox_worker_pending_shards\":0,\"memory_outbox_worker_in_flight_shards\":0");
+    out.append(",\"memory_outbox_worker_parallelism_limit\":4,\"memory_outbox_worker_parallelism_peak\":0");
+    out.append(",\"memory_outbox_duplicate_schedule_coalesced_count\":0,\"memory_outbox_task_failure_count\":0");
+    out.append(",\"memory_outbox_shard_requeue_count\":0}");
+}
+
+// --- Full-duplex streaming fetch driver (used by dd_dev_runtime) ---
+fn rt_start_stream_fetch(
+    worker_idx: i64,
+    method: const u8[:],
+    full_url: const u8[:],
+    req: const HttpRequest&,
+    has_req_stream: bool,
+    conn_handle: i64,
+) -> i64 {
+    let w = g_rt.workers[worker_idx];
+    let wname = g_rt.str_buf[w.name_off..w.name_off + w.name_len];
+    let wkey = g_rt.str_buf[w.key_off..w.key_off + w.key_len];
+    g_rt.workers[worker_idx].reuse_count += 1;
+    g_rt.workers[worker_idx].inflight_total += 1;
+    g_rt.active_streams += 1;
+    let sid = g_rt.next_stream_id;
+    g_rt.next_stream_id += 1;
+
+    g_rt.active_worker_name.clear();
+    g_rt.active_worker_name.append(wname);
+    g_rt.ws_pending_conn = conn_handle;
+
+    var req_json: u8[>..] = [];
+    req_json.append("{\"method\":");
+    json::format_string(req_json, method);
+    req_json.append(",\"url\":");
+    json::format_string(req_json, full_url);
+    req_json.append(",\"headers\":[");
+    var dev_host: u8[>..] = [];
+    let has_dev_host = http_req_header(req, "x-dd-dev-request-host", dev_host) && dev_host.len > 0;
+    var hfirst = true;
+    for i in req.headers.len {
+        let h = req.headers[i];
+        let hn = req.hdr_buf[h.name_off..h.name_off + h.name_len];
+        let hv = req.hdr_buf[h.val_off..h.val_off + h.val_len];
+        if hn == "x-dd-dev-request-url" || hn == "x-dd-dev-request-host" { continue; }
+        if has_dev_host && hn == "host" { continue; }
+        if !hfirst { req_json.push(','); }
+        hfirst = false;
+        req_json.push('[');
+        json::format_string(req_json, hn);
+        req_json.push(',');
+        json::format_string(req_json, hv);
+        req_json.push(']');
+    }
+    if has_dev_host {
+        if !hfirst { req_json.push(','); }
+        req_json.append("[\"host\",");
+        json::format_string(req_json, dev_host[..]);
+        req_json.push(']');
+    }
+    var b64: u8[>..] = [];
+    if !has_req_stream && req.body.len > 0 { base64::encode(b64, req.body[..]); }
+    req_json.append("],\"body_b64\":");
+    json::format_string(req_json, b64[..]);
+    req_json.push('}');
+
+    host_clock(g_es);
+    let start_fn, ok_fn = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_start_stream_fetch"));
+    if ok_fn && start_fn.k == VK_OBJ {
+        let base = g_es.sp;
+        push(g_es, start_fn);
+        push(g_es, v_undef());
+        push(g_es, v_int(sid));
+        push(g_es, v_str(str_new(g_es, wkey)));
+        push(g_es, v_str(str_new(g_es, wname)));
+        push(g_es, v_str(str_new(g_es, req_json[..])));
+        push(g_es, v_bool(has_req_stream));
+        push(g_es, v_bool(g_rt.dev_mode));
+        let _r, _ok = call_at(g_es, base + 2, 6);
+        g_es.sp = base;
+        run_microtasks(g_es);
+    }
+    g_rt.ws_pending_conn = -1;
+    return sid;
+}
+
+fn rt_stream_req_chunk(stream_id: i64, chunk: const u8[:]) {
+    if chunk.len == 0 { return; }
+    var b64: u8[>..] = [];
+    base64::encode(b64, chunk);
+    host_clock(g_es);
+    let fn_v, ok_fn = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_stream_req_chunk"));
+    if ok_fn && fn_v.k == VK_OBJ {
+        let base = g_es.sp;
+        push(g_es, fn_v);
+        push(g_es, v_undef());
+        push(g_es, v_int(stream_id));
+        push(g_es, v_str(str_new(g_es, b64[..])));
+        let _r, _ok = call_at(g_es, base + 2, 2);
+        g_es.sp = base;
+        run_microtasks(g_es);
+    }
+}
+
+fn rt_stream_req_eof(stream_id: i64) {
+    host_clock(g_es);
+    let fn_v, ok_fn = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_stream_req_eof"));
+    if ok_fn && fn_v.k == VK_OBJ {
+        let base = g_es.sp;
+        push(g_es, fn_v);
+        push(g_es, v_undef());
+        push(g_es, v_int(stream_id));
+        let _r, _ok = call_at(g_es, base + 2, 1);
+        g_es.sp = base;
+        run_microtasks(g_es);
+    }
+}
+
+fn rt_stream_cancel(stream_id: i64) {
+    if stream_id <= 0 { return; }
+    host_clock(g_es);
+    let fn_v, ok_fn = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_stream_cancel"));
+    if ok_fn && fn_v.k == VK_OBJ {
+        let base = g_es.sp;
+        push(g_es, fn_v);
+        push(g_es, v_undef());
+        push(g_es, v_int(stream_id));
+        let _r, _ok = call_at(g_es, base + 2, 1);
+        g_es.sp = base;
+        run_microtasks(g_es);
+    }
+}
+
+fn rt_tick_streams() {
+    host_clock(g_es);
+    run_event_loop(g_es, 0);
+    if g_rt.active_streams == 0 {
+        gc_idle(g_es);
+    }
+}
