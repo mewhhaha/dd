@@ -83,7 +83,12 @@ impl DbTable {
         };
         let conn = &entry.conn;
         for attempt in 0..MAX_BUSY_ATTEMPTS {
-            let res = rt.block_on(conn.execute(sql, params.clone()));
+            let res = rt.block_on(async {
+                conn.prepare_cached(sql)
+                    .await?
+                    .execute(params.clone())
+                    .await
+            });
             match res {
                 Ok(changed) => return changed as i64,
                 Err(err) => {
@@ -130,7 +135,11 @@ impl DbTable {
         let conn = &entry.conn;
         for attempt in 0..MAX_BUSY_ATTEMPTS {
             let res = rt.block_on(async {
-                let mut rows = conn.query(sql, params.clone()).await?;
+                let mut rows = conn
+                    .prepare_cached(sql)
+                    .await?
+                    .query(params.clone())
+                    .await?;
                 let col_count = rows.column_count();
                 let mut collected: Vec<Vec<Value>> = Vec::new();
                 while let Some(row) = rows.next().await? {
