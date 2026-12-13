@@ -121,7 +121,7 @@ build_host() {
   local existing
   existing="$(find_host_bin)"
   if [[ "${DD_FORCE_HOST_BUILD:-0}" != "1" && -n "$existing" ]]; then
-    if [[ -z "$(find "$ROOT/host/src" "$ROOT/host/Cargo.toml" -newer "$existing" 2>/dev/null)" ]]; then
+    if [[ -z "$(find "$ROOT/host/src" "$ROOT/host/native" "$ROOT/host/build.rs" "$ROOT/host/Cargo.toml" "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" -type f -newer "$existing" 2>/dev/null)" ]]; then
       echo "$existing"
       return
     fi

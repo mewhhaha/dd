@@ -8,7 +8,7 @@ Exercises `out/dd_server` and `out/dd` CLI across:
 - Pure-Wasm workers (`dd_alloc` + `dd_handle` and `dd_alloc` + `dd_fetch`)
 - ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`)
 - Scriptw async fetch, KV, restart, and service bindings (JS to JS, Scriptw and pure Wasm)
-- WebCrypto (SHA-256, HMAC-SHA256, AES-GCM, randomUUID, getRandomValues)
+- Outbound redirects, gzip decoding and WebCrypto (digests, HMAC, AES-GCM, PBKDF2, HKDF, randomness)
 - Structured memory values (Date, Map, Set, Uint8Array, BigInt)
 - RFC 6455 WebSockets (`tx.accept()` + `wake(event)` text/binary/close)
 - Scoped deploy tokens on public `/v1/deploy` (allow, capability denial, revoke)
@@ -17,8 +17,11 @@ Exercises `out/dd_server` and `out/dd` CLI across:
 
 import argparse
 import base64
+import gzip
 import hashlib
+import hmac
 import http.client
+import http.server
 import json
 import os
 import signal
@@ -27,6 +30,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -55,6 +59,45 @@ def http_req(
         return resp.status, hdrs, data
     finally:
         conn.close()
+
+
+def check_outbound(port: int) -> None:
+    class Origin(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/start":
+                self.send_response(302)
+                self.send_header("Location", "/final")
+                self.send_header("X-First", "discard")
+                self.end_headers()
+                return
+            if self.path != "/final":
+                self.send_error(404)
+                return
+            payload = gzip.compress(b"decoded")
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("X-Final", "yes")
+            self.end_headers()
+            self.wfile.write(payload)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin) as origin:
+        thread = threading.Thread(target=origin.serve_forever)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{origin.server_port}/start"
+            st, _, body = http_req(port, "GET", "/outbound", {"Host": "cws.example.com", "X-Endpoint": url})
+            assert st == 200, (st, body)
+            assert json.loads(body) == {
+                "status": 200, "body": "decoded", "first": None, "final": "yes",
+                "encoding": None, "length": None, "manual": 302, "location": "/final",
+            }, body
+        finally:
+            origin.shutdown()
+            thread.join()
 
 
 def run_cli(
@@ -646,10 +689,27 @@ export default {
     if (url.pathname === "/ws") {
       return env.WS_MEM.get("room1").atomic(tx => tx.accept(request).response);
     }
+    if (url.pathname === "/outbound") {
+      const endpoint = request.headers.get("x-endpoint");
+      const result = await fetch(endpoint);
+      const manual = await fetch(endpoint, { redirect: "manual" });
+      return Response.json({
+        status: result.status, body: await result.text(),
+        first: result.headers.get("x-first"), final: result.headers.get("x-final"),
+        encoding: result.headers.get("content-encoding"), length: result.headers.get("content-length"),
+        manual: manual.status, location: manual.headers.get("location")
+      });
+    }
     const enc = new TextEncoder();
     const dec = new TextDecoder();
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("abc")));
-    const digestHex = Array.from(digest).map(b => b.toString(16).padStart(2, "0")).join("");
+    const hex = bytes => Array.from(new Uint8Array(bytes)).map(b => b.toString(16).padStart(2, "0")).join("");
+    const digestHex = hex(digest);
+    const salt = enc.encode("salt");
+    const pk = await crypto.subtle.importKey("raw", enc.encode("secret"), "PBKDF2", false, ["deriveBits"]);
+    const hk = await crypto.subtle.importKey("raw", enc.encode("secret"), "HKDF", false, ["deriveBits"]);
+    const pbkdf = hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", iterations: 2, salt }, pk, 256));
+    const hkdf = hex(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", info: enc.encode("info"), salt }, hk, 256));
 
     const hkey = await crypto.subtle.importKey("raw", enc.encode("secret"), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
     const sig = await crypto.subtle.sign("HMAC", hkey, enc.encode("payload"));
@@ -660,7 +720,13 @@ export default {
     const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, akey, enc.encode("secret-msg"));
     const pt = dec.decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, akey, ct));
 
-    return Response.json({ digestHex, verified, pt, uuidLen: crypto.randomUUID().length });
+    const tampered = new Uint8Array(ct);
+    tampered[0] ^= 1;
+    let rejected = false;
+    try {
+      await crypto.subtle.decrypt({ name: "AES-GCM", iv }, akey, tampered);
+    } catch (e) { rejected = e.name === "OperationError"; }
+    return Response.json({ digestHex, verified, pt, pbkdf, hkdf, rejected, uuidLen: crypto.randomUUID().length });
   },
   async wake(event) {
     if (event.type !== "socketmessage") return;
@@ -683,6 +749,12 @@ export default {
             cv = json.loads(body)
             assert cv["digestHex"] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", cv
             assert cv["verified"] is True and cv["pt"] == "secret-msg" and cv["uuidLen"] == 36, cv
+
+            assert cv["rejected"] is True, cv
+            assert cv["pbkdf"] == hashlib.pbkdf2_hmac("sha256", b"secret", b"salt", 2).hex(), cv
+            prk = hmac.digest(b"salt", b"secret", "sha256")
+            assert cv["hkdf"] == hmac.digest(prk, b"info\x01", "sha256").hex(), cv
+            check_outbound(pub_port)
 
             # Raw RFC 6455 WebSocket handshake + text + binary + close
             ws_sock = socket.create_connection(("127.0.0.1", pub_port), timeout=5)
@@ -722,7 +794,7 @@ export default {
                 )
             finally:
                 ws_sock.close()
-            print("PASS 8/10: WebCrypto (SHA-256/HMAC/AES-GCM/UUID) + RFC 6455 WebSockets")
+            print("PASS 8/10: WebCrypto, outbound redirects and gzip, RFC 6455 WebSockets")
 
             # 9. Scoped deploy tokens on public /v1/deploy + capability denial + revocation
             mint = json.loads(

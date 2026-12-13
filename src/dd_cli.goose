@@ -6,7 +6,8 @@ import os;
 import json;
 import base64;
 import dd_common;
-import dd_host_api;
+import platform.process;
+import platform.http;
 
 fn print_usage() {
     write_stdout("Usage: dd [--server URL] <command> [options]\n\nCommands:\n  deploy <name> <file> [--public] [--scriptw] [--cache] [--assets-dir DIR] [--kv-binding NAME] [--memory-binding NAME] [--service-binding NAME=TARGET] [--server-module TYPE:PATH[=FILE]] [--temporary] [--raw-source]\n  deploy-config <config.json> [--temporary] [--raw-source]\n  invoke <name> [--method M] [--path P] [--header K:V] [--body-file F]\n  list-deployments [--worker NAME]\n  inspect-deployment <id>\n  undeploy <worker>\n  rollback <worker> <deployment_id>\n  mint-token [--id ID] [--name NAME] [--worker W] [--any-worker] [--public] [--private] [--any-binding] [--max-uses N] [--expires-in-seconds S]\n  list-tokens\n  get-token <id>\n  delete-token <id>\n  auth login --token <TOKEN> | auth logout | auth status\n");
@@ -89,65 +90,30 @@ fn http_call(
     out_body: u8[>..]&,
     out_err: u8[>..]&,
 ) -> bool {
-    var frame: u8[>..] = [];
-    put_bytes_u32(frame, method);
-    put_bytes_u32(frame, url);
-    put_u32_le(frame, 60000);
-    frame.push(1);
-
-    // Count headers
-    var hcount: u32 = 0;
-    if token.len > 0 { hcount += 1; }
-    if content_type.len > 0 { hcount += 1; }
+    var req = client::Request { timeout_ms: 60000 };
+    if token.len > 0 {
+        var auth: u8[>..] = [];
+        auth.append("Bearer ");
+        auth.append(token);
+        client::header(req, "authorization", auth[..]);
+    }
+    if content_type.len > 0 { client::header(req, "content-type", content_type); }
     var pos: i64 = 0;
     while pos < extra_headers.len {
         var nl = find_byte(extra_headers, '\n', pos);
         if nl < 0 { nl = extra_headers.len; }
         let line = ascii_trim(extra_headers[pos..nl]);
-        if find_byte(line, ':', 0) > 0 { hcount += 1; }
-        pos = nl + 1;
-    }
-    put_u32_le(frame, hcount);
-    if token.len > 0 {
-        var auth: u8[>..] = [];
-        auth.append("Bearer ");
-        auth.append(token);
-        put_bytes_u32(frame, "authorization");
-        put_bytes_u32(frame, auth[..]);
-    }
-    if content_type.len > 0 {
-        put_bytes_u32(frame, "content-type");
-        put_bytes_u32(frame, content_type);
-    }
-    pos = 0;
-    while pos < extra_headers.len {
-        var nl = find_byte(extra_headers, '\n', pos);
-        if nl < 0 { nl = extra_headers.len; }
-        let line = ascii_trim(extra_headers[pos..nl]);
         let col = find_byte(line, ':', 0);
-        if col > 0 {
-            put_bytes_u32(frame, ascii_trim(line[..col]));
-            put_bytes_u32(frame, ascii_trim(line[col + 1..]));
-        }
+        if col > 0 { client::header(req, ascii_trim(line[..col]), ascii_trim(line[col + 1..])); }
         pos = nl + 1;
     }
-    put_bytes_u32(frame, body);
-
-    var resp_raw: u8[>..] = [];
-    if dd_http_request(frame[..], resp_raw) < 0 {
-        out_err.append(resp_raw[..]);
+    var res = client::Response {};
+    if !client::send(req, method, url, body, res) {
+        out_err.append(res.error[..]);
         return false;
     }
-    var off: i64 = 0;
-    out_status = get_u32_le(resp_raw[..], off); off += 4;
-    let ulen: i64 = get_u32_le(resp_raw[..], off); off += 4 + ulen;
-    let rhc: i64 = get_u32_le(resp_raw[..], off); off += 4;
-    for _ in rhc {
-        let klen: i64 = get_u32_le(resp_raw[..], off); off += 4 + klen;
-        let vlen: i64 = get_u32_le(resp_raw[..], off); off += 4 + vlen;
-    }
-    let blen: i64 = get_u32_le(resp_raw[..], off); off += 4;
-    out_body.append(resp_raw[off..off + blen]);
+    out_status = res.status;
+    out_body.append(res.body[..]);
     return true;
 }
 
@@ -231,7 +197,7 @@ fn main() {
     let argc = arg_count();
     if argc < 2 {
         print_usage();
-        dd_os_exit(2);
+        process::exit(2);
         return;
     }
 
@@ -254,7 +220,7 @@ fn main() {
             break;
         }
     }
-    if cmd_idx >= argc { print_usage(); dd_os_exit(2); return; }
+    if cmd_idx >= argc { print_usage(); process::exit(2); return; }
 
     var cmd: u8[>..] = [];
     arg(cmd_idx, cmd);
@@ -265,11 +231,11 @@ fn main() {
 
     // --- auth subcommand ---
     if cmd[..] == "auth" {
-        if cmd_idx + 1 >= argc { write_stderr("dd auth: expected login|logout|status\n"); dd_os_exit(2); return; }
+        if cmd_idx + 1 >= argc { write_stderr("dd auth: expected login|logout|status\n"); process::exit(2); return; }
         var sub: u8[>..] = [];
         arg(cmd_idx + 1, sub);
         var apath: u8[>..] = [];
-        if !auth_file_path(apath) { write_stderr("dd auth: HOME not set\n"); dd_os_exit(1); return; }
+        if !auth_file_path(apath) { write_stderr("dd auth: HOME not set\n"); process::exit(1); return; }
         if sub[..] == "status" {
             if token.len > 0 { write_stdout("authenticated\n"); }
             else { write_stdout("not authenticated\n"); }
@@ -289,7 +255,7 @@ fn main() {
                 else if ascii_starts_with(f[..], "--token=") { new_tok.append(f[8..]); }
                 j += 1;
             }
-            if new_tok.len == 0 { write_stderr("dd auth login: --token required\n"); dd_os_exit(2); return; }
+            if new_tok.len == 0 { write_stderr("dd auth login: --token required\n"); process::exit(2); return; }
             var dir: u8[>..] = []; dir_of(apath[..], dir);
             let _mk = make_dir(dir[..]);
             var doc: u8[>..] = [];
@@ -298,20 +264,20 @@ fn main() {
             doc.append("}\n");
             if !write_file_atomic(apath[..], doc[..]) {
                 write_stderr("dd auth login: failed to write auth.json\n");
-                dd_os_exit(1);
+                process::exit(1);
                 return;
             }
             write_stdout("saved token\n");
             return;
         }
         write_stderr("dd auth: unknown subcommand\n");
-        dd_os_exit(2);
+        process::exit(2);
         return;
     }
 
     // --- deploy ---
     if cmd[..] == "deploy" || cmd[..] == "package-deploy" {
-        if cmd_idx + 2 >= argc { write_stderr("usage: dd deploy <name> <file> [flags]\n"); dd_os_exit(2); return; }
+        if cmd_idx + 2 >= argc { write_stderr("usage: dd deploy <name> <file> [flags]\n"); process::exit(2); return; }
         var wname: u8[>..] = []; arg(cmd_idx + 1, wname);
         var file_path: u8[>..] = []; arg(cmd_idx + 2, file_path);
         var scriptw = false;
@@ -353,7 +319,7 @@ fn main() {
             } else if fl[..] == "--service-binding" && j + 1 < argc {
                 j += 1; var spec: u8[>..] = []; arg(j, spec);
                 let eq = find_byte(spec[..], '=', 0);
-                if eq <= 0 || eq + 1 >= spec.len { write_stderr("invalid --service-binding (expected NAME=TARGET)\n"); dd_os_exit(2); return; }
+                if eq <= 0 || eq + 1 >= spec.len { write_stderr("invalid --service-binding (expected NAME=TARGET)\n"); process::exit(2); return; }
                 if binding_count > 0 { bindings_json.push(','); }
                 binding_count += 1;
                 bindings_json.append("{\"type\":\"service\",\"binding\":");
@@ -364,7 +330,7 @@ fn main() {
             } else if fl[..] == "--server-module" && j + 1 < argc {
                 j += 1; var spec: u8[>..] = []; arg(j, spec);
                 let col = find_byte(spec[..], ':', 0);
-                if col <= 0 { write_stderr("invalid --server-module\n"); dd_os_exit(2); return; }
+                if col <= 0 { write_stderr("invalid --server-module\n"); process::exit(2); return; }
                 let mkind = spec[..col];
                 let rest = spec[col + 1..];
                 let eq = find_byte(rest, '=', 0);
@@ -372,7 +338,7 @@ fn main() {
                 var mfile = rest;
                 if eq >= 0 { mpath = rest[..eq]; mfile = rest[eq + 1..]; }
                 var mbytes: u8[>..] = [];
-                if !read_file(mfile, mbytes) { write_stderr("failed to read server module file\n"); dd_os_exit(1); return; }
+                if !read_file(mfile, mbytes) { write_stderr("failed to read server module file\n"); process::exit(1); return; }
                 var mb64: u8[>..] = [];
                 base64::encode(mb64, mbytes[..]);
                 if smod_count > 0 { smods_json.push(','); }
@@ -392,7 +358,7 @@ fn main() {
                 j += 1; server.clear(); arg(j, server);
             } else {
                 write_stderr("unknown flag: "); write_stderr(fl[..]); write_stderr("\n");
-                dd_os_exit(2);
+                process::exit(2);
                 return;
             }
             j += 1;
@@ -401,7 +367,7 @@ fn main() {
         var file_bytes: u8[>..] = [];
         if !read_file(file_path[..], file_bytes) {
             write_stderr("dd deploy: failed to read "); write_stderr(file_path[..]); write_stderr("\n");
-            dd_os_exit(1);
+            process::exit(1);
             return;
         }
         let is_wasm_file = ascii_ends_with(file_path[..], ".wasm") || (file_bytes.len >= 4 && file_bytes[0] == 0 && file_bytes[1] == 'a' && file_bytes[2] == 's' && file_bytes[3] == 'm');
@@ -464,18 +430,18 @@ fn main() {
         var rerr: u8[>..] = [];
         if !http_call("POST", url[..], token[..], "application/json", "", body[..], st, rbody, rerr) {
             write_stderr("dd deploy error: "); write_stderr(rerr[..]); write_stderr("\n");
-            dd_os_exit(1);
+            process::exit(1);
             return;
         }
         write_stdout(rbody[..]);
         write_stdout("\n");
-        if st < 200 || st >= 300 { dd_os_exit(1); }
+        if st < 200 || st >= 300 { process::exit(1); }
         return;
     }
 
     // --- deploy-config ---
     if cmd[..] == "deploy-config" || cmd[..] == "package-deploy-config" {
-        if cmd_idx + 1 >= argc { write_stderr("usage: dd deploy-config <config.json>\n"); dd_os_exit(2); return; }
+        if cmd_idx + 1 >= argc { write_stderr("usage: dd deploy-config <config.json>\n"); process::exit(2); return; }
         var cfg_path: u8[>..] = []; arg(cmd_idx + 1, cfg_path);
         var temporary = false;
         var j = cmd_idx + 2;
@@ -486,16 +452,16 @@ fn main() {
             j += 1;
         }
         var raw_cfg: u8[>..] = [];
-        if !read_file(cfg_path[..], raw_cfg) { write_stderr("failed to read config file\n"); dd_os_exit(1); return; }
+        if !read_file(cfg_path[..], raw_cfg) { write_stderr("failed to read config file\n"); process::exit(1); return; }
         var doc: json::Node[>..] = [];
         var dec: u8[>..] = [];
         let root, err = json::parse(raw_cfg[..], doc, dec);
-        if err.len > 0 || !root || !json_is_obj(root) { write_stderr("invalid JSON config\n"); dd_os_exit(1); return; }
+        if err.len > 0 || !root || !json_is_obj(root) { write_stderr("invalid JSON config\n"); process::exit(1); return; }
 
         let name_n = json::member(root, "name");
         let ep_n = json::member(root, "entrypoint");
-        guard name_n else { write_stderr("config missing name\n"); dd_os_exit(1); return; }
-        guard ep_n else { write_stderr("config missing entrypoint\n"); dd_os_exit(1); return; }
+        guard name_n else { write_stderr("config missing name\n"); process::exit(1); return; }
+        guard ep_n else { write_stderr("config missing entrypoint\n"); process::exit(1); return; }
         let wname, _okn = json::as_string(name_n);
         let ep_rel, _oke = json::as_string(ep_n);
         var base_dir: u8[>..] = [];
@@ -503,7 +469,7 @@ fn main() {
         var ep_full: u8[>..] = [];
         join_rel(base_dir[..], ep_rel, ep_full);
         var ep_bytes: u8[>..] = [];
-        if !read_file(ep_full[..], ep_bytes) { write_stderr("failed to read entrypoint\n"); dd_os_exit(1); return; }
+        if !read_file(ep_full[..], ep_bytes) { write_stderr("failed to read entrypoint\n"); process::exit(1); return; }
 
         var scriptw = false;
         var is_pub = false;
@@ -515,7 +481,7 @@ fn main() {
             let runtime = json::member(cfg_sub, "runtime");
             if runtime {
                 let value, ok = json::as_string(runtime);
-                if !ok || value != "scriptw" { write_stderr("unsupported config.runtime\n"); dd_os_exit(1); return; }
+                if !ok || value != "scriptw" { write_stderr("unsupported config.runtime\n"); process::exit(1); return; }
                 scriptw = true;
             }
             let p2 = json::member(cfg_sub, "public");
@@ -574,18 +540,18 @@ fn main() {
         var rerr: u8[>..] = [];
         if !http_call("POST", url[..], token[..], "application/json", "", body[..], st, rbody, rerr) {
             write_stderr("dd deploy-config error: "); write_stderr(rerr[..]); write_stderr("\n");
-            dd_os_exit(1);
+            process::exit(1);
             return;
         }
         write_stdout(rbody[..]);
         write_stdout("\n");
-        if st < 200 || st >= 300 { dd_os_exit(1); }
+        if st < 200 || st >= 300 { process::exit(1); }
         return;
     }
 
     // --- invoke ---
     if cmd[..] == "invoke" {
-        if cmd_idx + 1 >= argc { write_stderr("usage: dd invoke <name> [--method M] [--path P] [--header K:V] [--body-file F]\n"); dd_os_exit(2); return; }
+        if cmd_idx + 1 >= argc { write_stderr("usage: dd invoke <name> [--method M] [--path P] [--header K:V] [--body-file F]\n"); process::exit(2); return; }
         var wname: u8[>..] = []; arg(cmd_idx + 1, wname);
         var method: u8[>..] = []; method.append("GET");
         var path: u8[>..] = []; path.append("/");
@@ -599,7 +565,7 @@ fn main() {
             else if fl[..] == "--header" && j + 1 < argc { j += 1; arg(j, extra_hdrs); extra_hdrs.push('\n'); }
             else if fl[..] == "--body-file" && j + 1 < argc {
                 j += 1; var bf: u8[>..] = []; arg(j, bf);
-                if !read_file(bf[..], req_body) { write_stderr("failed to read body file\n"); dd_os_exit(1); return; }
+                if !read_file(bf[..], req_body) { write_stderr("failed to read body file\n"); process::exit(1); return; }
             }
             j += 1;
         }
@@ -614,11 +580,11 @@ fn main() {
         var rerr: u8[>..] = [];
         if !http_call(method[..], url[..], token[..], "", extra_hdrs[..], req_body[..], st, rbody, rerr) {
             write_stderr("dd invoke error: "); write_stderr(rerr[..]); write_stderr("\n");
-            dd_os_exit(1);
+            process::exit(1);
             return;
         }
         write_stdout(rbody[..]);
-        if st < 200 || st >= 300 { dd_os_exit(1); }
+        if st < 200 || st >= 300 { process::exit(1); }
         return;
     }
 
@@ -638,47 +604,47 @@ fn main() {
         }
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
         if !http_call("GET", url[..], token[..], "", "", "", st, rbody, rerr) {
-            write_stderr(rerr[..]); write_stderr("\n"); dd_os_exit(1); return;
+            write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
-        if st < 200 || st >= 300 { dd_os_exit(1); }
+        if st < 200 || st >= 300 { process::exit(1); }
         return;
     }
 
     // --- inspect-deployment ---
     if cmd[..] == "inspect-deployment" {
-        if cmd_idx + 1 >= argc { write_stderr("usage: dd inspect-deployment <id>\n"); dd_os_exit(2); return; }
+        if cmd_idx + 1 >= argc { write_stderr("usage: dd inspect-deployment <id>\n"); process::exit(2); return; }
         var id: u8[>..] = []; arg(cmd_idx + 1, id);
         var url: u8[>..] = [];
         url.append(server[..]); url.append("/v1/admin/deployment?id="); url.append(id[..]);
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
         if !http_call("GET", url[..], token[..], "", "", "", st, rbody, rerr) {
-            write_stderr(rerr[..]); write_stderr("\n"); dd_os_exit(1); return;
+            write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
-        if st < 200 || st >= 300 { dd_os_exit(1); }
+        if st < 200 || st >= 300 { process::exit(1); }
         return;
     }
 
     // --- undeploy ---
     if cmd[..] == "undeploy" {
-        if cmd_idx + 1 >= argc { write_stderr("usage: dd undeploy <worker>\n"); dd_os_exit(2); return; }
+        if cmd_idx + 1 >= argc { write_stderr("usage: dd undeploy <worker>\n"); process::exit(2); return; }
         var w: u8[>..] = []; arg(cmd_idx + 1, w);
         var body: u8[>..] = [];
         body.append("{\"worker\":"); json::format_string(body, w[..]); body.push('}');
         var url: u8[>..] = []; url.append(server[..]); url.append("/v1/admin/undeploy");
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
         if !http_call("POST", url[..], token[..], "application/json", "", body[..], st, rbody, rerr) {
-            write_stderr(rerr[..]); write_stderr("\n"); dd_os_exit(1); return;
+            write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
-        if st < 200 || st >= 300 { dd_os_exit(1); }
+        if st < 200 || st >= 300 { process::exit(1); }
         return;
     }
 
     // --- rollback ---
     if cmd[..] == "rollback" {
-        if cmd_idx + 2 >= argc { write_stderr("usage: dd rollback <worker> <deployment_id>\n"); dd_os_exit(2); return; }
+        if cmd_idx + 2 >= argc { write_stderr("usage: dd rollback <worker> <deployment_id>\n"); process::exit(2); return; }
         var w: u8[>..] = []; arg(cmd_idx + 1, w);
         var did: u8[>..] = []; arg(cmd_idx + 2, did);
         var body: u8[>..] = [];
@@ -687,10 +653,10 @@ fn main() {
         var url: u8[>..] = []; url.append(server[..]); url.append("/v1/admin/rollback");
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
         if !http_call("POST", url[..], token[..], "application/json", "", body[..], st, rbody, rerr) {
-            write_stderr(rerr[..]); write_stderr("\n"); dd_os_exit(1); return;
+            write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
-        if st < 200 || st >= 300 { dd_os_exit(1); }
+        if st < 200 || st >= 300 { process::exit(1); }
         return;
     }
 
@@ -738,10 +704,10 @@ fn main() {
         var url: u8[>..] = []; url.append(server[..]); url.append("/v1/admin/tokens");
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
         if !http_call("POST", url[..], token[..], "application/json", "", body[..], st, rbody, rerr) {
-            write_stderr(rerr[..]); write_stderr("\n"); dd_os_exit(1); return;
+            write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
-        if st < 200 || st >= 300 { dd_os_exit(1); }
+        if st < 200 || st >= 300 { process::exit(1); }
         return;
     }
 
@@ -749,28 +715,28 @@ fn main() {
         var url: u8[>..] = []; url.append(server[..]); url.append("/v1/admin/tokens");
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
         if !http_call("GET", url[..], token[..], "", "", "", st, rbody, rerr) {
-            write_stderr(rerr[..]); write_stderr("\n"); dd_os_exit(1); return;
+            write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
-        if st < 200 || st >= 300 { dd_os_exit(1); }
+        if st < 200 || st >= 300 { process::exit(1); }
         return;
     }
 
     if cmd[..] == "get-token" || cmd[..] == "delete-token" {
-        if cmd_idx + 1 >= argc { write_stderr("missing token id\n"); dd_os_exit(2); return; }
+        if cmd_idx + 1 >= argc { write_stderr("missing token id\n"); process::exit(2); return; }
         var id: u8[>..] = []; arg(cmd_idx + 1, id);
         var url: u8[>..] = []; url.append(server[..]); url.append("/v1/admin/tokens/"); url.append(id[..]);
         let method: const u8[:] = if cmd[..] == "delete-token" { "DELETE" } else { "GET" };
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
         if !http_call(method, url[..], token[..], "", "", "", st, rbody, rerr) {
-            write_stderr(rerr[..]); write_stderr("\n"); dd_os_exit(1); return;
+            write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
-        if st < 200 || st >= 300 { dd_os_exit(1); }
+        if st < 200 || st >= 300 { process::exit(1); }
         return;
     }
 
     write_stderr("dd: unknown command "); write_stderr(cmd[..]); write_stderr("\n");
     print_usage();
-    dd_os_exit(2);
+    process::exit(2);
 }

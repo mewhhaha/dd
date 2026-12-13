@@ -15,10 +15,17 @@ Public requests reach workers by hostname (`<worker>.<base-domain>`), and worker
   - `src/dd_worker.goose` + `src/dd_web_runtime.js` + `src/es_*.goose` — Pure-Goose ES202x + WebAssembly VM hosting ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`), service bindings, and Web Platform APIs (`fetch`, `Request`, `Response`, `Headers`, `URL`, `ReadableStream`/`WritableStream`/`TransformStream`, `caches.default`, `crypto.subtle`, `WebAssembly`, `structuredClone`).
   - `src/dd_http.goose`, `src/dd_conn.goose`, `src/dd_crypto.goose`, `src/dd_common.goose` — Pure-Goose HTTP/1.1 parser/serializer, incremental chunked streaming, RFC 6455 WebSocket framing, SHA-256/HMAC-SHA256/SHA-1, and DeployConfig validation.
   - `src/dd_test.goose` — Standalone Goose unit test suite compiled directly via `goosew` + `wtime-aot --backend x64` into a statically linked zero-libc native ELF (`out/dd_test`).
-- **Thin `wtime-aot-host` + Turso runner (`host/`)**:
-  - The Rust host (`dd-host`) compiles dd with `wtime-aot` and caches the result in `.wtaot` files. It provides non-blocking POSIX TCP/poll, outbound HTTPS (`reqwest`), WebCrypto (`aws-lc-rs`) and local Turso access. Each database connection caches prepared statements and retains its busy timeout and bounded retries.
+- **Platform and host** — [Runtime boundaries](docs/architecture.md#4-platform-and-host-boundaries) separate Goose application code from each native dependency.
+  - `src/platform/` handles socket readiness, process control, outbound HTTP requests and WebCrypto argument handling. Small C adapters in `host/native/` call POSIX, libcurl and OpenSSL.
+  - The Rust launcher links the Goose runtime to wtime and caches compiled code in `.wtaot` files. Scriptw execution and local Turso access each have their own host module. Only Turso starts a Tokio runtime.
 
 ## Quickstart
+
+Building the host requires Rust 1.99, a C11 compiler, `pkg-config`, libcurl 7.85+ and OpenSSL 3+ development files. On Debian Bookworm or Ubuntu 24.04, install the native dependencies with the following command.
+
+```sh
+sudo apt-get install build-essential pkg-config libcurl4-openssl-dev libssl-dev ca-certificates
+```
 
 Build all targets (fetches pinned `goosew` and `wtime-aot` automatically into `toolchain/` on first run):
 

@@ -9,7 +9,10 @@ flowchart LR
   Wasm -->|wtime-aot --backend x64| ELF[out/dd_test standalone ELF]
   AOT --> Host[Thin dd-host runner]
   Host --> Turso[Local Turso control.db + 32 state shards + cache.db]
-  Host --> Net[Non-blocking POSIX TCP/poll + reqwest + aws-lc-rs]
+  Host --> Native[Native adapters]
+  Native --> POSIX[TCP and poll]
+  Native --> Curl[libcurl]
+  Native --> EVP[OpenSSL libcrypto]
 ```
 
 ## Compilation pipeline
@@ -24,12 +27,12 @@ flowchart LR
 ## Runtime layers
 
 ### 1. HTTP/1.1 & WebSocket transport (`src/dd_http.goose`, `src/dd_conn.goose`)
-- Non-blocking TCP connection slab pool driven by `dd_net_poll` (`libc::poll`).
+- The Goose event loop builds a `tcp::PollSet` for the listeners and active connections. A generation counter distinguishes a new connection from an earlier one that used the same file descriptor.
 - Full HTTP/1.1 parser & serializer supporting keep-alive, `Content-Length`, and chunked transfer encoding.
 - In `dd_dev_runtime`, full-duplex incremental chunked streaming (`http_parse_headers` + per-connection byte-streaming chunk decoder + `Transfer-Encoding: chunked` streaming responses) delivers request chunks to `request.body` before upload EOF and cancels worker `ReadableStream`s immediately on client disconnect or abort.
 - RFC 6455 WebSocket handshake (`SHA-1` + `258EAFA5-E914-47DA-95CA-C5AB0DC85B11`), masked client frame unmasking, text/binary/ping/pong/close handling, and durable socket wake dispatch.
 
-### 2. Storage & durability (`src/dd_storage.goose`, `host/src/db.rs`)
+### 2. Storage & durability (`src/dd_storage.goose`, `host/src/turso.rs`)
 - Uses the local `turso` crate directly (never `libsql`) with `busy_timeout(5s)`, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, and 8-attempt bounded backoff retries on busy/locked conflicts.
 - `control.db`: persists deployments, active worker pointers, temporary expiration metadata, and scoped deploy tokens (SHA-256 hashed secrets).
 - `state_00.db`..`state_31.db`: 32 fixed state shards routed deterministically via SHA-256 of `(worker, binding, key)`.
@@ -48,12 +51,23 @@ flowchart LR
 
 - Direct and service requests to Wasm workers share the same interpreter and response handling. A pure Wasm module exports `memory`, optionally `dd_alloc(i32) -> i32`, and either `dd_handle(i32, i32) -> i64` or `dd_fetch(i32, i32) -> i64`. The low 32 bits of the return value hold the response pointer and the high 32 bits hold its length.
 - For `config.runtime = "scriptw"`, dd combines `dd_url.js`, `dd_scriptw.js` and the worker source. Scriptw lowers the default export to a handler, emits Wasm with stack switching for pending awaits, and exposes initialization and invocation functions. The host resolves text KV operations against the deployed worker and its declared bindings.
-- wtime decodes and validates the module at deployment. The process periodically clears its decoded module pool and can reconstruct entries from the worker binaries. Every request starts with a new store and fuel budget. For consecutive calls to one Scriptw module, dd can copy its initialized memory and globals from a single cached image. Initialization with continuations or more than 4 MiB of populated pages skips this optimization.
+- wtime decodes and validates the module at deployment. The Scriptw adapter compiles it with wtime-aot and runs the initializer before publication. It caches up to 16 compiled modules with a combined Wasm input limit of 16 MiB. Every request starts with a new store and fuel budget. The worker suspends for Goose to perform KV operations.
 
 #### Default JavaScript runtime
 - Hosts a pure-Goose ES202x + WebAssembly VM (`src/es_*.goose`) with generational/mark-sweep + text-compacting GC (`es_gc.goose`) invoked between requests.
-- Supports ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`), service bindings to JS, Scriptw and pure Wasm workers, static assets with `_headers` glob rules, `ctx.waitUntil`, WebCrypto (`aws-lc-rs`), and native AOT-accelerated UTF-8/Base64/TypedArray linear buffer ops.
+- Supports ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`), service bindings to JS, Scriptw and pure Wasm workers, static assets with `_headers` glob rules, `ctx.waitUntil`, WebCrypto (`src/platform/crypto.goose`), and native AOT-accelerated UTF-8/Base64/TypedArray linear buffer ops.
 - `dd_dev_runtime` implements the `--stdio` NDJSON control protocol and per-worker loopback `127.0.0.1:0` HTTP/WebSocket listeners expected by `packages/dd-vite`, preserving listener ports across hot redeploys and reporting live `DdRuntimeWorkerStats`.
 
-### 4. Minimal host bridge (`host/src/`)
-- Only 19 small `env::dd_*` primitives bridge POSIX TCP/poll (`net.rs`), local Turso SQL (`db.rs`), outbound HTTPS (`reqwest` in `net.rs`), and WebCrypto (`aws-lc-rs` in `crypto.rs`) plus standard Goose OS/math imports (`main.rs`, `float.rs`).
+### 4. Platform and host boundaries
+
+The server, development runtime and CLI import only the modules they use. The platform modules have no dependencies on dd application code. The table shows where to change each interface and its implementation.
+
+| Concern | Goose interface and responsibilities | Native implementation |
+| --- | --- | --- |
+| Process and TCP | `src/platform/process.goose`, `tcp.goose` handle exit, signals, address parsing, connection IDs and poll sets | `host/native/posix.c` calls POSIX socket, poll and signal functions |
+| Outbound HTTP | `src/platform/http.goose` validates requests, sets redirect limits and selects headers for the decoded response | `host/native/curl.c` reuses a libcurl connection pool for synchronous HTTP and HTTPS |
+| WebCrypto | `src/platform/crypto.goose` decodes byte strings, validates parameters and allocates results | `host/native/crypto.c` uses OpenSSL for digests, HMAC, AES-GCM, PBKDF2 and HKDF |
+| Local SQL | `src/turso/host.goose` exposes SQL operations to `dd_storage.goose`, which owns schemas, transactions and version floors | `host/src/turso.rs` owns connections, cached statements, retries and the lazy Tokio runtime |
+| Scriptw | `src/scriptw/host.goose` exposes compilation and execution to `dd_wasm.goose` | `host/src/scriptw.rs` owns the native module cache and per-request wtime stores |
+
+`host/src/main.rs` launches wtime and links imports. `host/src/goose.rs` implements standard Goose imports such as file access, clocks, arguments and math. `host/src/native.rs` checks memory64 slice ranges before lending them to C. Native calls finish before Goose can grow its memory. Worker stores use separate linkers and receive no native platform imports.

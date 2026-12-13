@@ -11,7 +11,8 @@ import dd_http;
 import dd_storage;
 import dd_worker;
 import dd_conn;
-import dd_host_api;
+import platform.process;
+import platform.tcp;
 
 const ROLE_PUBLIC: i64 = 0;
 const ROLE_PRIVATE: i64 = 1;
@@ -960,7 +961,7 @@ fn process_connection_input(cidx: i64) {
 
 fn accept_all(listener: i64, role: i64) {
     loop {
-        let ch = dd_net_accept(listener);
+        let ch = tcp::accept(listener);
         if ch <= 0 { break; }
         let _idx = pool_add_conn(g_pool, ch, role);
     }
@@ -970,25 +971,25 @@ fn main() {
     if !parse_server_args() { return; }
     if !rt_init(g_srv.data_dir[..], false, false) {
         write_stderr("dd_server: failed to initialize storage/runtime\n");
-        dd_os_exit(1);
+        process::exit(1);
         return;
     }
     rt_restore_from_storage();
 
-    g_srv.public_listener = dd_net_listen(g_srv.bind_public[..]);
+    g_srv.public_listener = tcp::listen(g_srv.bind_public[..]);
     if g_srv.public_listener < 0 {
         write_stderr("dd_server: failed to bind public listener on ");
         write_stderr(g_srv.bind_public[..]);
         write_stderr("\n");
-        dd_os_exit(1);
+        process::exit(1);
         return;
     }
-    g_srv.private_listener = dd_net_listen(g_srv.bind_private[..]);
+    g_srv.private_listener = tcp::listen(g_srv.bind_private[..]);
     if g_srv.private_listener < 0 {
         write_stderr("dd_server: failed to bind private listener on ");
         write_stderr(g_srv.bind_private[..]);
         write_stderr("\n");
-        dd_os_exit(1);
+        process::exit(1);
         return;
     }
 
@@ -1000,23 +1001,23 @@ fn main() {
     startup_msg.push('\n');
     write_stderr(startup_msg[..]);
 
-    var write_handles: u8[>..] = [];
-    var events: u8[>..] = [];
+    var poll = tcp::PollSet {};
     var read_tmp: u8[>..] = [];
-
+    read_tmp.resize(65536, 0);
     loop {
-        if dd_signal_interrupted() != 0 { break; }
-        pool_collect_write_handles(g_pool, write_handles);
-        events.clear();
-        let n = dd_net_poll(250, 0, write_handles[..], events);
-        if dd_signal_interrupted() != 0 { break; }
-        for i in n {
-            let h = get_i64_le(events[..], i * 16);
-            let flags = get_i64_le(events[..], i * 16 + 8);
-            if h == -1 {
-                g_srv.shutting_down = true;
-                break;
-            }
+        if process::interrupted() { break; }
+        tcp::reset(poll);
+        tcp::watch(poll, g_srv.public_listener, false);
+        tcp::watch(poll, g_srv.private_listener, false);
+        pool_watch(g_pool, poll);
+        let poll_ms: i64 = 250;
+        let n = tcp::wait(poll, poll_ms);
+        if process::interrupted() { break; }
+        if n < 0 { write_stderr("poll failed\n"); break; }
+        for i in poll.handles.len {
+            let flags = tcp::ready(poll, i);
+            if flags == 0 { continue; }
+            let h = poll.handles[i];
             if h == g_srv.public_listener {
                 accept_all(g_srv.public_listener, ROLE_PUBLIC);
                 continue;
@@ -1027,17 +1028,16 @@ fn main() {
             }
             let cidx = pool_find_by_handle(g_pool, h);
             if cidx < 0 { continue; }
-            if (flags & 2) != 0 {
+            if (flags & tcp::WRITE) != 0 {
                 pool_flush_write(g_pool, cidx);
             }
             if !g_pool.conns[cidx].active { continue; }
-            if (flags & 1) != 0 || (flags & 4) != 0 {
+            if (flags & (tcp::READ | tcp::CLOSED)) != 0 {
                 var closed = false;
                 loop {
-                    read_tmp.clear();
-                    let r = dd_net_read(h, 65536, read_tmp);
+                    let r = tcp::read(h, read_tmp[..]);
                     if r > 0 {
-                        pool_slot_append(g_pool, g_pool.conns[cidx].in_slot, read_tmp[..]);
+                        pool_slot_append(g_pool, g_pool.conns[cidx].in_slot, read_tmp[..r]);
                     } else if r == 0 || r == -2 {
                         closed = true;
                         break;
@@ -1059,7 +1059,7 @@ fn main() {
     // Graceful shutdown: checkpoint Turso stores and close listeners.
     var cp_out: u8[>..] = [];
     let _cp = storage_checkpoint_json(g_storage, cp_out);
-    dd_net_close(g_srv.public_listener);
-    dd_net_close(g_srv.private_listener);
+    tcp::close(g_srv.public_listener);
+    tcp::close(g_srv.private_listener);
     storage_close(g_storage);
 }

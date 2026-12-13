@@ -8,9 +8,11 @@ publish = false
 description = "Minimal wtime-aot-host + Turso OS bridge for running Goose-compiled dd binaries"
 
 [dependencies]
-aws-lc-rs = "1.16.1"
-libc = "0.2"
-reqwest = { version = "0.13.5", default-features = false, features = ["brotli", "deflate", "gzip", "rustls"] }
 tokio = { version = "1.53.1", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
 turso = { git = "https://github.com/tursodatabase/turso", rev = "fcb6d7239d1e6dba7ad759819f3eb9b4af567346", default-features = false }
 wtime-aot-host = { git = "https://github.com/mewhhaha/wtime.git", rev = "dd42e745d32f1d63ec9139d58401c9d80f8826b3" }
+wtime-aot-rt = { git = "https://github.com/mewhhaha/wtime.git", rev = "dd42e745d32f1d63ec9139d58401c9d80f8826b3" }
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

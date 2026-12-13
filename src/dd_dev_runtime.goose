@@ -11,7 +11,8 @@ import dd_http;
 import dd_storage;
 import dd_worker;
 import dd_conn;
-import dd_host_api;
+import platform.process;
+import platform.tcp;
 
 var g_dev_pool = ConnPool {};
 var g_stdin_buf: u8[>..] = [];
@@ -145,12 +146,12 @@ fn dev_handle_command(line: const u8[:]) {
             return;
         }
         if g_rt.workers[widx].listener_handle < 0 {
-            let lh = dd_net_listen("127.0.0.1:0");
+            let lh = tcp::listen("127.0.0.1:0");
             if lh < 0 {
                 dev_reply_err(id_s, ERR_INTERNAL, "failed to bind loopback worker listener");
                 return;
             }
-            let port = dd_net_local_port(lh);
+            let port = tcp::local_port(lh);
             g_rt.workers[widx].listener_handle = lh;
             g_rt.workers[widx].listener_port = port;
         }
@@ -455,33 +456,36 @@ fn main() {
     }
     if !rt_init("", true, true) {
         write_stderr("dd_dev_runtime: failed to initialize runtime\n");
-        dd_os_exit(1);
+        process::exit(1);
         return;
     }
 
-    var write_handles: u8[>..] = [];
-    var events: u8[>..] = [];
+    var poll = tcp::PollSet {};
     var read_tmp: u8[>..] = [];
-
+    read_tmp.resize(65536, 0);
     loop {
-        if g_dev_should_exit || dd_signal_interrupted() != 0 { break; }
-        pool_collect_write_handles(g_dev_pool, write_handles);
-        events.clear();
+        if g_dev_should_exit || process::interrupted() { break; }
+        tcp::reset(poll);
+        tcp::watch(poll, 0, false);
+        for w in g_rt.workers {
+            if w.active && w.listener_handle >= 0 { tcp::watch(poll, w.listener_handle, false); }
+        }
+        pool_watch(g_dev_pool, poll);
         let poll_ms: i64 = if g_rt.active_streams > 0 { 5 } else { 100 };
-        let n = dd_net_poll(poll_ms, 1, write_handles[..], events);
-        if g_dev_should_exit || dd_signal_interrupted() != 0 { break; }
-        for i in n {
-            let h = get_i64_le(events[..], i * 16);
-            let flags = get_i64_le(events[..], i * 16 + 8);
-            if h == -1 { g_dev_should_exit = true; break; }
+        let n = tcp::wait(poll, poll_ms);
+        if process::interrupted() { break; }
+        if n < 0 { write_stderr("poll failed\n"); break; }
+        for i in poll.handles.len {
+            let flags = tcp::ready(poll, i);
+            if flags == 0 { continue; }
+            let h = poll.handles[i];
             if h == 0 {
                 // stdin readable or EOF
                 var eof = false;
                 loop {
-                    read_tmp.clear();
-                    let r = dd_stdin_read_nb(65536, read_tmp);
+                    let r = tcp::read(0, read_tmp[..]);
                     if r > 0 {
-                        g_stdin_buf.append(read_tmp[..]);
+                        g_stdin_buf.append(read_tmp[..r]);
                     } else if r == 0 || r == -2 {
                         eof = true;
                         break;
@@ -505,7 +509,7 @@ fn main() {
             let widx = find_worker_by_listener(h);
             if widx >= 0 {
                 loop {
-                    let ch = dd_net_accept(h);
+                    let ch = tcp::accept(h);
                     if ch <= 0 { break; }
                     let _ci = pool_add_conn(g_dev_pool, ch, 100 + widx);
                 }
@@ -513,15 +517,14 @@ fn main() {
             }
             let cidx = pool_find_by_handle(g_dev_pool, h);
             if cidx < 0 { continue; }
-            if (flags & 2) != 0 { pool_flush_write(g_dev_pool, cidx); }
+            if (flags & tcp::WRITE) != 0 { pool_flush_write(g_dev_pool, cidx); }
             if !g_dev_pool.conns[cidx].active { continue; }
-            if (flags & 1) != 0 || (flags & 4) != 0 {
+            if (flags & (tcp::READ | tcp::CLOSED)) != 0 {
                 var closed = false;
                 loop {
-                    read_tmp.clear();
-                    let r = dd_net_read(h, 65536, read_tmp);
+                    let r = tcp::read(h, read_tmp[..]);
                     if r > 0 {
-                        pool_slot_append(g_dev_pool, g_dev_pool.conns[cidx].in_slot, read_tmp[..]);
+                        pool_slot_append(g_dev_pool, g_dev_pool.conns[cidx].in_slot, read_tmp[..r]);
                     } else if r == 0 || r == -2 {
                         closed = true;
                         break;
@@ -546,7 +549,7 @@ fn main() {
 
     for i in g_rt.workers.len {
         if g_rt.workers[i].listener_handle >= 0 {
-            dd_net_close(g_rt.workers[i].listener_handle);
+            tcp::close(g_rt.workers[i].listener_handle);
         }
     }
     storage_close(g_storage);

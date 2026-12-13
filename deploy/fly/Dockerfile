@@ -8,6 +8,8 @@ RUN apt-get update \
     cmake \
     curl \
     git \
+    libcurl4-openssl-dev \
+    libssl-dev \
     perl \
     pkg-config \
   && rm -rf /var/lib/apt/lists/*
@@ -28,7 +30,11 @@ RUN --mount=type=cache,id=dd-cargo-registry,target=/usr/local/cargo/registry \
   && cp /workspace/out/dd_server.wtaot /out/dd_server.wtaot \
   && cp /workspace/out/dd_server.wtaot.stamp /out/dd_server.wtaot.stamp
 
-FROM gcr.io/distroless/cc-debian12@sha256:a90cf0f046efb32466b38b0972fef3a95e7c580e392e79ff1b7ac08c15fed0bc AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates libcurl4 libssl3 \
+  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 ENV BIND_PUBLIC_ADDR=0.0.0.0:8080

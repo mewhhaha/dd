@@ -12,7 +12,7 @@ import json;
 import base64;
 import dd_common;
 import dd_crypto;
-import dd_host_api;
+import turso.host;
 
 const STATE_SHARDS: i64 = 32;
 

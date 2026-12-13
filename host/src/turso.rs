@@ -1,10 +1,15 @@
 //! Local Turso SQL bridge (`env::dd_db_*`) with `busy_timeout`, `synchronous=FULL`,
 //! and bounded lock/busy retries per AGENTS.md storage rules.
 
+use super::{
+    HostState, Out, arg_i64, arg_u64, host_err, read_mem, read_slice_arg, reserve_and_append,
+};
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
+use wtime_aot_host::{Caller, Error, Val};
+
 use turso::{Builder, Connection, Database, Value};
 
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5_000);
@@ -16,7 +21,28 @@ struct DbHandle {
     conn: Connection,
 }
 
-pub struct DbTable {
+// Only the Turso adapter needs an async executor. In particular, CLI
+// invocations never start worker threads or open a database.
+pub struct Runtime {
+    db: DbTable,
+    rt: tokio::runtime::Runtime,
+}
+
+impl Runtime {
+    fn new() -> Result<Self, Error> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .map_err(|e| host_err(format!("Turso runtime init: {e}")))?;
+        Ok(Self {
+            db: DbTable::new(),
+            rt,
+        })
+    }
+}
+
+struct DbTable {
     next_id: i64,
     handles: HashMap<i64, DbHandle>,
     pub last_error: String,
@@ -311,4 +337,73 @@ fn encode_rows(col_count: usize, rows: &[Vec<Value>]) -> Vec<u8> {
         }
     }
     out
+}
+
+fn runtime<'a>(caller: &'a mut Caller<'_, HostState>) -> Result<&'a mut Runtime, Error> {
+    let slot = &mut caller.data_mut().turso;
+    Ok(match slot {
+        Some(runtime) => runtime,
+        None => slot.insert(Runtime::new()?),
+    })
+}
+
+pub(super) fn dispatch(
+    name: &str,
+    caller: &mut Caller<'_, HostState>,
+    args: &[Val],
+) -> Result<Out, Error> {
+    match name {
+        "dd_db_open" => {
+            let (ptr, len) = read_slice_arg(args, 0, args.len() > 1)?;
+            let bytes = read_mem(caller, ptr, len)?;
+            let path = String::from_utf8_lossy(&bytes).into_owned();
+            let state = runtime(caller)?;
+            let id = state.db.open(&state.rt, &path);
+            Ok(Out::Int(id))
+        }
+        "dd_db_exec" | "dd_db_query" => {
+            let handle = arg_i64(args, 0)?;
+            let (s_ptr, s_len) = read_slice_arg(args, 1, true)?;
+            let (p_ptr, p_len) = read_slice_arg(args, 3, true)?;
+            let sql_bytes = read_mem(caller, s_ptr, s_len)?;
+            let params_bytes = read_mem(caller, p_ptr, p_len)?;
+            let sql = String::from_utf8_lossy(&sql_bytes);
+            let state = runtime(caller)?;
+            if name == "dd_db_exec" {
+                return Ok(Out::Int(state.db.exec(
+                    &state.rt,
+                    handle,
+                    &sql,
+                    &params_bytes,
+                )));
+            }
+            let header = arg_u64(args, 5)?;
+            let res = state.db.query(&state.rt, handle, &sql, &params_bytes);
+            match res {
+                Ok((count, framed)) => {
+                    reserve_and_append(caller, header, &framed, true)?;
+                    Ok(Out::Int(count))
+                }
+                Err(code) => Ok(Out::Int(code)),
+            }
+        }
+        "dd_db_checkpoint" => {
+            let handle = arg_i64(args, 0)?;
+            let state = runtime(caller)?;
+            Ok(Out::Int(state.db.checkpoint(&state.rt, handle)))
+        }
+        "dd_db_last_error" => {
+            let header = arg_u64(args, 0)?;
+            let err = runtime(caller)?.db.last_error.as_bytes().to_vec();
+            reserve_and_append(caller, header, &err, true)?;
+            Ok(Out::Void)
+        }
+        "dd_db_close" => {
+            let handle = arg_i64(args, 0)?;
+            runtime(caller)?.db.close(handle);
+            Ok(Out::Void)
+        }
+
+        _ => Err(host_err(format!("unknown Turso import {name}"))),
+    }
 }

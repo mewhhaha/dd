@@ -9,7 +9,7 @@ import dd_common;
 import dd_crypto;
 import dd_http;
 import dd_worker;
-import dd_host_api;
+import platform.tcp;
 
 const CONN_HTTP: i64 = 0;
 const CONN_WS: i64 = 1;
@@ -151,7 +151,7 @@ fn pool_close_conn(p: ConnPool&, idx: i64) {
     let h = p.conns[idx].handle;
     let was_ws = p.conns[idx].mode == CONN_WS;
     let old_sid = p.conns[idx].stream_id;
-    dd_net_close(h);
+    tcp::close(h);
     pool_free_slot(p, p.conns[idx].in_slot);
     pool_free_slot(p, p.conns[idx].out_slot);
     p.conns[idx].active = false;
@@ -178,7 +178,7 @@ fn pool_flush_write(p: ConnPool&, idx: i64) {
     let h = p.conns[idx].handle;
     while p.slots[os].len > 0 {
         let slice = pool_slot_slice(p, os);
-        let written = dd_net_write(h, slice);
+        let written = tcp::write(h, slice);
         if written < 0 {
             pool_close_conn(p, idx);
             return;
@@ -389,11 +389,8 @@ fn pool_active_count(p: const ConnPool&) -> i64 {
     return n;
 }
 
-fn pool_collect_write_handles(p: const ConnPool&, out: u8[>..]&) {
-    out.clear();
-    for i in p.conns.len {
-        if p.conns[i].active && p.slots[p.conns[i].out_slot].len > 0 {
-            put_i64_le(out, p.conns[i].handle);
-        }
+fn pool_watch(p: const ConnPool&, poll: tcp::PollSet&) {
+    for conn in p.conns {
+        if conn.active { tcp::watch(poll, conn.handle, p.slots[conn.out_slot].len > 0); }
     }
 }

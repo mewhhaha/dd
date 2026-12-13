@@ -11,7 +11,7 @@ import wtime.decode.decoder;
 import wtime.validate.validator;
 import wtime.runtime.store;
 import wtime.runtime.exec;
-import dd_host_api;
+import scriptw.host;
 import scriptw.codegen;
 
 const URL_JS: const u8[:] = embed_file("dd_url.js");

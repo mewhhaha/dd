@@ -23,7 +23,8 @@ import wtime.types.error;
 import dd_crypto;
 import dd_http;
 import dd_storage;
-import dd_host_api;
+import platform.http;
+import platform.crypto;
 
 const WEB_RUNTIME_JS: const u8[:] = embed_file("dd_web_runtime.js");
 
@@ -847,69 +848,52 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         let bn = json::member(root, "body_b64");
         if bn { let s, ok = json::as_string(bn); if ok { let _d = base64::decode(body, s); } }
 
-        var frame: u8[>..] = [];
-        put_bytes_u32(frame, method[..]);
-        put_bytes_u32(frame, url[..]);
-        put_u32_le(frame, 30000);
-        frame.push(if follow { 1 } else { 0 });
-        var hcount: u32 = 0;
+        var req = client::Request { follow: follow };
         let hn = json::member(root, "headers");
         if hn {
             var cur .= hn.first;
-            while cur { hcount += 1; cur .= cur.next; }
-        }
-        put_u32_le(frame, hcount);
-        if hn {
-            var cur .= hn.first;
             while cur {
-                let f0 .= cur.first;
-                if f0 {
-                    let s0, _ok0 = json::as_string(f0);
-                    put_bytes_u32(frame, s0);
-                    let f1 .= f0.next;
-                    if f1 { let s1, _ok1 = json::as_string(f1); put_bytes_u32(frame, s1); }
-                    else { put_bytes_u32(frame, ""); }
+                let name .= cur.first;
+                if name {
+                    let k, _ok0 = json::as_string(name);
+                    let val .= name.next;
+                    if val {
+                        let v, _ok1 = json::as_string(val);
+                        client::header(req, k, v);
+                    } else { client::header(req, k, ""); }
                 }
                 cur .= cur.next;
             }
         }
-        put_bytes_u32(frame, body[..]);
-
-        var resp_raw: u8[>..] = [];
-        let rc = dd_http_request(frame[..], resp_raw);
+        var res = client::Response {};
         var out: u8[>..] = [];
-        if rc < 0 {
+        if !client::send(req, method[..], url[..], body[..], res) {
             out.append("{\"error\":");
-            json::format_string(out, resp_raw[..]);
+            json::format_string(out, res.error[..]);
             out.push('}');
             return v_str(str_new(es, out[..])), true;
         }
-        var off: i64 = 0;
-        let st: i64 = get_u32_le(resp_raw[..], off); off += 4;
-        let ulen: i64 = get_u32_le(resp_raw[..], off); off += 4;
-        let furl = resp_raw[off..off + ulen]; off += ulen;
-        let rhc: i64 = get_u32_le(resp_raw[..], off); off += 4;
         out.append("{\"status\":");
-        format_int(out, st);
+        format_int(out, res.status);
         out.append(",\"url\":");
-        json::format_string(out, furl);
+        json::format_string(out, res.url[..]);
         out.append(",\"headers\":[");
-        for hi in rhc {
-            if hi > 0 { out.push(','); }
-            let klen: i64 = get_u32_le(resp_raw[..], off); off += 4;
-            let kb = resp_raw[off..off + klen]; off += klen;
-            let vlen: i64 = get_u32_le(resp_raw[..], off); off += 4;
-            let vb = resp_raw[off..off + vlen]; off += vlen;
+        let headers = client::final_headers(res);
+        var pos: i64 = 0;
+        var first = true;
+        loop {
+            let k, v = client::next_header(headers, pos, res.decoded);
+            if k.len == 0 { break; }
+            if !first { out.push(','); }
+            first = false;
             out.push('[');
-            json::format_string(out, kb);
+            json::format_string(out, k);
             out.push(',');
-            json::format_string(out, vb);
+            json::format_string(out, v);
             out.push(']');
         }
-        let rblen: i64 = get_u32_le(resp_raw[..], off); off += 4;
-        let rbody = resp_raw[off..off + rblen];
         var rb64: u8[>..] = [];
-        base64::encode(rb64, rbody);
+        base64::encode(rb64, res.body[..]);
         out.append("],\"body_b64\":");
         json::format_string(out, rb64[..]);
         out.push('}');
@@ -937,7 +921,7 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         var payload: u8[>..] = [];
         if !base64::decode(payload, pb64[..]) { return v_null(), true; }
         var raw_out: u8[>..] = [];
-        if dd_crypto_op(sub, payload[..], raw_out) != 0 { return v_null(), true; }
+        if !webcrypto::run(sub, payload[..], raw_out) { return v_null(), true; }
         var b64: u8[>..] = [];
         base64::encode(b64, raw_out[..]);
         return v_str(str_new(es, b64[..])), true;

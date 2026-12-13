@@ -1,0 +1,4 @@
+// Pass module bytes to start a fresh invocation, or an empty module to resume
+// with a bridge reply. Ops 0..4 return three arguments. On completion (-2)
+// or failure (-1) the fields contain the result or error, stdout and stderr.
+extern fn dd_scriptw_step(wasm: const u8[:], data: const u8[:], status: i64, a: u8[>..]&, b: u8[>..]&, c: u8[>..]&) -> i64 = "dd_scriptw_step";

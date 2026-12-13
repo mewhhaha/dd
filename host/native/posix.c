@@ -1,0 +1,117 @@
+#define _POSIX_C_SOURCE 200809L
+#include "bytes.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+static _Atomic sig_atomic_t interrupted;
+static void interrupt(int sig) { (void)sig; interrupted = 1; }
+
+void posix_signals(void) {
+    struct sigaction action = {0};
+    sigemptyset(&action.sa_mask);
+    action.sa_handler = interrupt;
+    sigaction(SIGINT, &action, NULL);
+    sigaction(SIGTERM, &action, NULL);
+    signal(SIGPIPE, SIG_IGN);
+}
+
+int64_t posix_interrupted(void) { return interrupted; }
+
+static int nonblocking(int fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags == -1 ? -1 : fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static int configure(int fd) {
+    if (fd < 0) return -1;
+    if (nonblocking(fd) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int64_t posix_listen(Bytes ip, int64_t port) {
+    char text[INET6_ADDRSTRLEN];
+    if (ip.len >= sizeof text || memchr(ip.ptr, 0, ip.len) || port < 0 || port > 65535)
+        return -1;
+    memcpy(text, ip.ptr, ip.len);
+    text[ip.len] = 0;
+    union { struct sockaddr_in v4; struct sockaddr_in6 v6; } addr = {0};
+    int family;
+    socklen_t len;
+    if (inet_pton(AF_INET, text, &addr.v4.sin_addr) == 1) {
+        family = addr.v4.sin_family = AF_INET;
+        addr.v4.sin_port = htons(port);
+        len = sizeof addr.v4;
+    } else if (inet_pton(AF_INET6, text, &addr.v6.sin6_addr) == 1) {
+        family = addr.v6.sin6_family = AF_INET6;
+        addr.v6.sin6_port = htons(port);
+        len = sizeof addr.v6;
+    } else return -1;
+    int fd = configure(socket(family, SOCK_STREAM, 0));
+    if (fd < 0) return -1;
+    int on = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    if (bind(fd, (struct sockaddr *)&addr, len) || listen(fd, SOMAXCONN)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int64_t posix_port(int64_t fd) {
+    struct sockaddr_storage addr;
+    socklen_t len = sizeof addr;
+    if (getsockname(fd, (struct sockaddr *)&addr, &len)) return -1;
+    return addr.ss_family == AF_INET6
+        ? ntohs(((struct sockaddr_in6 *)&addr)->sin6_port)
+        : ntohs(((struct sockaddr_in *)&addr)->sin_port);
+}
+
+static int retry(void) {
+    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR;
+}
+
+int64_t posix_accept(int64_t listener) {
+    int fd = accept(listener, NULL, NULL);
+    if (fd < 0) return retry() ? -2 : -1;
+    if (configure(fd) < 0) return -1;
+    int on = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+    return fd;
+}
+
+void posix_close(int64_t fd) { close(fd); }
+
+int64_t posix_read(int64_t fd, Bytes dst) {
+    if (fd == STDIN_FILENO && nonblocking(fd) < 0) return -2;
+    ssize_t n = read(fd, dst.ptr, dst.len);
+    return n >= 0 ? n : (retry() ? -1 : -2);
+}
+
+int64_t posix_write(int64_t fd, Bytes src) {
+    ssize_t n = write(fd, src.ptr, src.len);
+    return n >= 0 ? n : (retry() ? 0 : -1);
+}
+
+// Goose passes a packed array of (fd: i32, events: i16, revents: i16).
+_Static_assert(sizeof(struct pollfd) == 8 && offsetof(struct pollfd, events) == 4 &&
+               offsetof(struct pollfd, revents) == 6 && POLLIN == 1 && POLLOUT == 4,
+               "unsupported pollfd ABI");
+
+int64_t posix_poll(Bytes fds, int64_t timeout) {
+    if (fds.len % sizeof(struct pollfd) || (uintptr_t)fds.ptr % _Alignof(struct pollfd) ||
+        fds.len / sizeof(struct pollfd) > INT_MAX) return -1;
+    if (interrupted) return 0;
+    int n = poll((struct pollfd *)fds.ptr, fds.len / sizeof(struct pollfd), timeout);
+    return n < 0 && errno == EINTR ? 0 : n;
+}
