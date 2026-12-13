@@ -9,7 +9,7 @@ import dd_common;
 import dd_host_api;
 
 fn print_usage() {
-    write_stdout("Usage: dd [--server URL] <command> [options]\n\nCommands:\n  deploy <name> <file> [--public] [--cache] [--assets-dir DIR] [--kv-binding NAME] [--memory-binding NAME] [--service-binding NAME=TARGET] [--server-module TYPE:PATH[=FILE]] [--temporary] [--raw-source]\n  deploy-config <config.json> [--temporary] [--raw-source]\n  invoke <name> [--method M] [--path P] [--header K:V] [--body-file F]\n  list-deployments [--worker NAME]\n  inspect-deployment <id>\n  undeploy <worker>\n  rollback <worker> <deployment_id>\n  mint-token [--id ID] [--name NAME] [--worker W] [--any-worker] [--public] [--private] [--any-binding] [--max-uses N] [--expires-in-seconds S]\n  list-tokens\n  get-token <id>\n  delete-token <id>\n  auth login --token <TOKEN> | auth logout | auth status\n");
+    write_stdout("Usage: dd [--server URL] <command> [options]\n\nCommands:\n  deploy <name> <file> [--public] [--scriptw] [--cache] [--assets-dir DIR] [--kv-binding NAME] [--memory-binding NAME] [--service-binding NAME=TARGET] [--server-module TYPE:PATH[=FILE]] [--temporary] [--raw-source]\n  deploy-config <config.json> [--temporary] [--raw-source]\n  invoke <name> [--method M] [--path P] [--header K:V] [--body-file F]\n  list-deployments [--worker NAME]\n  inspect-deployment <id>\n  undeploy <worker>\n  rollback <worker> <deployment_id>\n  mint-token [--id ID] [--name NAME] [--worker W] [--any-worker] [--public] [--private] [--any-binding] [--max-uses N] [--expires-in-seconds S]\n  list-tokens\n  get-token <id>\n  delete-token <id>\n  auth login --token <TOKEN> | auth logout | auth status\n");
 }
 
 fn auth_file_path(out: u8[>..]&) -> bool {
@@ -314,6 +314,7 @@ fn main() {
         if cmd_idx + 2 >= argc { write_stderr("usage: dd deploy <name> <file> [flags]\n"); dd_os_exit(2); return; }
         var wname: u8[>..] = []; arg(cmd_idx + 1, wname);
         var file_path: u8[>..] = []; arg(cmd_idx + 2, file_path);
+        var scriptw = false;
         var is_pub = false;
         var cache_on = false;
         var temporary = false;
@@ -330,6 +331,7 @@ fn main() {
         while j < argc {
             var fl: u8[>..] = []; arg(j, fl);
             if fl[..] == "--public" { is_pub = true; }
+            else if fl[..] == "--scriptw" { scriptw = true; }
             else if fl[..] == "--cache" { cache_on = true; }
             else if fl[..] == "--temporary" { temporary = true; }
             else if fl[..] == "--raw-source" { }
@@ -428,6 +430,7 @@ fn main() {
         }
         body.append(",\"config\":{\"public\":");
         json::format_bool(body, is_pub);
+        if scriptw { body.append(",\"runtime\":\"scriptw\""); }
         body.append(",\"cache\":{\"enabled\":");
         json::format_bool(body, cache_on);
         body.append("},\"bindings\":[");
@@ -502,12 +505,19 @@ fn main() {
         var ep_bytes: u8[>..] = [];
         if !read_file(ep_full[..], ep_bytes) { write_stderr("failed to read entrypoint\n"); dd_os_exit(1); return; }
 
+        var scriptw = false;
         var is_pub = false;
         var cache_on = false;
         let pub_n = json::member(root, "public");
         if pub_n { let b, ok = json::as_bool(pub_n); if ok { is_pub = b; } }
         let cfg_sub = json::member(root, "config");
         if cfg_sub && json_is_obj(cfg_sub) {
+            let runtime = json::member(cfg_sub, "runtime");
+            if runtime {
+                let value, ok = json::as_string(runtime);
+                if !ok || value != "scriptw" { write_stderr("unsupported config.runtime\n"); dd_os_exit(1); return; }
+                scriptw = true;
+            }
             let p2 = json::member(cfg_sub, "public");
             if p2 { let b, ok = json::as_bool(p2); if ok { is_pub = b; } }
             let c2 = json::member(cfg_sub, "cache");
@@ -536,6 +546,16 @@ fn main() {
         json::format_string(body, ep_bytes[..]);
         body.append(",\"config\":{\"public\":");
         json::format_bool(body, is_pub);
+        if scriptw { body.append(",\"runtime\":\"scriptw\""); }
+        var bindings .= json::member(root, "bindings");
+        if cfg_sub && json_is_obj(cfg_sub) {
+            let nested = json::member(cfg_sub, "bindings");
+            if nested { bindings .= nested; }
+        }
+        if bindings {
+            body.append(",\"bindings\":");
+            json_serialize_node(bindings, body);
+        }
         body.append(",\"cache\":{\"enabled\":");
         json::format_bool(body, cache_on);
         body.append("}},\"assets\":[");

@@ -135,6 +135,13 @@ build_host() {
   fi
 }
 
+# The host cache stamp includes the optimization level. Use the same mode
+# for precompilation and every launch of the resulting wrapper.
+AOT_MODE=""
+if [[ "${DD_FAST:-0}" == 1 ]]; then
+  AOT_MODE=--fast
+fi
+
 write_wrapper() {
   local wrapper_path="$1" wasm_name="$2"
   cat > "$wrapper_path" <<EOF
@@ -146,7 +153,7 @@ HOST_BIN="\$REPO/target/release/dd-host"
 if [[ ! -x "\$HOST_BIN" ]]; then
   HOST_BIN="\$REPO/host/target/release/dd-host"
 fi
-exec "\$HOST_BIN" --cache "\$DIR/${wasm_name}.wtaot" --inc-cache "\$DIR/aot-inc" "\$DIR/${wasm_name}.wasm" -- "\$@"
+exec "\$HOST_BIN" ${AOT_MODE} --cache "\$DIR/${wasm_name}.wtaot" --inc-cache "\$DIR/aot-inc" "\$DIR/${wasm_name}.wasm" -- "\$@"
 EOF
   chmod +x "$wrapper_path"
 }
@@ -161,7 +168,7 @@ build_hosted_module() {
     -O2 \
     -o "$ROOT/out/${base}.wasm"
   "$HOST_BIN" \
-    --precompile \
+    --precompile ${AOT_MODE} \
     --cache "$ROOT/out/${base}.wtaot" \
     --inc-cache "$ROOT/out/aot-inc" \
     "$ROOT/out/${base}.wasm"

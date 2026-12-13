@@ -7,7 +7,7 @@ Exercises `out/dd_server` and `out/dd` CLI across:
 - Static assets + `_headers` custom header matching
 - Pure-Wasm workers (`dd_alloc` + `dd_handle` and `dd_alloc` + `dd_fetch`)
 - ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`)
-- Service bindings (JS -> JS and JS -> pure-Wasm)
+- Scriptw async fetch, KV, restart, and service bindings (JS to JS, Scriptw and pure Wasm)
 - WebCrypto (SHA-256, HMAC-SHA256, AES-GCM, randomUUID, getRandomValues)
 - Structured memory values (Date, Map, Set, Uint8Array, BigInt)
 - RFC 6455 WebSockets (`tx.accept()` + `wake(event)` text/binary/close)
@@ -489,7 +489,59 @@ export default {
                 hdrs,
                 body,
             )
-            print("PASS 6/10: Pure-Wasm workers (dd_handle & dd_fetch ABI)")
+            # A bundled JS worker compiled by Scriptw. The inner promise is
+            # pending at await, so completing this request requires resumption.
+            compiled = tmp_path / "compiled.js"
+            compiled.write_text(
+                """
+let count = 0;
+async function nested(text) {
+  return await new Promise(resolve => Promise.resolve().then(() => resolve(text + "!")));
+}
+export default {
+  async fetch(req, env) {
+    count++;
+    const old = await env.STORE.get("k");
+    const result = await nested(await req.text());
+    await env.STORE.put("k", result);
+    return Response.json({
+      old, count, result, path: new URL(req.url).pathname, test: req.headers.get("x-test")
+    }, {status: 201, headers: {"X-Origin": "scriptw"}});
+  }
+};
+"""
+            )
+            compiled_config = tmp_path / "compiled.json"
+            compiled_config.write_text(json.dumps({
+                "schema_version": 1, "name": "compiled", "entrypoint": compiled.name,
+                "config": {"public": True, "runtime": "scriptw",
+                           "bindings": [{"type": "kv", "binding": "STORE"}]},
+            }))
+            run_cli(args.cli, priv_url, admin_token, ["deploy-config", str(compiled_config)])
+            compiled_host = {"Host": "compiled.example.com", "x-test": "present"}
+            for text, old in [("first", None), ("second", "first!")]:
+                st, hdrs, body = http_req(pub_port, "POST", "/check?q=1", compiled_host, text.encode())
+                assert st == 201 and hdrs["x-origin"] == "scriptw", (st, hdrs, body)
+                assert json.loads(body) == {
+                    "old": old, "count": 1, "result": text + "!", "path": "/check", "test": "present"
+                }, body
+
+            # Rejected deployments must leave the active version untouched.
+            invalid = tmp_path / "invalid.js"
+            invalid.write_text("import x from './missing.js'; export default x;")
+            rejected = run_cli(args.cli, priv_url, admin_token,
+                               ["deploy", "compiled", str(invalid), "--scriptw"], expect_ok=False)
+            assert rejected.returncode and "bundled worker" in rejected.stdout, rejected
+            bad_abi = tmp_path / "module.wasm"
+            bad_abi.write_bytes(build_add_wasm_module())
+            rejected = run_cli(args.cli, priv_url, admin_token,
+                               ["deploy", "wasm-f", str(bad_abi)], expect_ok=False)
+            assert rejected.returncode and "worker ABI" in rejected.stdout, rejected
+            run_cli(args.cli, priv_url, admin_token,
+                    ["deploy", "compiled-router", "examples/router.js", "--scriptw", "--public"])
+            st, _, body = http_req(pub_port, "POST", "/echo", {"Host": "compiled-router.example.com"}, b"echo")
+            assert (st, body) == (200, b"echo"), (st, body)
+            print("PASS 6/10: wtime Wasm ABI, Scriptw async fetch, KV, and deployment validation")
 
             # 7. ES multi-module graph (ESModule + Json + Text + Data + CompiledWasm) + Service bindings (JS->JS & JS->Wasm)
             helper_js = tmp_path / "helper.js"
@@ -516,6 +568,9 @@ export default {
     const inst = await WebAssembly.instantiate(addMod);
     const sum = inst.exports.add(19, 23);
     const jsSvc = await (await env.JS_SVC.fetch("http://internal/")).text();
+    const compiled = await env.COMPILED.fetch("http://internal/from-service", {
+      method: "POST", body: "third", headers: { "x-test": "service" }
+    });
     const wasmSvc = await (await env.WASM_SVC.fetch("http://internal/x")).text();
     return Response.json({
       greet: greet("goose"),
@@ -524,7 +579,7 @@ export default {
       rawLen: raw.byteLength,
       sum,
       jsSvc: jsSvc.trim(),
-      wasmSvc,
+      wasmSvc, compiled: await compiled.json(),
     });
   },
 };
@@ -553,6 +608,8 @@ export default {
                     "JS_SVC=hello",
                     "--service-binding",
                     "WASM_SVC=wasm-f",
+                    "--service-binding",
+                    "COMPILED=compiled",
                 ],
             )
             st, _, body = http_req(pub_port, "GET", "/", {"Host": "multi.example.com"})
@@ -565,6 +622,9 @@ export default {
             assert mv["sum"] == 42
             assert "hello" in mv["jsSvc"].lower()
             assert mv["wasmSvc"] == "wasm-fetch-ok"
+            assert mv["compiled"] == {
+                "count": 1, "old": "second!", "result": "third!", "path": "/from-service", "test": "service"
+            }, mv
             print("PASS 7/10: ES multi-module graph (JS/JSON/Text/Data/Wasm) + JS & Wasm service bindings")
 
             # 8. WebCrypto + RFC 6455 WebSockets
@@ -728,6 +788,25 @@ export default {
             assert st == 200, st
             st, _, _ = http_req(priv_port, "GET", "/readyz")
             assert st == 200, st
+            # Reopen the same Turso data directory, including deployments
+            # whose attempted replacement failed to compile or link.
+            proc.terminate()
+            proc.wait(timeout=5)
+            proc = subprocess.Popen(proc.args, stdout=log_f, stderr=log_f)
+            deadline = time.time() + 15
+            while time.time() < deadline and proc.poll() is None:
+                try:
+                    if http_req(priv_port, "GET", "/readyz")[0] == 200:
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.05)
+            else:
+                raise RuntimeError("dd_server failed to restore deployments")
+            st, _, body = http_req(pub_port, "POST", "/after", compiled_host, b"fourth")
+            assert st == 201 and json.loads(body)["old"] == "third!", (st, body)
+            st, _, body = http_req(pub_port, "GET", "/x", {"Host": "wasm-f.example.com"})
+            assert (st, body) == (201, b"wasm-fetch-ok"), (st, body)
             print("PASS 10/10: list/inspect/rollback/undeploy + admin checkpoint/drain/resume")
             print("\nALL 10 E2E SUITES PASSED!")
         except Exception:

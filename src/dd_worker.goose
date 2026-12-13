@@ -1,4 +1,4 @@
-// Worker runtime in Goose: hosts the pure-Goose ES202x + WebAssembly VM (`es_*.goose`),
+// Worker runtime in Goose: hosts the ES VM and Scriptw/wtime,
 // loads JS and pure-Wasm workers, serves static assets, and bridges KV, Memory,
 // Cache, Service bindings, WebSockets, WebCrypto, console, and outbound fetch.
 
@@ -15,6 +15,11 @@ import es_gc;
 import es_typed;
 import es_wasm_run;
 import dd_common;
+import dd_wasm;
+import wtime.runtime.store;
+import wtime.runtime.exec;
+import wtime.types.types;
+import wtime.types.error;
 import dd_crypto;
 import dd_http;
 import dd_storage;
@@ -36,8 +41,10 @@ struct WorkerEntry {
     assets_len: i64 = 0,
     hdrs_off: i64 = 0,
     hdrs_len: i64 = 0,
+    module_id: i64 = -1,
     wasm_off: i64 = 0,
     wasm_len: i64 = 0,
+    scriptw: bool = false,
     is_wasm: bool = false,
     is_public: bool = false,
     cache_enabled: bool = false,
@@ -92,7 +99,6 @@ root struct DdRuntime {
     initialized: bool = false,
     dev_mode: bool = false,
     str_buf: u8[>..] = [],
-    wasm_buf: u8[>..] = [],
     workers: WorkerEntry[>..] = [],
     // WebSocket state
     ws_buf: u8[>..] = [],
@@ -154,6 +160,18 @@ fn rt_push_str(s: const u8[:]) -> i64, i64 {
 }
 
 fn rt_record_console(level: const u8[:], msg: const u8[:]) {
+    let capped = if msg.len > 16384 { msg[..16384] } else { msg };
+    if !g_rt.dev_mode {
+        var line: u8[>..] = [];
+        line.append("[dd:");
+        if g_rt.active_worker_name.len > 0 { line.append(g_rt.active_worker_name[..]); }
+        else { line.append("worker"); }
+        line.append("] ");
+        line.append(capped);
+        line.push('\n');
+        write_stderr(line[..]);
+        return;
+    }
     let woff = g_rt.console_buf.len;
     g_rt.console_buf.append(g_rt.active_worker_name[..]);
     let wlen = g_rt.console_buf.len - woff;
@@ -161,7 +179,6 @@ fn rt_record_console(level: const u8[:], msg: const u8[:]) {
     g_rt.console_buf.append(level);
     let llen = g_rt.console_buf.len - loff;
     let moff = g_rt.console_buf.len;
-    let capped = if msg.len > 16384 { msg[..16384] } else { msg };
     g_rt.console_buf.append(capped);
     let mlen = g_rt.console_buf.len - moff;
     g_rt.console_recs.push(ConsoleRec {
@@ -172,16 +189,6 @@ fn rt_record_console(level: const u8[:], msg: const u8[:]) {
         msg_off: moff,
         msg_len: mlen,
     });
-    if !g_rt.dev_mode {
-        var line: u8[>..] = [];
-        line.append("[dd:");
-        if g_rt.active_worker_name.len > 0 { line.append(g_rt.active_worker_name[..]); }
-        else { line.append("worker"); }
-        line.append("] ");
-        line.append(capped);
-        line.push('\n');
-        write_stderr(line[..]);
-    }
 }
 
 fn rt_clear_console() {
@@ -354,177 +361,123 @@ fn rt_lookup_asset(worker_idx: i64, req_path: const u8[:], out_status: i64&, out
     return true;
 }
 
-// --- Pure-Wasm worker execution (`dd_alloc` + `dd_handle` / `dd_fetch`) ---
-fn rt_run_pure_wasm_worker(
-    worker_idx: i64,
-    method: const u8[:],
-    url: const u8[:],
-    headers_json: const u8[:],
-    body: const u8[:],
-    out_status: i64&,
-    out_headers_json: u8[>..]&,
-    out_body: u8[>..]&,
-    out_err: u8[>..]&,
-) -> bool {
-    let w = g_rt.workers[worker_idx];
-    let wbytes = g_rt.wasm_buf[w.wasm_off..w.wasm_off + w.wasm_len];
-
-    // Load wasm module into `g_es.w_src` (disjoint from JS execution frames).
-    let from = g_es.w_src.len;
-    g_es.w_src.append(wbytes);
-    if g_es.w_tags.len == 0 {
-        g_es.v_lt.clear();
-        g_es.v_lt.push(T_EXTERNREF);
-        let t = w_make_type(g_es, 1);
-        g_es.w_tags.push(t);
-    }
-    let mid = w_module(g_es, from);
-    if mid < 0 {
-        out_err.append("invalid pure-Wasm module: ");
-        out_err.append(g_es.w_msg[..]);
-        return false;
-    }
-    let inst = w_inst_new(g_es, mid);
-    // Link any `dd::log` import as a no-op host function.
-    let m = g_es.w_mods[mid];
-    for i in m.nimps {
-        let imp = g_es.w_imps[m.imps + i];
-        var mname: u8[>..] = [];
-        var fname: u8[>..] = [];
-        str_utf8(g_es, imp.m, mname);
-        str_utf8(g_es, imp.n, fname);
-        if imp.kind == 0 && mname[..] == "dd" && fname[..] == "log" {
-            let ty = imp.idx;
-            let ps, rs = w_type_slots(g_es, ty);
-            let noop = def_fn(g_es, g_es.global, "__dd_wasm_noop", 2002, 2);
-            g_es.w_fns.push(WFn { ty: ty, ps: ps, rs: rs, host: v_obj(noop) });
-            let fid = g_es.w_fns.len - 1;
-            let _ok = w_link(g_es, inst, i, fid);
+// No guest-supplied worker names. Recheck the requested binding against
+// the active deployment even if the worker calls the bridge directly.
+fn rt_scriptw_kv(idx: i64, op: i32, binding: const u8[:], key: const u8[:], value: const u8[:], out: u8[>..]&) -> i32 {
+    if idx < 0 { return -2; }
+    let w = g_rt.workers[idx];
+    let name = g_rt.str_buf[w.name_off..w.name_off + w.name_len];
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, err = json::parse(g_rt.str_buf[w.cfg_off..w.cfg_off + w.cfg_len], doc, dec);
+    if err.len > 0 || !root { return -2; }
+    let bindings = json::member(root, "bindings");
+    guard bindings else { return -2; }
+    var item .= bindings.first;
+    while item {
+        let bn = json::member(item, "binding");
+        if bn {
+            let b, ok = json::as_string(bn);
+            if ok && b == binding {
+                if op == 1 {
+                    var enc: u8[>..] = [];
+                    if state_kv_get(g_storage, name, binding, key, out, enc) <= 0 { return -2; }
+                    return 0;
+                }
+                if op == 2 { return if state_kv_put(g_storage, name, binding, key, value, "text") { -4 } else { -3 }; }
+                if op == 3 { return if state_kv_delete(g_storage, name, binding, key) { -4 } else { -3 }; }
+            }
         }
+        item .= item.next;
     }
-    if !w_start(g_es, inst) {
-        out_err.append("pure-Wasm start function trapped");
-        return false;
-    }
+    return -2;
+}
 
-    var mem_id: i64 = -1;
-    var alloc_fn: i64 = -1;
-    var handle_fn: i64 = -1;
-    var fetch_fn: i64 = -1;
-    let ir = g_es.w_insts[inst];
-    for i in m.nexps {
-        let ex = g_es.w_exps[m.exps + i];
-        var ename: u8[>..] = [];
-        str_utf8(g_es, ex.n, ename);
-        if ex.kind == 2 && ename[..] == "memory" {
-            mem_id = g_es.w_links[ir.mems + ex.idx];
-        } else if ex.kind == 0 && ename[..] == "dd_alloc" {
-            alloc_fn = g_es.w_links[ir.funcs + ex.idx];
-        } else if ex.kind == 0 && ename[..] == "dd_handle" {
-            handle_fn = g_es.w_links[ir.funcs + ex.idx];
-        } else if ex.kind == 0 && ename[..] == "dd_fetch" {
-            fetch_fn = g_es.w_links[ir.funcs + ex.idx];
-        }
+// Direct requests and JS service bindings use the same guest ABI.
+fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
+    var w = g_rt.workers[idx];
+    if w.module_id < 0 {
+        w.module_id = wasm_compile(g_rt.str_buf[w.wasm_off..w.wasm_off + w.wasm_len], w.scriptw, err);
+        if w.module_id < 0 { return false; }
+        g_rt.workers[idx].module_id = w.module_id;
     }
-    if mem_id < 0 || (handle_fn < 0 && fetch_fn < 0) {
-        out_err.append("pure-Wasm worker must export memory and dd_handle or dd_fetch");
-        return false;
+    if w.scriptw {
+        var input: u8[>..] = [];
+        input.append(request[..request.len - 1]);
+        input.append(",\"config\":");
+        input.append(g_rt.str_buf[w.cfg_off..w.cfg_off + w.cfg_len]);
+        input.push('}');
+        return scriptw_run(w.module_id, idx, input[..], out, err);
     }
-
-    // Build payload to copy into guest memory.
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, parse_err = json::parse(request, doc, dec);
+    if parse_err.len > 0 || !root { err.append("invalid Wasm request"); return false; }
+    let mn = json::member(root, "method");
+    let un = json::member(root, "url");
+    let bn = json::member(root, "body_b64");
+    if !mn || !un || !bn { err.append("incomplete Wasm request"); return false; }
+    let method, _ = json::as_string(mn);
+    let url, _ = json::as_string(un);
+    let encoded, _ = json::as_string(bn);
+    var body: u8[>..] = [];
+    if !base64::decode(body, encoded) { err.append("invalid Wasm body"); return false; }
+    var s = wrt::Store {};
+    var host = WorkerHost {};
+    let inst, e = wasm_start(s, host, w.module_id, false);
+    if !wtype::err_is_ok(e) { wtype::format_error(err, e); return false; }
+    let mem, found = wrt::store_instance_export(s, inst, "memory");
+    if !found || mem.kind != wtype::ExternalKind.Memory { err.append("missing Wasm memory"); return false; }
+    let _, fetch = wrt::store_instance_export(s, inst, "dd_fetch");
     var payload: u8[>..] = [];
-    if fetch_fn >= 0 {
+    if fetch {
         put_u32_le(payload, method.len as! u32);
         put_u32_le(payload, url.len as! u32);
         put_u32_le(payload, 0);
         put_u32_le(payload, body.len as! u32);
         payload.append(method);
         payload.append(url);
-        payload.append(body);
-        let _hj = headers_json;
-    } else {
-        payload.append(body);
     }
-
-    let saved_sp = g_es.w_sp;
-    var in_ptr: i64 = 0;
-    if alloc_fn >= 0 && payload.len > 0 {
-        if g_es.w_st.len < saved_sp + 64 { g_es.w_st.resize(saved_sp + 1024, 0); }
-        g_es.w_st[saved_sp] = payload.len as! u64;
-        g_es.w_sp = saved_sp + 1;
-        if !w_call(g_es, alloc_fn) {
-            g_es.w_sp = saved_sp;
-            out_err.append("dd_alloc trapped");
-            return false;
-        }
-        in_ptr = (g_es.w_st[saved_sp] & 0xffffffff) as! i64;
-        g_es.w_sp = saved_sp;
-    }
-
-    // Copy payload into guest Wasm linear memory.
-    let mem_rec = g_es.w_mems[mem_id];
-    let mem_off = mem_rec.start;
-    let mem_len = mem_rec.len;
-    if in_ptr < 0 || in_ptr + payload.len > mem_len {
-        out_err.append("dd_alloc returned out-of-bounds pointer");
-        return false;
-    }
-    for i in payload.len {
-        g_es.bytes[mem_off + in_ptr + i] = payload[i];
-    }
-
-    let target_fn = if fetch_fn >= 0 { fetch_fn } else { handle_fn };
-    if g_es.w_st.len < saved_sp + 64 { g_es.w_st.resize(saved_sp + 1024, 0); }
-    g_es.w_st[saved_sp] = in_ptr as! u64;
-    g_es.w_st[saved_sp + 1] = payload.len as! u64;
-    g_es.w_sp = saved_sp + 2;
-    if !w_call(g_es, target_fn) {
-        g_es.w_sp = saved_sp;
-        out_err.append("pure-Wasm worker execution trapped");
-        return false;
-    }
-    let packed = g_es.w_st[saved_sp];
-    g_es.w_sp = saved_sp;
-    let out_ptr: i64 = (packed & 0xffffffff) as! i64;
-    let out_len: i64 = ((packed >> 32) & 0xffffffff) as! i64;
-    let mem_rec2 = g_es.w_mems[mem_id];
-    let mem_off2 = mem_rec2.start;
-    let mem_len2 = mem_rec2.len;
-    if out_ptr < 0 || out_len < 0 || out_ptr + out_len > mem_len2 {
-        out_err.append("pure-Wasm worker returned out-of-bounds response slice");
-        return false;
-    }
-    let raw_out = g_es.bytes[mem_off2 + out_ptr..mem_off2 + out_ptr + out_len];
-    if fetch_fn >= 0 && raw_out.len >= 12 {
-        let st: i64 = get_u32_le(raw_out, 0);
-        let hcnt: i64 = get_u32_le(raw_out, 4);
-        let blen: i64 = get_u32_le(raw_out, 8);
-        var pos: i64 = 12;
-        out_status = st;
-        out_headers_json.push('[');
-        for hi in hcnt {
-            if pos + 8 > raw_out.len { break; }
-            let klen: i64 = get_u32_le(raw_out, pos);
-            let vlen: i64 = get_u32_le(raw_out, pos + 4);
+    payload.append(body[..]);
+    let ptr = wasm_copy_in(s, host, inst, mem.addr, payload[..], err);
+    if err.len > 0 { return false; }
+    let args: wtype::Value[>..] = [wtype::val_u32(ptr), wtype::val_u32(payload.len as! u32)];
+    let fn_name: const u8[:] = if fetch { "dd_fetch" } else { "dd_handle" };
+    let packed = wasm_invoke(s, host, inst, fn_name, args, wtype::ValKind.I64, err);
+    var raw: u8[>..] = [];
+    if !wasm_copy_out(s, mem.addr, packed, raw, err) { return false; }
+    var pos: i64 = 0;
+    var len = raw.len;
+    if fetch {
+        if len < 12 { err.append("truncated dd_fetch response"); return false; }
+        let status: i64 = get_u32_le(raw[..], 0);
+        let count: i64 = get_u32_le(raw[..], 4);
+        len = get_u32_le(raw[..], 8);
+        format(out, "{\"status\":", status, ",\"headers\":[");
+        pos = 12;
+        for i in count {
+            if pos + 8 > raw.len { err.append("truncated dd_fetch header"); return false; }
+            let kl: i64 = get_u32_le(raw[..], pos);
+            let vl: i64 = get_u32_le(raw[..], pos + 4);
             pos += 8;
-            if pos + klen + vlen > raw_out.len { break; }
-            if hi > 0 { out_headers_json.push(','); }
-            out_headers_json.push('[');
-            json::format_string(out_headers_json, raw_out[pos..pos + klen]);
-            out_headers_json.push(',');
-            json::format_string(out_headers_json, raw_out[pos + klen..pos + klen + vlen]);
-            out_headers_json.push(']');
-            pos += klen + vlen;
+            if pos + kl + vl > raw.len { err.append("truncated dd_fetch header value"); return false; }
+            if i > 0 { out.push(','); }
+            out.push('[');
+            json::format_string(out, raw[pos..pos + kl]);
+            out.push(',');
+            json::format_string(out, raw[pos + kl..pos + kl + vl]);
+            out.push(']');
+            pos += kl + vl;
         }
-        out_headers_json.push(']');
-        if pos + blen <= raw_out.len {
-            out_body.append(raw_out[pos..pos + blen]);
-        }
+        if pos + len > raw.len { err.append("truncated dd_fetch body"); return false; }
     } else {
-        out_status = 200;
-        out_headers_json.append("[[\"content-type\",\"application/octet-stream\"]]");
-        out_body.append(raw_out);
+        out.append("{\"status\":200,\"headers\":[[\"content-type\",\"application/octet-stream\"]");
     }
+    out.append("],\"body_b64\":\"");
+    var b64: u8[>..] = [];
+    base64::encode(b64, raw[pos..pos + len]);
+    out.append(b64[..]);
+    out.append("\"}");
     return true;
 }
 
@@ -963,22 +916,18 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         return v_str(str_new(es, out[..])), true;
     }
     if op == 12 {
-        // Return target pure-Wasm worker bytecode for JS-side WebAssembly invocation
         var target: u8[>..] = []; js_val_to_utf8(es, a1, target);
+        var req: u8[>..] = []; js_val_to_utf8(es, a2, req);
         let idx = rt_find_worker(target[..]);
-        if idx < 0 { return v_str(str_new(es, "{\"error\":\"target worker not found\"}")), true; }
-        let rec = g_rt.workers[idx];
-        if !rec.is_wasm {
-            return v_str(str_new(es, "{\"error\":\"target worker is not a pure-Wasm worker\"}")), true;
-        }
-        var b64: u8[>..] = [];
-        base64::encode(b64, g_rt.wasm_buf[rec.wasm_off..rec.wasm_off + rec.wasm_len]);
+        if idx < 0 || !g_rt.workers[idx].is_wasm || req.len < 2 { return v_null(), true; }
         var out: u8[>..] = [];
-        out.append("{\"dep_id\":");
-        json::format_string(out, g_rt.str_buf[rec.dep_off..rec.dep_off + rec.dep_len]);
-        out.append(",\"wasm_b64\":");
-        json::format_string(out, b64[..]);
-        out.push('}');
+        var err: u8[>..] = [];
+        if !rt_run_wasm(idx, req[..], out, err) {
+            out.clear();
+            out.append("{\"error\":");
+            json::format_string(out, err[..]);
+            out.push('}');
+        }
         return v_str(str_new(es, out[..])), true;
     }
     if op == 13 {
@@ -1202,6 +1151,8 @@ fn rt_init(data_dir: const u8[:], in_memory: bool, dev_mode: bool) -> bool {
     es_init(g_es);
     g_es.gc_host = true;
     host_clock(g_es);
+    let _urls, urls_ok = run_script_text(g_es, URL_JS);
+    if !urls_ok { write_stderr("dd_worker: URL initialization failed\n"); return false; }
     let _v, ok = run_script_text(g_es, WEB_RUNTIME_JS);
     if !ok {
         let mark = g_es.ibuf.len;
@@ -1245,7 +1196,8 @@ fn rt_read_es_global_str(name: const u8[:], out: u8[>..]&) {
     }
 }
 
-fn rt_activate_worker_in_memory(
+fn rt_prepare_worker(
+    candidate: WorkerEntry&,
     name: const u8[:],
     dep_id: const u8[:],
     source: const u8[:],
@@ -1286,6 +1238,7 @@ fn rt_activate_worker_in_memory(
         }
     }
 
+    var scriptw = false;
     var is_public = false;
     var cache_enabled = false;
     if config_json.len > 0 {
@@ -1293,6 +1246,24 @@ fn rt_activate_worker_in_memory(
         var cdec: u8[>..] = [];
         let croot, cerr = json::parse(config_json, cdoc, cdec);
         if cerr.len == 0 && croot {
+            let runtime = json::member(croot, "runtime");
+            if runtime {
+                let v, ok = json::as_string(runtime);
+                scriptw = ok && v == "scriptw";
+            }
+            if scriptw {
+                let bindings = json::member(croot, "bindings");
+                if bindings {
+                    var b .= bindings.first;
+                    while b {
+                        let t = json::member(b, "type");
+                        guard t else { err_out.append("missing binding type"); return false; }
+                        let kind, ok = json::as_string(t);
+                        if !ok || kind != "kv" { err_out.append("Scriptw supports KV bindings only"); return false; }
+                        b .= b.next;
+                    }
+                }
+            }
             let pn = json::member(croot, "public");
             if pn { let b, ok = json::as_bool(pn); if ok { is_public = b; } }
             let cn = json::member(croot, "cache");
@@ -1308,7 +1279,21 @@ fn rt_activate_worker_in_memory(
     key.push('@');
     key.append(dep_id);
 
-    if !is_wasm {
+    var module_id: i64 = -1;
+    if scriptw {
+        if server_modules_json.len > 2 || is_wasm {
+            err_out.append("Scriptw expects a single bundled JavaScript worker");
+            return false;
+        }
+        module_id = scriptw_compile(source, wasm_bytes, err_out);
+        if module_id < 0 { return false; }
+        var unused: u8[>..] = [];
+        if !scriptw_run(module_id, -1, "", unused, err_out) { return false; }
+        is_wasm = true;
+    } else if is_wasm {
+        module_id = wasm_compile(wasm_bytes[..], false, err_out);
+        if module_id < 0 || !wasm_check_worker(module_id, err_out) { return false; }
+    } else {
         // Validate & load JS worker into Goose ES VM.
         host_clock(g_es);
         let load_fn, ok_fn = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_load_worker"));
@@ -1345,55 +1330,44 @@ fn rt_activate_worker_in_memory(
     let coff, clen = rt_push_str(config_json);
     let aoff, alen = rt_push_str(assets_json);
     let hoff, hlen = rt_push_str(asset_headers);
-    let woff = g_rt.wasm_buf.len;
-    if is_wasm { g_rt.wasm_buf.append(wasm_bytes[..]); }
+    let woff, wlen = rt_push_str(wasm_bytes[..]);
 
-    let existing = rt_find_worker(name);
-    if existing >= 0 {
-        let prev = g_rt.workers[existing];
-        g_rt.workers[existing] = WorkerEntry {
-            active: true,
-            name_off: noff, name_len: nlen,
-            dep_off: doff, dep_len: dlen,
-            key_off: koff, key_len: klen,
-            cfg_off: coff, cfg_len: clen,
-            assets_off: aoff, assets_len: alen,
-            hdrs_off: hoff, hdrs_len: hlen,
-            wasm_off: woff, wasm_len: wasm_bytes.len,
-            is_wasm: is_wasm,
-            is_public: is_public,
-            cache_enabled: cache_enabled,
-            temporary: temporary,
-            expires_at_ms: expires_at_ms,
-            generation: prev.generation + 1,
-            listener_handle: prev.listener_handle,
-            listener_port: prev.listener_port,
-            reuse_count: prev.reuse_count,
-            spawn_count: prev.spawn_count + 1,
-        };
-    } else {
-        g_rt.workers.push(WorkerEntry {
-            active: true,
-            name_off: noff, name_len: nlen,
-            dep_off: doff, dep_len: dlen,
-            key_off: koff, key_len: klen,
-            cfg_off: coff, cfg_len: clen,
-            assets_off: aoff, assets_len: alen,
-            hdrs_off: hoff, hdrs_len: hlen,
-            wasm_off: woff, wasm_len: wasm_bytes.len,
-            is_wasm: is_wasm,
-            is_public: is_public,
-            cache_enabled: cache_enabled,
-            temporary: temporary,
-            expires_at_ms: expires_at_ms,
-            generation: 1,
-            listener_handle: -1,
-            listener_port: 0,
-            reuse_count: 0,
-            spawn_count: 1,
-        });
-    }
+    candidate = WorkerEntry {
+        active: true,
+        name_off: noff, name_len: nlen,
+        dep_off: doff, dep_len: dlen,
+        key_off: koff, key_len: klen,
+        cfg_off: coff, cfg_len: clen,
+        assets_off: aoff, assets_len: alen,
+        hdrs_off: hoff, hdrs_len: hlen,
+        module_id: module_id, scriptw: scriptw,
+        wasm_off: woff, wasm_len: wlen,
+        is_wasm: is_wasm,
+        is_public: is_public,
+        cache_enabled: cache_enabled,
+        temporary: temporary,
+        expires_at_ms: expires_at_ms,
+        generation: 1,
+        spawn_count: 1,
+        ..
+    };
     return true;
+}
+
+fn rt_publish_worker(name: const u8[:], candidate: WorkerEntry) {
+    let existing = rt_find_worker(name);
+    if existing < 0 {
+        g_rt.workers.push(candidate);
+        return;
+    }
+    let prev = g_rt.workers[existing];
+    var next = candidate;
+    next.generation = prev.generation + 1;
+    next.listener_handle = prev.listener_handle;
+    next.listener_port = prev.listener_port;
+    next.reuse_count = prev.reuse_count;
+    next.spawn_count = prev.spawn_count + 1;
+    g_rt.workers[existing] = next;
 }
 
 fn rt_restore_from_storage() {
@@ -1412,8 +1386,11 @@ fn rt_restore_from_storage() {
         var exp: i64 = 0;
         if !sql_cell_is_null(res, r, 8) { exp = sql_cell_i64(res, r, 8); }
         var err: u8[>..] = [];
-        if !rt_activate_worker_in_memory(wname, dep_id, source, cfg, assets, smods, ahdrs[..], temp, exp, err) {
+        var candidate = WorkerEntry {};
+        if !rt_prepare_worker(candidate, wname, dep_id, source, cfg, assets, smods, ahdrs[..], temp, exp, err) {
             g_rt.restore_failures += 1;
+        } else {
+            rt_publish_worker(wname, candidate);
         }
     }
 }
@@ -1432,16 +1409,17 @@ fn rt_deploy(
 ) -> i64 {
     var dep_id: u8[>..] = [];
     let exp_ms = if temporary { now_unix_ms() + 3600000 } else { 0 };
-    // Validate first by activating under a candidate id, then persist to Turso before finalizing.
-    var cand_id: u8[>..] = [];
-    uuid_v4(cand_id);
-    if !ctrl_save_deployment(g_storage, name, source, config_json, assets_json, server_modules_json, has_asset_headers, asset_headers, temporary, exp_ms, dep_id) {
+    // Compile and initialize before changing either active deployment pointer.
+    uuid_v4(dep_id);
+    var candidate = WorkerEntry {};
+    if !rt_prepare_worker(candidate, name, dep_id[..], source, config_json, assets_json, server_modules_json, asset_headers, temporary, exp_ms, err_out) {
+        return ERR_BAD_REQUEST;
+    }
+    if !ctrl_save_deployment(g_storage, name, source, config_json, assets_json, server_modules_json, has_asset_headers, asset_headers, temporary, exp_ms, dep_id[..]) {
         err_out.append("failed to persist deployment");
         return ERR_STORAGE_UNAVAILABLE;
     }
-    if !rt_activate_worker_in_memory(name, dep_id[..], source, config_json, assets_json, server_modules_json, asset_headers, temporary, exp_ms, err_out) {
-        return ERR_BAD_REQUEST;
-    }
+    rt_publish_worker(name, candidate);
     out_dep_id.append(dep_id[..]);
     return ERR_OK;
 }
@@ -1456,24 +1434,27 @@ fn rt_undeploy(name: const u8[:]) -> bool {
 }
 
 fn rt_rollback(name: const u8[:], dep_id: const u8[:], err_out: u8[>..]&) -> i64 {
-    let rc = ctrl_rollback(g_storage, name, dep_id);
-    if rc < 0 { err_out.append("storage rollback failed"); return ERR_STORAGE_UNAVAILABLE; }
-    if rc == 0 { err_out.append("deployment not found"); return ERR_NOT_FOUND; }
     // Reload this worker's deployment from control.db.
     var p = SqlParams {};
     var res = SqlResult {};
     sqlp_reset(p);
     sqlp_text(p, dep_id);
-    if !sql_query(g_storage.control_db, "SELECT worker_name, deployment_id, source, config_json, assets_json, server_modules_json, asset_headers, temporary, expires_at_ms FROM deployments WHERE deployment_id = ?", p, res) || res.row_count == 0 {
-        err_out.append("deployment missing after rollback");
+    if !sql_query(g_storage.control_db, "SELECT worker_name, deployment_id, source, config_json, assets_json, server_modules_json, asset_headers, temporary, expires_at_ms FROM deployments WHERE deployment_id = ?", p, res) {
+        err_out.append("failed to load deployment");
         return ERR_INTERNAL;
+    }
+    if res.row_count == 0 || sql_cell_bytes(res, 0, 0) != name {
+        err_out.append("deployment not found");
+        return ERR_NOT_FOUND;
     }
     var ahdrs: u8[>..] = [];
     if !sql_cell_is_null(res, 0, 6) { ahdrs.append(sql_cell_bytes(res, 0, 6)); }
     let temp = sql_cell_i64(res, 0, 7) != 0;
     var exp: i64 = 0;
     if !sql_cell_is_null(res, 0, 8) { exp = sql_cell_i64(res, 0, 8); }
-    if !rt_activate_worker_in_memory(
+    var candidate = WorkerEntry {};
+    if !rt_prepare_worker(
+        candidate,
         sql_cell_bytes(res, 0, 0),
         sql_cell_bytes(res, 0, 1),
         sql_cell_bytes(res, 0, 2),
@@ -1487,6 +1468,10 @@ fn rt_rollback(name: const u8[:], dep_id: const u8[:], err_out: u8[>..]&) -> i64
     ) {
         return ERR_RUNTIME;
     }
+    let rc = ctrl_rollback(g_storage, name, dep_id);
+    if rc < 0 { err_out.append("storage rollback failed"); return ERR_STORAGE_UNAVAILABLE; }
+    if rc == 0 { err_out.append("deployment not found"); return ERR_NOT_FOUND; }
+    rt_publish_worker(name, candidate);
     return ERR_OK;
 }
 
@@ -1510,36 +1495,6 @@ fn rt_invoke_fetch(
     g_rt.active_worker_name.clear();
     g_rt.active_worker_name.append(wname);
     g_rt.ws_pending_conn = conn_handle;
-
-    if w.is_wasm {
-        var rh_json: u8[>..] = [];
-        let ok = rt_run_pure_wasm_worker(worker_idx, method, full_url, "[]", req.body[..], out_status, rh_json, out_body, err_out);
-        if ok {
-            var doc: json::Node[>..] = [];
-            var dec: u8[>..] = [];
-            let root, err = json::parse(rh_json[..], doc, dec);
-            if err.len == 0 && root {
-                var cur .= root.first;
-                while cur {
-                    let f0 .= cur.first;
-                    if f0 {
-                        let k, _ok0 = json::as_string(f0);
-                        let f1 .= f0.next;
-                        if f1 {
-                            let v, _ok1 = json::as_string(f1);
-                            out_headers.append(k);
-                            out_headers.append(": ");
-                            out_headers.append(v);
-                            out_headers.push('\n');
-                        }
-                    }
-                    cur .= cur.next;
-                }
-            }
-        }
-        g_rt.ws_pending_conn = -1;
-        return ok;
-    }
 
     // Build request JSON payload for JS runtime.
     var req_json: u8[>..] = [];
@@ -1578,43 +1533,48 @@ fn rt_invoke_fetch(
     json::format_string(req_json, b64[..]);
     req_json.push('}');
 
-    host_clock(g_es);
-    let inv_fn, ok_fn = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_invoke_fetch"));
-    if !ok_fn || inv_fn.k != VK_OBJ {
-        err_out.append("internal error: __dd_invoke_fetch missing");
-        g_rt.ws_pending_conn = -1;
-        return false;
-    }
-
-    let wkey = g_rt.str_buf[w.key_off..w.key_off + w.key_len];
-    let base = g_es.sp;
-    push(g_es, inv_fn);
-    push(g_es, v_undef());
-    push(g_es, v_str(str_new(g_es, wkey)));
-    push(g_es, v_str(str_new(g_es, wname)));
-    push(g_es, v_str(str_new(g_es, req_json[..])));
-    push(g_es, v_bool(g_rt.dev_mode));
-    let _r, call_ok = call_at(g_es, base + 2, 4);
-    g_es.sp = base;
-    if !call_ok {
-        err_out.append("failed to invoke worker fetch");
-        g_rt.ws_pending_conn = -1;
-        return false;
-    }
-
-    let done = rt_pump_es_until_done();
-    g_rt.ws_pending_conn = -1;
-
-    var inv_err: u8[>..] = [];
-    rt_read_es_global_str("__dd_last_error", inv_err);
-    if !done || inv_err.len > 0 {
-        if inv_err.len > 0 { err_out.append(inv_err[..]); }
-        else { err_out.append("worker fetch did not settle"); }
-        return false;
-    }
-
     var res_json: u8[>..] = [];
-    rt_read_es_global_str("__dd_last_result", res_json);
+    if w.is_wasm {
+        g_rt.ws_pending_conn = -1;
+        if !rt_run_wasm(worker_idx, req_json[..], res_json, err_out) { return false; }
+    } else {
+        host_clock(g_es);
+        let inv_fn, ok_fn = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_invoke_fetch"));
+        if !ok_fn || inv_fn.k != VK_OBJ {
+            err_out.append("internal error: __dd_invoke_fetch missing");
+            g_rt.ws_pending_conn = -1;
+            return false;
+        }
+
+        let wkey = g_rt.str_buf[w.key_off..w.key_off + w.key_len];
+        let base = g_es.sp;
+        push(g_es, inv_fn);
+        push(g_es, v_undef());
+        push(g_es, v_str(str_new(g_es, wkey)));
+        push(g_es, v_str(str_new(g_es, wname)));
+        push(g_es, v_str(str_new(g_es, req_json[..])));
+        push(g_es, v_bool(g_rt.dev_mode));
+        let _r, call_ok = call_at(g_es, base + 2, 4);
+        g_es.sp = base;
+        if !call_ok {
+            err_out.append("failed to invoke worker fetch");
+            g_rt.ws_pending_conn = -1;
+            return false;
+        }
+
+        let done = rt_pump_es_until_done();
+        g_rt.ws_pending_conn = -1;
+
+        var inv_err: u8[>..] = [];
+        rt_read_es_global_str("__dd_last_error", inv_err);
+        if !done || inv_err.len > 0 {
+            if inv_err.len > 0 { err_out.append(inv_err[..]); }
+            else { err_out.append("worker fetch did not settle"); }
+            return false;
+        }
+
+        rt_read_es_global_str("__dd_last_result", res_json);
+    }
     var rdoc: json::Node[>..] = [];
     var rdec: u8[>..] = [];
     let rroot, rerr = json::parse(res_json[..], rdoc, rdec);

@@ -1,8 +1,18 @@
 dd
 Copyright (c) mewhhaha
 
-This repository includes adapted components from the following project:
+This repository includes adapted components from the following projects:
 
 - Goose ES202x + WebAssembly VM (`src/es_*.goose`) and TypedArray prelude
   Adapted from `mewhhaha/kitesurf-goose` / `mewhhaha/goose-surf`
   License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+
+- Scriptw compiler and JavaScript runtime (src/scriptw/)
+  https://github.com/mewhhaha/scriptw/pull/57
+  90ca82430e7414e32ac68b79a6e4260ddfc4ddc7
+  MIT license in src/scriptw/LICENSE
+
+- wtime decoder, validator, interpreter and WASI support (src/wtime/)
+  https://github.com/mewhhaha/wtime/pull/7
+  ca1b52adfb635fc4a22a73058f0e5caae1af5fb4
+  MIT license in src/wtime/LICENSE-MIT

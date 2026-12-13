@@ -397,39 +397,3 @@ fn pool_collect_write_handles(p: const ConnPool&, out: u8[>..]&) {
         }
     }
 }
-
-// --- JSON subtree re-serializer (used for persisting DeployConfig / assets / modules / capabilities) ---
-recursive fn json_serialize_node(n: const json::Node&, out: u8[>..]&) {
-    match n.val {
-        json::Null => { out.append("null"); },
-        json::Bool b => { json::format_bool(out, b.v); },
-        json::Int iv => { format_int(out, iv.v); },
-        json::Num fv => { json::format_number(out, fv.v); },
-        json::Str sv => { json::format_string(out, sv.s); },
-        json::Arr _ => {
-            out.push('[');
-            var cur .= n.first;
-            var first = true;
-            while cur {
-                if !first { out.push(','); }
-                first = false;
-                json_serialize_node(cur, out);
-                cur .= cur.next;
-            }
-            out.push(']');
-        },
-        json::Obj _ => {
-            out.push('{');
-            var cur .= n.first;
-            var first = true;
-            while cur {
-                if !first { out.push(','); }
-                first = false;
-                json::format_key(out, cur.key);
-                json_serialize_node(cur, out);
-                cur .= cur.next;
-            }
-            out.push('}');
-        },
-    }
-}

@@ -1,6 +1,6 @@
 # dd
 
-`dd` runs JavaScript and WebAssembly workers on a single machine, written in [Goose](https://github.com/mewhhaha/goose-to-wasm) and compiled with `goosew` (Direct WebAssembly memory64) and [wtime-aot](https://github.com/mewhhaha/wtime) for sub-second edit-compile turnaround.
+`dd` runs JavaScript and WebAssembly workers on a single machine, written in [Goose](https://github.com/mewhhaha/goose-to-wasm) and compiled with `goosew` (Direct WebAssembly memory64) and [wtime-aot](https://github.com/mewhhaha/wtime) with incremental compilation.
 
 Public requests reach workers by hostname (`<worker>.<base-domain>`), and workers call each other through service bindings. KV, the Cache API, and keyed memory transactions keep durable state in local [Turso](https://github.com/tursodatabase/turso) databases across 32 fixed state shards.
 
@@ -11,7 +11,8 @@ Public requests reach workers by hostname (`<worker>.<base-domain>`), and worker
   - `src/dd_dev_runtime.goose` — `dd-vite` development runtime (`--stdio` NDJSON control protocol + per-worker loopback HTTP/1.1 full-duplex streaming & WebSocket servers).
   - `src/dd_cli.goose` — Control-plane CLI (`deploy`, `deploy-config`, `invoke`, `list-deployments`, `inspect-deployment`, `rollback`, `undeploy`, `mint-token`, `list-tokens`, `get-token`, `delete-token`, `auth`).
   - `src/dd_storage.goose` — `control.db`, `cache.db`, and 32 fixed Turso state shards (`state_00.db`..`state_31.db`) with write-last monotonic version ordering, persisted `state_floor` across restarts, and contention-safe transactional memory + idempotency replay.
-  - `src/dd_worker.goose` + `src/dd_web_runtime.js` + `src/es_*.goose` — Pure-Goose ES202x + WebAssembly VM hosting ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`), pure-Wasm workers (`dd_alloc` + `dd_handle`/`dd_fetch`), and Web Platform APIs (`fetch`, `Request`, `Response`, `Headers`, `URL`, `ReadableStream`/`WritableStream`/`TransformStream`, `caches.default`, `crypto.subtle`, `WebAssembly`, `structuredClone`).
+  - `src/dd_wasm.goose` runs Wasm workers using the Goose [wtime rewrite](https://github.com/mewhhaha/wtime/pull/7). The Goose [Scriptw compiler](https://github.com/mewhhaha/scriptw/pull/57) can also compile a JavaScript worker to Wasm at deployment.
+  - `src/dd_worker.goose` + `src/dd_web_runtime.js` + `src/es_*.goose` — Pure-Goose ES202x + WebAssembly VM hosting ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`), service bindings, and Web Platform APIs (`fetch`, `Request`, `Response`, `Headers`, `URL`, `ReadableStream`/`WritableStream`/`TransformStream`, `caches.default`, `crypto.subtle`, `WebAssembly`, `structuredClone`).
   - `src/dd_http.goose`, `src/dd_conn.goose`, `src/dd_crypto.goose`, `src/dd_common.goose` — Pure-Goose HTTP/1.1 parser/serializer, incremental chunked streaming, RFC 6455 WebSocket framing, SHA-256/HMAC-SHA256/SHA-1, and DeployConfig validation.
   - `src/dd_test.goose` — Standalone Goose unit test suite compiled directly via `goosew` + `wtime-aot --backend x64` into a statically linked zero-libc native ELF (`out/dd_test`).
 - **Thin `wtime-aot-host` + Turso runner (`host/`)**:
@@ -43,12 +44,24 @@ curl -H 'Host: hello.example.com' http://127.0.0.1:8080/
 
 For a pure Wasm worker, pass its `.wasm` file to the same command (`./out/dd deploy hello worker.wasm --public`).
 
+### Run a JavaScript worker with Scriptw
+
+```sh
+./out/dd deploy router examples/router.js --scriptw --public
+curl -H 'Host: router.example.com' --data 'hello' http://127.0.0.1:8080/echo
+```
+
+The equivalent deployment setting is `"config": { "runtime": "scriptw" }`. This experimental option accepts one bundled module with a default object export and a `fetch` method. It supports buffered text and JSON, headers, URL parsing, async handlers and text KV bindings. Each invocation gets a fresh Wasm store. Persist data in KV.
+
+Use the default JavaScript runtime for module graphs, binary bodies, streaming, WebSockets, Memory, outbound fetch, service clients and the Cache API. Default workers can call Scriptw workers through service bindings. A failed Scriptw compilation rejects the deployment and leaves the active version in place.
+
 ## Fast-turnaround compilation & tests
 
-Once `dd-host` is built, iterating on any Goose source file compiles straight through `goosew` + `wtime-aot` (`--cache` + `--inc-cache`) in ~0.5–1.2s without re-invoking Cargo:
+Once `dd-host` is built, Goose edits go through `goosew` and `wtime-aot` without re-invoking Cargo. The default optimized build reuses compiled functions. For larger edits that invalidate the AOT cache, `DD_FAST=1` skips native optimization at the cost of slower execution. Rerun the normal build to switch back.
 
 ```sh
 ./build.sh server      # rebuild only dd_server
+DD_FAST=1 ./build.sh server  # quick unoptimized AOT build
 ./build.sh dev         # rebuild only dd_dev_runtime
 ./build.sh cli         # rebuild only dd CLI
 ./build.sh test        # rebuild standalone zero-libc out/dd_test

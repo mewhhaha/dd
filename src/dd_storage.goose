@@ -309,10 +309,8 @@ fn ctrl_save_deployment(
     asset_headers: const u8[:],
     temporary: bool,
     expires_at_ms: i64,
-    out_dep_id: u8[>..]&,
+    dep_id: const u8[:],
 ) -> bool {
-    var dep_id: u8[>..] = [];
-    uuid_v4(dep_id);
     let now_ms = now_unix_ms();
 
     var p = SqlParams {};
@@ -353,7 +351,6 @@ fn ctrl_save_deployment(
         return false;
     }
 
-    out_dep_id.append(dep_id[..]);
     return true;
 }
 
