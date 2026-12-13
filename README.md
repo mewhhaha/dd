@@ -64,6 +64,8 @@ At deployment, Goose compiles the worker with Scriptw and validates its Wasm wit
 
 For direct HTTP requests without the front cache, dd can run up to eight Scriptw requests concurrently. While one Turso shard commits, other shards can serve requests. Ready writes on the same shard can share a transaction. Workers resume only after their write commits or fails. Set `DD_SCRIPTW_THREADS` to 1–8 on the server to tune CPU usage. The default interleaves requests on the server thread. Higher values enable parallel execution and include the server thread in the count. See [scheduling and durability](docs/architecture.md#scheduling-and-durable-kv-commits) for ordering and limits.
 
+For byte-identical public GET requests, dd can reuse a deterministic Scriptw result. A KV read requires the same shard version and an idle shard. A repeated put or delete still takes a new version and waits for a full-sync commit. Set `DD_SCRIPTW_MEMO=0` to disable both [result and row reuse](docs/architecture.md#scriptw-result-reuse). The private metric `dd_scriptw_reused_results` counts reused responses and mutation plans.
+
 Use the default JavaScript runtime for module graphs, binary bodies, streaming, WebSockets, Memory, outbound fetch, service clients and the Cache API. Default workers can call Scriptw workers through service bindings. A failed Scriptw compilation rejects the deployment and leaves the active version in place.
 
 ## Fast-turnaround compilation & tests

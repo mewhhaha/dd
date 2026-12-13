@@ -959,6 +959,8 @@ fn cg_emit_start(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&) {
 }
 
 // Main WebAssembly module codegen entrypoint (WASI standalone or dd worker host ABI).
+const RNG_SEED: i64 = 88172645463325252;
+
 // dd_state(save) captures or restores the numeric globals of an initialized
 // realm. Only this helper can address the shadow globals. Table 0 contains
 // immutable function references. A changed or occupied continuation table
@@ -974,6 +976,10 @@ fn emit_dd_state(wm: WasmModule&, rt: const RtPlan&) {
     w_i32_eqz(b);
     w_if(b, WT_VOID); w_i32_const(b, 0); w_return(b); w_end(b);
 
+    // Randomness must never be treated as replayable computation, even
+    // during module initialization. Discard such realms after the call.
+    w_global_get(b, rt.g_rng_state); w_i64_const(b, RNG_SEED); w_i64_ne(b);
+    w_if(b, WT_VOID); w_i32_const(b, 0); w_return(b); w_end(b);
     let count = wm.globals.len;
     for i in count {
         if wm.globals[i].valtype == WT_I32 {
@@ -1130,7 +1136,7 @@ fn codegen_module_ex(m: Model&, ir: const IrModule&, dd_mode: bool, out: u8[>..]
     rt.g_abuf_proto = wm_add_global_i32(wm, true, 0);
     rt.g_tarr_proto = wm_add_global_i32(wm, true, 0);
     rt.g_next_sym_id = wm_add_global_i32(wm, true, 16);
-    rt.g_rng_state = wm_add_global_i64(wm, true, 88172645463325252);
+    rt.g_rng_state = wm_add_global_i64(wm, true, RNG_SEED);
     rt.g_microtasks = wm_add_global_i32(wm, true, 0);
 
     // 5. Reserve all runtime & compiled JS functions.

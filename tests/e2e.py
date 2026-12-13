@@ -625,6 +625,75 @@ export default {
             st2, _, second = http_req(pub_port, "GET", "/", {"Host": "clock.example.com"})
             assert st == st2 == 200 and float(second) > float(first), (st, first, st2, second)
 
+            # Exact requests can reuse deterministic execution. Exercise a
+            # read, a single mutation and a read-modify-write on the same key.
+            replay = tmp_path / "replay.js"
+            replay.write_text("""
+export default {
+  async fetch(req, env) {
+    if (req.url.endsWith("/clock")) return new Response(String(Date.now()));
+    if (req.url.endsWith("/random")) return new Response(String(Math.random()));
+    if (req.url.endsWith("/log")) { console.log("called"); return new Response("log"); }
+    if (req.url.endsWith("/private")) return new Response("private", {headers: {"Cache-Control":"no-store"}});
+    if (req.url.endsWith("/set")) {
+      const value = req.headers.get("x-value");
+      await env.STORE.put("k", value);
+      return new Response(value);
+    }
+    if (req.url.endsWith("/delete")) { await env.STORE.delete("k"); return new Response("gone"); }
+    const value = await env.STORE.get("k");
+    if (req.url.endsWith("/append")) await env.STORE.put("k", value + "!");
+    return new Response(value || "missing");
+  }
+};
+""")
+            deploy_replay = ["deploy", "replay", str(replay), "--scriptw", "--public", "--kv-binding", "STORE"]
+            run_cli(args.cli, priv_url, admin_token, deploy_replay)
+
+            def fetch_replay(path, value=None):
+                headers = {"x-value": value} if value is not None else {}
+                st, _, result = http_req(pub_port, "GET", path, {"Host": "replay.example.com", **headers})
+                assert st == 200, (st, result)
+                return result
+
+            def reused():
+                st, _, rows = http_req(priv_port, "GET", "/metrics", {"Authorization": f"Bearer {admin_token}"})
+                assert st == 200
+                return int(next(line.split()[1] for line in rows.splitlines()
+                                if line.startswith(b"dd_scriptw_reused_results ")))
+
+            # A first observation records only a fingerprint. Repeat it
+            # to store the plan and exercise the hit on the third call.
+            for _ in range(2):
+                assert fetch_replay("/set", "one") == b"one"
+            hits = reused()
+            assert fetch_replay("/set", "one") == b"one"
+            for _ in range(3):
+                assert fetch_replay("/") == b"one"
+            if os.environ.get("DD_SCRIPTW_MEMO") != "0" and "LIMBO_DISABLE_FILE_LOCK" not in os.environ:
+                assert reused() == hits + 2
+            assert fetch_replay("/set", "two") == b"two"
+            assert fetch_replay("/") == b"two"
+            assert fetch_replay("/set", "one") == b"one"
+            assert fetch_replay("/append") == b"one"
+            assert fetch_replay("/append") == b"one!"
+            assert fetch_replay("/append") == b"one!!"
+            assert fetch_replay("/") == b"one!!!"
+            assert fetch_replay("/delete") == b"gone"
+            assert fetch_replay("/") == b"missing"
+            hits = reused()
+            fetch_replay("/clock")
+            first = fetch_replay("/clock")
+            time.sleep(0.03)
+            assert float(fetch_replay("/clock")) > float(first)
+            for path in ("/log", "/private", "/random"):
+                for _ in range(3):
+                    fetch_replay(path)
+            assert reused() == hits
+            replay.write_text('export default { fetch() { return new Response("new"); } };')
+            run_cli(args.cli, priv_url, admin_token, deploy_replay)
+            assert fetch_replay("/set", "one") == b"new"
+
             # Rejected deployments must leave the active version untouched.
             invalid = tmp_path / "invalid.js"
             invalid.write_text("import x from './missing.js'; export default x;")

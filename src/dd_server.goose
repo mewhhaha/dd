@@ -201,6 +201,8 @@ fn write_metrics_text(out: u8[>..]&) {
     format_int(out, g_storage.group_commits);
     out.append("\n# TYPE dd_scriptw_parallel_requests counter\ndd_scriptw_parallel_requests ");
     format_int(out, g_fetch.parallel_requests);
+    out.append("\n# TYPE dd_scriptw_reused_results counter\ndd_scriptw_reused_results ");
+    format_int(out, g_memo.hits);
     out.push('\n');
 }
 
@@ -512,7 +514,7 @@ fn handle_mint_token(cidx: i64, req: const HttpRequest&, is_head: bool) {
 }
 
 // --- Execute worker invocation (shared by public hostname routing & /v1/invoke/:worker) ---
-fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: const HttpRequest&, req_path: const u8[:]) {
+fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: const HttpRequest&, req_path: const u8[:], repeated: bool) {
     let is_head = req.method[..] == "HEAD";
     let is_get = req.method[..] == "GET";
     let w = g_rt.workers[worker_idx];
@@ -579,10 +581,10 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
     }
 
     // WebSocket and front-cache handling stay on the synchronous path.
-    // A worker without bindings has no KV suspension to share. On a
-    // single thread it can finish immediately using the primary instance.
-    if w.scriptw && !is_ws && !w.cache_enabled && (g_srv.parallel_scriptw || w.bindings_len > 0) {
-        queue_fetch(cidx, worker_idx, full_url, req);
+    // Single-threaded workers without KV can finish inline. Track their
+    // effects through the scheduler only when a repeat might be useful.
+    if w.scriptw && !is_ws && !w.cache_enabled && (repeated || g_srv.parallel_scriptw || w.bindings_len > 0) {
+        queue_fetch(cidx, worker_idx, full_url, req, repeated);
         return;
     }
     if !w.scriptw || w.bindings_len > 0 { drain_fetches(); }
@@ -870,7 +872,7 @@ fn route_private(cidx: i64, req: const HttpRequest&) {
         full_url.append(g_srv.public_base_domain[..]);
         full_url.append(wpath[..]);
         if req.query.len > 0 { full_url.push('?'); full_url.append(req.query[..]); }
-        execute_worker_http(cidx, widx, full_url[..], req, wpath[..]);
+        execute_worker_http(cidx, widx, full_url[..], req, wpath[..], false);
         return;
     }
 
@@ -897,7 +899,7 @@ fn extract_public_worker_from_host(host_raw: const u8[:], out_worker: u8[>..]&) 
     return validate_worker_name(sub, out_worker);
 }
 
-fn route_public(cidx: i64, req: const HttpRequest&) {
+fn route_public(cidx: i64, req: const HttpRequest&, repeated: bool) {
     let m = req.method[..];
     let path = req.path[..];
     let is_head = m == "HEAD";
@@ -947,7 +949,7 @@ fn route_public(cidx: i64, req: const HttpRequest&) {
     full_url.append(ascii_trim(host[..]));
     full_url.append(path);
     if req.query.len > 0 { full_url.push('?'); full_url.append(req.query[..]); }
-    execute_worker_http(cidx, widx, full_url[..], req, path);
+    execute_worker_http(cidx, widx, full_url[..], req, path, repeated);
 }
 
 fn process_connection_input(cidx: i64) {
@@ -960,6 +962,8 @@ fn process_connection_input(cidx: i64) {
     loop {
         if !g_pool.conns[cidx].active || g_pool.conns[cidx].mode != CONN_HTTP
             || g_pool.conns[cidx].fetch_pending || g_pool.conns[cidx].close_after_write { break; }
+        var repeated = false;
+        if !g_srv.draining && g_pool.conns[cidx].role == ROLE_PUBLIC && memo_serve(cidx, repeated) { break; }
         let raw = pool_slot_slice(g_pool, g_pool.conns[cidx].in_slot);
         if raw.len == 0 { break; }
         let rc = http_parse_request(raw, g_srv.max_body_bytes, req);
@@ -973,7 +977,7 @@ fn process_connection_input(cidx: i64) {
         if g_pool.conns[cidx].role == ROLE_PRIVATE {
             route_private(cidx, req);
         } else {
-            route_public(cidx, req);
+            route_public(cidx, req, repeated);
         }
         if !g_pool.conns[cidx].active || g_pool.conns[cidx].fetch_deferred { break; }
         pool_slot_consume(g_pool, g_pool.conns[cidx].in_slot, req.consumed);
@@ -1092,6 +1096,9 @@ fn main() {
                     let r = tcp::read(h, read_tmp[..]);
                     if r > 0 {
                         pool_slot_append(g_pool, g_pool.conns[cidx].in_slot, read_tmp[..r]);
+                        // poll is level-triggered. A short read can leave the
+                        // socket to the next turn without probing for EAGAIN.
+                        if r < read_tmp.len { break; }
                     } else if r == 0 || r == -2 {
                         closed = true;
                         break;

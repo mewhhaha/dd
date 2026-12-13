@@ -1,6 +1,7 @@
 // Each slot owns one suspended invocation. Only the Goose event loop touches
 // sockets, worker metadata and the per-shard queues.
 import std;
+import dd_memo;
 import base64;
 import dd_common;
 import dd_http;
@@ -26,6 +27,11 @@ struct FetchJob {
     state: i64 = FETCH_FREE,
     request_bytes: i64 = 0,
     overlapped: bool = false,
+    can_memoize: bool = false,
+    read_version: i64 = -1,
+    raw_size: i64 = 0,
+    replay_write: bool = false,
+    deliver_failure: bool = false,
     shard: i64 = -1,
     op: i64 = 0,
     order: i64 = 0,
@@ -51,13 +57,15 @@ var g_pending = ConnPool {};
 
 fn init_fetches() {
     g_fetch.fd = tcp::completion_fd();
+    memo_init();
     for _ in SCRIPTW_SLOTS {
         g_fetch.jobs.push(FetchJob {});
         let _slot = pool_alloc_slot(g_pending, 256);
     }
+    for _ in SCRIPTW_SLOTS { let _slot = pool_alloc_slot(g_pending, 256); }
 }
 
-fn finish_fetch(job: FetchJob, op: i64, result: const u8[:], logs: const u8[:], errors: const u8[:]) {
+fn finish_fetch(slot: i64, job: FetchJob, op: i64, result: const u8[:], logs: const u8[:], errors: const u8[:]) {
     if logs.len > 0 || errors.len > 0 {
         let w = g_rt.workers[job.worker];
         g_rt.active_worker_name.clear();
@@ -65,7 +73,7 @@ fn finish_fetch(job: FetchJob, op: i64, result: const u8[:], logs: const u8[:], 
         if logs.len > 0 { rt_record_console("log", logs); }
         if errors.len > 0 { rt_record_console("error", errors); }
     }
-    if op != -2 {
+    if op != -2 && op != 5 {
         send_error(job.conn, ERR_RUNTIME, result, job.head, job.keep);
         return;
     }
@@ -78,9 +86,11 @@ fn finish_fetch(job: FetchJob, op: i64, result: const u8[:], logs: const u8[:], 
     }
     var response: u8[>..] = [];
     http_write_response(status, "", headers[..], body[..], job.head, job.keep, response);
-    pool_queue_write(g_pool, job.conn, response[..]);
+    if op == 5 && job.can_memoize && status == 200 {
+        memo_save(job, pool_slot_slice(g_pending, SCRIPTW_SLOTS + slot), headers[..], response[..]);
+    }
     if !job.keep { g_pool.conns[job.conn].close_after_write = true; }
-    pool_flush_write(g_pool, job.conn);
+    pool_send_response(g_pool, job.conn, response[..]);
 }
 
 fn fetch_full() -> bool {
@@ -96,11 +106,18 @@ fn defer_fetch(cidx: i64) {
 
 fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], errors: const u8[:]) {
     let job = g_fetch.jobs[slot];
+    if job.replay_write {
+        let saved = pool_slot_slice(g_pending, SCRIPTW_SLOTS + slot);
+        pool_send_response(g_pool, job.conn, saved[job.request_bytes..]);
+    } else {
+        finish_fetch(slot, job, op, result, logs, errors);
+    }
     g_fetch.jobs[slot] = FetchJob {};
     g_fetch.active -= 1;
     g_fetch.input_bytes -= job.request_bytes;
     g_pool.conns[job.conn].fetch_pending = false;
-    finish_fetch(job, op, result, logs, errors);
+    let scratch = SCRIPTW_SLOTS + slot;
+    pool_slot_consume(g_pending, scratch, g_pending.slots[scratch].len);
     let conn = g_pool.conns[job.conn];
     if conn.active && !conn.close_after_write && g_pool.slots[conn.in_slot].len > 0 {
         defer_fetch(job.conn);
@@ -114,7 +131,28 @@ fn submit_fetch(slot: i64, wasm: const u8[:], input: const u8[:], status: i64) {
     }
 }
 
-fn queue_fetch(cidx: i64, worker: i64, url: const u8[:], req: const HttpRequest&) {
+fn admit_fetch(cidx: i64, worker: i64, head: bool, keep: bool, size: i64) -> i64 {
+    // Give the first slot to a background worker when parallelism is enabled.
+    var slot: i64 = if g_srv.parallel_scriptw { 1 } else { 0 };
+    while g_fetch.jobs[slot].state != FETCH_FREE { slot = (slot + 1) % SCRIPTW_SLOTS; }
+    g_fetch.jobs[slot] = FetchJob { worker: worker, conn: cidx, head: head, keep: keep,
+        request_bytes: size, state: FETCH_JS };
+    g_fetch.active += 1;
+    g_fetch.input_bytes += size;
+    if g_fetch.active > 1 {
+        for i in SCRIPTW_SLOTS {
+            if g_fetch.jobs[i].state != FETCH_FREE && !g_fetch.jobs[i].overlapped {
+                g_fetch.jobs[i].overlapped = true;
+                g_fetch.parallel_requests += 1;
+            }
+        }
+    }
+    g_pool.conns[cidx].fetch_pending = true;
+    g_rt.workers[worker].reuse_count += 1;
+    return slot;
+}
+
+fn queue_fetch(cidx: i64, worker: i64, url: const u8[:], req: const HttpRequest&, repeated: bool) {
     if fetch_full() {
         // Leave the request bytes on this socket. Other ready connections
         // (including health probes) can still make progress at capacity.
@@ -127,29 +165,30 @@ fn queue_fetch(cidx: i64, worker: i64, url: const u8[:], req: const HttpRequest&
         send_error(cidx, ERR_BAD_REQUEST, "invalid request header", head, req.keep_alive);
         return;
     }
-    // Give the first slot to a background worker when parallelism is enabled.
-    var slot: i64 = if g_srv.parallel_scriptw { 1 } else { 0 };
-    while g_fetch.jobs[slot].state != FETCH_FREE { slot = (slot + 1) % SCRIPTW_SLOTS; }
-    g_fetch.jobs[slot] = FetchJob { worker: worker, conn: cidx, head: head, keep: req.keep_alive,
-        request_bytes: input.len, state: FETCH_JS };
-    g_fetch.active += 1;
-    g_fetch.input_bytes += input.len;
-    if g_fetch.active > 1 {
-        for i in SCRIPTW_SLOTS {
-            if g_fetch.jobs[i].state != FETCH_FREE && !g_fetch.jobs[i].overlapped {
-                g_fetch.jobs[i].overlapped = true;
-                g_fetch.parallel_requests += 1;
-            }
-        }
+    let can_memoize = repeated && input.len <= MEMO_INPUT && memo_eligible(req, req.consumed);
+    let slot = admit_fetch(cidx, worker, head, req.keep_alive, input.len);
+    if can_memoize {
+        let raw = pool_slot_slice(g_pool, g_pool.conns[cidx].in_slot);
+        g_fetch.jobs[slot].can_memoize = true;
+        g_fetch.jobs[slot].raw_size = req.consumed;
+        pool_slot_append(g_pending, SCRIPTW_SLOTS + slot, raw[..req.consumed]);
+        pool_slot_append(g_pending, SCRIPTW_SLOTS + slot, input[..]);
     }
-    g_pool.conns[cidx].fetch_pending = true;
-    g_rt.workers[worker].reuse_count += 1;
     let w = g_rt.workers[worker];
     submit_fetch(slot, g_rt.str_buf[w.wasm_off..w.wasm_off + w.wasm_len], input[..], 0);
 }
 
 fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8[:]) {
-    if op < 0 { complete_fetch(slot, op, a, b, c); return; }
+    if op < 0 || op == 5 { complete_fetch(slot, op, a, b, c); return; }
+    if g_fetch.jobs[slot].deliver_failure {
+        // The first mutation already failed. Deliver the rejection at the
+        // original await so catch/finally run without retrying the write.
+        g_fetch.jobs[slot].deliver_failure = false;
+        submit_fetch(slot, "", "", -3);
+        return;
+    }
+    // Only a single successful KV operation can be represented.
+    if op == 0 || op == 4 || g_fetch.jobs[slot].shard >= 0 { g_fetch.jobs[slot].can_memoize = false; }
     if op == 0 || op == 4 {
         var reply: u8[>..] = [];
         var rc: i64 = 0;
@@ -159,19 +198,38 @@ fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8
         return;
     }
     var job = g_fetch.jobs[slot];
-    if !rt_scriptw_bound(job.worker, a) { submit_fetch(slot, "", "", -2); return; }
+    if !rt_scriptw_bound(job.worker, a) {
+        g_fetch.jobs[slot].can_memoize = false;
+        submit_fetch(slot, "", "", -2);
+        return;
+    }
     let w = g_rt.workers[job.worker];
     job.shard = state_shard_index(g_rt.str_buf[w.name_off..w.name_off + w.name_len], a, b);
     g_fetch.sequence += 1;
     job.order = g_fetch.sequence;
     job.op = op;
     job.same_read = false;
-    job.state = FETCH_WAIT;
     job.binding_len = a.len;
     job.key_end = a.len + b.len;
+    if op == 1 && memo_row(job, a, b) {
+        job.read_version = g_storage.shard_versions[job.shard];
+        g_fetch.jobs[slot] = job;
+        let row = pool_slot_slice(g_results, MEMO_COUNT + job.shard);
+        submit_fetch(slot, "", row[job.key_end..], 0);
+        return;
+    }
+    job.state = FETCH_WAIT;
     pool_slot_append(g_pending, slot, a);
     pool_slot_append(g_pending, slot, b);
     if op == 2 { pool_slot_append(g_pending, slot, c); }
+    if job.can_memoize && op != 1 {
+        if g_pending.slots[slot].len > MEMO_INPUT { job.can_memoize = false; }
+        else {
+            pool_slot_append(g_pending, SCRIPTW_SLOTS + slot, a);
+            pool_slot_append(g_pending, SCRIPTW_SLOTS + slot, b);
+            if op == 2 { pool_slot_append(g_pending, SCRIPTW_SLOTS + slot, c); }
+        }
+    }
     g_fetch.jobs[slot] = job;
 }
 
@@ -202,7 +260,6 @@ fn start_batch(shard: i64) -> bool {
     if write { kv_batch_begin(batch, g_storage.shard_versions[shard], slots.len); }
     var p = SqlParams {};
     // Identical adjacent gets can share one observation of the row.
-    // Keep no cached values beyond this batch.
     var prev: i64 = -1;
     for i in slots {
         let job = g_fetch.jobs[i];
@@ -212,6 +269,17 @@ fn start_batch(shard: i64) -> bool {
             g_fetch.jobs[prev].binding_len == job.binding_len && pool_slot_slice(g_pending, prev) == data {
             g_fetch.jobs[i].same_read = true;
             continue;
+        }
+        // An uninterrupted run of mutations of one key has only one
+        // observable value. Reserve every version, persist the last row,
+        // and acknowledge all callers together after the full-sync commit.
+        if write && job.position + 1 < slots.len {
+            let j = slots[job.position + 1];
+            let after = g_fetch.jobs[j];
+            if after.worker == job.worker && after.binding_len == job.binding_len &&
+                after.key_end == job.key_end && pool_slot_slice(g_pending, j)[..after.key_end] == data[..job.key_end] {
+                continue;
+            }
         }
         prev = i;
         kv_params(p, g_rt.str_buf[w.name_off..w.name_off + w.name_len], data[..job.binding_len], data[job.binding_len..job.key_end]);
@@ -223,10 +291,10 @@ fn start_batch(shard: i64) -> bool {
             sql_batch_add(batch, "SELECT value FROM worker_kv WHERE worker = ? AND binding = ? AND key = ? AND deleted = 0", p);
         }
     }
-    for i in slots {
-        pool_slot_consume(g_pending, i, g_pending.slots[i].len);
+    if write {
+        for i in slots { pool_slot_consume(g_pending, i, g_pending.slots[i].len); }
+        kv_batch_end(batch);
     }
-    if write { kv_batch_end(batch); }
     if db < 0 || dd_db_submit(db, shard, if write { 1 } else { 0 }, batch[..]) < 0 {
         finish_batch(shard, false, "");
         return false;
@@ -255,17 +323,39 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:]) {
             g_storage.committed_commands += count;
             if count > 1 { g_storage.group_commits += 1; }
         }
-        for i in count { submit_fetch(slots[i], "", "", if committed { -4 } else { -3 }); }
+        for i in count {
+            let slot = slots[i];
+            let job = g_fetch.jobs[slot];
+            if !committed { g_fetch.jobs[slot].can_memoize = false; }
+            if !job.replay_write {
+                submit_fetch(slot, "", "", if committed { -4 } else { -3 });
+            } else if committed {
+                complete_fetch(slot, -2, "", "", "");
+            } else {
+                // Recreate the suspended frame only on failure.
+                let w = g_rt.workers[job.worker];
+                g_fetch.jobs[slot].replay_write = false;
+                g_fetch.jobs[slot].deliver_failure = true;
+                let input = pool_slot_slice(g_pending, SCRIPTW_SLOTS + slot);
+                submit_fetch(slot, g_rt.str_buf[w.wasm_off..w.wasm_off + w.wasm_len], input[..job.request_bytes], 0);
+            }
+        }
         return;
     }
     var found = false;
     for i in count {
-        if !g_fetch.jobs[slots[i]].same_read {
+        let slot = slots[i];
+        let job = g_fetch.jobs[slot];
+        if !job.same_read {
             found = ok && sql_batch_next(data, off, res) && res.row_count == 1 && res.col_count == 1;
+            if found { memo_save_row(job, pool_slot_slice(g_pending, slot), sql_cell_bytes(res, 0, 0)); }
         }
+        pool_slot_consume(g_pending, slot, g_pending.slots[slot].len);
         if found {
+            g_fetch.jobs[slots[i]].read_version = g_storage.shard_versions[shard];
             submit_fetch(slots[i], "", sql_cell_bytes(res, 0, 0), 0);
         } else {
+            g_fetch.jobs[slots[i]].can_memoize = false;
             submit_fetch(slots[i], "", "", -2);
         }
     }

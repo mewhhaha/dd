@@ -57,13 +57,24 @@ flowchart LR
 - Direct HTTP uses length-prefixed byte strings. The compiler emits the adapter in `src/scriptw/http.goose`. A leading zero identifies a request with method, URL, body and alternating header names and values. Responses start with status and header count, then pairs of strings and the remaining body bytes. Counts and lengths use little-endian u32. Both sides check lengths and Goose validates returned headers before writing HTTP. Service calls retain the JSON and base64 envelope.
 - Async functions without an await settle their promise directly through the same exception handler as suspended functions.
 
+#### Scriptw result reuse
+
+`src/dd_memo.goose` keeps up to 64 results for the direct Scriptw path in process memory. Goose records a fingerprint on first sight and starts tracking results when it sees that fingerprint again. A hash selects a candidate. The entire HTTP request, including Host and every header, must match a previously validated request byte for byte. The worker must still be public and active at the same generation. Only bodyless public keep-alive GETs with a 200 response qualify. Authorization, Proxy-Authorization, Cookie, Cache-Control and Pragma on the request, or Set-Cookie or Cache-Control on the response, prevent reuse. The request, serialized guest input and mutation are each limited to 4 KiB for reuse. The response limit is 16 KiB.
+
+A candidate must finish in a resettable realm without clock reads, random number generation or console output. Goose accounts for each bridge suspension. It can reuse a pure response, a response dependent on one successful KV get, or the computation around one successful put or delete. Multiple operations, missing rows and failed calls do not qualify.
+
+- A cached read requires the same version on the local shard and no queued or in-flight operations there. Each shard can also retain one KV row of up to 16 KiB including binding and key, subject to the same checks. This lets a different request execute the worker and read the row without scheduling another database lookup. Both forms of read reuse rely on Turso's exclusive file lock and turn off when `LIMBO_DISABLE_FILE_LOCK` is set.
+- For a repeated mutation, Goose queues the saved binding, key and value in shard order and waits for a new commit before returning the saved response. On failure it runs the handler with the original input and supplies the rejection at the first suspension so the worker can handle it without issuing the mutation twice.
+
+Set `DD_SCRIPTW_MEMO=0` to disable both tables. The private counter `dd_scriptw_reused_results` includes responses and queued mutation plans. It excludes row hits during fresh worker execution.
+
 #### Scheduling and durable KV commits
 
 `src/dd_scheduler.goose` tracks up to eight direct Scriptw fetches across HTTP connections. Each socket has at most one outstanding fetch. The server pauses admission when all slots are occupied or their combined input reaches 8 MiB. It leaves further requests buffered on their sockets and retries them in order as capacity returns. Pipelined responses stay in order even when the client has finished sending.
 
-`DD_SCRIPTW_THREADS` selects 1–8 execution threads including the server thread. The default runs JavaScript on the server thread and bypasses scheduling for workers without KV bindings. Higher values allow CPU work to run in parallel. Each slot stays on one thread for all suspensions. Compiled code is shared. Each invocation has its own globals, linear memory, fuel and bridge replies.
+`DD_SCRIPTW_THREADS` selects 1–8 execution threads including the server thread. The default runs JavaScript on the server thread. A one-off request without KV bindings can finish inline. Higher values allow CPU work to run in parallel. Each slot stays on one thread for all suspensions. Compiled code is shared. Each invocation has its own globals, linear memory, fuel and bridge replies.
 
-Goose checks each binding and queues operations in the order they reach the bridge on that shard. Consecutive puts and deletes can share a transaction. Reads never cross a queued mutation. Identical adjacent gets within one batch share a single lookup. A read followed by a write in a worker is still two separate operations.
+Goose checks each binding and queues operations in the order they reach the bridge on that shard. Consecutive puts and deletes can share a transaction. An uninterrupted sequence of mutations to the same worker, binding and key reserves one version per command and persists only the final row in the transaction. Reads never cross a queued mutation. Identical adjacent gets within one batch share a single lookup. A read followed by a write in a worker is still two separate operations.
 
 The Turso adapter lends each busy shard connection to one background task at a time. Goose supplies the SQL and parameters. Under `BEGIN IMMEDIATE`, a write group reserves consecutive versions above both the cached and persisted floors. Every upsert must change one row. A failed group rolls back together. The server resumes writers after the full-sync commit or a reported failure. Independent shards can commit concurrently.
 

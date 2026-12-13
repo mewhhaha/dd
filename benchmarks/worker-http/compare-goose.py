@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing, contextmanager, ExitStack
 import http.client
+import itertools
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from run import EXPECTED, WORKER, port
 
 
 @contextmanager
-def serve(server, cli, scriptw, directory, connections):
+def serve(server, cli, scriptw, directory, connections, distinct=False):
     public, private = port(), port()
     while private == public:
         private = port()
@@ -40,7 +41,8 @@ def serve(server, cli, scriptw, directory, connections):
                     if proc.poll() is not None or time.monotonic() > deadline:
                         raise
                     time.sleep(0.05)
-            for name, file in [("hello", WORKER), ("store", WORKER.with_name("kv.js"))]:
+            store = WORKER.with_name("kv-shards.js" if distinct else "kv.js")
+            for name, file in [("hello", WORKER), ("store", store)]:
                 shutil.copy(file, work)
                 cmd = [cli.resolve(), "--server", f"http://127.0.0.1:{private}",
                        "deploy", name, file.name, "--public"]
@@ -68,13 +70,25 @@ def serve(server, cli, scriptw, directory, connections):
                 proc.wait()
 
 
-def request(clients, path, expected, count=1):
+# Separate shards for worker store, binding STORE.
+KEYS = ("0", "1", "2", "3", "5", "6", "7", "8")
+
+
+def request(clients, path, expected, count=1, *, distinct=False, sequence=None):
     """Keep up to one request outstanding per connection, in rotation."""
     host = "hello" if path in EXPECTED else "store"
     headers = {"Host": host + ".example.com"}
     width = min(count, len(clients))
-    for i in range(width):
+
+    def send(i):
+        if sequence is not None:
+            headers["X-Request-ID"] = str(next(sequence))
+        if distinct:
+            headers["X-Key"] = KEYS[i]
         clients[i].request("GET", path, headers=headers)
+
+    for i in range(width):
+        send(i)
     for i in range(count):
         conn = clients[i % width]
         response = conn.getresponse()
@@ -82,7 +96,7 @@ def request(clients, path, expected, count=1):
         if response.status != 200 or body != expected:
             raise ValueError(f"{path} returned {response.status}, {body[:160]!r}")
         if i + width < count:
-            conn.request("GET", path, headers=headers)
+            send(i % width)
 
 
 def main():
@@ -97,22 +111,37 @@ def main():
     parser.add_argument("--requests", type=int, default=400)
     parser.add_argument("--writes", type=int, default=60)
     parser.add_argument("--connections", type=int, default=1)
+    parser.add_argument("--unique-requests", action="store_true",
+                        help="send a unique header on every request to measure result reuse misses")
+    parser.add_argument("--distinct-keys", action="store_true",
+                        help="run KV routes with one key on a separate Goose shard per connection")
     args = parser.parse_args()
+    if args.distinct_keys and (args.connections > len(KEYS) or args.writes < args.connections):
+        parser.error("distinct keys require at most eight connections and at least one write per connection")
     if min(args.rounds, args.requests, args.writes, args.connections) < 1:
         parser.error("counts must be positive")
     builds = [("release", args.baseline_server, args.baseline_cli, False),
               ("goose", args.server, args.cli, True)]
     if args.previous_goose:
         builds.append(("previous", args.previous_goose, args.cli, True))
+
+    def run(name, clients, path, expected, count):
+        request(clients, path, expected, count, distinct=args.distinct_keys,
+                sequence=sequences[name])
+
     with ExitStack() as stack:
-        servers = [(name, *stack.enter_context(serve(server, cli, scriptw, args.directory, args.connections)))
+        servers = [(name, *stack.enter_context(serve(server, cli, scriptw, args.directory, args.connections, args.distinct_keys)))
                    for name, server, cli, scriptw in builds]
-        for route in [*EXPECTED, "/read", "/write"]:
+        sequences = {name: itertools.count() if args.unique_requests else None
+                     for name, _, _ in servers}
+        keys = args.connections if args.distinct_keys else 1
+        routes = ["/read", "/write"] if args.distinct_keys else [*EXPECTED, "/read", "/write"]
+        for route in routes:
             n = args.writes if route == "/write" else args.requests
             samples = {name: [] for name, *_ in servers}
-            for _, conn, _ in servers:
-                request(conn, "/a", b"a" * 32)
-                request(conn, route if route != "/write" else "/a",
+            for name, conn, _ in servers:
+                run(name, conn, "/a", b"a" * 32, keys)
+                run(name, conn, route if route != "/write" else "/a",
                         EXPECTED.get(route, b"a" * 32), min(n, max(30, args.connections)))
             for i in range(args.rounds):
                 offset = i % len(servers)
@@ -121,15 +150,16 @@ def main():
                     body = EXPECTED.get(path, (b"b" if path == "/b" else b"a") * 32)
                     tick = time.clock_gettime_ns(cpu)
                     start = time.perf_counter_ns()
-                    request(conn, path, body, n)
+                    run(name, conn, path, body, n)
                     elapsed = time.perf_counter_ns() - start
                     used = time.clock_gettime_ns(cpu) - tick
                     if route == "/write":
-                        request(conn, "/read", body)
+                        run(name, conn, "/read", body, keys)
                     samples[name].append((n * 1e9 / elapsed, used / n / 1000))
             for name, values in samples.items():
                 rates, costs = zip(*values)
                 print(json.dumps(dict(route=route, build=name, connections=args.connections,
+                                      unique_requests=args.unique_requests, keys=0 if route in EXPECTED else keys,
                                       rps=round(statistics.median(rates)),
                                       cpu_us=round(statistics.median(costs), 2),
                                       rounds_rps=[round(v) for v in rates])), flush=True)

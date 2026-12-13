@@ -1,0 +1,168 @@
+// Reuse deterministic Scriptw results for byte-identical public requests.
+// A single KV read depends on the local shard's committed version. Turso
+// opens each shard exclusively. Never reuse reads when locking is disabled.
+import std;
+import os;
+import dd_common;
+import dd_conn;
+import dd_http;
+import dd_worker;
+
+const MEMO_COUNT: i64 = 64;
+const MEMO_INPUT: i64 = 4096;
+const MEMO_OUTPUT: i64 = 16384;
+
+struct MemoEntry {
+    worker: i64 = -1,
+    generation: i64 = -1,
+    shard: i64 = -1,
+    version: i64 = -1,
+    size: i64 = 0,
+    op: i64 = 0,
+    guest_len: i64 = 0,
+    command_len: i64 = 0,
+    binding_len: i64 = 0,
+    key_end: i64 = 0,
+}
+
+struct HotRow {
+    worker: i64 = -1,
+    version: i64 = -1,
+    binding_len: i64 = 0,
+    key_end: i64 = 0,
+}
+
+root struct MemoTable {
+    rows: HotRow[>..] = [],
+    entries: MemoEntry[>..] = [],
+    enabled: bool = true,
+    hits: i64 = 0,
+    recent: u32[256] = [0; 256],
+    reads: bool = false,
+}
+
+var g_memo = MemoTable {};
+var g_results = ConnPool {};
+
+fn memo_init() {
+    var tmp: u8[>..] = [];
+    if env("DD_SCRIPTW_MEMO", tmp) && tmp[..] == "0" { g_memo.enabled = false; return; }
+    tmp.clear();
+    g_memo.reads = !env("LIMBO_DISABLE_FILE_LOCK", tmp);
+    for _ in STATE_SHARDS { g_memo.rows.push(HotRow {}); }
+    for _ in MEMO_COUNT { g_memo.entries.push(MemoEntry {}); }
+    for _ in (MEMO_COUNT + STATE_SHARDS) {
+        let _slot = pool_alloc_slot(g_results, 512);
+    }
+}
+
+// A different HTTP input still executes JavaScript. If the worker asks
+// for the same row, avoid a second trip through the blocking task pool.
+fn memo_row(job: FetchJob, binding: const u8[:], key: const u8[:]) -> bool {
+    if !g_memo.reads { return false; }
+    let row = g_memo.rows[job.shard];
+    if row.worker != job.worker || row.version != g_storage.shard_versions[job.shard] ||
+        row.binding_len != binding.len || row.key_end != binding.len + key.len ||
+        g_fetch.busy[job.shard] || next_waiter(job.shard) >= 0 { return false; }
+    let bytes = pool_slot_slice(g_results, MEMO_COUNT + job.shard);
+    return bytes[..row.binding_len] == binding && bytes[row.binding_len..row.key_end] == key;
+}
+
+fn memo_save_row(job: FetchJob, data: const u8[:], value: const u8[:]) {
+    if !g_memo.reads || data.len + value.len > MEMO_OUTPUT { return; }
+    let i = MEMO_COUNT + job.shard;
+    pool_slot_consume(g_results, i, g_results.slots[i].len);
+    pool_slot_append(g_results, i, data);
+    pool_slot_append(g_results, i, value);
+    g_memo.rows[job.shard] = HotRow { worker: job.worker, version: g_storage.shard_versions[job.shard],
+        binding_len: job.binding_len, key_end: job.key_end };
+}
+
+fn memo_eligible(req: const HttpRequest&, size: i64) -> bool {
+    if !g_memo.enabled || req.method[..] != "GET" || !req.keep_alive || req.body.len != 0 || size > MEMO_INPUT { return false; }
+    for h in req.headers {
+        let name = req.hdr_buf[h.name_off..h.name_off + h.name_len];
+        if name == "authorization" || name == "proxy-authorization" ||
+            name == "cookie" || name == "cache-control" || name == "pragma" { return false; }
+    }
+    return true;
+}
+
+// A collision only replaces an entry. Hits still compare every byte.
+fn memo_hash(data: const u8[:]) -> u32 {
+    var hash: u32 = 5381;
+    for c in data { hash = (hash * 33 + c) as! u32; }
+    return hash ^ (hash >> 16);
+}
+
+// Match only a complete, previously parsed HTTP request, including Host
+// and every header. Pipelined and partial input takes the normal parser.
+fn memo_serve(cidx: i64, repeated: bool&) -> bool {
+    if !g_memo.enabled { return false; }
+    let input = pool_slot_slice(g_pool, g_pool.conns[cidx].in_slot);
+    if input.len > MEMO_INPUT || input.len < 4 || input[..4] != "GET " { return false; }
+    // Keep only a fingerprint on first sight. The second observation
+    // justifies copying the request and tracking the worker's effects.
+    let hash = memo_hash(input);
+    let pos = hash % g_memo.recent.len;
+    repeated = g_memo.recent[pos] == hash;
+    g_memo.recent[pos] = hash;
+    let i = hash % MEMO_COUNT;
+    let e = g_memo.entries[i];
+    if e.worker < 0 { return false; }
+    let worker = e.worker;
+    if e.size != input.len || !g_rt.workers[worker].active || !g_rt.workers[worker].is_public ||
+        e.generation != g_rt.workers[worker].generation { return false; }
+    let bytes = pool_slot_slice(g_results, i);
+    if bytes[..e.size] != input { return false; }
+    if e.op == 2 || e.op == 3 {
+        if fetch_full() { return false; }
+        // Only reuse the computation. The actual mutation must still
+        // take its place in the shard queue and commit a new version.
+        let slot = admit_fetch(cidx, worker, false, true, e.guest_len);
+        let start = e.size + e.guest_len;
+        let end = start + e.command_len;
+        pool_slot_append(g_pending, slot, bytes[start..end]);
+        pool_slot_append(g_pending, SCRIPTW_SLOTS + slot, bytes[e.size..start]);
+        pool_slot_append(g_pending, SCRIPTW_SLOTS + slot, bytes[end..]);
+        g_fetch.sequence += 1;
+        var job = g_fetch.jobs[slot];
+        job.state = FETCH_WAIT;
+        job.shard = e.shard;
+        job.op = e.op;
+        job.order = g_fetch.sequence;
+        job.binding_len = e.binding_len;
+        job.key_end = e.key_end;
+        job.replay_write = true;
+        g_fetch.jobs[slot] = job;
+        pool_slot_consume(g_pool, g_pool.conns[cidx].in_slot, e.size);
+        g_memo.hits += 1;
+        return true;
+    }
+    if e.shard >= 0 && (g_storage.shard_versions[e.shard] != e.version ||
+        g_fetch.busy[e.shard] || next_waiter(e.shard) >= 0) { return false; }
+    g_rt.workers[worker].reuse_count += 1;
+    g_memo.hits += 1;
+    pool_slot_consume(g_pool, g_pool.conns[cidx].in_slot, e.size);
+    pool_send_response(g_pool, cidx, bytes[e.size..]);
+    return true;
+}
+
+// Scratch contains the raw HTTP request, serialized guest input and
+// (for one write) the authorized binding, key and value.
+fn memo_save(job: FetchJob, scratch: const u8[:], headers: const u8[:], response: const u8[:]) {
+    if response.len > MEMO_OUTPUT || job.request_bytes > MEMO_INPUT ||
+        (job.op == 1 && (!g_memo.reads || job.read_version < 0)) { return; }
+    var lower: u8[>..] = [];
+    append_ascii_lower(lower, headers);
+    if find_sub(lower[..], "set-cookie", 0) >= 0 || find_sub(lower[..], "cache-control", 0) >= 0 { return; }
+    let i = memo_hash(scratch[..job.raw_size]) % MEMO_COUNT;
+    pool_slot_consume(g_results, i, g_results.slots[i].len);
+    if job.op == 2 || job.op == 3 { pool_slot_append(g_results, i, scratch); }
+    else { pool_slot_append(g_results, i, scratch[..job.raw_size]); }
+    pool_slot_append(g_results, i, response);
+    g_memo.entries[i] = MemoEntry { worker: job.worker, generation: g_rt.workers[job.worker].generation,
+        size: job.raw_size, shard: job.shard, version: job.read_version, op: job.op,
+        guest_len: job.request_bytes,
+        command_len: scratch.len - job.raw_size - job.request_bytes, binding_len: job.binding_len, key_end: job.key_end };
+}

@@ -18,7 +18,13 @@ done
 
 The runner deploys the same workers to the release's default JS runtime and to Goose with `--scriptw`. Add `--previous-goose /path/to/previous/out/dd_server` for a third build compatible with the current Goose CLI. Each build uses its own fresh data directory, full durability and persistent HTTP/1.1 connections. Each round rotates the order of the servers. The client keeps up to one request outstanding per connection and reads responses in rotation. Adjust CPU affinity to your machine.
 
-[The KV worker](kv.js) reads or overwrites one hot key with a 32-byte value, alternating values between write rounds. The client checks every response and reads the key back after each write round. Output includes each round's requests per second, the median, and median server process CPU time per request in microseconds. The rates include Python client overhead, scheduling, HTTP, worker execution and any storage operations. They measure warm end-to-end throughput at the chosen concurrency. Use `--directory /dev/shm` to investigate filesystem effects separately.
+[The KV worker](kv.js) reads or overwrites one hot key with a 32-byte value, alternating values between write rounds. The client checks every response and reads the key back after each write round. Output includes each round's requests per second, the median, and median server process CPU time per request in microseconds. The rates include Python client overhead, scheduling, HTTP and any worker execution and storage operations. They measure warm end-to-end throughput at the chosen concurrency. Use `--directory /dev/shm` to investigate filesystem effects separately.
+
+The standard workload repeats identical requests. Goose can reuse a deterministic result, including the computation around a write. Every write still waits for a durable commit. Use the same command with these options to separate the effects.
+
+- `--unique-requests` changes the X-Request-ID header on every request. It forces fresh worker execution while allowing version-checked KV row hits.
+- `--distinct-keys` runs the [KV routes](kv-shards.js) with one key per connection across up to eight Goose shards. Each key gets a read-back check. Combine with `--unique-requests` to vary the headers too.
+- Set `DD_SCRIPTW_MEMO=0` in the environment to disable both result and row reuse.
 
 To compare execution threads, run the eight-connection command with `DD_SCRIPTW_THREADS=1`, then with `DD_SCRIPTW_THREADS=2` or higher. One thread keeps grouped commits enabled and gives a baseline for thread scheduling overhead. The private metrics `dd_scriptw_parallel_requests` and `dd_kv_group_commits` show whether the server grouped requests and writes.
 

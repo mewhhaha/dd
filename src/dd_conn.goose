@@ -175,6 +175,21 @@ fn pool_queue_write(p: ConnPool&, idx: i64, data: const u8[:]) {
     pool_slot_append(p, p.conns[idx].out_slot, data);
 }
 
+// Avoid a slab copy for a complete response on a writable keep-alive
+// connection. Queue a short write behind any previously buffered output.
+fn pool_send_response(p: ConnPool&, idx: i64, data: const u8[:]) {
+    let c = p.conns[idx];
+    if p.slots[c.out_slot].len != 0 {
+        pool_queue_write(p, idx, data);
+        pool_flush_write(p, idx);
+        return;
+    }
+    let written = tcp::write(c.handle, data);
+    if written < 0 { pool_close_conn(p, idx); return; }
+    if written < data.len { pool_queue_write(p, idx, data[written..]); }
+    else if c.close_after_write { pool_close_conn(p, idx); }
+}
+
 fn pool_flush_write(p: ConnPool&, idx: i64) {
     if idx < 0 || idx >= p.conns.len || !p.conns[idx].active { return; }
     let os = p.conns[idx].out_slot;

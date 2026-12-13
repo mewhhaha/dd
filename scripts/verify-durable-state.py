@@ -48,6 +48,11 @@ export default {
   async fetch(req, env) {
     calls++;
     const key = req.headers.get("x-key");
+    if (req.url.endsWith("/set")) {
+      const value = req.headers.get("x-value");
+      await env.STATE.put(key, value);
+      return Response.json({ value });
+    }
     if (req.method === "PUT") await env.STATE.put(key, await req.text());
     if (req.method === "DELETE") await env.STATE.delete(key);
     return Response.json({ calls, key, value: await env.STATE.get(key) });
@@ -96,8 +101,10 @@ def blocked_commit(public, directory):
         def send(key, value=None):
             client = stack.enter_context(closing(http.client.HTTPConnection(
                 "127.0.0.1", public, timeout=5)))
-            client.request("GET" if value is None else "PUT", "/", value,
-                           {"Host": "parallel.example.com", "X-Key": key})
+            headers = {"Host": "parallel.example.com", "X-Key": key}
+            if value is not None:
+                headers["X-Value"] = value
+            client.request("GET", "/set" if value is not None else "/", headers=headers)
             return client
 
         def check(client, expected):
@@ -105,8 +112,14 @@ def blocked_commit(public, directory):
             body = response.read()
             assert response.status == 200 and json.loads(body)["value"] == expected, body
 
+        # Warm the write plan and then overwrite it. The repeated request
+        # must commit again before it can return its earlier result.
+        for _ in range(2):
+            check(send("0", "committing"), "committing")
+        check(send("0", "value-0"), "value-0")
         check(send("1", "other"), "other")
-        check(send("0"), "value-0")
+        for _ in range(2):
+            check(send("0"), "value-0")
         waiting = directory / "sync-waiting"
         (directory / "hold-sync").touch()
         writer = send("0", "committing")

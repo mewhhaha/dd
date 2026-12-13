@@ -84,6 +84,8 @@ struct Executor {
 }
 
 const SLOTS: usize = 8;
+// Poll-only successful completion with no clock, random or console effects.
+const REPEATABLE: i64 = 5;
 
 struct Job {
     slot: usize,
@@ -386,8 +388,16 @@ impl Executor {
         };
         match outcome {
             RunOutcome::Returned(packed) => {
-                let result = inv.finish(Some(packed as u64), packed < 0)?;
+                let mut result = inv.finish(Some(packed as u64), packed < 0)?;
+                // A resettable realm starts from identical state. Goose must
+                // separately account for every bridge suspension before reuse.
+                let deterministic = !inv.store.data().clock_read
+                    && result.1[1].is_empty()
+                    && result.1[2].is_empty();
                 if result.0 == -2 && inv.reset() {
+                    if deterministic {
+                        result.0 = REPEATABLE;
+                    }
                     self.ready.retain(|(id, _)| id.strong_count() > 0);
                     self.ready.push_front((Arc::downgrade(&program), inv));
                     self.ready.truncate(self.capacity);
@@ -543,7 +553,7 @@ pub(super) fn dispatch(
         for (i, field) in fields.iter().enumerate() {
             reserve_and_append(caller, arg_u64(args, i)?, field, true)?;
         }
-        // Three low bits encode the seven possible bridge outcomes (-2..4).
+        // Three low bits encode the eight possible outcomes (-2..5).
         return Ok(Out::Int((slot as i64) * 8 + op + 2));
     }
     let mut runtime = caller.data_mut().scriptw.take();
@@ -585,5 +595,6 @@ pub(super) fn dispatch(
             reserve_and_append(caller, arg_u64(args, offset + i)?, field, true)?;
         }
     }
-    Ok(Out::Int(rc))
+    // Synchronous callers only distinguish success, failure and suspension.
+    Ok(Out::Int(if rc == REPEATABLE { -2 } else { rc }))
 }
