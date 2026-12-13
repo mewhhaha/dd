@@ -443,6 +443,8 @@ root struct RtPlan {
     fn_async_resume: i64 = -1,
     fn_await: i64 = -1,
     fn_dd_init: i64 = -1,
+    fn_http_request: i64 = -1,
+    fn_http_response: i64 = -1,
     fn_dd_fetch: i64 = -1,
     fn_dd_result: i64 = -1,
     fn_init_realm: i64 = -1,

@@ -631,6 +631,22 @@ export default {
                     ["deploy", "compiled-router", "examples/router.js", "--scriptw", "--public"])
             st, _, body = http_req(pub_port, "POST", "/echo", {"Host": "compiled-router.example.com"}, b"echo")
             assert (st, body) == (200, b"echo"), (st, body)
+            # The direct HTTP frame carries byte lengths and a raw body.
+            payload = ("α\x00\n\\\"猫" * 2048).encode()
+            st, hdrs, body = http_req(pub_port, "POST", "/echo", {"Host": "compiled-router.example.com"}, payload)
+            assert st == 200 and hdrs["content-type"] == "text/plain" and body == payload, (st, hdrs, len(body))
+
+            # A second request on the same connection must not overtake a
+            # suspended fetch, even if it is served by the health endpoint.
+            with socket.create_connection(("127.0.0.1", pub_port), timeout=15) as conn:
+                conn.sendall(b"GET /first HTTP/1.1\r\nHost: compiled-router.example.com\r\n\r\n"
+                             b"GET /healthz HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+                with conn.makefile("rb") as stream:
+                    for expected in [b"/first", b'{"ok":true}']:
+                        assert stream.readline().startswith(b"HTTP/1.1 200 ")
+                        headers = http.client.parse_headers(stream)
+                        assert stream.read(int(headers["Content-Length"])) == expected
+
             print("PASS 6/10: wtime Wasm ABI, Scriptw async fetch, KV, and deployment validation")
 
             # 7. ES multi-module graph (ESModule + Json + Text + Data + CompiledWasm) + Service bindings (JS->JS & JS->Wasm)

@@ -15,6 +15,7 @@ import scriptw.opt;
 import scriptw.wasm_enc;
 import scriptw.rt_layout;
 import scriptw.rt_core;
+import scriptw.http;
 import scriptw.rt_obj;
 import scriptw.rt_extra;
 import scriptw.rt_builtins;
@@ -894,7 +895,7 @@ fn cg_emit_start(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&) {
             w_try_table_catch(bc, WT_VOID, rt.tag_js_exn, 0);
                 w_push_static_str(bc, wm, rt, m, "__dd_fetch");
                 w_call(bc, rt.fn_global_get); w_local_set(bc, 3);
-                w_local_get(bc, 0); w_local_get(bc, 1); w_call(bc, rt.fn_str_alloc); w_local_set(bc, 4);
+                w_local_get(bc, 0); w_local_get(bc, 1); w_call(bc, rt.fn_http_request); w_local_set(bc, 4);
                 w_global_get(bc, rt.g_arg_sp); w_local_tee(bc, 2);
                 w_local_get(bc, 4); w_i64_store(bc, 0);
                 w_local_get(bc, 2); w_i32_const(bc, 8); w_i32_add(bc); w_global_set(bc, rt.g_arg_sp);
@@ -939,6 +940,8 @@ fn cg_emit_start(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&) {
             w_if(bg, WT_I64); w_push_static_str(bg, wm, rt, m, "__dd_last_error");
             w_else(bg); w_push_static_str(bg, wm, rt, m, "__dd_last_result"); w_end(bg);
             w_call(bg, rt.fn_prop_get); w_local_set(bg, 2);
+            w_has_tag_local(bg, 2, TAG_ARR); w_local_get(bg, 0); w_i32_eqz(bg); w_i32_and(bg);
+            w_if(bg, WT_VOID); w_local_get(bg, 2); w_call(bg, rt.fn_http_response); w_return(bg); w_end(bg);
             w_has_tag_local(bg, 2, TAG_STR);
             w_if(bg, WT_VOID);
                 w_local_get(bg, 2); w_i32_wrap_i64(bg); w_local_tee(bg, 1);
@@ -1229,6 +1232,8 @@ fn codegen_module_ex(m: Model&, ir: const IrModule&, dd_mode: bool, out: u8[>..]
     rt.fn_await = wm_reserve_func(wm, rt.ty_i64_i64);
     if dd_mode {
         rt.fn_dd_init = wm_reserve_func(wm, ty_void_i32);
+        rt.fn_http_request = emit_http_request(wm, rt, ty_i32_i32_i64);
+        rt.fn_http_response = emit_http_response(wm, rt);
         rt.fn_dd_fetch = wm_reserve_func(wm, ty_i32_i32_i64);
         rt.fn_dd_result = wm_reserve_func(wm, ty_i32_i64);
     }

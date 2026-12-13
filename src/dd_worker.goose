@@ -366,26 +366,31 @@ fn rt_lookup_asset(worker_idx: i64, req_path: const u8[:], out_status: i64&, out
 
 // No guest-supplied worker names. Recheck the requested binding against
 // the active deployment even if the worker calls the bridge directly.
-fn rt_scriptw_kv(idx: i64, op: i32, binding: const u8[:], key: const u8[:], value: const u8[:], out: u8[>..]&) -> i32 {
-    if idx < 0 { return -2; }
+fn rt_scriptw_bound(idx: i64, binding: const u8[:]) -> bool {
+    if idx < 0 { return false; }
     let w = g_rt.workers[idx];
-    let name = g_rt.str_buf[w.name_off..w.name_off + w.name_len];
     let bindings = g_rt.str_buf[w.bindings_off..w.bindings_off + w.bindings_len];
     var pos: i64 = 0;
     while pos < bindings.len {
         let n: i64 = get_u32_le(bindings, pos);
         pos += 4;
-        if bindings[pos..pos + n] == binding {
-            if op == 1 {
-                var enc: u8[>..] = [];
-                if state_kv_get(g_storage, name, binding, key, out, enc) <= 0 { return -2; }
-                return 0;
-            }
-            if op == 2 { return if state_kv_put(g_storage, name, binding, key, value, "text") { -4 } else { -3 }; }
-            if op == 3 { return if state_kv_delete(g_storage, name, binding, key) { -4 } else { -3 }; }
-        }
+        if bindings[pos..pos + n] == binding { return true; }
         pos += n;
     }
+    return false;
+}
+
+fn rt_scriptw_kv(idx: i64, op: i32, binding: const u8[:], key: const u8[:], value: const u8[:], out: u8[>..]&) -> i32 {
+    if !rt_scriptw_bound(idx, binding) { return -2; }
+    let w = g_rt.workers[idx];
+    let name = g_rt.str_buf[w.name_off..w.name_off + w.name_len];
+    if op == 1 {
+        var enc: u8[>..] = [];
+        if state_kv_get(g_storage, name, binding, key, out, enc) <= 0 { return -2; }
+        return 0;
+    }
+    if op == 2 { return if state_kv_put(g_storage, name, binding, key, value, "text") { -4 } else { -3 }; }
+    if op == 3 { return if state_kv_delete(g_storage, name, binding, key) { -4 } else { -3 }; }
     return -2;
 }
 
@@ -1459,6 +1464,61 @@ fn rt_rollback(name: const u8[:], dep_id: const u8[:], err_out: u8[>..]&) -> i64
     return ERR_OK;
 }
 
+// Direct Scriptw requests start with a zero byte, followed by little-endian
+// u32-length-prefixed byte strings. Service calls keep their JSON envelope.
+fn scriptw_request(req: const HttpRequest&, method: const u8[:], url: const u8[:], out: u8[>..]&) -> bool {
+    out.push(0);
+    put_bytes_u32(out, method);
+    put_bytes_u32(out, url);
+    put_bytes_u32(out, req.body[..]);
+    var host: u8[>..] = [];
+    let override_host = http_req_header(req, "x-dd-dev-request-host", host) && host.len > 0;
+    for i in req.headers.len {
+        let h = req.headers[i];
+        let name = req.hdr_buf[h.name_off..h.name_off + h.name_len];
+        let value = req.hdr_buf[h.val_off..h.val_off + h.val_len];
+        if !scriptw_header_valid(name, value) { return false; }
+        if name == "x-dd-dev-request-url" || name == "x-dd-dev-request-host" || (override_host && name == "host") { continue; }
+        put_bytes_u32(out, name);
+        put_bytes_u32(out, value);
+    }
+    if override_host {
+        put_bytes_u32(out, "host");
+        put_bytes_u32(out, host[..]);
+    }
+    return true;
+}
+
+fn scriptw_header_valid(name: const u8[:], value: const u8[:]) -> bool {
+    return name.len > 0 && find_byte(name, ':', 0) < 0 && find_byte(name, '\r', 0) < 0
+        && find_byte(name, '\n', 0) < 0 && find_byte(value, '\r', 0) < 0 && find_byte(value, '\n', 0) < 0;
+}
+
+fn scriptw_response(data: const u8[:], status: i64&, headers: u8[>..]&, body: u8[>..]&) -> bool {
+    if data.len < 8 { return false; }
+    status = get_u32_le(data, 0);
+    if status < 100 || status > 599 { return false; }
+    let count: i64 = get_u32_le(data, 4);
+    var pos: i64 = 8;
+    for _ in count {
+        if pos + 4 > data.len { return false; }
+        let n: i64 = get_u32_le(data, pos);
+        pos += 4;
+        if pos + n + 4 > data.len { return false; }
+        let name = data[pos..pos + n];
+        pos += n;
+        let m: i64 = get_u32_le(data, pos);
+        pos += 4;
+        if pos + m > data.len { return false; }
+        let value = data[pos..pos + m];
+        if !scriptw_header_valid(name, value) { return false; }
+        headers.append(name); headers.append(": "); headers.append(value); headers.push('\n');
+        pos += m;
+    }
+    body.append(data[pos..]);
+    return true;
+}
+
 // --- Invoke a worker's fetch(request, env, ctx) ---
 fn rt_invoke_fetch(
     worker_idx: i64,
@@ -1480,6 +1540,19 @@ fn rt_invoke_fetch(
     g_rt.active_worker_name.append(wname);
     g_rt.ws_pending_conn = conn_handle;
 
+    if w.scriptw {
+        g_rt.ws_pending_conn = -1;
+        var input: u8[>..] = [];
+        var output: u8[>..] = [];
+        if !scriptw_request(req, method, full_url, input) { err_out.append("invalid request header"); return false; }
+        if !rt_run_wasm(worker_idx, input[..], output, err_out) { return false; }
+        if !scriptw_response(output[..], out_status, out_headers, out_body) {
+            err_out.append("invalid Scriptw response");
+            return false;
+        }
+        return true;
+    }
+
     // Build request JSON payload for JS runtime.
     var req_json: u8[>..] = [];
     req_json.append("{\"method\":");
@@ -1494,12 +1567,6 @@ fn rt_invoke_fetch(
         let h = req.headers[i];
         let hn = req.hdr_buf[h.name_off..h.name_off + h.name_len];
         let hv = req.hdr_buf[h.val_off..h.val_off + h.val_len];
-        // Scriptw consumes these pairs directly, bypassing Headers.append.
-        if w.scriptw && (hn.len == 0 || find_byte(hn, '\r', 0) >= 0 || find_byte(hn, '\n', 0) >= 0
-            || find_byte(hv, '\r', 0) >= 0 || find_byte(hv, '\n', 0) >= 0) {
-            err_out.append("invalid request header");
-            return false;
-        }
         // Strip internal dev transport headers (and loopback host when overridden) before passing to worker.
         if hn == "x-dd-dev-request-url" || hn == "x-dd-dev-request-host" { continue; }
         if has_dev_host && hn == "host" { continue; }
@@ -1518,14 +1585,10 @@ fn rt_invoke_fetch(
         req_json.push(']');
     }
     req_json.push(']');
-    if w.scriptw { req_json.append(",\"direct\":true"); }
-    // Scriptw can omit a missing body. Preserve arbitrary nonempty bytes.
-    if !w.scriptw || req.body.len > 0 {
-        var b64: u8[>..] = [];
-        if req.body.len > 0 { base64::encode(b64, req.body[..]); }
-        req_json.append(",\"body_b64\":");
-        json::format_string(req_json, b64[..]);
-    }
+    var b64: u8[>..] = [];
+    if req.body.len > 0 { base64::encode(b64, req.body[..]); }
+    req_json.append(",\"body_b64\":");
+    json::format_string(req_json, b64[..]);
     req_json.push('}');
 
     var res_json: u8[>..] = [];
@@ -1572,13 +1635,7 @@ fn rt_invoke_fetch(
     }
     var rdoc: json::Node[>..] = [];
     var rdec: u8[>..] = [];
-    var meta_len = res_json.len;
-    if w.scriptw {
-        meta_len = find_byte(res_json[..], '\n', 0);
-        if meta_len < 0 { err_out.append("invalid Scriptw response"); return false; }
-        out_body.append(res_json[meta_len + 1..]);
-    }
-    let rroot, rerr = json::parse(res_json[..meta_len], rdoc, rdec);
+    let rroot, rerr = json::parse(res_json[..], rdoc, rdec);
     if rerr.len > 0 || !rroot {
         err_out.append("invalid worker response envelope");
         return false;

@@ -83,42 +83,45 @@
   // against the calling worker independently of these JS objects.
   const env = {};
   for (const name of G.__dd_bindings) env[name] = kv(name);
-  function finish(data, req, res) {
+  function finish(direct, req, res) {
     if (!(res instanceof Response)) throw new TypeError("fetch must return a Response");
     const body = req.method === "HEAD" ? "" : res.body;
-    const meta = { status: res.status, headers: res.headers.pairs };
-    if (data.direct) {
-      // JSON escapes newlines in header values. The rest is raw body text.
-      G.__dd_last_result = JSON.stringify(meta) + "\n" + body;
+    if (direct) {
+      G.__dd_last_result = [res.status, res.headers.pairs, body];
     } else {
-      meta.body_b64 = body ? bridge(0, body) : "";
-      G.__dd_last_result = JSON.stringify(meta);
+      G.__dd_last_result = JSON.stringify({
+        status: res.status, headers: res.headers.pairs, body_b64: body ? bridge(0, body) : ""
+      });
     }
   }
-  async function settle(data, req, result, pending) {
+  async function settle(direct, req, result, pending) {
     try {
       const res = await result;
       for (const task of pending) await task;
-      finish(data, req, res);
+      finish(direct, req, res);
     } catch (e) {
       G.__dd_last_error = String(e);
     }
   }
   G.__dd_fetch = function (raw) {
     try {
-      const data = JSON.parse(raw);
-      if (data.body_b64) data.body = bridge(4, data.body_b64);
-      // Goose already normalized the HTTP header pairs. Service requests
-      // still go through the public Headers constructor.
-      const pairs = data.headers;
-      if (data.direct) data.headers = undefined;
-      const req = new Request(data.url, data);
-      if (data.direct) req.headers.pairs = pairs;
+      const direct = typeof raw !== "string";
+      let req;
+      if (direct) {
+        req = new Request(raw[1]);
+        req.method = raw[0];
+        req.body = raw[2];
+        req.headers.pairs = raw[3];
+      } else {
+        const data = JSON.parse(raw);
+        if (data.body_b64) data.body = bridge(4, data.body_b64);
+        req = new Request(data.url, data);
+      }
       const pending = [];
       const ctx = { waitUntil(task) { pending.push(task); } };
       const result = G.__dd_handler.fetch(req, env, ctx);
-      if (result instanceof Response && !pending.length) finish(data, req, result);
-      else settle(data, req, result, pending);
+      if (result instanceof Response && !pending.length) finish(direct, req, result);
+      else settle(direct, req, result, pending);
     } catch (e) {
       G.__dd_last_error = String(e);
     }
