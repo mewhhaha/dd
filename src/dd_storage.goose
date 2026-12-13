@@ -147,6 +147,7 @@ root struct DdStorage {
     memory_mode: bool = false,
     ready: bool = false,
     committed_commands: i64 = 0,
+    group_commits: i64 = 0,
     storage_retries: i64 = 0,
 }
 
@@ -595,74 +596,66 @@ fn state_kv_get(st: DdStorage&, worker: const u8[:], binding: const u8[:], key: 
     return 1;
 }
 
-fn state_kv_put(st: DdStorage&, worker: const u8[:], binding: const u8[:], key: const u8[:], val: const u8[:], enc: const u8[:]) -> bool {
-    let idx = state_shard_index(worker, binding, key);
-    let db = ensure_state_shard(st, idx);
-    if db < 0 { return false; }
+// A group owns a single shard's write transaction. No worker resumes until
+// finish succeeds or rolls the whole group back. The in-memory version may
+// skip numbers on rollback, but a committed version is never reused.
+struct KvGroup {
+    shard: i64 = -1,
+    db: i64 = -1,
+    count: i64 = 0,
+    failed: bool = false,
+}
+
+fn kv_group_begin(st: DdStorage&, shard: i64) -> KvGroup {
+    let db = ensure_state_shard(st, shard);
     var p = SqlParams {};
-    sqlp_reset(p);
-    if dd_db_exec(db, "BEGIN IMMEDIATE", sqlp_finish(p)) < 0 { return false; }
-    let ver = shard_bump_floor(st, idx, db);
-    if ver < 0 {
-        sqlp_reset(p);
-        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
-        return false;
+    if db < 0 || dd_db_exec(db, "BEGIN IMMEDIATE", sqlp_finish(p)) < 0 {
+        return KvGroup { shard: shard, failed: true };
     }
+    return KvGroup { shard: shard, db: db };
+}
+
+fn kv_group_write(st: DdStorage&, group: KvGroup&, worker: const u8[:], binding: const u8[:],
+    key: const u8[:], val: const u8[:], enc: const u8[:], deleted: bool) {
+    if group.failed { return; }
+    let ver = shard_bump_floor(st, group.shard, group.db);
+    if ver < 0 { group.failed = true; return; }
+    var p = SqlParams {};
     sqlp_reset(p);
     sqlp_text(p, worker);
     sqlp_text(p, binding);
     sqlp_text(p, key);
     sqlp_blob(p, val);
     sqlp_text(p, enc);
+    sqlp_i64(p, if deleted { 1 } else { 0 });
     sqlp_i64(p, ver);
-    if dd_db_exec(db, "INSERT INTO worker_kv (worker, binding, key, value, encoding, deleted, version) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT(worker, binding, key) DO UPDATE SET value = excluded.value, encoding = excluded.encoding, deleted = 0, version = excluded.version WHERE excluded.version >= worker_kv.version", sqlp_finish(p)) < 0 {
-        sqlp_reset(p);
-        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+    let changed = dd_db_exec(group.db, "INSERT INTO worker_kv (worker, binding, key, value, encoding, deleted, version) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(worker, binding, key) DO UPDATE SET value = excluded.value, encoding = excluded.encoding, deleted = excluded.deleted, version = excluded.version WHERE excluded.version > worker_kv.version", sqlp_finish(p));
+    if changed != 1 { group.failed = true; return; }
+    group.count += 1;
+}
+
+fn kv_group_finish(st: DdStorage&, group: KvGroup) -> bool {
+    if group.db < 0 { return false; }
+    var p = SqlParams {};
+    if group.failed || dd_db_exec(group.db, "COMMIT", sqlp_finish(p)) < 0 {
+        let _r = dd_db_exec(group.db, "ROLLBACK", sqlp_finish(p));
         return false;
     }
-    sqlp_reset(p);
-    if dd_db_exec(db, "COMMIT", sqlp_finish(p)) < 0 {
-        sqlp_reset(p);
-        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
-        return false;
-    }
-    st.committed_commands += 1;
+    st.committed_commands += group.count;
+    if group.count > 1 { st.group_commits += 1; }
     return true;
 }
 
+fn state_kv_put(st: DdStorage&, worker: const u8[:], binding: const u8[:], key: const u8[:], val: const u8[:], enc: const u8[:]) -> bool {
+    var group = kv_group_begin(st, state_shard_index(worker, binding, key));
+    kv_group_write(st, group, worker, binding, key, val, enc, false);
+    return kv_group_finish(st, group);
+}
+
 fn state_kv_delete(st: DdStorage&, worker: const u8[:], binding: const u8[:], key: const u8[:]) -> bool {
-    let idx = state_shard_index(worker, binding, key);
-    let db = ensure_state_shard(st, idx);
-    if db < 0 { return false; }
-    var p = SqlParams {};
-    sqlp_reset(p);
-    if dd_db_exec(db, "BEGIN IMMEDIATE", sqlp_finish(p)) < 0 { return false; }
-    let ver = shard_bump_floor(st, idx, db);
-    if ver < 0 {
-        sqlp_reset(p);
-        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
-        return false;
-    }
-    sqlp_reset(p);
-    sqlp_text(p, worker);
-    sqlp_text(p, binding);
-    sqlp_text(p, key);
-    sqlp_blob(p, "");
-    sqlp_text(p, "json");
-    sqlp_i64(p, ver);
-    if dd_db_exec(db, "INSERT INTO worker_kv (worker, binding, key, value, encoding, deleted, version) VALUES (?, ?, ?, ?, ?, 1, ?) ON CONFLICT(worker, binding, key) DO UPDATE SET value = excluded.value, deleted = 1, version = excluded.version WHERE excluded.version >= worker_kv.version", sqlp_finish(p)) < 0 {
-        sqlp_reset(p);
-        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
-        return false;
-    }
-    sqlp_reset(p);
-    if dd_db_exec(db, "COMMIT", sqlp_finish(p)) < 0 {
-        sqlp_reset(p);
-        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
-        return false;
-    }
-    st.committed_commands += 1;
-    return true;
+    var group = kv_group_begin(st, state_shard_index(worker, binding, key));
+    kv_group_write(st, group, worker, binding, key, "", "json", true);
+    return kv_group_finish(st, group);
 }
 
 struct KeySpan {
