@@ -26,6 +26,7 @@ root struct ServerState {
     data_dir: u8[>..] = [],
     allow_insecure_private_loopback: bool = false,
     max_body_bytes: i64 = 67108864,
+    parallel_scriptw: bool = false,
     draining: bool = false,
     shutting_down: bool = false,
     public_listener: i64 = -1,
@@ -55,6 +56,12 @@ fn parse_server_args() -> bool {
     env_or("BIND_PRIVATE_ADDR", DEFAULT_PRIVATE_BIND_ADDR, g_srv.bind_private);
     env_or("PUBLIC_BASE_DOMAIN", DEFAULT_PUBLIC_BASE_DOMAIN, g_srv.public_base_domain);
     env_or("DD_DATA_DIR", "data", g_srv.data_dir);
+
+    var threads: u8[>..] = [];
+    if env("DD_SCRIPTW_THREADS", threads) {
+        let n, valid = parse_i64_decimal(threads[..]);
+        g_srv.parallel_scriptw = valid && n > 1;
+    }
 
     var tok: u8[>..] = [];
     if env("DD_PRIVATE_TOKEN", tok) && ascii_trim(tok[..]).len > 0 {
@@ -572,7 +579,9 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
     }
 
     // WebSocket and front-cache handling stay on the synchronous path.
-    if w.scriptw && !is_ws && !w.cache_enabled {
+    // A worker without bindings has no KV suspension to share. On a
+    // single thread it can finish immediately using the primary instance.
+    if w.scriptw && !is_ws && !w.cache_enabled && (g_srv.parallel_scriptw || w.bindings_len > 0) {
         queue_fetch(cidx, worker_idx, full_url, req);
         return;
     }
