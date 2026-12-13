@@ -34,9 +34,12 @@ fn wasm_compile(bytes: const u8[:], err: u8[>..]&) -> i64 {
     return id;
 }
 
-fn scriptw_compile(source: const u8[:], bytes: u8[>..]&, err: u8[>..]&) -> bool {
+fn scriptw_compile(source: const u8[:], bindings: const u8[:], bytes: u8[>..]&, err: u8[>..]&) -> bool {
     var js: u8[>..] = [];
     js.append(URL_JS);
+    js.append("\n;globalThis.__dd_bindings = [");
+    js.append(bindings);
+    js.append("];\n");
     js.append(SCRIPTW_JS);
     js.push('\n');
     let source_start = js.len;

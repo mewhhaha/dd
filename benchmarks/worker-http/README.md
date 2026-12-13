@@ -2,6 +2,30 @@
 
 Each runtime serves [the same worker](worker.js). `/text` returns a constant string. `/json` parses a fixed 128-row document, sums the selected IDs and returns two integers. The Python client checks the HTTP status and exact body on every request.
 
+## Goose and released dd
+
+On Linux, build the Goose server and CLI and supply matching server and CLI binaries from the [dd v0.1.18 release](https://github.com/mewhhaha/dd/releases/tag/v0.1.18). Choose a directory on the filesystem you want to measure. The default temporary directory may be on tmpfs.
+
+```sh
+./build.sh server cli
+mkdir -p out/bench
+for clients in 1 8; do
+  taskset -c 4-7 python3 -B benchmarks/worker-http/compare-goose.py \
+    --baseline-server /path/to/dd-server-linux-x64 --baseline-cli /path/to/dd-cli-linux-x64 \
+    --directory "$PWD/out/bench" --rounds 6 --requests 400 --writes 64 --connections "$clients"
+done
+```
+
+The runner deploys the same workers to the release's default JS runtime and to Goose with `--scriptw`. Add `--previous-goose /path/to/previous/out/dd_server` for a third build compatible with the current Goose CLI. Each build uses its own fresh data directory, full durability and persistent HTTP/1.1 connections. Each round rotates the order of the servers. The client keeps up to one request outstanding per connection and reads responses in rotation. Adjust CPU affinity to your machine.
+
+[The KV worker](kv.js) reads or overwrites one hot key with a 32-byte value, alternating values between write rounds. The client checks every response and reads the key back after each write round. Output includes each round's requests per second, the median, and median server process CPU time per request in microseconds. The rates include Python client overhead, scheduling, HTTP, worker execution and any storage operations. They measure warm end-to-end throughput at the chosen concurrency. Use `--directory /dev/shm` to investigate filesystem effects separately.
+
+To isolate storage, run `./build.sh storage-bench && ./out/dd_storage_bench`. This measures elapsed time for checked reads and writes to one 32-byte value in an in-memory Turso database, including the Goose storage layer and host calls. The final untimed check simulates a writer with a stale version and verifies that the write advances the persisted version and becomes visible.
+
+## Historical Rust dd and workerd comparison
+
+The following commands apply to the Rust tree at the time of the measurements.
+
 Build dd with the `dist` profile (matching the Linux release workflow). Put `workerd` on your path, then run from the repository root with default runtime settings (no `DD_*` env flags).
 
 ```sh

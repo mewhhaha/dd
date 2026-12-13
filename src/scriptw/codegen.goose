@@ -591,7 +591,15 @@ fn cg_emit_func(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&, fi
                 w_local_tee(b, T0);
                 w_i32_wrap_i64(b);
                 w_local_get(b, T0); w_i32_wrap_i64(b); w_i32_load(b, 20);
-                w_i32_const(b, OF_ASYNC); w_i32_or(b);
+                // Only an await in this function can suspend its own stack.
+                var flags = OF_ASYNC;
+                for i in tf.ops_len {
+                    if ir.ops[tf.ops_start + i].code == IR_AWAIT {
+                        flags = flags | OF_AWAIT;
+                        break;
+                    }
+                }
+                w_i32_const(b, flags); w_i32_or(b);
                 w_i32_store(b, 20);
                 w_local_get(b, T0);
             }
@@ -876,65 +884,71 @@ fn cg_emit_start(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&) {
             w_i32_const(bi, 0);
             wm_set_func_body(wm, rt.fn_dd_init, 0, 2, 0, bi[..]);
         }
-        // Emit dd_call(fn_ptr: i32, fn_len: i32, arg_ptr: i32, arg_len: i32) -> i32
+        // Emit dd_fetch(arg_ptr: i32, arg_len: i32) -> packed result (i64)
         {
             var bc: u8[>..] = [];
-            // params: 0=fn_ptr, 1=fn_len, 2=arg_ptr, 3=arg_len
-            // local i32: 4=sp; locals i64: 5=fn_val, 6=arg_val, 7=exn, 8=sval
+            // params: 0=arg_ptr, 1=arg_len
+            // local i32: 2=sp; locals i64: 3=fn_val, 4=arg_val, 5=exn, 6=sval
             w_block(bc, WT_VOID);
             w_block(bc, WT_I64);
             w_try_table_catch(bc, WT_VOID, rt.tag_js_exn, 0);
-                w_local_get(bc, 0); w_local_get(bc, 1); w_call(bc, rt.fn_str_alloc);
-                w_call(bc, rt.fn_global_get); w_local_set(bc, 5);
-                w_local_get(bc, 2); w_local_get(bc, 3); w_call(bc, rt.fn_str_alloc); w_local_set(bc, 6);
-                w_global_get(bc, rt.g_arg_sp); w_local_tee(bc, 4);
-                w_local_get(bc, 6); w_i64_store(bc, 0);
-                w_local_get(bc, 4); w_i32_const(bc, 8); w_i32_add(bc); w_global_set(bc, rt.g_arg_sp);
-                w_local_get(bc, 5); w_i64_const(bc, JS_UNDEF); w_local_get(bc, 4); w_i32_const(bc, 1); w_i64_const(bc, JS_UNDEF);
+                w_push_static_str(bc, wm, rt, m, "__dd_fetch");
+                w_call(bc, rt.fn_global_get); w_local_set(bc, 3);
+                w_local_get(bc, 0); w_local_get(bc, 1); w_call(bc, rt.fn_str_alloc); w_local_set(bc, 4);
+                w_global_get(bc, rt.g_arg_sp); w_local_tee(bc, 2);
+                w_local_get(bc, 4); w_i64_store(bc, 0);
+                w_local_get(bc, 2); w_i32_const(bc, 8); w_i32_add(bc); w_global_set(bc, rt.g_arg_sp);
+                w_local_get(bc, 3); w_i64_const(bc, JS_UNDEF); w_local_get(bc, 2); w_i32_const(bc, 1); w_i64_const(bc, JS_UNDEF);
                 w_call(bc, rt.fn_call); w_drop(bc);
-                w_local_get(bc, 4); w_global_set(bc, rt.g_arg_sp);
+                w_local_get(bc, 2); w_global_set(bc, rt.g_arg_sp);
                 w_call(bc, rt.fn_promise_drain);
             w_end(bc);
-            w_i32_const(bc, 0); w_return(bc);
+            // Preserve errors even when the worker also published a result.
+            w_i32_const(bc, 1); w_call(bc, rt.fn_dd_result);
+            w_i64_const(bc, 32); w_i64_shr_u(bc); w_i32_wrap_i64(bc);
+            w_if(bc, WT_VOID); w_i64_const(bc, 0); w_return(bc); w_end(bc);
+            w_i32_const(bc, 0); w_call(bc, rt.fn_dd_result); w_return(bc);
             w_end(bc);
-            w_local_set(bc, 7);
+            w_local_set(bc, 5);
             w_i32_const(bc, rt.arg_stack_base); w_global_set(bc, rt.g_arg_sp);
             w_block(bc, WT_VOID);
             w_block(bc, WT_I64);
             w_try_table_catch(bc, WT_VOID, rt.tag_js_exn, 0);
-                w_local_get(bc, 7); w_call(bc, rt.fn_to_str); w_local_set(bc, 8);
+                w_local_get(bc, 5); w_call(bc, rt.fn_to_str); w_local_set(bc, 6);
             w_end(bc);
             w_br(bc, 1);
             w_end(bc);
             w_drop(bc);
-            w_i64_const(bc, TAG_STR | fallback_ptr); w_local_set(bc, 8);
+            w_i64_const(bc, TAG_STR | fallback_ptr); w_local_set(bc, 6);
             w_end(bc);
             w_push_static_str(bc, wm, rt, m, "__dd_last_error");
-            w_local_get(bc, 8);
+            w_local_get(bc, 6);
             w_i32_const(bc, 0);
             w_call(bc, rt.fn_global_set);
-            w_i32_const(bc, 1); w_return(bc);
+            w_i64_const(bc, -1); w_return(bc);
             w_end(bc);
-            w_i32_const(bc, 0);
-            wm_set_func_body(wm, rt.fn_dd_call, 1, 4, 0, bc[..]);
+            w_i64_const(bc, 0);
+            wm_set_func_body(wm, rt.fn_dd_fetch, 1, 4, 0, bc[..]);
         }
-        // Emit dd_get_global_str(name_ptr: i32, name_len: i32) -> i64 ((data_ptr) | (len << 32))
+        // Emit dd_result(error: i32) -> i64 ((data_ptr) | (len << 32))
         {
             var bg: u8[>..] = [];
-            // params: 0=name_ptr, 1=name_len; local i32: 2=sptr; local i64: 3=val
+            // params: 0=error; local i32: 1=sptr; local i64: 2=val
             w_global_get(bg, rt.g_global_obj); w_i64_extend_i32_u(bg); w_i64_const(bg, TAG_OBJ); w_i64_or(bg);
-            w_local_get(bg, 0); w_local_get(bg, 1); w_call(bg, rt.fn_str_alloc);
-            w_call(bg, rt.fn_prop_get); w_local_set(bg, 3);
-            w_has_tag_local(bg, 3, TAG_STR);
+            w_local_get(bg, 0);
+            w_if(bg, WT_I64); w_push_static_str(bg, wm, rt, m, "__dd_last_error");
+            w_else(bg); w_push_static_str(bg, wm, rt, m, "__dd_last_result"); w_end(bg);
+            w_call(bg, rt.fn_prop_get); w_local_set(bg, 2);
+            w_has_tag_local(bg, 2, TAG_STR);
             w_if(bg, WT_VOID);
-                w_local_get(bg, 3); w_i32_wrap_i64(bg); w_local_tee(bg, 2);
+                w_local_get(bg, 2); w_i32_wrap_i64(bg); w_local_tee(bg, 1);
                 w_i32_const(bg, 8); w_i32_add(bg); w_i64_extend_i32_u(bg);
-                w_local_get(bg, 2); w_i32_load(bg, 0); w_i64_extend_i32_u(bg);
+                w_local_get(bg, 1); w_i32_load(bg, 0); w_i64_extend_i32_u(bg);
                 w_i64_const(bg, 32); w_i64_shl(bg); w_i64_or(bg);
                 w_return(bg);
             w_end(bg);
             w_i64_const(bg, 0);
-            wm_set_func_body(wm, rt.fn_dd_get_global_str, 1, 1, 0, bg[..]);
+            wm_set_func_body(wm, rt.fn_dd_result, 1, 1, 0, bg[..]);
         }
     }
     wm.min_pages = ((rt.heap_start + 131072) + 65535) >> 16;
@@ -942,6 +956,48 @@ fn cg_emit_start(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&) {
 }
 
 // Main WebAssembly module codegen entrypoint (WASI standalone or dd worker host ABI).
+// dd_state(save) captures or restores the numeric globals of an initialized
+// realm. Only this helper can address the shadow globals. Table 0 contains
+// immutable function references. A changed or occupied continuation table
+// requires a fresh instance, since stacks are outside linear memory.
+fn emit_dd_state(wm: WasmModule&, rt: const RtPlan&) {
+    let f = wm_reserve_func(wm, rt.ty_i32_i32);
+    wm_add_export(wm, "dd_state", DESC_FUNC, f);
+    var b: u8[>..] = [];
+    w_table_size(b, 1); w_i32_const(b, INITIAL_CONT_SLOTS); w_i32_eq(b);
+    for i in INITIAL_CONT_SLOTS {
+        w_i32_const(b, i); w_table_get(b, 1); w_ref_is_null(b); w_i32_and(b);
+    }
+    w_i32_eqz(b);
+    w_if(b, WT_VOID); w_i32_const(b, 0); w_return(b); w_end(b);
+
+    let count = wm.globals.len;
+    for i in count {
+        if wm.globals[i].valtype == WT_I32 {
+            let _ = wm_add_global_i32(wm, true, 0);
+        } else {
+            let _ = wm_add_global_i64(wm, true, 0);
+        }
+    }
+    w_local_get(b, 0);
+    w_if(b, WT_VOID);
+        // Leave at least one page free for the request. Otherwise a small
+        // allocation after a large initializer would grow memory on every
+        // call, making the instance ineligible for reset.
+        w_memory_size(b); w_i32_const(b, 16); w_i32_shl(b);
+        w_global_get(b, rt.g_heap_ptr); w_i32_sub(b);
+        w_i32_const(b, 65536); w_i32_lt_u(b);
+        w_if(b, WT_VOID);
+            w_i32_const(b, 1); w_memory_grow(b); w_drop(b);
+        w_end(b);
+        for i in count { w_global_get(b, i); w_global_set(b, count + i); }
+    w_else(b);
+        for i in count { w_global_get(b, count + i); w_global_set(b, i); }
+    w_end(b);
+    w_i32_const(b, 1);
+    wm_set_func_body(wm, f, 0, 0, 0, b[..]);
+}
+
 fn codegen_module_ex(m: Model&, ir: const IrModule&, dd_mode: bool, out: u8[>..]&) {
     if !dd_mode && cg_is_minimal_wasi(ir) {
         cg_emit_minimal_wasi(m, ir, out);
@@ -1173,8 +1229,8 @@ fn codegen_module_ex(m: Model&, ir: const IrModule&, dd_mode: bool, out: u8[>..]
     rt.fn_await = wm_reserve_func(wm, rt.ty_i64_i64);
     if dd_mode {
         rt.fn_dd_init = wm_reserve_func(wm, ty_void_i32);
-        rt.fn_dd_call = wm_reserve_func(wm, ty_fd_write);
-        rt.fn_dd_get_global_str = wm_reserve_func(wm, ty_i32_i32_i64);
+        rt.fn_dd_fetch = wm_reserve_func(wm, ty_i32_i32_i64);
+        rt.fn_dd_result = wm_reserve_func(wm, ty_i32_i64);
     }
     rt.fn_init_realm = wm_reserve_func(wm, rt.ty_void_void);
     rt.fn_call_builtin = wm_reserve_func(wm, rt.ty_builtin);
@@ -1194,8 +1250,8 @@ fn codegen_module_ex(m: Model&, ir: const IrModule&, dd_mode: bool, out: u8[>..]
         wm_add_export(wm, "dd_alloc", DESC_FUNC, rt.fn_alloc);
         wm_add_export(wm, "dd_bridge", DESC_TAG, rt.tag_dd_bridge);
         wm_add_export(wm, "dd_init", DESC_FUNC, rt.fn_dd_init);
-        wm_add_export(wm, "dd_call", DESC_FUNC, rt.fn_dd_call);
-        wm_add_export(wm, "dd_get_global_str", DESC_FUNC, rt.fn_dd_get_global_str);
+        wm_add_export(wm, "dd_fetch", DESC_FUNC, rt.fn_dd_fetch);
+        wm_add_export(wm, "dd_result", DESC_FUNC, rt.fn_dd_result);
         wm_add_export(wm, "dd_drain", DESC_FUNC, rt.fn_promise_drain);
     }
 
@@ -1288,6 +1344,7 @@ fn codegen_module_ex(m: Model&, ir: const IrModule&, dd_mode: bool, out: u8[>..]
 
     // 9. Emit `_start` last (after all static string data segments are placed!).
     cg_emit_start(wm, rt, m, ir);
+    if dd_mode { emit_dd_state(wm, rt); }
 
     // 10. Serialize final WebAssembly binary!
     wm_emit(wm, out);

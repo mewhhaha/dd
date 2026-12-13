@@ -28,6 +28,7 @@ const SEC_TAG: u8 = 13;
 
 // Export / import descriptor kinds.
 const DESC_FUNC: u8 = 0x00;
+const INITIAL_CONT_SLOTS: i64 = 16;
 const DESC_TABLE: u8 = 0x01;
 const DESC_MEM: u8 = 0x02;
 const DESC_GLOBAL: u8 = 0x03;
@@ -506,7 +507,7 @@ fn wm_emit(wm: const WasmModule&, out: u8[>..]&) {
             sec.push(0x63); // (ref null $cont_table_type_idx)
             wb_s32(sec, wm.cont_table_type_idx);
             sec.push(0x00); // min only (growable)
-            wb_u32(sec, 16);
+            wb_u32(sec, INITIAL_CONT_SLOTS);
         }
         wb_sec(out, SEC_TABLE, sec[..]);
     }

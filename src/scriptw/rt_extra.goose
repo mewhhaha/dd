@@ -12,6 +12,13 @@ import scriptw.rt_obj;
 // JSON.stringify & JSON.parse
 // ---------------------------------------------------------------------------
 
+fn json_escape_needed(b: u8[>..]&) {
+    w_local_get(b, 4); w_i32_const(b, 34); w_i32_eq(b);
+    for c in "\\\n\r\t" {
+        w_local_get(b, 4); w_i32_const(b, c); w_i32_eq(b); w_i32_or(b);
+    }
+}
+
 // rt_json_stringify(val: i64) -> i64 (TAG_STR or JS_UNDEF)
 fn emit_rt_json_stringify(wm: WasmModule&, rt: RtPlan&, m: Model&) {
     var b: u8[>..] = [];
@@ -41,52 +48,64 @@ fn emit_rt_json_stringify(wm: WasmModule&, rt: RtPlan&, m: Model&) {
     w_has_tag_local(b, 0, TAG_STR);
     w_if(b, WT_VOID);
         w_local_get(b, 0); w_i32_wrap_i64(b); w_local_tee(b, 1); w_i32_load(b, 0); w_local_set(b, 2);
-        w_push_static_str(b, wm, rt, m, "\""); w_local_set(b, 8);
+        // A plain UTF-8 string needs one allocation and one copy. Escaped
+        // bytes add one character each. Count them before reserving space.
         w_i32_const(b, 0); w_local_set(b, 3);
-        w_block(b, WT_VOID);
-        w_loop(b, WT_VOID);
+        w_i32_const(b, 0); w_local_set(b, 5);
+        w_block(b, WT_VOID); w_loop(b, WT_VOID);
             w_local_get(b, 3); w_local_get(b, 2); w_i32_ge_u(b); w_br_if(b, 1);
             w_local_get(b, 1); w_local_get(b, 3); w_i32_add(b); w_i32_load8_u(b, 8); w_local_set(b, 4);
-            w_local_get(b, 8);
-            w_local_get(b, 4); w_i32_const(b, 34); w_i32_eq(b);
-            w_if(b, WT_I64); w_push_static_str(b, wm, rt, m, "\\\"");
-            w_else(b);
-                w_local_get(b, 4); w_i32_const(b, 92); w_i32_eq(b);
-                w_if(b, WT_I64); w_push_static_str(b, wm, rt, m, "\\\\");
-                w_else(b);
-                    w_local_get(b, 4); w_i32_const(b, 10); w_i32_eq(b);
-                    w_if(b, WT_I64); w_push_static_str(b, wm, rt, m, "\\n");
-                    w_else(b);
-                        w_local_get(b, 4); w_i32_const(b, 13); w_i32_eq(b);
-                        w_if(b, WT_I64); w_push_static_str(b, wm, rt, m, "\\r");
-                        w_else(b);
-                            w_local_get(b, 4); w_i32_const(b, 9); w_i32_eq(b);
-                            w_if(b, WT_I64); w_push_static_str(b, wm, rt, m, "\\t");
-                            w_else(b);
-                                w_local_get(b, 1); w_i32_const(b, 8); w_i32_add(b); w_local_get(b, 3); w_i32_add(b);
-                                w_i32_const(b, 1); w_call(b, rt.fn_str_alloc);
-                            w_end(b);
-                        w_end(b);
-                    w_end(b);
-                w_end(b);
-            w_end(b);
-            w_call(b, rt.fn_str_concat); w_local_set(b, 8);
+            w_local_get(b, 5); json_escape_needed(b); w_i32_add(b); w_local_set(b, 5);
             w_local_get(b, 3); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 3);
             w_br(b, 0);
         w_end(b); w_end(b);
-        w_local_get(b, 8); w_push_static_str(b, wm, rt, m, "\""); w_call(b, rt.fn_str_concat); w_return(b);
+        w_local_get(b, 2); w_local_get(b, 5); w_i32_add(b); w_i32_const(b, 2); w_i32_add(b); w_local_set(b, 6);
+        w_local_get(b, 6); w_i32_const(b, 8); w_i32_add(b); w_call(b, rt.fn_alloc); w_local_tee(b, 7);
+        w_local_get(b, 6); w_i32_store(b, 0);
+        w_local_get(b, 7); w_i32_const(b, 34); w_i32_store8(b, 8);
+        w_local_get(b, 7); w_local_get(b, 6); w_i32_add(b); w_i32_const(b, 34); w_i32_store8(b, 7);
+        w_local_get(b, 7); w_i32_const(b, 9); w_i32_add(b); w_local_set(b, 6);
+        w_local_get(b, 5); w_i32_eqz(b);
+        w_if(b, WT_VOID);
+            w_local_get(b, 6); w_local_get(b, 1); w_i32_const(b, 8); w_i32_add(b); w_local_get(b, 2); w_memory_copy(b);
+        w_else(b);
+            w_i32_const(b, 0); w_local_set(b, 3);
+            w_block(b, WT_VOID); w_loop(b, WT_VOID);
+                w_local_get(b, 3); w_local_get(b, 2); w_i32_ge_u(b); w_br_if(b, 1);
+                w_local_get(b, 1); w_local_get(b, 3); w_i32_add(b); w_i32_load8_u(b, 8); w_local_set(b, 4);
+                json_escape_needed(b);
+                w_if(b, WT_VOID);
+                    w_local_get(b, 6); w_i32_const(b, 92); w_i32_store8(b, 0);
+                    w_local_get(b, 6); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 6);
+                    for i in 3 {
+                        w_local_get(b, 4); w_i32_const(b, "\n\r\t"[i]); w_i32_eq(b);
+                        w_if(b, WT_VOID); w_i32_const(b, "nrt"[i]); w_local_set(b, 4); w_end(b);
+                    }
+                w_end(b);
+                w_local_get(b, 6); w_local_get(b, 4); w_i32_store8(b, 0);
+                w_local_get(b, 6); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 6);
+                w_local_get(b, 3); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 3);
+                w_br(b, 0);
+            w_end(b); w_end(b);
+        w_end(b);
+        w_local_get(b, 7); w_i64_extend_i32_u(b); w_i64_const(b, TAG_STR); w_i64_or(b); w_return(b);
     w_end(b);
     // Array: [elem0,elem1,...]
     w_has_tag_local(b, 0, TAG_ARR);
     w_if(b, WT_VOID);
         w_local_get(b, 0); w_i32_wrap_i64(b); w_local_tee(b, 1); w_i32_load(b, 24); w_local_set(b, 2);
-        w_push_static_str(b, wm, rt, m, "["); w_local_set(b, 8);
+        // Save one string pointer per element. Repeated concatenation would
+        // leave every prefix of the array in the initialized worker heap.
+        // 4 = element pointer, 5 = total bytes, 6 = pointers, 7 = cursor.
+        w_local_get(b, 2); w_i32_eqz(b);
+        w_if(b, WT_VOID); w_push_static_str(b, wm, rt, m, "[]"); w_return(b); w_end(b);
+        w_local_get(b, 2); w_i32_const(b, 1 << 24); w_i32_ge_u(b);
+        w_if(b, WT_VOID); w_unreachable(b); w_end(b);
+        w_local_get(b, 2); w_i32_const(b, 2); w_i32_shl(b); w_call(b, rt.fn_alloc); w_local_set(b, 6);
+        // Two brackets and len - 1 commas.
+        w_local_get(b, 2); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 5);
         w_i32_const(b, 0); w_local_set(b, 3);
-        w_block(b, WT_VOID);
         w_loop(b, WT_VOID);
-            w_local_get(b, 3); w_local_get(b, 2); w_i32_ge_u(b); w_br_if(b, 1);
-            w_local_get(b, 3); w_i32_const(b, 0); w_i32_gt_u(b);
-            w_if(b, WT_VOID); w_local_get(b, 8); w_push_static_str(b, wm, rt, m, ","); w_call(b, rt.fn_str_concat); w_local_set(b, 8); w_end(b);
             w_local_get(b, 1); w_i32_load(b, 32); w_local_get(b, 3); w_i32_const(b, 3); w_i32_shl(b); w_i32_add(b);
             w_i64_load(b, 0); w_local_tee(b, 9);
             w_i64_const(b, JS_HOLE); w_i64_eq(b);
@@ -98,12 +117,35 @@ fn emit_rt_json_stringify(wm: WasmModule&, rt: RtPlan&, m: Model&) {
                 w_else(b); w_local_get(b, 10);
                 w_end(b);
             w_end(b);
-            w_local_set(b, 10);
-            w_local_get(b, 8); w_local_get(b, 10); w_call(b, rt.fn_str_concat); w_local_set(b, 8);
-            w_local_get(b, 3); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 3);
-            w_br(b, 0);
-        w_end(b); w_end(b);
-        w_local_get(b, 8); w_push_static_str(b, wm, rt, m, "]"); w_call(b, rt.fn_str_concat); w_return(b);
+            w_i32_wrap_i64(b); w_local_set(b, 4);
+            w_local_get(b, 6); w_local_get(b, 3); w_i32_const(b, 2); w_i32_shl(b); w_i32_add(b);
+            w_local_get(b, 4); w_i32_store(b, 0);
+            w_local_get(b, 5); w_local_get(b, 4); w_i32_load(b, 0); w_i32_add(b); w_local_tee(b, 5);
+            w_i32_const(b, 1 << 26); w_i32_ge_u(b); // dd limits linear memory to 64 MiB
+            w_if(b, WT_VOID); w_unreachable(b); w_end(b);
+            w_local_get(b, 3); w_i32_const(b, 1); w_i32_add(b); w_local_tee(b, 3);
+            w_local_get(b, 2); w_i32_lt_u(b); w_br_if(b, 0);
+        w_end(b);
+        w_local_get(b, 5); w_i32_const(b, 8); w_i32_add(b); w_call(b, rt.fn_alloc); w_local_tee(b, 1);
+        w_local_get(b, 5); w_i32_store(b, 0);
+        w_local_get(b, 1); w_i32_const(b, '['); w_i32_store8(b, 8);
+        w_local_get(b, 1); w_i32_const(b, 9); w_i32_add(b); w_local_set(b, 7);
+        w_i32_const(b, 0); w_local_set(b, 3);
+        w_loop(b, WT_VOID);
+            w_local_get(b, 3); w_if(b, WT_VOID);
+                w_local_get(b, 7); w_i32_const(b, ','); w_i32_store8(b, 0);
+                w_local_get(b, 7); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 7);
+            w_end(b);
+            w_local_get(b, 6); w_local_get(b, 3); w_i32_const(b, 2); w_i32_shl(b); w_i32_add(b);
+            w_i32_load(b, 0); w_local_set(b, 4);
+            w_local_get(b, 7); w_local_get(b, 4); w_i32_const(b, 8); w_i32_add(b);
+            w_local_get(b, 4); w_i32_load(b, 0); w_local_tee(b, 5); w_memory_copy(b);
+            w_local_get(b, 7); w_local_get(b, 5); w_i32_add(b); w_local_set(b, 7);
+            w_local_get(b, 3); w_i32_const(b, 1); w_i32_add(b); w_local_tee(b, 3);
+            w_local_get(b, 2); w_i32_lt_u(b); w_br_if(b, 0);
+        w_end(b);
+        w_local_get(b, 7); w_i32_const(b, ']'); w_i32_store8(b, 0);
+        w_local_get(b, 1); w_i64_extend_i32_u(b); w_i64_const(b, TAG_STR); w_i64_or(b); w_return(b);
     w_end(b);
     // Object: {"k":v,...}
     w_is_objlike_local(b, 0);

@@ -1,5 +1,6 @@
-//! Native execution for Scriptw-generated modules. Only immutable compiled
-//! code is cached. A suspension returns control to Goose for binding access.
+//! Native execution for Scriptw-generated modules. The cache keeps compiled code
+//! and a reset instance for workers with replayable initialization.
+//! A suspension returns control to Goose for binding access.
 use super::{
     HostState, Out, arg_i64, arg_u64, get_mem, host_err, read_slice_arg, reserve_and_append,
 };
@@ -12,6 +13,7 @@ use wtime_aot_host::{
 
 struct Guest {
     limits: StoreLimits,
+    clock_read: bool,
     reply: Vec<u8>,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -51,11 +53,17 @@ fn fd_write(mut c: Caller<'_, Guest>, fd: i32, vec: i32, n: i32, written: i32) -
     Ok(0)
 }
 
+struct Compiled {
+    bytes: Vec<u8>,
+    pre: InstancePre<Guest>,
+    ready: Option<Invocation>,
+}
+
 pub(super) struct Runtime {
     engine: Engine,
     linker: Linker<Guest>,
-    modules: VecDeque<(Vec<u8>, InstancePre<Guest>)>,
-    pending: Option<(Invocation, HostSuspension<i32>)>,
+    modules: VecDeque<Compiled>,
+    pending: Option<(Invocation, HostSuspension<i64>)>,
 }
 
 impl Runtime {
@@ -77,6 +85,7 @@ impl Runtime {
             wasi,
             "clock_time_get",
             move |mut c: Caller<'_, Guest>, clock: i32, _: i64, ptr: i32| -> Result<i32> {
+                c.data_mut().clock_read = true;
                 let elapsed = match clock {
                     0 => SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -108,13 +117,13 @@ impl Runtime {
         })
     }
 
-    fn instantiate(&mut self, wasm: &[u8]) -> Result<Invocation> {
+    fn instantiate(&mut self, wasm: &[u8], fetch: bool) -> Result<(Invocation, i32)> {
         if wasm.len() > 16 << 20 {
             return Err(host_err("Scriptw module too large"));
         }
         // The Goose module pool recycles IDs after reloads. Key by the exact
         // validated binary so an evicted ID can never select stale code.
-        if let Some(i) = self.modules.iter().position(|(bytes, _)| bytes == wasm) {
+        if let Some(i) = self.modules.iter().position(|m| m.bytes == wasm) {
             if i != 0 {
                 let entry = self.modules.remove(i).unwrap();
                 self.modules.push_front(entry);
@@ -122,13 +131,20 @@ impl Runtime {
         } else {
             let module = Module::new(&self.engine, wasm)?;
             let pre = self.linker.instantiate_pre(&module)?;
-            self.modules.push_front((wasm.to_vec(), pre));
+            self.modules.push_front(Compiled {
+                bytes: wasm.to_vec(),
+                pre,
+                ready: None,
+            });
             self.modules.truncate(16);
             let mut size = 0;
-            self.modules.retain(|(bytes, _)| {
-                size += bytes.len();
+            self.modules.retain(|m| {
+                size += m.bytes.len();
                 size <= 16 << 20
             });
+        }
+        if fetch && let Some(inv) = self.modules[0].ready.take() {
+            return Ok((inv, 0));
         }
         let mut store = Store::new(
             &self.engine,
@@ -137,6 +153,7 @@ impl Runtime {
                     .memory_size(64 << 20)
                     .table_elements(65536)
                     .build(),
+                clock_read: false,
                 reply: Vec::new(),
                 stdout: Vec::new(),
                 stderr: Vec::new(),
@@ -144,19 +161,27 @@ impl Runtime {
         );
         store.limiter(|s| &mut s.limits);
         store.set_fuel(10_000_000)?;
-        let instance = self.modules[0].1.instantiate(&mut store)?;
+        let instance = self.modules[0].pre.instantiate(&mut store)?;
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| host_err("missing Scriptw memory"))?;
-        Ok(Invocation {
+        let init = instance
+            .get_typed_func::<(), i32>(&mut store, "dd_init")?
+            .call(&mut store, ())?;
+        let mut inv = Invocation {
             store,
             instance,
             memory,
-        })
+            image: None,
+        };
+        if init == 0 && fetch {
+            inv.capture()?;
+        }
+        Ok((inv, init))
     }
 
     fn run(&mut self, wasm: &[u8], data: &[u8], status: i32) -> Result<(i64, [Vec<u8>; 3])> {
-        let (inv, outcome) = if wasm.is_empty() {
+        let (mut inv, outcome) = if wasm.is_empty() {
             let (mut inv, pending) = self
                 .pending
                 .take()
@@ -171,24 +196,14 @@ impl Runtime {
             (inv, next)
         } else {
             self.pending = None;
-            let mut inv = self.instantiate(wasm)?;
-            let init = inv
-                .instance
-                .get_typed_func::<(), i32>(&mut inv.store, "dd_init")?
-                .call(&mut inv.store, ())?;
+            let (mut inv, init) = self.instantiate(wasm, !data.is_empty())?;
             if init != 0 || data.is_empty() {
-                return inv.finish(init, false);
+                return inv.finish(None, init != 0);
             }
-            let name = b"__dd_fetch";
-            let args = (
-                inv.copy_in(name)?,
-                name.len() as i32,
-                inv.copy_in(data)?,
-                data.len() as i32,
-            );
+            let args = (inv.copy_in(data)?, data.len() as i32);
             let call = inv
                 .instance
-                .get_typed_func::<(i32, i32, i32, i32), i32>(&mut inv.store, "dd_call")?;
+                .get_typed_func::<(i32, i32), i64>(&mut inv.store, "dd_fetch")?;
             let bridge = inv
                 .instance
                 .get_tag(&mut inv.store, "dd_bridge")
@@ -197,7 +212,15 @@ impl Runtime {
             (inv, next)
         };
         match outcome {
-            RunOutcome::Returned(rc) => inv.finish(rc, true),
+            RunOutcome::Returned(packed) => {
+                let result = inv.finish(Some(packed as u64), packed < 0)?;
+                // There is at most one suspended call. A new call discards it
+                // before changing the front of the module cache.
+                if result.0 == -2 && inv.reset() {
+                    self.modules[0].ready = Some(inv);
+                }
+                Ok(result)
+            }
             RunOutcome::Suspended(pending) => {
                 let args = pending.payload();
                 let op = arg_i64(args, 0)?;
@@ -215,13 +238,73 @@ impl Runtime {
     }
 }
 
+struct Image {
+    memory: Vec<u8>,
+    fuel: u64,
+    remaining: u32,
+}
+
 struct Invocation {
+    image: Option<Image>,
     store: Store<Guest>,
     instance: Instance,
     memory: Memory,
 }
 
 impl Invocation {
+    // The compiler emits dd_state for this ABI only. Its table check rejects
+    // outstanding continuations. Replaying a clock read or console output at
+    // module scope would be observable, so those modules always initialize.
+    fn state(&mut self, save: bool) -> Result<bool> {
+        let f = self
+            .instance
+            .get_typed_func::<i32, i32>(&mut self.store, "dd_state")?;
+        self.store.set_fuel(4096)?;
+        Ok(f.call(&mut self.store, i32::from(save))? == 1)
+    }
+
+    fn capture(&mut self) -> Result<()> {
+        let guest = self.store.data();
+        if guest.clock_read
+            || !guest.stdout.is_empty()
+            || !guest.stderr.is_empty()
+            || self.memory.data_size(&self.store) > 1024 * 1024
+        {
+            return Ok(());
+        }
+        let fuel = self.store.get_fuel()?;
+        if self.state(true)? {
+            self.image = Some(Image {
+                memory: self.memory.data(&self.store).to_vec(),
+                fuel,
+                // Periodically release any internal Wasm runtime allocations.
+                remaining: 1024,
+            });
+        }
+        self.store.set_fuel(fuel)
+    }
+
+    fn reset(&mut self) -> bool {
+        let Some(image) = &self.image else {
+            return false;
+        };
+        if image.remaining == 0
+            || self.memory.data_size(&self.store) != image.memory.len()
+            || !self.state(false).unwrap_or(false)
+        {
+            return false;
+        }
+        let image = self.image.as_mut().unwrap();
+        image.remaining -= 1;
+        self.memory
+            .data_mut(&mut self.store)
+            .copy_from_slice(&image.memory);
+        let guest = self.store.data_mut();
+        guest.reply.clear();
+        guest.clock_read = false;
+        self.store.set_fuel(image.fuel).is_ok()
+    }
+
     fn copy_in(&mut self, bytes: &[u8]) -> Result<i32> {
         let ptr = self
             .instance
@@ -240,31 +323,36 @@ impl Invocation {
             .ok_or_else(|| host_err("invalid Scriptw memory range"))
     }
 
-    fn global(&mut self, name: &[u8]) -> Result<Vec<u8>> {
-        let ptr = self.copy_in(name)?;
-        let packed = self
-            .instance
-            .get_typed_func::<(i32, i32), i64>(&mut self.store, "dd_get_global_str")?
-            .call(&mut self.store, (ptr, name.len() as i32))? as u64;
-        self.read(packed & 0xffff_ffff, packed >> 32)
-    }
-
-    fn finish(mut self, rc: i32, fetch: bool) -> Result<(i64, [Vec<u8>; 3])> {
-        let mut bytes = self.global(b"__dd_last_error")?;
-        let failed = rc != 0 || !bytes.is_empty();
-        if failed && bytes.is_empty() {
-            bytes.extend_from_slice(b"Scriptw execution failed");
-        }
-        if !failed && fetch {
-            bytes = self.global(b"__dd_last_result")?;
-            if bytes.is_empty() {
+    // dd_fetch returns the packed body pointer and length on success. A zero
+    // result indicates a pending/rejected request, -1 an uncaught exception.
+    fn finish(&mut self, packed: Option<u64>, trapped: bool) -> Result<(i64, [Vec<u8>; 3])> {
+        let (failed, bytes) = if let Some(word) = packed
+            && !trapped
+            && word >> 32 != 0
+        {
+            (false, self.read(word & 0xffff_ffff, word >> 32)?)
+        } else {
+            let error = self
+                .instance
+                .get_typed_func::<i32, i64>(&mut self.store, "dd_result")?
+                .call(&mut self.store, 1)? as u64;
+            let mut message = self.read(error & 0xffff_ffff, error >> 32)?;
+            if trapped && message.is_empty() {
+                message.extend_from_slice(b"Scriptw execution failed");
+            }
+            if packed.is_some() && message.is_empty() {
                 return Err(host_err("Scriptw fetch did not settle"));
             }
-        }
-        let guest = self.store.into_data();
+            (!message.is_empty(), message)
+        };
+        let guest = self.store.data_mut();
         Ok((
             if failed { -1 } else { -2 },
-            [bytes, guest.stdout, guest.stderr],
+            [
+                bytes,
+                std::mem::take(&mut guest.stdout),
+                std::mem::take(&mut guest.stderr),
+            ],
         ))
     }
 }

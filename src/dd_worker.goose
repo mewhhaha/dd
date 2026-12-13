@@ -46,6 +46,8 @@ struct WorkerEntry {
     wasm_off: i64 = 0,
     wasm_len: i64 = 0,
     scriptw: bool = false,
+    bindings_off: i64 = 0,
+    bindings_len: i64 = 0,
     is_wasm: bool = false,
     is_public: bool = false,
     cache_enabled: bool = false,
@@ -368,28 +370,21 @@ fn rt_scriptw_kv(idx: i64, op: i32, binding: const u8[:], key: const u8[:], valu
     if idx < 0 { return -2; }
     let w = g_rt.workers[idx];
     let name = g_rt.str_buf[w.name_off..w.name_off + w.name_len];
-    var doc: json::Node[>..] = [];
-    var dec: u8[>..] = [];
-    let root, err = json::parse(g_rt.str_buf[w.cfg_off..w.cfg_off + w.cfg_len], doc, dec);
-    if err.len > 0 || !root { return -2; }
-    let bindings = json::member(root, "bindings");
-    guard bindings else { return -2; }
-    var item .= bindings.first;
-    while item {
-        let bn = json::member(item, "binding");
-        if bn {
-            let b, ok = json::as_string(bn);
-            if ok && b == binding {
-                if op == 1 {
-                    var enc: u8[>..] = [];
-                    if state_kv_get(g_storage, name, binding, key, out, enc) <= 0 { return -2; }
-                    return 0;
-                }
-                if op == 2 { return if state_kv_put(g_storage, name, binding, key, value, "text") { -4 } else { -3 }; }
-                if op == 3 { return if state_kv_delete(g_storage, name, binding, key) { -4 } else { -3 }; }
+    let bindings = g_rt.str_buf[w.bindings_off..w.bindings_off + w.bindings_len];
+    var pos: i64 = 0;
+    while pos < bindings.len {
+        let n: i64 = get_u32_le(bindings, pos);
+        pos += 4;
+        if bindings[pos..pos + n] == binding {
+            if op == 1 {
+                var enc: u8[>..] = [];
+                if state_kv_get(g_storage, name, binding, key, out, enc) <= 0 { return -2; }
+                return 0;
             }
+            if op == 2 { return if state_kv_put(g_storage, name, binding, key, value, "text") { -4 } else { -3 }; }
+            if op == 3 { return if state_kv_delete(g_storage, name, binding, key) { -4 } else { -3 }; }
         }
-        item .= item.next;
+        pos += n;
     }
     return -2;
 }
@@ -399,12 +394,7 @@ fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> 
     var w = g_rt.workers[idx];
     let wasm = g_rt.str_buf[w.wasm_off..w.wasm_off + w.wasm_len];
     if w.scriptw {
-        var input: u8[>..] = [];
-        input.append(request[..request.len - 1]);
-        input.append(",\"config\":");
-        input.append(g_rt.str_buf[w.cfg_off..w.cfg_off + w.cfg_len]);
-        input.push('}');
-        return scriptw_run(wasm, idx, input[..], out, err);
+        return scriptw_run(wasm, idx, request, out, err);
     }
     if w.module_id < 0 {
         w.module_id = wasm_compile(wasm, err);
@@ -1223,6 +1213,8 @@ fn rt_prepare_worker(
     }
 
     var scriptw = false;
+    var kv_names: u8[>..] = [];
+    var js_names: u8[>..] = [];
     var is_public = false;
     var cache_enabled = false;
     if config_json.len > 0 {
@@ -1244,6 +1236,13 @@ fn rt_prepare_worker(
                         guard t else { err_out.append("missing binding type"); return false; }
                         let kind, ok = json::as_string(t);
                         if !ok || kind != "kv" { err_out.append("Scriptw supports KV bindings only"); return false; }
+                        let bn = json::member(b, "binding");
+                        guard bn else { err_out.append("missing binding name"); return false; }
+                        let key, valid = json::as_string(bn);
+                        if !valid || key.len == 0 { err_out.append("invalid binding name"); return false; }
+                        put_bytes_u32(kv_names, key);
+                        if js_names.len > 0 { js_names.push(','); }
+                        json::format_string(js_names, key);
                         b .= b.next;
                     }
                 }
@@ -1269,7 +1268,7 @@ fn rt_prepare_worker(
             err_out.append("Scriptw expects a single bundled JavaScript worker");
             return false;
         }
-        if !scriptw_compile(source, wasm_bytes, err_out) { return false; }
+        if !scriptw_compile(source, js_names[..], wasm_bytes, err_out) { return false; }
         var unused: u8[>..] = [];
         if !scriptw_run(wasm_bytes[..], -1, "", unused, err_out) { return false; }
         is_wasm = true;
@@ -1314,6 +1313,7 @@ fn rt_prepare_worker(
     let aoff, alen = rt_push_str(assets_json);
     let hoff, hlen = rt_push_str(asset_headers);
     let woff, wlen = rt_push_str(wasm_bytes[..]);
+    let boff, blen = rt_push_str(kv_names[..]);
 
     candidate = WorkerEntry {
         active: true,
@@ -1324,6 +1324,7 @@ fn rt_prepare_worker(
         assets_off: aoff, assets_len: alen,
         hdrs_off: hoff, hdrs_len: hlen,
         module_id: module_id, scriptw: scriptw,
+        bindings_off: boff, bindings_len: blen,
         wasm_off: woff, wasm_len: wlen,
         is_wasm: is_wasm,
         is_public: is_public,
@@ -1493,6 +1494,12 @@ fn rt_invoke_fetch(
         let h = req.headers[i];
         let hn = req.hdr_buf[h.name_off..h.name_off + h.name_len];
         let hv = req.hdr_buf[h.val_off..h.val_off + h.val_len];
+        // Scriptw consumes these pairs directly, bypassing Headers.append.
+        if w.scriptw && (hn.len == 0 || find_byte(hn, '\r', 0) >= 0 || find_byte(hn, '\n', 0) >= 0
+            || find_byte(hv, '\r', 0) >= 0 || find_byte(hv, '\n', 0) >= 0) {
+            err_out.append("invalid request header");
+            return false;
+        }
         // Strip internal dev transport headers (and loopback host when overridden) before passing to worker.
         if hn == "x-dd-dev-request-url" || hn == "x-dd-dev-request-host" { continue; }
         if has_dev_host && hn == "host" { continue; }
@@ -1510,10 +1517,15 @@ fn rt_invoke_fetch(
         json::format_string(req_json, dev_host[..]);
         req_json.push(']');
     }
-    var b64: u8[>..] = [];
-    if req.body.len > 0 { base64::encode(b64, req.body[..]); }
-    req_json.append("],\"body_b64\":");
-    json::format_string(req_json, b64[..]);
+    req_json.push(']');
+    if w.scriptw { req_json.append(",\"direct\":true"); }
+    // Scriptw can omit a missing body. Preserve arbitrary nonempty bytes.
+    if !w.scriptw || req.body.len > 0 {
+        var b64: u8[>..] = [];
+        if req.body.len > 0 { base64::encode(b64, req.body[..]); }
+        req_json.append(",\"body_b64\":");
+        json::format_string(req_json, b64[..]);
+    }
     req_json.push('}');
 
     var res_json: u8[>..] = [];
@@ -1560,7 +1572,13 @@ fn rt_invoke_fetch(
     }
     var rdoc: json::Node[>..] = [];
     var rdec: u8[>..] = [];
-    let rroot, rerr = json::parse(res_json[..], rdoc, rdec);
+    var meta_len = res_json.len;
+    if w.scriptw {
+        meta_len = find_byte(res_json[..], '\n', 0);
+        if meta_len < 0 { err_out.append("invalid Scriptw response"); return false; }
+        out_body.append(res_json[meta_len + 1..]);
+    }
+    let rroot, rerr = json::parse(res_json[..meta_len], rdoc, rdec);
     if rerr.len > 0 || !rroot {
         err_out.append("invalid worker response envelope");
         return false;

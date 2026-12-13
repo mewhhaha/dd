@@ -44,6 +44,7 @@ const OF_NO_EXT: i64 = 4;
 const OF_BOUND: i64 = 16;
 const OF_NO_CTOR: i64 = 32;
 const OF_ASYNC: i64 = 64;
+const OF_AWAIT: i64 = 128;
 
 // Property descriptor flags at entry offset 32 (40-byte entries).
 const PROP_ENTRY_SIZE: i64 = 40;
@@ -442,8 +443,8 @@ root struct RtPlan {
     fn_async_resume: i64 = -1,
     fn_await: i64 = -1,
     fn_dd_init: i64 = -1,
-    fn_dd_call: i64 = -1,
-    fn_dd_get_global_str: i64 = -1,
+    fn_dd_fetch: i64 = -1,
+    fn_dd_result: i64 = -1,
     fn_init_realm: i64 = -1,
     fn_call_builtin: i64 = -1,
 

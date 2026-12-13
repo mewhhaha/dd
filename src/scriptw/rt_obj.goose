@@ -1137,6 +1137,14 @@ fn emit_rt_new_fn(wm: WasmModule&, rt: RtPlan&, m: Model&) {
     wm_set_func_body(wm, rt.fn_new_fn, 1, 2, 0, b[..]);
 }
 
+fn emit_async_args(b: u8[>..]&) {
+    w_local_get(b, 5); w_i32_load(b, 24); // table_idx
+    w_local_get(b, 5); w_i32_load(b, 28); // env_ptr
+    w_local_get(b, 1); // this_val
+    w_local_get(b, 2); // argv
+    w_local_get(b, 3); // argc
+}
+
 // rt_call(callee: i64, this_val: i64, argv: i32, argc: i32, new_target: i64) -> i64
 fn emit_rt_call(wm: WasmModule&, rt: RtPlan&, m: Model&) {
     var b: u8[>..] = [];
@@ -1199,15 +1207,18 @@ fn emit_rt_call(wm: WasmModule&, rt: RtPlan&, m: Model&) {
         w_i64_const(b, JS_UNDEF); w_return(b);
     w_end(b);
 
-    // Async function? Dispatch on a Wasm Stack-Switching continuation via rt_async_start!
+    // The trampoline settles the promise and catches throws in both paths.
     w_local_get(b, 5); w_i32_load(b, 20); w_i32_const(b, OF_ASYNC); w_i32_and(b);
     w_if(b, WT_VOID);
-        w_local_get(b, 5); w_i32_load(b, 24); // table_idx
-        w_local_get(b, 5); w_i32_load(b, 28); // env_ptr
-        w_local_get(b, 1); // this_val
-        w_local_get(b, 2); // argv
-        w_local_get(b, 3); // argc
-        w_call(b, rt.fn_async_start); w_return(b);
+        w_local_get(b, 5); w_i32_load(b, 20); w_i32_const(b, OF_AWAIT); w_i32_and(b);
+        w_if(b, WT_VOID);
+            emit_async_args(b);
+            w_call(b, rt.fn_async_start); w_return(b);
+        w_end(b);
+        emit_async_args(b);
+        w_call(b, rt.fn_promise_new); w_local_tee(b, 13);
+        w_call(b, rt.fn_async_trampoline);
+        w_local_get(b, 13); w_return(b);
     w_end(b);
 
     // Compiled JS function direct table dispatch (`call_indirect`)!

@@ -563,16 +563,54 @@ export default {
             }))
             run_cli(args.cli, priv_url, admin_token, ["deploy-config", str(compiled_config)])
             compiled_host = {"Host": "compiled.example.com", "x-test": "present"}
-            # Exhaust fuel after resuming from KV. The next invocation must
-            # start with fresh fuel and globals, and without a pending reply.
-            st, _, body = http_req(pub_port, "GET", "/spin", compiled_host)
-            assert st == 500 and b"fuel" in body.lower(), (st, body)
             for text, old in [("first", None), ("second", "first!")]:
+                if old:
+                    # Exhaust fuel on a warmed instance after resuming from KV.
+                    # The next call needs fresh globals, fuel and bridge state.
+                    st, _, body = http_req(pub_port, "GET", "/spin", compiled_host)
+                    assert st == 500 and b"fuel" in body.lower(), (st, body)
                 st, hdrs, body = http_req(pub_port, "POST", "/check?q=1", compiled_host, text.encode())
                 assert st == 201 and hdrs["x-origin"] == "scriptw", (st, hdrs, body)
                 assert json.loads(body) == {
                     "old": old, "count": 1, "result": text + "!", "path": "/check", "test": "present"
                 }, body
+
+            # The same compiled module can serve multiple worker names. Reset
+            # nested JS state, keep persisted bindings scoped to the caller,
+            # and wait for async work even when fetch returns synchronously.
+            warm = tmp_path / "warm.js"
+            warm.write_text(r"""
+const state = { calls: 0 };
+async function save(env, value) { await env.STORE.put("k", value); }
+export default {
+  fetch(req, env, ctx) {
+    state.calls++;
+    const value = req.headers.get("x-value");
+    if (value) ctx.waitUntil(save(env, value));
+    return new Response("line\n" + state.calls + "\n" + (value || "-"));
+  }
+};
+""")
+            for name in ("warm-a", "warm-b"):
+                run_cli(args.cli, priv_url, admin_token,
+                        ["deploy", name, str(warm), "--scriptw", "--public", "--kv-binding", "STORE"])
+            for name, value in [("warm-a", "one"), ("warm-b", "two"), ("warm-a", "three")]:
+                st, _, body = http_req(pub_port, "GET", "/", {"Host": name + ".example.com", "X-Value": value})
+                assert (st, body) == (200, b"line\n1\n" + value.encode()), (st, body)
+            for name, value in [("warm-a", "three"), ("warm-b", "two")]:
+                run_cli(args.cli, priv_url, admin_token,
+                        ["deploy", name, str(compiled), "--scriptw", "--public", "--kv-binding", "STORE"])
+                st, _, body = http_req(pub_port, "GET", "/", {"Host": name + ".example.com"})
+                assert st == 201 and json.loads(body)["old"] == value, (st, body)
+
+            # Time-dependent initializers must run again for each request.
+            clock = tmp_path / "clock.js"
+            clock.write_text("const t = Date.now(); export default { fetch() { return new Response(String(t)); } };")
+            run_cli(args.cli, priv_url, admin_token, ["deploy", "clock", str(clock), "--scriptw", "--public"])
+            st, _, first = http_req(pub_port, "GET", "/", {"Host": "clock.example.com"})
+            time.sleep(0.03)
+            st2, _, second = http_req(pub_port, "GET", "/", {"Host": "clock.example.com"})
+            assert st == st2 == 200 and float(second) > float(first), (st, first, st2, second)
 
             # Rejected deployments must leave the active version untouched.
             invalid = tmp_path / "invalid.js"

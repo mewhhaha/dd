@@ -51,8 +51,8 @@
       this.headers = new Headers(init.headers);
       this.ok = this.status >= 200 && this.status < 300;
       this.body = body == null ? "" : String(body);
-      if (body != null && !this.headers.has("content-type")) {
-        this.headers.set("content-type", "text/plain;charset=UTF-8");
+      if (body != null && (!init.headers || !this.headers.has("content-type"))) {
+        this.headers.pairs.push(["content-type", "text/plain;charset=UTF-8"]);
       }
     }
     static json(value, init = {}) {
@@ -79,23 +79,46 @@
   G.Headers = Headers;
   G.Request = Request;
   G.Response = Response;
-  G.__dd_fetch = async function (raw) {
+  // Binding names are fixed at deployment. The host checks every operation
+  // against the calling worker independently of these JS objects.
+  const env = {};
+  for (const name of G.__dd_bindings) env[name] = kv(name);
+  function finish(data, req, res) {
+    if (!(res instanceof Response)) throw new TypeError("fetch must return a Response");
+    const body = req.method === "HEAD" ? "" : res.body;
+    const meta = { status: res.status, headers: res.headers.pairs };
+    if (data.direct) {
+      // JSON escapes newlines in header values. The rest is raw body text.
+      G.__dd_last_result = JSON.stringify(meta) + "\n" + body;
+    } else {
+      meta.body_b64 = body ? bridge(0, body) : "";
+      G.__dd_last_result = JSON.stringify(meta);
+    }
+  }
+  async function settle(data, req, result, pending) {
+    try {
+      const res = await result;
+      for (const task of pending) await task;
+      finish(data, req, res);
+    } catch (e) {
+      G.__dd_last_error = String(e);
+    }
+  }
+  G.__dd_fetch = function (raw) {
     try {
       const data = JSON.parse(raw);
-      data.body = bridge(4, data.body_b64);
+      if (data.body_b64) data.body = bridge(4, data.body_b64);
+      // Goose already normalized the HTTP header pairs. Service requests
+      // still go through the public Headers constructor.
+      const pairs = data.headers;
+      if (data.direct) data.headers = undefined;
       const req = new Request(data.url, data);
-      const env = {};
-      for (const binding of data.config.bindings || []) env[binding.binding] = kv(binding.binding);
+      if (data.direct) req.headers.pairs = pairs;
       const pending = [];
       const ctx = { waitUntil(task) { pending.push(task); } };
-      const res = await G.__dd_handler.fetch(req, env, ctx);
-      if (!(res instanceof Response)) throw new TypeError("fetch must return a Response");
-      for (const task of pending) await task;
-      G.__dd_last_result = JSON.stringify({
-        status: res.status,
-        headers: res.headers.pairs,
-        body_b64: req.method === "HEAD" ? "" : bridge(0, res.body),
-      });
+      const result = G.__dd_handler.fetch(req, env, ctx);
+      if (result instanceof Response && !pending.length) finish(data, req, result);
+      else settle(data, req, result, pending);
     } catch (e) {
       G.__dd_last_error = String(e);
     }
