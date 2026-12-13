@@ -21,7 +21,7 @@ Public requests reach workers by hostname (`<worker>.<base-domain>`), and worker
 
 ## Quickstart
 
-Building the host requires Rust 1.99, a C11 compiler, `pkg-config`, libcurl 7.85+ and OpenSSL 3+ development files. On Debian Bookworm or Ubuntu 24.04, install the native dependencies with the following command.
+Building the host requires Rust 1.99, a C11 compiler, `pkg-config`, libcurl 7.85+ and OpenSSL 3+ development files. On Linux x86-64, the pinned toolchain needs glibc 2.38 for `goosew` and 2.39 for the standalone `wtime-aot` test build. On Debian Trixie or Ubuntu 24.04, install the native dependencies with the following command.
 
 ```sh
 sudo apt-get install build-essential pkg-config libcurl4-openssl-dev libssl-dev ca-certificates

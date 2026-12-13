@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM rust:1.99-bookworm@sha256:59037199c44290f2befcdd58dcc540164763fc296950255aaefeef096a1866b0 AS builder
+FROM rust:1.99-trixie@sha256:8a4e90c7946b74626488b1446f712c0fe0ed1a596cbd3d871684bc9c5433ae07 AS builder
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends \
@@ -30,10 +30,10 @@ RUN --mount=type=cache,id=dd-cargo-registry,target=/usr/local/cargo/registry \
   && cp /workspace/out/dd_server.wtaot /out/dd_server.wtaot \
   && cp /workspace/out/dd_server.wtaot.stamp /out/dd_server.wtaot.stamp
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates libcurl4 libssl3 \
+  && apt-get install -y --no-install-recommends ca-certificates libcurl4t64 libssl3t64 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
