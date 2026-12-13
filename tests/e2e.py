@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -615,6 +616,44 @@ export default {
                         ["deploy", name, str(compiled), "--scriptw", "--public", "--kv-binding", "STORE"])
                 st, _, body = http_req(pub_port, "GET", "/", {"Host": name + ".example.com"})
                 assert st == 201 and json.loads(body)["old"] == value, (st, body)
+
+            # Vary bodies and keys across requests on the same connection.
+            # Parsed keys can equal static names, be escaped or repeated,
+            # and outgrow the object's initial property storage.
+            records = tmp_path / "records.js"
+            records.write_text("""
+export default {
+  async fetch(req) {
+    let row;
+    try { row = await req.json(); }
+    catch (e) { return new Response("bad json", { status: 400 }); }
+    const key = req.headers.get("x-field");
+    const scratch = new Uint8Array(64);
+    const prior = scratch[23];
+    scratch[23] = row.id;
+    return Response.json([row.id, row[key], row.items[0].price, prior, row.optional || null]);
+  }
+};
+""")
+            run_cli(args.cli, priv_url, admin_token, ["deploy", "records", str(records), "--scriptw", "--public"])
+            with closing(http.client.HTTPConnection("127.0.0.1", pub_port, timeout=10)) as client:
+                for key, raw, expected in [
+                    ("label", br'{"id":7,"label":"a","items":[{"price":1.5}],"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"optional":true,"la\u0062el":"last"}',
+                     [7, "last", 1.5, 0, True]),
+                    ("emoji", br'{"id":2,"emoji":"\uD83C\uDF0E","items":[{"price":0}]}',
+                     [2, "🌎", 0, 0, None]),
+                    ("nested", br'{"id":4,"nested":{"a":"\u0000\b\f\u001f"},"items":[{"price":3e2}]}',
+                     [4, {"a": "\0\b\f\x1f"}, 300, 0, None]),
+                    ("other", br'{"items":[{"price":-28}],"other":"x\ny","id":13}',
+                     [13, "x\ny", -28, 0, None]),
+                ]:
+                    client.request("POST", "/", raw, {"Host": "records.example.com", "X-Field": key})
+                    response = client.getresponse()
+                    body = response.read()
+                    assert response.status == 200 and json.loads(body) == expected, body
+                client.request("POST", "/", b'{"id":01}', {"Host": "records.example.com"})
+                response = client.getresponse()
+                assert response.status == 400 and response.read() == b"bad json"
 
             # Time-dependent initializers must run again for each request.
             clock = tmp_path / "clock.js"

@@ -56,7 +56,7 @@ fn find_sub(hay: const u8[:], needle: const u8[:], start: i64) -> i64 {
     var i = start;
     let limit = hay.len - needle.len;
     while i <= limit {
-        if hay[i..i + needle.len] == needle { return i; }
+        if hay[i] == needle[0] && hay[i..i + needle.len] == needle { return i; }
         i += 1;
     }
     return -1;

@@ -9,8 +9,9 @@ use std::sync::{Arc, Weak, mpsc};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use wtime_aot_host::{
-    Caller, Config, Engine, Extern, HostSuspension, Instance, InstancePre, Linker, Memory, Module,
-    Result, RunOutcome, Store, StoreLimits, StoreLimitsBuilder, Val,
+    Caller, Config, Engine, Extern, HostSuspension, Instance, InstanceAllocationStrategy,
+    InstancePre, Linker, Memory, Module, PoolingAllocationConfig, Result, RunOutcome, Store,
+    StoreLimits, StoreLimitsBuilder, Val,
 };
 
 struct Guest {
@@ -59,6 +60,7 @@ type Program = Arc<InstancePre<Guest>>;
 type Outcome = (i64, [Vec<u8>; 3]);
 
 struct Compiled {
+    module_key: u64,
     bytes: Vec<u8>,
     pre: Program,
 }
@@ -147,7 +149,14 @@ fn failure(e: wtime_aot_host::Error) -> Outcome {
 impl Runtime {
     fn new() -> Result<Self> {
         let mut cfg = Config::new();
-        cfg.wasm_function_references(true)
+        // Each resumable fetch needs a root stack. Async handlers can also
+        // suspend nested calls. Let wtime scrub and recycle these stacks
+        // across requests, keeping only the hot top pages resident.
+        let mut pool = PoolingAllocationConfig::new();
+        pool.max_unused_warm_slots((SLOTS * 4) as u32)
+            .async_stack_keep_resident(16 * 1024);
+        cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(pool))
+            .wasm_function_references(true)
             .wasm_exceptions(true)
             .wasm_stack_switching(true)
             .consume_fuel(true);
@@ -204,16 +213,25 @@ impl Runtime {
         })
     }
 
-    fn program(&mut self, wasm: &[u8]) -> Result<Option<Program>> {
+    fn program(&mut self, module_key: u64, wasm: &[u8]) -> Result<Option<Program>> {
         if wasm.is_empty() {
             return Ok(None);
         }
         if wasm.len() > 16 << 20 {
             return Err(host_err("Scriptw module too large"));
         }
-        // The Goose module pool recycles IDs after reloads. Key by the exact
-        // validated binary so an evicted ID can never select stale code.
-        if let Some(i) = self.modules.iter().position(|m| m.bytes == wasm) {
+        // Published Scriptw code lives in an append-only arena. Its offset
+        // survives relocation and is never recycled in this runtime. A zero
+        // key is an unpublished deployment and always checks the bytes.
+        let hit = self
+            .modules
+            .iter()
+            .position(|m| module_key != 0 && m.module_key == module_key)
+            .or_else(|| self.modules.iter().position(|m| m.bytes == wasm));
+        if let Some(i) = hit {
+            if module_key != 0 {
+                self.modules[i].module_key = module_key;
+            }
             if i != 0 {
                 let entry = self.modules.remove(i).unwrap();
                 self.modules.push_front(entry);
@@ -222,6 +240,7 @@ impl Runtime {
             let module = Module::new(&self.engine, wasm)?;
             let pre = self.linker.instantiate_pre(&module)?;
             self.modules.push_front(Compiled {
+                module_key,
                 bytes: wasm.to_vec(),
                 pre: Arc::new(pre),
             });
@@ -235,11 +254,18 @@ impl Runtime {
         Ok(Some(Arc::clone(&self.modules[0].pre)))
     }
 
-    fn submit(&mut self, lane: usize, wasm: &[u8], input: &[u8], status: i32) -> Result<()> {
+    fn submit(
+        &mut self,
+        lane: usize,
+        module_key: u64,
+        wasm: &[u8],
+        input: &[u8],
+        status: i32,
+    ) -> Result<()> {
         if lane >= SLOTS {
             return Err(host_err("invalid Scriptw worker"));
         }
-        let program = self.program(wasm)?;
+        let program = self.program(module_key, wasm)?;
         let slot = &mut self.slots[lane];
         if slot.busy {
             return Err(host_err("Scriptw worker already running"));
@@ -566,7 +592,8 @@ pub(super) fn dispatch(
         if submit && rt.parallelism > 1 && rt.notify.is_none() {
             rt.notify = Some(super::wake::notifier(caller)?);
         }
-        let offset = usize::from(submit);
+        let module_key = arg_u64(args, usize::from(submit))?;
+        let offset = usize::from(submit) + 1;
         let (ptr, len) = read_slice_arg(args, offset, true)?;
         let (p, n) = read_slice_arg(args, offset + 2, true)?;
         let status = arg_i64(args, offset + 4)? as i32;
@@ -581,16 +608,16 @@ pub(super) fn dispatch(
             .and_then(|b| b.get(..n))
             .ok_or_else(|| host_err("invalid Scriptw data"))?;
         if submit {
-            rt.submit(arg_u64(args, 0)? as usize, wasm, data, status)?;
+            rt.submit(arg_u64(args, 0)? as usize, module_key, wasm, data, status)?;
             return Ok((0, Default::default()));
         }
-        let program = rt.program(wasm)?;
+        let program = rt.program(module_key, wasm)?;
         rt.local.run(program, data, status)
     })();
     caller.data_mut().scriptw = runtime;
     let (rc, fields) = result.unwrap_or_else(failure);
     if name != "dd_scriptw_submit" {
-        let offset = 5;
+        let offset = 6;
         for (i, field) in fields.iter().enumerate() {
             reserve_and_append(caller, arg_u64(args, offset + i)?, field, true)?;
         }

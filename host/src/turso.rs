@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::mpsc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
-use tokio::runtime::Handle;
 use wtime_aot_host::{Caller, Error, Val};
 
 use turso::{Builder, Connection, Database, Value};
@@ -143,21 +143,22 @@ fn frame<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], String> {
 }
 
 // A busy retry needs fresh parameters because Turso consumes the vector.
-fn retry<T>(
+async fn retry<T, F: Future<Output = Result<T, turso::Error>>>(
     raw: &[u8],
-    mut run: impl FnMut(Vec<Value>) -> Result<T, turso::Error>,
+    mut run: impl FnMut(Vec<Value>) -> F,
 ) -> Result<T, String> {
     for attempt in 1..=MAX_BUSY_ATTEMPTS {
-        match run(decode_params(raw)?) {
+        match run(decode_params(raw)?).await {
             Ok(value) => return Ok(value),
             Err(err) => {
                 let msg = err.to_string();
                 if attempt == MAX_BUSY_ATTEMPTS || !is_busy_or_locked(&msg) {
                     return Err(msg);
                 }
-                std::thread::sleep(Duration::from_millis(
+                tokio::time::sleep(Duration::from_millis(
                     BUSY_BACKOFF_BASE_MS * u64::from(attempt),
-                ));
+                ))
+                .await;
             }
         }
     }
@@ -165,62 +166,61 @@ fn retry<T>(
 }
 
 impl DbHandle {
-    fn exec(&self, rt: &Handle, sql: &str, raw: &[u8]) -> Result<i64, String> {
-        retry(raw, |params| {
-            rt.block_on(async {
-                let count = self.conn.prepare_cached(sql).await?.execute(params).await?;
-                Ok(count as i64)
-            })
+    async fn exec(&self, sql: &str, raw: &[u8]) -> Result<i64, String> {
+        retry(raw, |params| async move {
+            let count = self.conn.prepare_cached(sql).await?.execute(params).await?;
+            Ok(count as i64)
         })
+        .await
     }
 
-    fn query(&self, rt: &Handle, sql: &str, raw: &[u8]) -> Result<(i64, Vec<u8>), String> {
-        retry(raw, |params| {
-            rt.block_on(async {
-                let mut rows = self.conn.prepare_cached(sql).await?.query(params).await?;
-                let col_count = rows.column_count();
-                let mut framed = Vec::with_capacity(64);
-                framed.extend_from_slice(&0u32.to_le_bytes());
-                framed.extend_from_slice(&(col_count as u32).to_le_bytes());
-                let mut count = 0u32;
-                while let Some(row) = rows.next().await? {
-                    for i in 0..col_count {
-                        encode_value(&mut framed, &row.get_value(i)?);
-                    }
-                    count += 1;
+    async fn query(&self, sql: &str, raw: &[u8]) -> Result<(i64, Vec<u8>), String> {
+        retry(raw, |params| async move {
+            let mut rows = self.conn.prepare_cached(sql).await?.query(params).await?;
+            let col_count = rows.column_count();
+            let mut framed = Vec::with_capacity(64);
+            framed.extend_from_slice(&0u32.to_le_bytes());
+            framed.extend_from_slice(&(col_count as u32).to_le_bytes());
+            let mut count = 0u32;
+            while let Some(row) = rows.next().await? {
+                for i in 0..col_count {
+                    encode_value(&mut framed, &row.get_value(i)?);
                 }
-                framed[..4].copy_from_slice(&count.to_le_bytes());
-                Ok::<_, turso::Error>((i64::from(count), framed))
-            })
+                count += 1;
+            }
+            framed[..4].copy_from_slice(&count.to_le_bytes());
+            Ok::<_, turso::Error>((i64::from(count), framed))
         })
+        .await
     }
 
-    fn batch(&self, rt: &Handle, write: bool, mut input: &[u8]) -> Result<Vec<u8>, String> {
+    async fn batch(&self, write: bool, mut input: &[u8]) -> Result<Vec<u8>, String> {
         if write {
-            self.exec(rt, "BEGIN IMMEDIATE", &[])?;
+            self.exec("BEGIN IMMEDIATE", &[]).await?;
         }
-        let result = (|| {
+        let result = async {
             let mut out = Vec::new();
             while !input.is_empty() {
                 let sql = std::str::from_utf8(frame(&mut input)?).map_err(|e| e.to_string())?;
                 let params = frame(&mut input)?;
                 if write && !input.is_empty() {
-                    if self.exec(rt, sql, params)? != 1 {
+                    if self.exec(sql, params).await? != 1 {
                         return Err("expected one changed row".into());
                     }
                 } else {
-                    let (_, rows) = self.query(rt, sql, params)?;
+                    let (_, rows) = self.query(sql, params).await?;
                     out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
                     out.extend(rows);
                 }
             }
             if write {
-                self.exec(rt, "COMMIT", &[])?;
+                self.exec("COMMIT", &[]).await?;
             }
             Ok(out)
-        })();
+        }
+        .await;
         if write && result.is_err() {
-            let _ = self.exec(rt, "ROLLBACK", &[]);
+            let _ = self.exec("ROLLBACK", &[]).await;
         }
         result
     }
@@ -352,25 +352,54 @@ pub(super) fn dispatch(
             let Some(handle) = state.db.handles.remove(&id) else {
                 return Ok(Out::Int(-1));
             };
+            let mut work = Box::pin(async move {
+                // Keep the connection outside the fallible future so an
+                // unwind can still roll back and return it to its shard.
+                let result = {
+                    let mut batch = std::pin::pin!(handle.batch(write, &input));
+                    std::future::poll_fn(|cx| {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            batch.as_mut().poll(cx)
+                        }))
+                        .map_or_else(|_| Poll::Ready(None), |p| p.map(Some))
+                    })
+                    .await
+                };
+                let result = match result {
+                    Some(result) => result,
+                    None => {
+                        if write {
+                            let _ = handle.exec("ROLLBACK", &[]).await;
+                        }
+                        Err("Turso batch panicked".into())
+                    }
+                };
+                Completion {
+                    token,
+                    id,
+                    handle,
+                    result,
+                }
+            });
+            // A read satisfied by Turso's page cache usually completes in
+            // one poll. Hand the very same future to a background thread if
+            // it needs I/O or backoff. Writes always run off the event loop.
+            if !write {
+                let _guard = state.rt.enter();
+                if let Poll::Ready(done) =
+                    work.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+                {
+                    state
+                        .tx
+                        .try_send(done)
+                        .map_err(|_| host_err("Turso completion queue full"))?;
+                    return Ok(Out::Int(1));
+                }
+            }
             let tx = state.tx.clone();
             let rt = state.rt.handle().clone();
             state.rt.spawn_blocking(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    handle.batch(&rt, write, &input)
-                }))
-                .unwrap_or_else(|_| {
-                    let _ = handle.exec(&rt, "ROLLBACK", &[]);
-                    Err("Turso batch panicked".into())
-                });
-                if tx
-                    .send(Completion {
-                        token,
-                        id,
-                        handle,
-                        result,
-                    })
-                    .is_ok()
-                {
+                if tx.send(rt.block_on(work)).is_ok() {
                     notify.signal();
                 }
             });
@@ -416,10 +445,10 @@ pub(super) fn dispatch(
             };
             let rt = state.rt.handle();
             let result = if name == "dd_db_exec" {
-                db.exec(rt, &sql, &params_bytes)
+                rt.block_on(db.exec(&sql, &params_bytes))
                     .map(|count| (count, Vec::new()))
             } else {
-                db.query(rt, &sql, &params_bytes)
+                rt.block_on(db.query(&sql, &params_bytes))
             };
             match result {
                 Ok((count, framed)) => {

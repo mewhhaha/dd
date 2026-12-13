@@ -171,26 +171,40 @@ fn emit_rt_new_obj(wm: WasmModule&, rt: const RtPlan&) {
 // rt_prop_find_own(obj_ptr: i32, key_val: i64) -> i32 (entry ptr, or 0 if not found)
 fn emit_rt_prop_find_own(wm: WasmModule&, rt: const RtPlan&) {
     var b: u8[>..] = [];
-    // params: 0=obj_ptr, 1=key_val; locals i32: 2=props, 3=len, 4=i, 5=entry
+    // params: 0=obj_ptr, 1=key_val; locals i32: 2=entry, 3=remaining, 4=key length; i64 5=stored key
     w_local_get(b, 0); w_i32_eqz(b); w_if(b, WT_VOID); w_i32_const(b, 0); w_return(b); w_end(b);
+    // Property names have already been normalized to strings or symbols.
+    // Test identity first. Only distinct strings of equal length need a
+    // byte comparison, including when a name was built at runtime.
     w_local_get(b, 0); w_i32_load(b, 8); w_local_set(b, 2);
     w_local_get(b, 0); w_i32_load(b, 12); w_local_set(b, 3);
-    w_i32_const(b, 0); w_local_set(b, 4);
+    w_has_tag_local(b, 1, TAG_STR);
+    w_if(b, WT_VOID);
+        w_local_get(b, 1); w_i32_wrap_i64(b); w_i32_load(b, 0); w_local_set(b, 4);
+    w_end(b);
     w_block(b, WT_VOID);
     w_loop(b, WT_VOID);
-        w_local_get(b, 4); w_local_get(b, 3); w_i32_ge_u(b); w_br_if(b, 1);
-        w_local_get(b, 2); w_local_get(b, 4); w_i32_const(b, PROP_ENTRY_SIZE); w_i32_mul(b); w_i32_add(b);
-        w_local_tee(b, 5);
-        w_i32_load(b, 32); w_i32_const(b, PDF_DELETED); w_i32_and(b); w_i32_eqz(b);
+        w_local_get(b, 3); w_i32_eqz(b); w_br_if(b, 1);
+        w_local_get(b, 2); w_i32_load(b, 32); w_i32_const(b, PDF_DELETED); w_i32_and(b); w_i32_eqz(b);
         w_if(b, WT_VOID);
-            w_local_get(b, 5); w_i64_load(b, 0); w_local_get(b, 1); w_call(b, rt.fn_seq);
-            w_if(b, WT_VOID); w_local_get(b, 5); w_return(b); w_end(b);
+            w_local_get(b, 2); w_i64_load(b, 0); w_local_tee(b, 5);
+            w_local_get(b, 1); w_i64_eq(b);
+            w_if(b, WT_VOID); w_local_get(b, 2); w_return(b); w_end(b);
+            w_has_tag_local(b, 1, TAG_STR); w_has_tag_local(b, 5, TAG_STR); w_i32_and(b);
+            w_if(b, WT_VOID);
+                w_local_get(b, 5); w_i32_wrap_i64(b); w_i32_load(b, 0); w_local_get(b, 4); w_i32_eq(b);
+                w_if(b, WT_VOID);
+                    w_local_get(b, 5); w_i32_wrap_i64(b); w_local_get(b, 1); w_i32_wrap_i64(b); w_call(b, rt.fn_str_eq);
+                    w_if(b, WT_VOID); w_local_get(b, 2); w_return(b); w_end(b);
+                w_end(b);
+            w_end(b);
         w_end(b);
-        w_local_get(b, 4); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 4);
+        w_local_get(b, 2); w_i32_const(b, PROP_ENTRY_SIZE); w_i32_add(b); w_local_set(b, 2);
+        w_local_get(b, 3); w_i32_const(b, 1); w_i32_sub(b); w_local_set(b, 3);
         w_br(b, 0);
     w_end(b); w_end(b);
     w_i32_const(b, 0);
-    wm_set_func_body(wm, rt.fn_prop_find_own, 4, 0, 0, b[..]);
+    wm_set_func_body(wm, rt.fn_prop_find_own, 3, 1, 0, b[..]);
 }
 
 // rt_prop_def_raw(obj_ptr: i32, key_val: i64, val: i64, pflags: i32) -> void
@@ -229,7 +243,7 @@ fn emit_rt_prop_def_raw(wm: WasmModule&, rt: const RtPlan&) {
     w_local_get(b, 5); w_local_get(b, 6); w_i32_ge_u(b);
     w_if(b, WT_VOID);
         w_local_get(b, 6); w_i32_eqz(b);
-        w_if(b, WT_I32); w_i32_const(b, 8); w_else(b); w_local_get(b, 6); w_i32_const(b, 2); w_i32_mul(b); w_end(b);
+        w_if(b, WT_I32); w_i32_const(b, 4); w_else(b); w_local_get(b, 6); w_i32_const(b, 2); w_i32_mul(b); w_end(b);
         w_local_set(b, 7);
         w_local_get(b, 7); w_i32_const(b, PROP_ENTRY_SIZE); w_i32_mul(b); w_call(b, rt.fn_alloc); w_local_set(b, 8);
         w_local_get(b, 0); w_i32_load(b, 8); w_local_tee(b, 9);

@@ -99,98 +99,12 @@ fn http_query_param(query: const u8[:], key: const u8[:], out: u8[>..]&) -> bool
 // Parse one HTTP/1.x request from `buf`.
 // Returns: 1 = complete request parsed (req.consumed bytes), 0 = need more bytes, -1 = bad request.
 fn http_parse_request(buf: const u8[:], max_body_bytes: i64, req: HttpRequest&) -> i64 {
-    http_req_clear(req);
-    let hdr_end = find_sub(buf, "\r\n\r\n", 0);
-    if hdr_end < 0 {
-        if buf.len > 65536 { return -1; }
-        return 0;
-    }
-    let line_end = find_sub(buf, "\r\n", 0);
-    if line_end < 0 || line_end > hdr_end { return -1; }
-    let req_line = buf[..line_end];
-    let sp1 = find_byte(req_line, ' ', 0);
-    if sp1 <= 0 { return -1; }
-    let sp2 = find_byte(req_line, ' ', sp1 + 1);
-    if sp2 <= sp1 + 1 { return -1; }
-
-    req.method.append(req_line[..sp1]);
-    req.target.append(req_line[sp1 + 1..sp2]);
-    req.version.append(req_line[sp2 + 1..]);
-
-    // Split target into path + query (handle origin-form and absolute-form).
-    let target = req.target[..];
-    var path_buf: u8[>..] = [];
-    if ascii_starts_with(target, "http://") || ascii_starts_with(target, "https://") {
-        let scheme_end = find_sub(target, "://", 0);
-        let slash = find_byte(target, '/', scheme_end + 3);
-        if slash >= 0 { path_buf.append(target[slash..]); }
-        else { path_buf.push('/'); }
-    } else {
-        path_buf.append(target);
-    }
-    let path_slice = path_buf[..];
-    let qpos = find_byte(path_slice, '?', 0);
-    if qpos >= 0 {
-        req.path.append(path_slice[..qpos]);
-        req.query.append(path_slice[qpos + 1..]);
-    } else {
-        req.path.append(path_slice);
-    }
-
-    var content_len: i64 = -1;
-    var is_chunked = false;
-    var has_conn_close = false;
-    var has_conn_keepalive = false;
-
-    var pos = line_end + 2;
-    while pos < hdr_end {
-        var next = find_sub(buf, "\r\n", pos);
-        if next < 0 || next > hdr_end { next = hdr_end; }
-        let hline = buf[pos..next];
-        let colon = find_byte(hline, ':', 0);
-        if colon <= 0 { return -1; }
-        let raw_name = ascii_trim(hline[..colon]);
-        let raw_val = ascii_trim(hline[colon + 1..]);
-        let name_off = req.hdr_buf.len;
-        append_ascii_lower(req.hdr_buf, raw_name);
-        let name_len = req.hdr_buf.len - name_off;
-        let val_off = req.hdr_buf.len;
-        req.hdr_buf.append(raw_val);
-        let val_len = req.hdr_buf.len - val_off;
-        req.headers.push(HttpHeaderSpan {
-            name_off: name_off,
-            name_len: name_len,
-            val_off: val_off,
-            val_len: val_len,
-        });
-        let lname = req.hdr_buf[name_off..name_off + name_len];
-        if lname == "content-length" {
-            let parsed_len, ok_len = parse_i64_decimal(raw_val);
-            if !ok_len || parsed_len < 0 { return -1; }
-            if content_len >= 0 && content_len != parsed_len { return -1; }
-            content_len = parsed_len;
-        } else if lname == "transfer-encoding" {
-            if find_sub(raw_val, "chunked", 0) >= 0 || find_sub(raw_val, "CHUNKED", 0) >= 0 || ascii_eq_ignore_case(raw_val, "chunked") {
-                is_chunked = true;
-            }
-        } else if lname == "connection" {
-            if ascii_eq_ignore_case(raw_val, "close") { has_conn_close = true; }
-            else if ascii_eq_ignore_case(raw_val, "keep-alive") { has_conn_keepalive = true; }
-        }
-        pos = next + 2;
-    }
-
-    if req.version[..] == "HTTP/1.0" {
-        req.keep_alive = has_conn_keepalive && !has_conn_close;
-    } else {
-        req.keep_alive = !has_conn_close;
-    }
-
-    req.is_chunked = is_chunked;
-    req.content_length = content_len;
-
-    let body_start = hdr_end + 4;
-    if is_chunked {
+    let rc = http_parse_headers(buf, req);
+    if rc != 1 { return rc; }
+    let body_start = req.consumed;
+    let content_len = req.content_length;
+    req.consumed = 0;
+    if req.is_chunked {
         var cpos = body_start;
         loop {
             let crlf = find_sub(buf, "\r\n", cpos);
@@ -254,17 +168,15 @@ fn http_parse_headers(buf: const u8[:], req: HttpRequest&) -> i64 {
     req.target.append(req_line[sp1 + 1..sp2]);
     req.version.append(req_line[sp2 + 1..]);
 
+    // Split the origin-form or absolute-form target without copying it again.
     let target = req.target[..];
-    var path_buf: u8[>..] = [];
+    var path_slice: const u8[:] = target;
     if ascii_starts_with(target, "http://") || ascii_starts_with(target, "https://") {
         let scheme_end = find_sub(target, "://", 0);
         let slash = find_byte(target, '/', scheme_end + 3);
-        if slash >= 0 { path_buf.append(target[slash..]); }
-        else { path_buf.push('/'); }
-    } else {
-        path_buf.append(target);
+        if slash >= 0 { path_slice = target[slash..]; }
+        else { req.path.push('/'); path_slice = target[..0]; }
     }
-    let path_slice = path_buf[..];
     let qpos = find_byte(path_slice, '?', 0);
     if qpos >= 0 {
         req.path.append(path_slice[..qpos]);

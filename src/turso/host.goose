@@ -6,7 +6,9 @@ extern fn dd_db_checkpoint(db: i64) -> i64 = "dd_db_checkpoint";
 extern fn dd_db_last_error(out: u8[>..]&) = "dd_db_last_error";
 extern fn dd_db_close(db: i64) = "dd_db_close";
 
-// Submit length-prefixed SQL/parameter pairs. Writes run atomically, each
+// Submit length-prefixed SQL/parameter pairs. Returns 1 for an already
+// queued completion (poll immediately), 0 when a wakeup will follow, or
+// -1 on submission failure. Writes run atomically, each
 // mutation must affect one row, and the final statement is a query. Poll
 // appends length-prefixed row sets and returns token, -2-token on failure,
 // or -1 when empty. The database is exclusively borrowed until completion.

@@ -42,6 +42,9 @@ fn w_is_objlike_local(b: u8[>..]&, loc: i64) {
 fn emit_rt_alloc(wm: WasmModule&, rt: const RtPlan&) {
     var b: u8[>..] = [];
     // param 0: size; local 1: ptr, local 2: end_ptr, local 3: cur_bytes, local 4: need_pages
+    // Reject unsigned size wrap before rounding or advancing the cursor.
+    w_local_get(b, 0); w_i32_const(b, 0x7ffffff8); w_i32_gt_u(b);
+    w_if(b, WT_VOID); w_unreachable(b); w_end(b);
     // aligned = (size + 7) & -8
     w_local_get(b, 0); w_i32_const(b, 7); w_i32_add(b); w_i32_const(b, -8); w_i32_and(b);
     w_local_set(b, 0);
@@ -63,8 +66,9 @@ fn emit_rt_alloc(wm: WasmModule&, rt: const RtPlan&) {
         w_if(b, WT_VOID); w_unreachable(b); w_end(b);
     w_end(b);
     w_local_get(b, 2); w_global_set(b, rt.g_heap_ptr);
-    // Zero-initialize allocated bytes via memory.fill.
-    w_local_get(b, 1); w_i32_const(b, 0); w_local_get(b, 0); w_memory_fill(b);
+    // The heap only grows. Wasm supplies zeroed pages and dd restores
+    // the entire memory image before rewinding the allocation cursor.
+    // No allocated span is handed out twice within one invocation.
     w_local_get(b, 1);
     wm_set_func_body(wm, rt.fn_alloc, 4, 0, 0, b[..]);
 }

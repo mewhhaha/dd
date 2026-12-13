@@ -161,7 +161,8 @@ fn scriptw_run(wasm: const u8[:], worker: i64, request: const u8[:], out: u8[>..
     var key: u8[>..] = [];
     var value: u8[>..] = [];
     var reply: u8[>..] = [];
-    var op = dd_scriptw_step(wasm, request, 0, arg, key, value);
+    let module_key = if worker >= 0 { g_rt.workers[worker].wasm_off + 1 } else { 0 };
+    var op = dd_scriptw_step(module_key, wasm, request, 0, arg, key, value);
     while op >= 0 {
         reply.clear();
         var rc: i32 = 0;
@@ -175,7 +176,7 @@ fn scriptw_run(wasm: const u8[:], worker: i64, request: const u8[:], out: u8[>..
         arg.clear();
         key.clear();
         value.clear();
-        op = dd_scriptw_step("", reply[..], rc, arg, key, value);
+        op = dd_scriptw_step(0, "", reply[..], rc, arg, key, value);
     }
     if worker >= 0 {
         if key.len > 0 { rt_record_console("log", key[..]); }

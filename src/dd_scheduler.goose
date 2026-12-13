@@ -126,7 +126,8 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
 
 fn submit_fetch(slot: i64, wasm: const u8[:], input: const u8[:], status: i64) {
     g_fetch.jobs[slot].state = FETCH_JS;
-    if dd_scriptw_submit(slot, wasm, input, status) != 0 {
+    let key = if wasm.len > 0 { g_rt.workers[g_fetch.jobs[slot].worker].wasm_off + 1 } else { 0 };
+    if dd_scriptw_submit(slot, key, wasm, input, status) != 0 {
         complete_fetch(slot, -1, "Scriptw worker unavailable", "", "");
     }
 }
@@ -245,6 +246,7 @@ fn next_waiter(shard: i64) -> i64 {
     return first;
 }
 
+// Return true only if we need a wakeup to collect this batch.
 fn start_batch(shard: i64) -> bool {
     var slot = next_waiter(shard);
     let write = g_fetch.jobs[slot].op != 1;
@@ -295,12 +297,13 @@ fn start_batch(shard: i64) -> bool {
         for i in slots { pool_slot_consume(g_pending, i, g_pending.slots[i].len); }
         kv_batch_end(batch);
     }
-    if db < 0 || dd_db_submit(db, shard, if write { 1 } else { 0 }, batch[..]) < 0 {
+    let rc = if db < 0 { -1 } else { dd_db_submit(db, shard, if write { 1 } else { 0 }, batch[..]) };
+    if rc < 0 {
         finish_batch(shard, false, "");
         return false;
     }
     g_fetch.busy[shard] = true;
-    return true;
+    return rc == 0;
 }
 
 fn finish_batch(shard: i64, ok: bool, data: const u8[:]) {

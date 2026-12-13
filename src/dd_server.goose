@@ -661,9 +661,8 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
 
     var resp: u8[>..] = [];
     http_write_response(st, "", hdrs[..], body[..], is_head, req.keep_alive, resp);
-    pool_queue_write(g_pool, cidx, resp[..]);
     if !req.keep_alive { g_pool.conns[cidx].close_after_write = true; }
-    pool_flush_write(g_pool, cidx);
+    pool_send_response(g_pool, cidx, resp[..]);
     pool_flush_ws_actions(g_pool);
 }
 
@@ -952,13 +951,12 @@ fn route_public(cidx: i64, req: const HttpRequest&, repeated: bool) {
     execute_worker_http(cidx, widx, full_url[..], req, path, repeated);
 }
 
-fn process_connection_input(cidx: i64) {
+fn process_connection_input(cidx: i64, req: HttpRequest&) {
     if !g_pool.conns[cidx].active { return; }
     if g_pool.conns[cidx].mode == CONN_WS {
         pool_pump_ws_frames(g_pool, cidx);
         return;
     }
-    var req = HttpRequest {};
     loop {
         if !g_pool.conns[cidx].active || g_pool.conns[cidx].mode != CONN_HTTP
             || g_pool.conns[cidx].fetch_pending || g_pool.conns[cidx].close_after_write { break; }
@@ -1040,6 +1038,9 @@ fn main() {
     write_stderr(startup_msg[..]);
 
     var poll = tcp::PollSet {};
+    // Parsing and dispatch are serial. A suspended fetch owns its input
+    // before returning to this loop, so the parser can reuse its buffers.
+    var req = HttpRequest {};
     var read_tmp: u8[>..] = [];
     read_tmp.resize(65536, 0);
     loop {
@@ -1051,7 +1052,7 @@ fn main() {
                 let idx = g_fetch.buffered[n];
                 n += 1;
                 g_pool.conns[idx].fetch_deferred = false;
-                process_connection_input(idx);
+                process_connection_input(idx, req);
             }
             for i in n..g_fetch.buffered.len { g_fetch.buffered[i - n] = g_fetch.buffered[i]; }
             g_fetch.buffered.resize(g_fetch.buffered.len - n, 0);
@@ -1108,7 +1109,7 @@ fn main() {
                 }
                 if closed { g_pool.conns[cidx].eof = true; }
                 if closed || g_pool.slots[g_pool.conns[cidx].in_slot].len > 0 {
-                    process_connection_input(cidx);
+                    process_connection_input(cidx, req);
                 }
                 if closed && g_pool.conns[cidx].active && g_pool.conns[cidx].mode == CONN_WS {
                     pool_close_conn(g_pool, cidx);
