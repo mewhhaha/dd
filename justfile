@@ -30,8 +30,9 @@ test-dev:
 
 # Run all Goose, host, end-to-end, crash-recovery, and dev-runtime checks.
 test:
-  ./build.sh
+  ./build.sh all storage-bench
   ./out/dd_test
+  ./out/dd_storage_bench
   python3 tests/e2e.py
   python3 scripts/verify-durable-state.py --server out/dd_server
   node scripts/check-dd-dev-transport.mjs

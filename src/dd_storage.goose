@@ -286,13 +286,24 @@ fn ensure_state_shard(st: DdStorage&, idx: i64) -> i64 {
 }
 
 fn shard_bump_floor(st: DdStorage&, idx: i64, db: i64) -> i64 {
-    let next_v = st.shard_versions[idx] + 1;
+    var next_v = st.shard_versions[idx] + 1;
     var p = SqlParams {};
     sqlp_reset(p);
     sqlp_i64(p, next_v);
     sqlp_i64(p, next_v);
     let rc = dd_db_exec(db, "UPDATE state_floor SET version = ? WHERE singleton = 1 AND version < ?", sqlp_finish(p));
     if rc < 0 { return -1; }
+    if rc == 0 {
+        // Another writer advanced the persisted floor beyond our cached
+        // value. We still own the write transaction, so reserve the next
+        // version here before touching any KV or memory rows.
+        sqlp_reset(p);
+        var res = SqlResult {};
+        if !sql_query(db, "UPDATE state_floor SET version = version + 1 WHERE singleton = 1 RETURNING version", p, res)
+            || res.row_count != 1 { return -1; }
+        next_v = sql_cell_i64(res, 0, 0);
+        if next_v <= st.shard_versions[idx] { return -1; }
+    }
     st.shard_versions[idx] = next_v;
     return next_v;
 }

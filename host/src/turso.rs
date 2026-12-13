@@ -96,25 +96,21 @@ impl DbTable {
         params_raw: &[u8],
     ) -> i64 {
         self.last_error.clear();
-        let params = match decode_params(params_raw) {
-            Ok(p) => p,
-            Err(err) => {
-                self.last_error = err;
-                return -1;
-            }
-        };
         let Some(entry) = self.handles.get(&handle) else {
             self.last_error = format!("invalid db handle {handle}");
             return -1;
         };
         let conn = &entry.conn;
         for attempt in 0..MAX_BUSY_ATTEMPTS {
-            let res = rt.block_on(async {
-                conn.prepare_cached(sql)
-                    .await?
-                    .execute(params.clone())
-                    .await
-            });
+            // Turso consumes the parameters. Decode again only on a retry.
+            let params = match decode_params(params_raw) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.last_error = err;
+                    return -1;
+                }
+            };
+            let res = rt.block_on(async { conn.prepare_cached(sql).await?.execute(params).await });
             match res {
                 Ok(changed) => return changed as i64,
                 Err(err) => {
@@ -147,42 +143,38 @@ impl DbTable {
         params_raw: &[u8],
     ) -> Result<(i64, Vec<u8>), i64> {
         self.last_error.clear();
-        let params = match decode_params(params_raw) {
-            Ok(p) => p,
-            Err(err) => {
-                self.last_error = err;
-                return Err(-1);
-            }
-        };
         let Some(entry) = self.handles.get(&handle) else {
             self.last_error = format!("invalid db handle {handle}");
             return Err(-1);
         };
         let conn = &entry.conn;
         for attempt in 0..MAX_BUSY_ATTEMPTS {
-            let res = rt.block_on(async {
-                let mut rows = conn
-                    .prepare_cached(sql)
-                    .await?
-                    .query(params.clone())
-                    .await?;
-                let col_count = rows.column_count();
-                let mut collected: Vec<Vec<Value>> = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    let mut vals = Vec::with_capacity(col_count);
-                    for i in 0..col_count {
-                        vals.push(row.get_value(i)?);
-                    }
-                    collected.push(vals);
+            // Turso consumes the parameters. Decode again only on a retry.
+            let params = match decode_params(params_raw) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.last_error = err;
+                    return Err(-1);
                 }
-                Ok::<_, turso::Error>((col_count, collected))
+            };
+            let res = rt.block_on(async {
+                let mut rows = conn.prepare_cached(sql).await?.query(params).await?;
+                let col_count = rows.column_count();
+                let mut framed = Vec::with_capacity(64);
+                framed.extend_from_slice(&0u32.to_le_bytes());
+                framed.extend_from_slice(&(col_count as u32).to_le_bytes());
+                let mut count = 0u32;
+                while let Some(row) = rows.next().await? {
+                    for i in 0..col_count {
+                        encode_value(&mut framed, &row.get_value(i)?);
+                    }
+                    count += 1;
+                }
+                framed[..4].copy_from_slice(&count.to_le_bytes());
+                Ok::<_, turso::Error>((i64::from(count), framed))
             });
             match res {
-                Ok((col_count, collected)) => {
-                    let count = collected.len() as i64;
-                    let framed = encode_rows(col_count, &collected);
-                    return Ok((count, framed));
-                }
+                Ok(result) => return Ok(result),
                 Err(err) => {
                     let msg = err.to_string();
                     if is_busy_or_locked(&msg) && attempt + 1 < MAX_BUSY_ATTEMPTS {
@@ -306,37 +298,29 @@ fn decode_params(raw: &[u8]) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
-fn encode_rows(col_count: usize, rows: &[Vec<Value>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + rows.len() * 32);
-    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(col_count as u32).to_le_bytes());
-    for row in rows {
-        for val in row {
-            match val {
-                Value::Null => out.push(0),
-                Value::Integer(n) => {
-                    out.push(1);
-                    out.extend_from_slice(&n.to_le_bytes());
-                }
-                Value::Real(x) => {
-                    out.push(2);
-                    out.extend_from_slice(&x.to_le_bytes());
-                }
-                Value::Text(s) => {
-                    out.push(3);
-                    let b = s.as_bytes();
-                    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                    out.extend_from_slice(b);
-                }
-                Value::Blob(b) => {
-                    out.push(4);
-                    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
-                    out.extend_from_slice(b);
-                }
-            }
+fn encode_value(out: &mut Vec<u8>, val: &Value) {
+    match val {
+        Value::Null => out.push(0),
+        Value::Integer(n) => {
+            out.push(1);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        Value::Real(x) => {
+            out.push(2);
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        Value::Text(s) => {
+            out.push(3);
+            let b = s.as_bytes();
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
+        Value::Blob(b) => {
+            out.push(4);
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
         }
     }
-    out
 }
 
 fn runtime<'a>(caller: &'a mut Caller<'_, HostState>) -> Result<&'a mut Runtime, Error> {

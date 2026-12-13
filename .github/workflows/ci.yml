@@ -43,9 +43,11 @@ jobs:
       - run: node --check src/dd_scriptw.js
       - run: node --check src/dd_url.js
       - name: Build all Goose binaries via goosew + wtime-aot
-        run: ./build.sh
+        run: ./build.sh all storage-bench
       - name: Run standalone zero-libc Goose unit tests (out/dd_test)
         run: ./out/dd_test
+      - name: Verify KV values and version ordering
+        run: ./out/dd_storage_bench
       - name: Run 10-suite end-to-end integration tests
         run: python3 tests/e2e.py
       - name: Run 5-generation SIGKILL durable state crash-recovery verification

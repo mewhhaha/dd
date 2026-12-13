@@ -225,12 +225,16 @@ for target in "${TARGETS[@]}"; do
       HOST_BIN="$(build_host)"
       build_hosted_module src/dd_cli.goose dd_cli dd
       ;;
+    storage-bench)
+      HOST_BIN="$(build_host)"
+      build_hosted_module src/dd_storage_bench.goose dd_storage_bench dd_storage_bench
+      ;;
     test)
       WTIME_AOT_BIN="$(resolve_wtime_aot)"
       build_standalone_test
       ;;
     *)
-      echo "unknown target: $target (expected: all, host, server, dev, cli, test)" >&2
+      echo "unknown target: $target (expected: all, host, server, dev, cli, test, storage-bench)" >&2
       exit 1
       ;;
   esac
