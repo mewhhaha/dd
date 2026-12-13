@@ -816,7 +816,21 @@ export default {
             assert st == 201 and json.loads(body)["old"] == "third!", (st, body)
             st, _, body = http_req(pub_port, "GET", "/x", {"Host": "wasm-f.example.com"})
             assert (st, body) == (201, b"wasm-fetch-ok"), (st, body)
-            print("PASS 10/10: list/inspect/rollback/undeploy + admin checkpoint/drain/resume")
+
+            # Replace a worker enough times to evict the earlier native
+            # modules. A cached version must never serve a newer deployment.
+            changing = tmp_path / "changing.js"
+            for version in range(17):
+                changing.write_text(
+                    'export default { fetch() { return new Response("' + str(version) + '"); } };'
+                )
+                run_cli(args.cli, priv_url, admin_token,
+                        ["deploy", "changing", str(changing), "--scriptw", "--public"])
+                st, _, body = http_req(pub_port, "GET", "/", {"Host": "changing.example.com"})
+                assert (st, body) == (200, str(version).encode()), (version, st, body)
+            st, _, body = http_req(pub_port, "POST", "/evicted", compiled_host, b"fifth")
+            assert st == 201 and json.loads(body)["old"] == "fourth!", (st, body)
+            print("PASS 10/10: deployment lifecycle, admin controls, restart and native cache eviction")
             print("\nALL 10 E2E SUITES PASSED!")
         except Exception:
             log_f.flush()

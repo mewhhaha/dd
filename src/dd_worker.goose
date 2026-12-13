@@ -396,18 +396,19 @@ fn rt_scriptw_kv(idx: i64, op: i32, binding: const u8[:], key: const u8[:], valu
 // Direct requests and JS service bindings use the same guest ABI.
 fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
     var w = g_rt.workers[idx];
-    if w.module_id < 0 {
-        w.module_id = wasm_compile(g_rt.str_buf[w.wasm_off..w.wasm_off + w.wasm_len], w.scriptw, err);
-        if w.module_id < 0 { return false; }
-        g_rt.workers[idx].module_id = w.module_id;
-    }
+    let wasm = g_rt.str_buf[w.wasm_off..w.wasm_off + w.wasm_len];
     if w.scriptw {
         var input: u8[>..] = [];
         input.append(request[..request.len - 1]);
         input.append(",\"config\":");
         input.append(g_rt.str_buf[w.cfg_off..w.cfg_off + w.cfg_len]);
         input.push('}');
-        return scriptw_run(w.module_id, idx, input[..], out, err);
+        return scriptw_run(wasm, idx, input[..], out, err);
+    }
+    if w.module_id < 0 {
+        w.module_id = wasm_compile(wasm, err);
+        if w.module_id < 0 { return false; }
+        g_rt.workers[idx].module_id = w.module_id;
     }
     var doc: json::Node[>..] = [];
     var dec: u8[>..] = [];
@@ -1284,13 +1285,12 @@ fn rt_prepare_worker(
             err_out.append("Scriptw expects a single bundled JavaScript worker");
             return false;
         }
-        module_id = scriptw_compile(source, wasm_bytes, err_out);
-        if module_id < 0 { return false; }
+        if !scriptw_compile(source, wasm_bytes, err_out) { return false; }
         var unused: u8[>..] = [];
-        if !scriptw_run(module_id, -1, "", unused, err_out) { return false; }
+        if !scriptw_run(wasm_bytes[..], -1, "", unused, err_out) { return false; }
         is_wasm = true;
     } else if is_wasm {
-        module_id = wasm_compile(wasm_bytes[..], false, err_out);
+        module_id = wasm_compile(wasm_bytes[..], err_out);
         if module_id < 0 || !wasm_check_worker(module_id, err_out) { return false; }
     } else {
         // Validate & load JS worker into Goose ES VM.

@@ -1,11 +1,14 @@
-// Both native Wasm workers and the modules emitted by Scriptw use the same
-// validated wtime module pool. Stores, fuel and host replies are per request.
+// Validate both worker formats in Goose. Only the interpreter needs to keep
+// decoded instructions across requests.
 import std;
 import os;
 import base64;
 import wtime.types.error;
 import wtime.types.features;
 import wtime.types.types;
+import wtime.decode.module;
+import wtime.decode.decoder;
+import wtime.validate.validator;
 import wtime.runtime.store;
 import wtime.runtime.exec;
 import dd_host_api;
@@ -15,7 +18,7 @@ const URL_JS: const u8[:] = embed_file("dd_url.js");
 const SCRIPTW_JS: const u8[:] = embed_file("dd_scriptw.js");
 var g_wtime = wrt::Engine {};
 
-fn wasm_compile(bytes: const u8[:], scriptw: bool, err: u8[>..]&) -> i64 {
+fn wasm_compile(bytes: const u8[:], err: u8[>..]&) -> i64 {
     // Bound the decoded pool across hot reloads. Published workers keep
     // their compact binaries and revalidate lazily after eviction.
     if g_wtime.modules.len >= 16 || g_wtime.insns.len >= 500000 || g_wtime.bytes.len >= 16777216 {
@@ -23,7 +26,7 @@ fn wasm_compile(bytes: const u8[:], scriptw: bool, err: u8[>..]&) -> i64 {
         for i in g_rt.workers.len { g_rt.workers[i].module_id = -1; }
     }
     var cfg = wtype::config_untrusted_worker();
-    cfg.features.stack_switching = scriptw;
+    cfg.features.stack_switching = false;
     let init = wrt::engine_init(g_wtime, cfg);
     if !wtype::err_is_ok(init) { wtype::format_error(err, init); return -1; }
     let id, e = wrt::engine_compile_module(g_wtime, bytes);
@@ -31,7 +34,7 @@ fn wasm_compile(bytes: const u8[:], scriptw: bool, err: u8[>..]&) -> i64 {
     return id;
 }
 
-fn scriptw_compile(source: const u8[:], bytes: u8[>..]&, err: u8[>..]&) -> i64 {
+fn scriptw_compile(source: const u8[:], bytes: u8[>..]&, err: u8[>..]&) -> bool {
     var js: u8[>..] = [];
     js.append(URL_JS);
     js.append(SCRIPTW_JS);
@@ -39,8 +42,15 @@ fn scriptw_compile(source: const u8[:], bytes: u8[>..]&, err: u8[>..]&) -> i64 {
     let source_start = js.len;
     js.append(source);
     js.append("\n;if (!globalThis.__dd_handler || typeof globalThis.__dd_handler.fetch !== 'function') throw new TypeError('missing fetch handler');");
-    if !sw::compile_dd_worker_js(js[..], source_start, bytes, err) { return -1; }
-    return wasm_compile(bytes[..], true, err);
+    if !sw::compile_dd_worker_js(js[..], source_start, bytes, err) { return false; }
+    var cfg = wtype::config_untrusted_worker();
+    cfg.features.stack_switching = true;
+    var m = wdec::Module {};
+    let decoded = wdec::decode_module(bytes[..], cfg.features, cfg.limits, m);
+    if !wtype::err_is_ok(decoded) { wtype::format_error(err, decoded); return false; }
+    let valid = wval::validate_module(m, cfg.features, cfg.limits);
+    if !wtype::err_is_ok(valid) { wtype::format_error(err, valid); return false; }
+    return true;
 }
 
 const DD_LOG: u32 = 1;
@@ -143,13 +153,12 @@ fn wasm_copy_out(s: const wrt::Store&, mem: u32, packed: u64, out: u8[>..]&, err
 
 // Native code suspends for host operations. Keep binding authorization and
 // storage in Goose, and never retry a request after it may have written KV.
-fn scriptw_run(mod_id: i64, worker: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
-    let m = g_wtime.modules[mod_id];
+fn scriptw_run(wasm: const u8[:], worker: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
     var arg: u8[>..] = [];
     var key: u8[>..] = [];
     var value: u8[>..] = [];
     var reply: u8[>..] = [];
-    var op = dd_scriptw_step(g_wtime.bytes[m.bytes_start..m.bytes_start + m.bytes_len], request, 0, arg, key, value);
+    var op = dd_scriptw_step(wasm, request, 0, arg, key, value);
     while op >= 0 {
         reply.clear();
         var rc: i32 = 0;
