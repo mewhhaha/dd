@@ -3,6 +3,7 @@ mod goose;
 mod native;
 mod scriptw;
 mod turso;
+mod wake;
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -34,6 +35,7 @@ struct HostState {
     turso: Option<turso::Runtime>,
     http: native::Client,
     scriptw: Option<scriptw::Runtime>,
+    wake: Option<wake::Wake>,
 }
 
 impl HostState {
@@ -46,6 +48,7 @@ impl HostState {
             turso: None,
             http: native::Client::default(),
             scriptw: None,
+            wake: None,
         }
     }
 }
@@ -160,7 +163,8 @@ fn dispatch_import(
     params: &[ValType],
 ) -> Result<Out, Error> {
     match (module, name) {
-        ("env", "dd_scriptw_step" | "dd_scriptw_submit" | "dd_scriptw_collect") => {
+        ("env", "dd_completion_fd") => wake::descriptor(caller),
+        ("env", "dd_scriptw_step" | "dd_scriptw_submit" | "dd_scriptw_poll") => {
             scriptw::dispatch(name, caller, args)
         }
         ("env", n) if n.starts_with("dd_db_") => turso::dispatch(name, caller, args),

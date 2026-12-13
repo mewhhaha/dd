@@ -59,13 +59,17 @@ flowchart LR
 
 #### Scheduling and durable KV commits
 
-`src/dd_scheduler.goose` groups direct Scriptw fetches on different HTTP connections in the same poll turn. The server drains the queue at eight requests, when buffered input reaches 8 MiB, or at the end of the turn, whichever happens first. It adds no timer. It drains before control operations and before parsing another pipelined request on the same connection. The front cache, WebSockets, service calls and development runtime keep their synchronous dispatch paths.
+`src/dd_scheduler.goose` tracks up to eight direct Scriptw fetches across HTTP connections. Each socket has at most one outstanding fetch. The server pauses admission when all slots are occupied or their combined input reaches 8 MiB. It leaves further requests buffered on their sockets and retries them in order as capacity returns. Pipelined responses stay in order even when the client has finished sending.
 
-The server runs slot zero itself. It distributes the other slots across the configured threads, creating background threads on demand. A slot stays on the same thread for all suspensions. Compiled code is shared. Each invocation has its own globals, linear memory, fuel and bridge replies. Only the server thread accesses Goose memory, sockets and Turso. `DD_SCRIPTW_THREADS` selects 1–8 execution threads including the server thread. The default of one interleaves requests at host calls so they can share commits without cross-thread handoffs. In this mode workers without KV bindings run immediately on the primary instance. Higher values allow CPU work to run in parallel.
+`DD_SCRIPTW_THREADS` selects 1–8 execution threads including the server thread. The default runs JavaScript on the server thread and bypasses scheduling for workers without KV bindings. Higher values allow CPU work to run in parallel. Each slot stays on one thread for all suspensions. Compiled code is shared. Each invocation has its own globals, linear memory, fuel and bridge replies.
 
-For each round, a slot either finishes or suspends for a host operation. Reads see the previously committed state. Goose checks each binding against the active worker, groups pending puts and deletes by shard and writes them in admission order within each shard. Every mutation advances the persisted version floor inside the same `BEGIN IMMEDIATE` transaction. Goose resumes callers only after a successful full-sync commit or a reported failure. A failed group rolls back together. Groups on different shards commit independently. A read followed by a write in a worker is still two separate operations.
+Goose checks each binding and queues operations in the order they reach the bridge on that shard. Consecutive puts and deletes can share a transaction. Reads never cross a queued mutation. Identical adjacent gets within one batch share a single lookup. A read followed by a write in a worker is still two separate operations.
 
-A slow worker or durable commit can delay the next round and the next socket poll. The private `/metrics` endpoint counts requests admitted in groups of two or more (`dd_scriptw_parallel_requests`) and successful multi-write transactions (`dd_kv_group_commits`).
+The Turso adapter lends each busy shard connection to one background task at a time. Goose supplies the SQL and parameters. Under `BEGIN IMMEDIATE`, a write group reserves consecutive versions above both the cached and persisted floors. Every upsert must change one row. A failed group rolls back together. The server resumes writers after the full-sync commit or a reported failure. Independent shards can commit concurrently.
+
+Background tasks publish their results to bounded queues and signal a shared socket watched by the HTTP event loop. Goose drains notifications before checking the queues and resumes whichever requests are ready. The private `/metrics` endpoint counts overlapping scheduled requests (`dd_scriptw_parallel_requests`) and successful multi-write transactions (`dd_kv_group_commits`).
+
+First use of a shard still opens the database and restores its floor on the server thread. CPU work on that thread can delay polling. Deployments, checkpoints, shutdown and synchronous handlers that need shared storage wait for active fetches. Front-cache workers, WebSockets, service calls and the development runtime retain synchronous dispatch.
 
 #### Default JavaScript runtime
 - Hosts a pure-Goose ES202x + WebAssembly VM (`src/es_*.goose`) with generational/mark-sweep + text-compacting GC (`es_gc.goose`) invoked between requests.
@@ -78,10 +82,10 @@ The server, development runtime and CLI import only the modules they use. The pl
 
 | Concern | Goose interface and responsibilities | Native implementation |
 | --- | --- | --- |
-| Process and TCP | `src/platform/process.goose`, `tcp.goose` handle exit, signals, address parsing, connection IDs and poll sets | `host/native/posix.c` calls POSIX socket, poll and signal functions |
+| Process and TCP | `src/platform/process.goose`, `tcp.goose` handle exit, signals, address parsing, connection IDs and poll sets | `host/native/posix.c` calls POSIX socket, poll and signal functions. `host/src/wake.rs` signals background completions |
 | Outbound HTTP | `src/platform/http.goose` validates requests, sets redirect limits and selects headers for the decoded response | `host/native/curl.c` reuses a libcurl connection pool for synchronous HTTP and HTTPS |
 | WebCrypto | `src/platform/crypto.goose` decodes byte strings, validates parameters and allocates results | `host/native/crypto.c` uses OpenSSL for digests, HMAC, AES-GCM, PBKDF2 and HKDF |
-| Local SQL | `src/turso/host.goose` exposes SQL operations to `dd_storage.goose`, which owns schemas, transactions and version floors | `host/src/turso.rs` owns connections, cached statements, retries and the lazy Tokio runtime |
+| Local SQL | `src/turso/host.goose` exposes SQL operations to `dd_storage.goose`, which owns schemas, transactions and version floors | `host/src/turso.rs` owns connections, cached statements, bounded retries, batch execution and the lazy Tokio runtime |
 | Scriptw | `src/scriptw/host.goose` exposes compilation and execution to `dd_wasm.goose` | `host/src/scriptw.rs` owns the native module cache, isolated wtime stores and snapshot restoration |
 
 `host/src/main.rs` launches wtime and links imports. `host/src/goose.rs` implements standard Goose imports such as file access, clocks, arguments and math. `host/src/native.rs` checks memory64 slice ranges before lending them to C. Native calls finish before Goose can grow its memory. Worker stores use separate linkers and receive no native platform imports.

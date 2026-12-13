@@ -73,6 +73,8 @@ pub(super) struct Runtime {
     workers: Vec<Worker>,
     slots: Vec<Slot>,
     parallelism: usize,
+    completed: VecDeque<usize>,
+    notify: Option<super::wake::Notify>,
 }
 
 struct Executor {
@@ -113,7 +115,7 @@ struct Worker {
     rx: mpsc::Receiver<(usize, Outcome)>,
 }
 
-fn start_worker(index: usize) -> Result<Worker> {
+fn start_worker(index: usize, notify: super::wake::Notify) -> Result<Worker> {
     let (results, rx) = mpsc::sync_channel(SLOTS);
     let (tx, jobs) = mpsc::sync_channel::<Job>(SLOTS);
     thread::Builder::new()
@@ -128,7 +130,9 @@ fn start_worker(index: usize) -> Result<Worker> {
                 {
                     break;
                 }
+                notify.signal();
             }
+            notify.signal();
         })
         .map_err(|e| host_err(format!("start Scriptw worker: {e}")))?;
     Ok(Worker { tx, rx })
@@ -188,6 +192,8 @@ impl Runtime {
             local: Executor::new(16),
             workers: Vec::new(),
             slots: (0..SLOTS).map(|_| Slot::new()).collect(),
+            completed: VecDeque::new(),
+            notify: None,
             parallelism: std::env::var("DD_SCRIPTW_THREADS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -228,7 +234,7 @@ impl Runtime {
     }
 
     fn submit(&mut self, lane: usize, wasm: &[u8], input: &[u8], status: i32) -> Result<()> {
-        if !(1..SLOTS).contains(&lane) {
+        if lane >= SLOTS {
             return Err(host_err("invalid Scriptw worker"));
         }
         let program = self.program(wasm)?;
@@ -243,9 +249,15 @@ impl Runtime {
                 .run(program, input, status)
                 .unwrap_or_else(failure);
             slot.ready = Some(result);
+            self.completed.push_back(lane);
         } else {
             while self.workers.len() < thread {
-                self.workers.push(start_worker(self.workers.len() + 1)?);
+                let notify = self
+                    .notify
+                    .clone()
+                    .ok_or_else(|| host_err("missing worker notifier"))?;
+                self.workers
+                    .push(start_worker(self.workers.len() + 1, notify)?);
             }
             self.workers[thread - 1]
                 .tx
@@ -261,27 +273,33 @@ impl Runtime {
         Ok(())
     }
 
-    fn collect(&mut self, lane: usize) -> Result<Outcome> {
-        let slot = self
-            .slots
-            .get_mut(lane)
-            .filter(|s| s.busy)
-            .ok_or_else(|| host_err("no outstanding Scriptw job"))?;
+    // Completion order is independent of slot number and submission order.
+    fn poll(&mut self) -> Option<(usize, Outcome)> {
+        for (index, worker) in self.workers.iter().enumerate() {
+            loop {
+                match worker.rx.try_recv() {
+                    Ok((slot, result)) => {
+                        self.slots[slot].ready = Some(result);
+                        self.completed.push_back(slot);
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        for i in (index + 1..SLOTS).step_by(self.parallelism) {
+                            if self.slots[i].busy && self.slots[i].ready.is_none() {
+                                self.slots[i].ready =
+                                    Some(failure(host_err("Scriptw worker stopped")));
+                                self.completed.push_back(i);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        let i = self.completed.pop_front()?;
+        let slot = &mut self.slots[i];
         slot.busy = false;
-        if let Some(result) = slot.ready.take() {
-            return Ok(result);
-        }
-        // Goose submits and collects in the same slot order. Check identity
-        // before delivering any result to a connection.
-        let thread = lane % self.parallelism;
-        let (index, result) = self.workers[thread - 1]
-            .rx
-            .recv()
-            .map_err(|_| host_err("Scriptw worker stopped"))?;
-        if index != lane {
-            return Err(host_err("out-of-order Scriptw result"));
-        }
-        Ok(result)
+        Some((i, slot.ready.take().expect("completed slot")))
     }
 }
 
@@ -517,16 +535,27 @@ pub(super) fn dispatch(
     caller: &mut Caller<'_, HostState>,
     args: &[Val],
 ) -> Result<Out> {
+    if name == "dd_scriptw_poll" {
+        let Some((slot, (op, fields))) = caller.data_mut().scriptw.as_mut().and_then(Runtime::poll)
+        else {
+            return Ok(Out::Int(-1));
+        };
+        for (i, field) in fields.iter().enumerate() {
+            reserve_and_append(caller, arg_u64(args, i)?, field, true)?;
+        }
+        // Three low bits encode the seven possible bridge outcomes (-2..4).
+        return Ok(Out::Int((slot as i64) * 8 + op + 2));
+    }
     let mut runtime = caller.data_mut().scriptw.take();
     let result = (|| {
         if runtime.is_none() {
             runtime = Some(Runtime::new()?);
         }
         let rt = runtime.as_mut().unwrap();
-        if name == "dd_scriptw_collect" {
-            return rt.collect(arg_u64(args, 0)? as usize);
-        }
         let submit = name == "dd_scriptw_submit";
+        if submit && rt.parallelism > 1 && rt.notify.is_none() {
+            rt.notify = Some(super::wake::notifier(caller)?);
+        }
         let offset = usize::from(submit);
         let (ptr, len) = read_slice_arg(args, offset, true)?;
         let (p, n) = read_slice_arg(args, offset + 2, true)?;
@@ -551,7 +580,7 @@ pub(super) fn dispatch(
     caller.data_mut().scriptw = runtime;
     let (rc, fields) = result.unwrap_or_else(failure);
     if name != "dd_scriptw_submit" {
-        let offset = if name == "dd_scriptw_collect" { 1 } else { 5 };
+        let offset = 5;
         for (i, field) in fields.iter().enumerate() {
             reserve_and_append(caller, arg_u64(args, offset + i)?, field, true)?;
         }

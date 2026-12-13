@@ -5,6 +5,7 @@ import dd_common;
 import dd_storage;
 import turso.host;
 import platform.process;
+import platform.tcp;
 
 var store = DdStorage {};
 const VALUE: const u8[:] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
@@ -14,6 +15,32 @@ fn report(label: const u8[:], start: i64, operations: i64) {
     var line: u8[>..] = [];
     format(line, label, ": ", operations, " operations, ", elapsed / operations, " ns/op\n");
     write_stdout(line[..]);
+}
+
+// Exercise the asynchronous transaction path independently of HTTP. A
+// stale second mutation must roll the entire batch and the floor back.
+fn check_batch(db: i64, shard: i64, floor: i64) -> bool {
+    var batch: u8[>..] = [];
+    kv_batch_begin(batch, floor, 2);
+    var p = SqlParams {};
+    for _ in 2 {
+        kv_params(p, "worker", "STORE", "key");
+        // Use the same version twice to force a conflict on the second row.
+        kv_write_params(p, "uncommitted", "text", false, 1);
+        sql_batch_add(batch, KV_UPSERT_SQL, p);
+    }
+    kv_batch_end(batch);
+    var poll = tcp::PollSet {};
+    tcp::watch(poll, tcp::completion_fd(), false);
+    if dd_db_submit(db, shard, 1, batch[..]) != 0 || tcp::wait(poll, 5000) <= 0 { return false; }
+    var out: u8[>..] = [];
+    if dd_db_poll(out) != -2 - shard { return false; }
+    var res = SqlResult {};
+    sqlp_reset(p);
+    if !sql_query(db, "SELECT version FROM state_floor WHERE singleton = 1", p, res)
+        || res.row_count != 1 || sql_cell_i64(res, 0, 0) != floor { return false; }
+    var enc: u8[>..] = [];
+    return state_kv_get(store, "worker", "STORE", "key", out, enc) == 1 && out[..] == VALUE;
 }
 
 fn benchmark() -> bool {
@@ -53,6 +80,8 @@ fn benchmark() -> bool {
     report("in-memory KV put (8 per commit)", grouped_start, writes);
     let latest = store.shard_versions[idx];
     if latest != before + writes * 2 || store.group_commits != writes / 8 { return false; }
+
+    if !check_batch(store.shard_dbs[idx], idx, latest) { return false; }
 
     // A group with a failed second write must roll back the first write
     // and its version update. Inject a conflict inside this temporary DB.

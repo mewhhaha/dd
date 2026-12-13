@@ -585,7 +585,7 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
         queue_fetch(cidx, worker_idx, full_url, req);
         return;
     }
-    drain_fetches();
+    if !w.scriptw || w.bindings_len > 0 { drain_fetches(); }
 
     // 3. Invoke JS or pure-Wasm worker.
     var st: i64 = 200;
@@ -697,6 +697,7 @@ fn route_private(cidx: i64, req: const HttpRequest&) {
         pool_flush_write(g_pool, cidx);
         return;
     }
+    if !ascii_starts_with(path, "/v1/invoke/") { drain_fetches(); }
     if m == "GET" && path == "/v1/admin/status" {
         var body: u8[>..] = [];
         write_admin_status_json(body);
@@ -957,7 +958,8 @@ fn process_connection_input(cidx: i64) {
     }
     var req = HttpRequest {};
     loop {
-        if !g_pool.conns[cidx].active || g_pool.conns[cidx].mode != CONN_HTTP { break; }
+        if !g_pool.conns[cidx].active || g_pool.conns[cidx].mode != CONN_HTTP
+            || g_pool.conns[cidx].fetch_pending || g_pool.conns[cidx].close_after_write { break; }
         let raw = pool_slot_slice(g_pool, g_pool.conns[cidx].in_slot);
         if raw.len == 0 { break; }
         let rc = http_parse_request(raw, g_srv.max_body_bytes, req);
@@ -968,21 +970,25 @@ fn process_connection_input(cidx: i64) {
             pool_flush_write(g_pool, cidx);
             break;
         }
-        pool_slot_consume(g_pool, g_pool.conns[cidx].in_slot, req.consumed);
         if g_pool.conns[cidx].role == ROLE_PRIVATE {
-            drain_fetches();
             route_private(cidx, req);
         } else {
             route_public(cidx, req);
-            // Preserve HTTP pipelining order before parsing another request.
-            if g_pool.conns[cidx].active && g_pool.slots[g_pool.conns[cidx].in_slot].len > 0 {
-                drain_fetches();
-            }
         }
-        if g_pool.conns[cidx].active && g_pool.conns[cidx].mode == CONN_WS {
+        if !g_pool.conns[cidx].active || g_pool.conns[cidx].fetch_deferred { break; }
+        pool_slot_consume(g_pool, g_pool.conns[cidx].in_slot, req.consumed);
+        if g_pool.conns[cidx].mode == CONN_WS {
             pool_pump_ws_frames(g_pool, cidx);
             break;
         }
+    }
+    // A client may finish sending before we have answered its pipeline.
+    // Only close once no complete request remains and the output drains.
+    let conn = g_pool.conns[cidx];
+    if conn.active && conn.eof && !conn.fetch_deferred &&
+        (!conn.fetch_pending || g_pool.slots[conn.in_slot].len == 0) {
+        g_pool.conns[cidx].close_after_write = true;
+        if !conn.fetch_pending { pool_flush_write(g_pool, cidx); }
     }
 }
 
@@ -1002,6 +1008,7 @@ fn main() {
         return;
     }
     rt_restore_from_storage();
+    init_fetches();
 
     g_srv.public_listener = tcp::listen(g_srv.bind_public[..]);
     if g_srv.public_listener < 0 {
@@ -1033,11 +1040,25 @@ fn main() {
     read_tmp.resize(65536, 0);
     loop {
         if process::interrupted() { break; }
+        // Retry buffered requests in order before admitting more socket input.
+        if g_fetch.buffered.len > 0 && !fetch_full() {
+            var n: i64 = 0;
+            while n < g_fetch.buffered.len && !fetch_full() {
+                let idx = g_fetch.buffered[n];
+                n += 1;
+                g_pool.conns[idx].fetch_deferred = false;
+                process_connection_input(idx);
+            }
+            for i in n..g_fetch.buffered.len { g_fetch.buffered[i - n] = g_fetch.buffered[i]; }
+            g_fetch.buffered.resize(g_fetch.buffered.len - n, 0);
+            pump_fetches();
+        }
         tcp::reset(poll);
+        tcp::watch(poll, g_fetch.fd, false);
         tcp::watch(poll, g_srv.public_listener, false);
         tcp::watch(poll, g_srv.private_listener, false);
         pool_watch(g_pool, poll);
-        let poll_ms: i64 = 250;
+        let poll_ms: i64 = if g_fetch.buffered.len > 0 && !fetch_full() { 0 } else { 250 };
         let n = tcp::wait(poll, poll_ms);
         if process::interrupted() { break; }
         if n < 0 { write_stderr("poll failed\n"); break; }
@@ -1045,6 +1066,10 @@ fn main() {
             let flags = tcp::ready(poll, i);
             if flags == 0 { continue; }
             let h = poll.handles[i];
+            if h == g_fetch.fd {
+                let _fd = tcp::completion_fd();
+                continue;
+            }
             if h == g_srv.public_listener {
                 accept_all(g_srv.public_listener, ROLE_PUBLIC);
                 continue;
@@ -1055,6 +1080,8 @@ fn main() {
             }
             let cidx = pool_find_by_handle(g_pool, h);
             if cidx < 0 { continue; }
+            // WebSocket callbacks may invoke the synchronous storage API.
+            if g_pool.conns[cidx].mode == CONN_WS { drain_fetches(); }
             if (flags & tcp::WRITE) != 0 {
                 pool_flush_write(g_pool, cidx);
             }
@@ -1072,20 +1099,21 @@ fn main() {
                         break;
                     }
                 }
-                if g_pool.conns[cidx].active && g_pool.slots[g_pool.conns[cidx].in_slot].len > 0 {
+                if closed { g_pool.conns[cidx].eof = true; }
+                if closed || g_pool.slots[g_pool.conns[cidx].in_slot].len > 0 {
                     process_connection_input(cidx);
                 }
-                if closed && g_pool.conns[cidx].active {
-                    drain_fetches();
+                if closed && g_pool.conns[cidx].active && g_pool.conns[cidx].mode == CONN_WS {
                     pool_close_conn(g_pool, cidx);
                 }
             }
         }
-        drain_fetches();
+        pump_fetches();
         if g_srv.shutting_down { break; }
     }
 
     // Graceful shutdown: checkpoint Turso stores and close listeners.
+    drain_fetches();
     var cp_out: u8[>..] = [];
     let _cp = storage_checkpoint_json(g_storage, cp_out);
     tcp::close(g_srv.public_listener);

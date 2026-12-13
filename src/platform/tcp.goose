@@ -72,3 +72,6 @@ fn ready(set: const PollSet&, i: i64) -> i64 { set.fds[i] >> 48 }
 const READ: i64 = 1;
 const WRITE: i64 = 4;
 const CLOSED: i64 = 8 | 16 | 32;
+
+// Drain notifications before polling the worker and SQL completion queues.
+extern fn completion_fd() -> i64 = "dd_completion_fd";

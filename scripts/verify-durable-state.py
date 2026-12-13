@@ -5,6 +5,8 @@ import argparse
 from contextlib import closing, ExitStack
 import http.client
 import signal
+import select
+import sys
 import json
 import os
 from pathlib import Path
@@ -88,6 +90,47 @@ def parallel_round(server, public, private, method, present):
         assert int(counters["dd_scriptw_parallel_requests"]) > 1, counters
 
 
+def blocked_commit(public, directory):
+    # For parallel.STATE, key 1 is on another shard than key 0. Warm both.
+    with ExitStack() as stack:
+        def send(key, value=None):
+            client = stack.enter_context(closing(http.client.HTTPConnection(
+                "127.0.0.1", public, timeout=5)))
+            client.request("GET" if value is None else "PUT", "/", value,
+                           {"Host": "parallel.example.com", "X-Key": key})
+            return client
+
+        def check(client, expected):
+            response = client.getresponse()
+            body = response.read()
+            assert response.status == 200 and json.loads(body)["value"] == expected, body
+
+        check(send("1", "other"), "other")
+        check(send("0"), "value-0")
+        waiting = directory / "sync-waiting"
+        (directory / "hold-sync").touch()
+        writer = send("0", "committing")
+        deadline = time.monotonic() + 5
+        while not waiting.exists():
+            assert time.monotonic() < deadline, "shard did not reach fsync"
+            time.sleep(0.001)
+        try:
+            reads = [send("0")]
+            check(send("1"), "other")
+            # Fill the remaining slots, then exceed capacity. A probe must
+            # still get a response and no same-shard read may overtake PUT.
+            reads.extend(send("0") for _ in range(9))
+            assert request(public, "/healthz")["ok"]
+            assert not select.select([c.sock for c in [writer, *reads]], [], [], 0)[0]
+        finally:
+            waiting.unlink()
+        check(writer, "committing")
+        for client in reads:
+            check(client, "committing")
+        check(send("0", "value-0"), "value-0")
+    print("PASS: another shard and health probes progressed during a blocked commit")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", type=Path, default=Path("out/dd_server"))
@@ -122,6 +165,12 @@ export default {
     with tempfile.TemporaryDirectory(prefix="dd-crash-recovery-") as directory:
         with open(Path(directory) / "server.log", "w+") as log:
             server = None
+            sync_env = {}
+            if sys.platform == "linux":
+                fixture = Path(__file__).resolve().parents[1] / "tests" / "hold-shard-sync.c"
+                library = Path(directory) / "hold-shard-sync.so"
+                subprocess.run(["cc", "-shared", "-fPIC", str(fixture), "-o", str(library)], check=True)
+                sync_env = {"LD_PRELOAD": str(library)}
             try:
                 for generation in range(5):
                     server = subprocess.Popen(
@@ -129,7 +178,7 @@ export default {
                          "--bind-private-addr", f"127.0.0.1:{private_port}",
                          "--private-token", "crash-recovery-probe"],
                         cwd=directory, stdout=log, stderr=log,
-                        env={**os.environ, "DD_OTEL_ENABLED": "false",
+                        env={**os.environ, **(sync_env if generation == 0 else {}), "DD_OTEL_ENABLED": "false",
                              "DD_DATA_DIR": str(Path(directory) / "data"),
                              "DD_SCRIPTW_THREADS": "3" if generation != 1 else "1"},
                     )
@@ -182,6 +231,8 @@ export default {
                                        "bindings": [{"type": "kv", "binding": "STATE"}]},
                         })
                         parallel_round(server, public_port, private_port, "PUT", True)
+                        if sync_env:
+                            blocked_commit(public_port, Path(directory))
                     elif generation == 1:
                         parallel_round(server, public_port, private_port, "GET", True)
                         parallel_round(server, public_port, private_port, "DELETE", False)

@@ -83,13 +83,26 @@ root struct SqlResult {
 }
 
 fn sql_query(db: i64, sql: const u8[:], p: SqlParams&, res: SqlResult&) -> bool {
-    res.row_count = 0;
-    res.col_count = 0;
     res.raw.clear();
-    res.cells.clear();
     let rc = dd_db_query(db, sql, sqlp_finish(p), res.raw);
     if rc < 0 { return false; }
-    if res.raw.len < 8 { return true; }
+    return sql_decode(res);
+}
+
+fn sql_batch_next(data: const u8[:], off: i64&, res: SqlResult&) -> bool {
+    if off + 4 > data.len { return false; }
+    let size: i64 = get_u32_le(data, off);
+    off += 4;
+    if off + size > data.len { return false; }
+    res.raw.clear();
+    res.raw.append(data[off..off + size]);
+    off += size;
+    return sql_decode(res);
+}
+
+fn sql_decode(res: SqlResult&) -> bool {
+    res.cells.clear();
+    if res.raw.len < 8 { return false; }
     res.row_count = get_u32_le(res.raw[..], 0);
     res.col_count = get_u32_le(res.raw[..], 4);
     var off: i64 = 8;
@@ -582,10 +595,7 @@ fn state_kv_get(st: DdStorage&, worker: const u8[:], binding: const u8[:], key: 
     if db < 0 { return -1; }
     var p = SqlParams {};
     var res = SqlResult {};
-    sqlp_reset(p);
-    sqlp_text(p, worker);
-    sqlp_text(p, binding);
-    sqlp_text(p, key);
+    kv_params(p, worker, binding, key);
     if !sql_query(db, "SELECT value, encoding, deleted FROM worker_kv WHERE worker = ? AND binding = ? AND key = ?", p, res) {
         return -1;
     }
@@ -615,21 +625,50 @@ fn kv_group_begin(st: DdStorage&, shard: i64) -> KvGroup {
     return KvGroup { shard: shard, db: db };
 }
 
+// A batch reserves consecutive versions inside its write transaction.
+// The final parameter counts backwards from that floor, ending at zero.
+const KV_UPSERT_SQL: const u8[:] = "INSERT INTO worker_kv (worker, binding, key, value, encoding, deleted, version) VALUES (?, ?, ?, ?, ?, ?, (SELECT version FROM state_floor WHERE singleton = 1) - ?) ON CONFLICT(worker, binding, key) DO UPDATE SET value = excluded.value, encoding = excluded.encoding, deleted = excluded.deleted, version = excluded.version WHERE excluded.version > worker_kv.version";
+
+fn kv_params(p: SqlParams&, worker: const u8[:], binding: const u8[:], key: const u8[:]) {
+    sqlp_reset(p);
+    sqlp_text(p, worker);
+    sqlp_text(p, binding);
+    sqlp_text(p, key);
+}
+
+fn kv_write_params(p: SqlParams&, val: const u8[:], enc: const u8[:], deleted: bool, remaining: i64) {
+    sqlp_blob(p, val);
+    sqlp_text(p, enc);
+    sqlp_i64(p, if deleted { 1 } else { 0 });
+    sqlp_i64(p, remaining);
+}
+
+fn sql_batch_add(batch: u8[>..]&, sql: const u8[:], p: SqlParams&) {
+    put_bytes_u32(batch, sql);
+    put_bytes_u32(batch, sqlp_finish(p));
+}
+
+fn kv_batch_begin(batch: u8[>..]&, floor: i64, count: i64) {
+    var p = SqlParams {};
+    sqlp_i64(p, floor);
+    sqlp_i64(p, count);
+    sql_batch_add(batch, "UPDATE state_floor SET version = MAX(version, ?) + ? WHERE singleton = 1", p);
+}
+
+fn kv_batch_end(batch: u8[>..]&) {
+    var p = SqlParams {};
+    sql_batch_add(batch, "SELECT version FROM state_floor WHERE singleton = 1", p);
+}
+
 fn kv_group_write(st: DdStorage&, group: KvGroup&, worker: const u8[:], binding: const u8[:],
     key: const u8[:], val: const u8[:], enc: const u8[:], deleted: bool) {
     if group.failed { return; }
     let ver = shard_bump_floor(st, group.shard, group.db);
     if ver < 0 { group.failed = true; return; }
     var p = SqlParams {};
-    sqlp_reset(p);
-    sqlp_text(p, worker);
-    sqlp_text(p, binding);
-    sqlp_text(p, key);
-    sqlp_blob(p, val);
-    sqlp_text(p, enc);
-    sqlp_i64(p, if deleted { 1 } else { 0 });
-    sqlp_i64(p, ver);
-    let changed = dd_db_exec(group.db, "INSERT INTO worker_kv (worker, binding, key, value, encoding, deleted, version) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(worker, binding, key) DO UPDATE SET value = excluded.value, encoding = excluded.encoding, deleted = excluded.deleted, version = excluded.version WHERE excluded.version > worker_kv.version", sqlp_finish(p));
+    kv_params(p, worker, binding, key);
+    kv_write_params(p, val, enc, deleted, 0);
+    let changed = dd_db_exec(group.db, KV_UPSERT_SQL, sqlp_finish(p));
     if changed != 1 { group.failed = true; return; }
     group.count += 1;
 }

@@ -594,6 +594,19 @@ export default {
             for name in ("warm-a", "warm-b"):
                 run_cli(args.cli, priv_url, admin_token,
                         ["deploy", name, str(warm), "--scriptw", "--public", "--kv-binding", "STORE"])
+            # A half-close leaves all three pipelined requests outstanding.
+            # Both suspended KV writes must respond before the health probe.
+            with socket.create_connection(("127.0.0.1", pub_port), timeout=15) as conn:
+                conn.sendall(b"GET / HTTP/1.1\r\nHost: warm-a.example.com\r\nX-Value: first\r\n\r\n"
+                             b"GET / HTTP/1.1\r\nHost: warm-a.example.com\r\nX-Value: second\r\n\r\n"
+                             b"GET /healthz HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+                conn.shutdown(socket.SHUT_WR)
+                with conn.makefile("rb") as stream:
+                    for expected in [b"line\n1\nfirst", b"line\n1\nsecond", b'{"ok":true}']:
+                        assert stream.readline().startswith(b"HTTP/1.1 200 ")
+                        headers = http.client.parse_headers(stream)
+                        assert stream.read(int(headers["Content-Length"])) == expected
+
             for name, value in [("warm-a", "one"), ("warm-b", "two"), ("warm-a", "three")]:
                 st, _, body = http_req(pub_port, "GET", "/", {"Host": name + ".example.com", "X-Value": value})
                 assert (st, body) == (200, b"line\n1\n" + value.encode()), (st, body)
@@ -635,17 +648,6 @@ export default {
             payload = ("α\x00\n\\\"猫" * 2048).encode()
             st, hdrs, body = http_req(pub_port, "POST", "/echo", {"Host": "compiled-router.example.com"}, payload)
             assert st == 200 and hdrs["content-type"] == "text/plain" and body == payload, (st, hdrs, len(body))
-
-            # A second request on the same connection must not overtake a
-            # suspended fetch, even if it is served by the health endpoint.
-            with socket.create_connection(("127.0.0.1", pub_port), timeout=15) as conn:
-                conn.sendall(b"GET /first HTTP/1.1\r\nHost: compiled-router.example.com\r\n\r\n"
-                             b"GET /healthz HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
-                with conn.makefile("rb") as stream:
-                    for expected in [b"/first", b'{"ok":true}']:
-                        assert stream.readline().startswith(b"HTTP/1.1 200 ")
-                        headers = http.client.parse_headers(stream)
-                        assert stream.read(int(headers["Content-Length"])) == expected
 
             print("PASS 6/10: wtime Wasm ABI, Scriptw async fetch, KV, and deployment validation")
 

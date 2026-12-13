@@ -7,7 +7,9 @@ use super::{
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::Duration;
+use tokio::runtime::Handle;
 use wtime_aot_host::{Caller, Error, Val};
 
 use turso::{Builder, Connection, Database, Value};
@@ -26,6 +28,8 @@ struct DbHandle {
 pub struct Runtime {
     db: DbTable,
     rt: tokio::runtime::Runtime,
+    tx: mpsc::SyncSender<Completion>,
+    rx: mpsc::Receiver<Completion>,
 }
 
 impl Runtime {
@@ -35,7 +39,10 @@ impl Runtime {
             .enable_all()
             .build()
             .map_err(|e| host_err(format!("Turso runtime init: {e}")))?;
+        let (tx, rx) = mpsc::sync_channel(8);
         Ok(Self {
+            tx,
+            rx,
             db: DbTable::new(),
             rt,
         })
@@ -88,112 +95,6 @@ impl DbTable {
         }
     }
 
-    pub fn exec(
-        &mut self,
-        rt: &tokio::runtime::Runtime,
-        handle: i64,
-        sql: &str,
-        params_raw: &[u8],
-    ) -> i64 {
-        self.last_error.clear();
-        let Some(entry) = self.handles.get(&handle) else {
-            self.last_error = format!("invalid db handle {handle}");
-            return -1;
-        };
-        let conn = &entry.conn;
-        for attempt in 0..MAX_BUSY_ATTEMPTS {
-            // Turso consumes the parameters. Decode again only on a retry.
-            let params = match decode_params(params_raw) {
-                Ok(p) => p,
-                Err(err) => {
-                    self.last_error = err;
-                    return -1;
-                }
-            };
-            let res = rt.block_on(async { conn.prepare_cached(sql).await?.execute(params).await });
-            match res {
-                Ok(changed) => return changed as i64,
-                Err(err) => {
-                    let msg = err.to_string();
-                    if is_busy_or_locked(&msg) && attempt + 1 < MAX_BUSY_ATTEMPTS {
-                        std::thread::sleep(Duration::from_millis(
-                            BUSY_BACKOFF_BASE_MS * u64::from(attempt + 1),
-                        ));
-                        continue;
-                    }
-                    self.last_error = msg.clone();
-                    if is_busy_or_locked(&msg) {
-                        return -2;
-                    }
-                    if is_constraint(&msg) {
-                        return -3;
-                    }
-                    return -1;
-                }
-            }
-        }
-        -2
-    }
-
-    pub fn query(
-        &mut self,
-        rt: &tokio::runtime::Runtime,
-        handle: i64,
-        sql: &str,
-        params_raw: &[u8],
-    ) -> Result<(i64, Vec<u8>), i64> {
-        self.last_error.clear();
-        let Some(entry) = self.handles.get(&handle) else {
-            self.last_error = format!("invalid db handle {handle}");
-            return Err(-1);
-        };
-        let conn = &entry.conn;
-        for attempt in 0..MAX_BUSY_ATTEMPTS {
-            // Turso consumes the parameters. Decode again only on a retry.
-            let params = match decode_params(params_raw) {
-                Ok(p) => p,
-                Err(err) => {
-                    self.last_error = err;
-                    return Err(-1);
-                }
-            };
-            let res = rt.block_on(async {
-                let mut rows = conn.prepare_cached(sql).await?.query(params).await?;
-                let col_count = rows.column_count();
-                let mut framed = Vec::with_capacity(64);
-                framed.extend_from_slice(&0u32.to_le_bytes());
-                framed.extend_from_slice(&(col_count as u32).to_le_bytes());
-                let mut count = 0u32;
-                while let Some(row) = rows.next().await? {
-                    for i in 0..col_count {
-                        encode_value(&mut framed, &row.get_value(i)?);
-                    }
-                    count += 1;
-                }
-                framed[..4].copy_from_slice(&count.to_le_bytes());
-                Ok::<_, turso::Error>((i64::from(count), framed))
-            });
-            match res {
-                Ok(result) => return Ok(result),
-                Err(err) => {
-                    let msg = err.to_string();
-                    if is_busy_or_locked(&msg) && attempt + 1 < MAX_BUSY_ATTEMPTS {
-                        std::thread::sleep(Duration::from_millis(
-                            BUSY_BACKOFF_BASE_MS * u64::from(attempt + 1),
-                        ));
-                        continue;
-                    }
-                    self.last_error = msg.clone();
-                    if is_busy_or_locked(&msg) {
-                        return Err(-2);
-                    }
-                    return Err(-1);
-                }
-            }
-        }
-        Err(-2)
-    }
-
     pub fn checkpoint(&mut self, rt: &tokio::runtime::Runtime, handle: i64) -> i64 {
         self.last_error.clear();
         let Some(entry) = self.handles.get(&handle) else {
@@ -219,6 +120,109 @@ impl DbTable {
 
     pub fn close(&mut self, handle: i64) {
         self.handles.remove(&handle);
+    }
+}
+
+// A batch borrows the connection exclusively until Goose takes its result.
+// Each statement carries its own parameter frame. Read batches return all
+// row sets. Write batches require one changed row per mutation and finish
+// with one query whose result is published only after COMMIT.
+struct Completion {
+    token: i64,
+    id: i64,
+    handle: DbHandle,
+    result: Result<Vec<u8>, String>,
+}
+
+fn frame<'a>(input: &mut &'a [u8]) -> Result<&'a [u8], String> {
+    let (size, rest) = input.split_at_checked(4).ok_or("missing frame size")?;
+    let size = u32::from_le_bytes(size.try_into().unwrap()) as usize;
+    let (bytes, rest) = rest.split_at_checked(size).ok_or("short frame")?;
+    *input = rest;
+    Ok(bytes)
+}
+
+// A busy retry needs fresh parameters because Turso consumes the vector.
+fn retry<T>(
+    raw: &[u8],
+    mut run: impl FnMut(Vec<Value>) -> Result<T, turso::Error>,
+) -> Result<T, String> {
+    for attempt in 1..=MAX_BUSY_ATTEMPTS {
+        match run(decode_params(raw)?) {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                let msg = err.to_string();
+                if attempt == MAX_BUSY_ATTEMPTS || !is_busy_or_locked(&msg) {
+                    return Err(msg);
+                }
+                std::thread::sleep(Duration::from_millis(
+                    BUSY_BACKOFF_BASE_MS * u64::from(attempt),
+                ));
+            }
+        }
+    }
+    unreachable!()
+}
+
+impl DbHandle {
+    fn exec(&self, rt: &Handle, sql: &str, raw: &[u8]) -> Result<i64, String> {
+        retry(raw, |params| {
+            rt.block_on(async {
+                let count = self.conn.prepare_cached(sql).await?.execute(params).await?;
+                Ok(count as i64)
+            })
+        })
+    }
+
+    fn query(&self, rt: &Handle, sql: &str, raw: &[u8]) -> Result<(i64, Vec<u8>), String> {
+        retry(raw, |params| {
+            rt.block_on(async {
+                let mut rows = self.conn.prepare_cached(sql).await?.query(params).await?;
+                let col_count = rows.column_count();
+                let mut framed = Vec::with_capacity(64);
+                framed.extend_from_slice(&0u32.to_le_bytes());
+                framed.extend_from_slice(&(col_count as u32).to_le_bytes());
+                let mut count = 0u32;
+                while let Some(row) = rows.next().await? {
+                    for i in 0..col_count {
+                        encode_value(&mut framed, &row.get_value(i)?);
+                    }
+                    count += 1;
+                }
+                framed[..4].copy_from_slice(&count.to_le_bytes());
+                Ok::<_, turso::Error>((i64::from(count), framed))
+            })
+        })
+    }
+
+    fn batch(&self, rt: &Handle, write: bool, mut input: &[u8]) -> Result<Vec<u8>, String> {
+        if write {
+            self.exec(rt, "BEGIN IMMEDIATE", &[])?;
+        }
+        let result = (|| {
+            let mut out = Vec::new();
+            while !input.is_empty() {
+                let sql = std::str::from_utf8(frame(&mut input)?).map_err(|e| e.to_string())?;
+                let params = frame(&mut input)?;
+                if write && !input.is_empty() {
+                    if self.exec(rt, sql, params)? != 1 {
+                        return Err("expected one changed row".into());
+                    }
+                } else {
+                    let (_, rows) = self.query(rt, sql, params)?;
+                    out.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+                    out.extend(rows);
+                }
+            }
+            if write {
+                self.exec(rt, "COMMIT", &[])?;
+            }
+            Ok(out)
+        })();
+        if write && result.is_err() {
+            let _ = self.exec(rt, "ROLLBACK", &[]);
+        }
+        result
     }
 }
 
@@ -337,6 +341,58 @@ pub(super) fn dispatch(
     args: &[Val],
 ) -> Result<Out, Error> {
     match name {
+        "dd_db_submit" => {
+            let id = arg_i64(args, 0)?;
+            let token = arg_i64(args, 1)?;
+            let write = arg_i64(args, 2)? != 0;
+            let (ptr, len) = read_slice_arg(args, 3, true)?;
+            let input = read_mem(caller, ptr, len)?;
+            let notify = super::wake::notifier(caller)?;
+            let state = runtime(caller)?;
+            let Some(handle) = state.db.handles.remove(&id) else {
+                return Ok(Out::Int(-1));
+            };
+            let tx = state.tx.clone();
+            let rt = state.rt.handle().clone();
+            state.rt.spawn_blocking(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    handle.batch(&rt, write, &input)
+                }))
+                .unwrap_or_else(|_| {
+                    let _ = handle.exec(&rt, "ROLLBACK", &[]);
+                    Err("Turso batch panicked".into())
+                });
+                if tx
+                    .send(Completion {
+                        token,
+                        id,
+                        handle,
+                        result,
+                    })
+                    .is_ok()
+                {
+                    notify.signal();
+                }
+            });
+            Ok(Out::Int(0))
+        }
+        "dd_db_poll" => {
+            let state = runtime(caller)?;
+            let Ok(done) = state.rx.try_recv() else {
+                return Ok(Out::Int(-1));
+            };
+            state.db.handles.insert(done.id, done.handle);
+            match done.result {
+                Ok(bytes) => {
+                    reserve_and_append(caller, arg_u64(args, 0)?, &bytes, true)?;
+                    Ok(Out::Int(done.token))
+                }
+                Err(err) => {
+                    state.db.last_error = err;
+                    Ok(Out::Int(-2 - done.token))
+                }
+            }
+        }
         "dd_db_open" => {
             let (ptr, len) = read_slice_arg(args, 0, args.len() > 1)?;
             let bytes = read_mem(caller, ptr, len)?;
@@ -353,22 +409,36 @@ pub(super) fn dispatch(
             let params_bytes = read_mem(caller, p_ptr, p_len)?;
             let sql = String::from_utf8_lossy(&sql_bytes);
             let state = runtime(caller)?;
-            if name == "dd_db_exec" {
-                return Ok(Out::Int(state.db.exec(
-                    &state.rt,
-                    handle,
-                    &sql,
-                    &params_bytes,
-                )));
-            }
-            let header = arg_u64(args, 5)?;
-            let res = state.db.query(&state.rt, handle, &sql, &params_bytes);
-            match res {
+            state.db.last_error.clear();
+            let Some(db) = state.db.handles.get(&handle) else {
+                state.db.last_error = format!("invalid db handle {handle}");
+                return Ok(Out::Int(-1));
+            };
+            let rt = state.rt.handle();
+            let result = if name == "dd_db_exec" {
+                db.exec(rt, &sql, &params_bytes)
+                    .map(|count| (count, Vec::new()))
+            } else {
+                db.query(rt, &sql, &params_bytes)
+            };
+            match result {
                 Ok((count, framed)) => {
-                    reserve_and_append(caller, header, &framed, true)?;
+                    if !framed.is_empty() {
+                        reserve_and_append(caller, arg_u64(args, 5)?, &framed, true)?;
+                    }
                     Ok(Out::Int(count))
                 }
-                Err(code) => Ok(Out::Int(code)),
+                Err(msg) => {
+                    let code = if is_busy_or_locked(&msg) {
+                        -2
+                    } else if name == "dd_db_exec" && is_constraint(&msg) {
+                        -3
+                    } else {
+                        -1
+                    };
+                    state.db.last_error = msg;
+                    Ok(Out::Int(code))
+                }
             }
         }
         "dd_db_checkpoint" => {

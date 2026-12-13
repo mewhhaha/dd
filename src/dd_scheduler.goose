@@ -1,6 +1,5 @@
-// One poll turn admits at most one request per socket to a group. The server
-// drains the group before deploying or reusing a connection. JS runs in
-// parallel, while Goose alone owns routing, storage, and socket writes.
+// Each slot owns one suspended invocation. Only the Goose event loop touches
+// sockets, worker metadata and the per-shard queues.
 import std;
 import base64;
 import dd_common;
@@ -9,53 +8,53 @@ import dd_conn;
 import dd_worker;
 import dd_storage;
 import scriptw.host;
+import turso.host;
+import platform.tcp;
 
 const SCRIPTW_SLOTS: i64 = 8;
 const SCRIPTW_INPUT_LIMIT: i64 = 8 << 20;
+const FETCH_FREE: i64 = 0;
+const FETCH_JS: i64 = 1;
+const FETCH_WAIT: i64 = 2;
+const FETCH_IO: i64 = 3;
 
 struct FetchJob {
     worker: i64 = -1,
     conn: i64 = -1,
     head: bool = false,
     keep: bool = false,
-    input: Span = Span {},
-    status: i64 = 0,
-    done: bool = false,
-}
-
-struct PendingWrite {
-    slot: i64 = -1,
+    state: i64 = FETCH_FREE,
+    request_bytes: i64 = 0,
+    overlapped: bool = false,
     shard: i64 = -1,
-    binding: Span = Span {},
-    key: Span = Span {},
-    value: Span = Span {},
-    deleted: bool = false,
+    op: i64 = 0,
+    order: i64 = 0,
+    position: i64 = 0,
+    same_read: bool = false,
+    binding_len: i64 = 0,
+    key_end: i64 = 0,
 }
 
 root struct FetchQueue {
     jobs: FetchJob[>..] = [],
-    input: u8[>..] = [],
-    writes: PendingWrite[>..] = [],
-    bytes: u8[>..] = [],
+    busy: bool[32] = [false; 32],
+    active: i64 = 0,
+    sequence: i64 = 0,
+    fd: i64 = -1,
+    buffered: i64[>..] = [],
+    input_bytes: i64 = 0,
     parallel_requests: i64 = 0,
 }
 
 var g_fetch = FetchQueue {};
+var g_pending = ConnPool {};
 
-fn queue_fetch(cidx: i64, worker: i64, url: const u8[:], req: const HttpRequest&) {
-    let head = req.method[..] == "HEAD";
-    let start = g_fetch.input.len;
-    if !scriptw_request(req, req.method[..], url, g_fetch.input) {
-        g_fetch.input.resize(start, 0);
-        send_error(cidx, ERR_BAD_REQUEST, "invalid request header", head, req.keep_alive);
-        return;
+fn init_fetches() {
+    g_fetch.fd = tcp::completion_fd();
+    for _ in SCRIPTW_SLOTS {
+        g_fetch.jobs.push(FetchJob {});
+        let _slot = pool_alloc_slot(g_pending, 256);
     }
-    g_rt.workers[worker].reuse_count += 1;
-    g_fetch.jobs.push(FetchJob {
-        worker: worker, conn: cidx, head: head, keep: req.keep_alive,
-        input: Span { off: start, len: g_fetch.input.len - start }
-    });
-    if g_fetch.jobs.len == SCRIPTW_SLOTS || g_fetch.input.len >= SCRIPTW_INPUT_LIMIT { drain_fetches(); }
 }
 
 fn finish_fetch(job: FetchJob, op: i64, result: const u8[:], logs: const u8[:], errors: const u8[:]) {
@@ -84,113 +83,227 @@ fn finish_fetch(job: FetchJob, op: i64, result: const u8[:], logs: const u8[:], 
     pool_flush_write(g_pool, job.conn);
 }
 
-fn save_write_field(bytes: const u8[:]) -> Span {
-    let field = Span { off: g_fetch.bytes.len, len: bytes.len };
-    g_fetch.bytes.append(bytes);
-    return field;
+fn fetch_full() -> bool {
+    return g_fetch.active == SCRIPTW_SLOTS || g_fetch.input_bytes >= SCRIPTW_INPUT_LIMIT;
 }
 
-fn queue_write(slot: i64, binding: const u8[:], key: const u8[:], value: const u8[:], deleted: bool) {
-    let worker = g_fetch.jobs[slot].worker;
-    g_fetch.jobs[slot].status = -3; // resolve as failed unless COMMIT succeeds
-    if !rt_scriptw_bound(worker, binding) { return; }
-    let w = g_rt.workers[worker];
-    let name = g_rt.str_buf[w.name_off..w.name_off + w.name_len];
-    let shard = state_shard_index(name, binding, key);
-    let b = save_write_field(binding);
-    let k = save_write_field(key);
-    var v = Span {};
-    if !deleted { v = save_write_field(value); }
-    g_fetch.writes.push(PendingWrite { slot: slot, shard: shard, binding: b, key: k, value: v, deleted: deleted });
+// Deferred sockets are excluded from poll until their turn. They retain
+// their input and connection index, including any pipelined requests.
+fn defer_fetch(cidx: i64) {
+    g_pool.conns[cidx].fetch_deferred = true;
+    g_fetch.buffered.push(cidx);
 }
 
-// Every slot has reached a suspension or finished. Reads in this round have
-// observed the previous commit. Apply writes in admission order per shard.
-fn commit_fetch_writes() {
-    for i in g_fetch.writes.len {
-        let shard = g_fetch.writes[i].shard;
-        if shard < 0 { continue; }
-        var group = kv_group_begin(g_storage, shard);
-        for j in i..g_fetch.writes.len {
-            let item = g_fetch.writes[j];
-            if item.shard != shard { continue; }
-            let w = g_rt.workers[g_fetch.jobs[item.slot].worker];
-            kv_group_write(g_storage, group, g_rt.str_buf[w.name_off..w.name_off + w.name_len],
-                g_fetch.bytes[item.binding.off..item.binding.off + item.binding.len],
-                g_fetch.bytes[item.key.off..item.key.off + item.key.len],
-                g_fetch.bytes[item.value.off..item.value.off + item.value.len],
-                if item.deleted { "json" } else { "text" }, item.deleted);
-        }
-        let ok = kv_group_finish(g_storage, group);
-        for j in i..g_fetch.writes.len {
-            let item = g_fetch.writes[j];
-            if item.shard != shard { continue; }
-            if ok { g_fetch.jobs[item.slot].status = -4; }
-            g_fetch.writes[j].shard = -1;
+fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], errors: const u8[:]) {
+    let job = g_fetch.jobs[slot];
+    g_fetch.jobs[slot] = FetchJob {};
+    g_fetch.active -= 1;
+    g_fetch.input_bytes -= job.request_bytes;
+    g_pool.conns[job.conn].fetch_pending = false;
+    finish_fetch(job, op, result, logs, errors);
+    let conn = g_pool.conns[job.conn];
+    if conn.active && !conn.close_after_write && g_pool.slots[conn.in_slot].len > 0 {
+        defer_fetch(job.conn);
+    }
+}
+
+fn submit_fetch(slot: i64, wasm: const u8[:], input: const u8[:], status: i64) {
+    g_fetch.jobs[slot].state = FETCH_JS;
+    if dd_scriptw_submit(slot, wasm, input, status) != 0 {
+        complete_fetch(slot, -1, "Scriptw worker unavailable", "", "");
+    }
+}
+
+fn queue_fetch(cidx: i64, worker: i64, url: const u8[:], req: const HttpRequest&) {
+    if fetch_full() {
+        // Leave the request bytes on this socket. Other ready connections
+        // (including health probes) can still make progress at capacity.
+        defer_fetch(cidx);
+        return;
+    }
+    let head = req.method[..] == "HEAD";
+    var input: u8[>..] = [];
+    if !scriptw_request(req, req.method[..], url, input) {
+        send_error(cidx, ERR_BAD_REQUEST, "invalid request header", head, req.keep_alive);
+        return;
+    }
+    // Give the first slot to a background worker when parallelism is enabled.
+    var slot: i64 = if g_srv.parallel_scriptw { 1 } else { 0 };
+    while g_fetch.jobs[slot].state != FETCH_FREE { slot = (slot + 1) % SCRIPTW_SLOTS; }
+    g_fetch.jobs[slot] = FetchJob { worker: worker, conn: cidx, head: head, keep: req.keep_alive,
+        request_bytes: input.len, state: FETCH_JS };
+    g_fetch.active += 1;
+    g_fetch.input_bytes += input.len;
+    if g_fetch.active > 1 {
+        for i in SCRIPTW_SLOTS {
+            if g_fetch.jobs[i].state != FETCH_FREE && !g_fetch.jobs[i].overlapped {
+                g_fetch.jobs[i].overlapped = true;
+                g_fetch.parallel_requests += 1;
+            }
         }
     }
-    g_fetch.writes.clear();
-    g_fetch.bytes.clear();
+    g_pool.conns[cidx].fetch_pending = true;
+    g_rt.workers[worker].reuse_count += 1;
+    let w = g_rt.workers[worker];
+    submit_fetch(slot, g_rt.str_buf[w.wasm_off..w.wasm_off + w.wasm_len], input[..], 0);
 }
 
-fn drain_fetches() {
-    let count = g_fetch.jobs.len;
-    if count == 0 { return; }
-    if count > 1 { g_fetch.parallel_requests += count; }
-    var active = count;
-    var first = true;
+fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8[:]) {
+    if op < 0 { complete_fetch(slot, op, a, b, c); return; }
+    if op == 0 || op == 4 {
+        var reply: u8[>..] = [];
+        var rc: i64 = 0;
+        if op == 0 { base64::encode(reply, a); }
+        else if !base64::decode(reply, a) { rc = -2; }
+        submit_fetch(slot, "", reply[..], rc);
+        return;
+    }
+    var job = g_fetch.jobs[slot];
+    if !rt_scriptw_bound(job.worker, a) { submit_fetch(slot, "", "", -2); return; }
+    let w = g_rt.workers[job.worker];
+    job.shard = state_shard_index(g_rt.str_buf[w.name_off..w.name_off + w.name_len], a, b);
+    g_fetch.sequence += 1;
+    job.order = g_fetch.sequence;
+    job.op = op;
+    job.same_read = false;
+    job.state = FETCH_WAIT;
+    job.binding_len = a.len;
+    job.key_end = a.len + b.len;
+    pool_slot_append(g_pending, slot, a);
+    pool_slot_append(g_pending, slot, b);
+    if op == 2 { pool_slot_append(g_pending, slot, c); }
+    g_fetch.jobs[slot] = job;
+}
+
+// Preserve bridge arrival order. Only consecutive operations of the same
+// kind can share a batch, so a read never crosses a pending mutation.
+fn next_waiter(shard: i64) -> i64 {
+    var first: i64 = -1;
+    for i in SCRIPTW_SLOTS {
+        let job = g_fetch.jobs[i];
+        if job.state == FETCH_WAIT && job.shard == shard &&
+            (first < 0 || job.order < g_fetch.jobs[first].order) { first = i; }
+    }
+    return first;
+}
+
+fn start_batch(shard: i64) -> bool {
+    var slot = next_waiter(shard);
+    let write = g_fetch.jobs[slot].op != 1;
+    var slots: i64[>..] = [];
+    while slot >= 0 && (g_fetch.jobs[slot].op != 1) == write {
+        g_fetch.jobs[slot].state = FETCH_IO;
+        g_fetch.jobs[slot].position = slots.len;
+        slots.push(slot);
+        slot = next_waiter(shard);
+    }
+    let db = ensure_state_shard(g_storage, shard);
+    var batch: u8[>..] = [];
+    if write { kv_batch_begin(batch, g_storage.shard_versions[shard], slots.len); }
+    var p = SqlParams {};
+    // Identical adjacent gets can share one observation of the row.
+    // Keep no cached values beyond this batch.
+    var prev: i64 = -1;
+    for i in slots {
+        let job = g_fetch.jobs[i];
+        let w = g_rt.workers[job.worker];
+        let data = pool_slot_slice(g_pending, i);
+        if !write && prev >= 0 && g_fetch.jobs[prev].worker == job.worker &&
+            g_fetch.jobs[prev].binding_len == job.binding_len && pool_slot_slice(g_pending, prev) == data {
+            g_fetch.jobs[i].same_read = true;
+            continue;
+        }
+        prev = i;
+        kv_params(p, g_rt.str_buf[w.name_off..w.name_off + w.name_len], data[..job.binding_len], data[job.binding_len..job.key_end]);
+        if write {
+            kv_write_params(p, data[job.key_end..], if job.op == 3 { "json" } else { "text" },
+                job.op == 3, slots.len - 1 - job.position);
+            sql_batch_add(batch, KV_UPSERT_SQL, p);
+        } else {
+            sql_batch_add(batch, "SELECT value FROM worker_kv WHERE worker = ? AND binding = ? AND key = ? AND deleted = 0", p);
+        }
+    }
+    for i in slots {
+        pool_slot_consume(g_pending, i, g_pending.slots[i].len);
+    }
+    if write { kv_batch_end(batch); }
+    if db < 0 || dd_db_submit(db, shard, if write { 1 } else { 0 }, batch[..]) < 0 {
+        finish_batch(shard, false, "");
+        return false;
+    }
+    g_fetch.busy[shard] = true;
+    return true;
+}
+
+fn finish_batch(shard: i64, ok: bool, data: const u8[:]) {
+    g_fetch.busy[shard] = false;
+    var slots: i64[8] = [0; 8];
+    var count: i64 = 0;
+    for i in SCRIPTW_SLOTS {
+        let job = g_fetch.jobs[i];
+        if job.state == FETCH_IO && job.shard == shard {
+            slots[job.position] = i;
+            count += 1;
+        }
+    }
+    var res = SqlResult {};
+    var off: i64 = 0;
+    if g_fetch.jobs[slots[0]].op != 1 {
+        let committed = ok && sql_batch_next(data, off, res) && res.row_count == 1 && res.col_count == 1;
+        if committed {
+            g_storage.shard_versions[shard] = sql_cell_i64(res, 0, 0);
+            g_storage.committed_commands += count;
+            if count > 1 { g_storage.group_commits += 1; }
+        }
+        for i in count { submit_fetch(slots[i], "", "", if committed { -4 } else { -3 }); }
+        return;
+    }
+    var found = false;
+    for i in count {
+        if !g_fetch.jobs[slots[i]].same_read {
+            found = ok && sql_batch_next(data, off, res) && res.row_count == 1 && res.col_count == 1;
+        }
+        if found {
+            submit_fetch(slots[i], "", sql_cell_bytes(res, 0, 0), 0);
+        } else {
+            submit_fetch(slots[i], "", "", -2);
+        }
+    }
+}
+
+fn pump_fetches() {
     var a: u8[>..] = [];
     var b: u8[>..] = [];
     var c: u8[>..] = [];
-    while active > 0 {
-        // Dispatch background slots before executing slot zero inline.
-        var op: i64 = -1;
-        for offset in count {
-            let slot = (offset + 1) % count;
-            let job = g_fetch.jobs[slot];
-            if job.done { continue; }
-            let w = g_rt.workers[job.worker];
-            let wasm = g_rt.str_buf[w.wasm_off..w.wasm_off + (if first { w.wasm_len } else { 0 })];
-            let input = g_fetch.input[job.input.off..job.input.off + job.input.len];
-            if slot == 0 {
-                a.clear(); b.clear(); c.clear();
-                op = dd_scriptw_step(wasm, input, job.status, a, b, c);
-            } else if dd_scriptw_submit(slot, wasm, input, job.status) != 0 {
-                send_error(job.conn, ERR_RUNTIME, "Scriptw worker unavailable", job.head, job.keep);
-                g_fetch.jobs[slot].done = true;
-                active -= 1;
-            }
+    while g_fetch.active > 0 {
+        a.clear(); b.clear(); c.clear();
+        let event = dd_scriptw_poll(a, b, c);
+        if event >= 0 {
+            handle_bridge(event / 8, event % 8 - 2, a[..], b[..], c[..]);
+            continue;
         }
-        first = false;
-        g_fetch.input.clear();
-        for slot in count {
-            let job = g_fetch.jobs[slot];
-            if job.done { continue; }
-            if slot != 0 {
-                a.clear(); b.clear(); c.clear();
-                op = dd_scriptw_collect(slot, a, b, c);
-            }
-            if op < 0 {
-                finish_fetch(job, op, a[..], b[..], c[..]);
-                g_fetch.jobs[slot].done = true;
-                active -= 1;
-                continue;
-            }
-            let off = g_fetch.input.len;
-            g_fetch.jobs[slot].status = 0;
-            if op == 2 || op == 3 {
-                queue_write(slot, a[..], b[..], c[..], op == 3);
-            } else if op == 0 {
-                base64::encode(g_fetch.input, a[..]);
-            } else if op == 4 {
-                if !base64::decode(g_fetch.input, a[..]) { g_fetch.jobs[slot].status = -2; }
-            } else {
-                let rc = rt_scriptw_kv(job.worker, op as! i32, a[..], b[..], c[..], g_fetch.input);
-                g_fetch.jobs[slot].status = rc;
-            }
-            g_fetch.jobs[slot].input = Span { off: off, len: g_fetch.input.len - off };
+        let done = dd_db_poll(a);
+        if done != -1 {
+            finish_batch(if done >= 0 { done } else { -2 - done }, done >= 0, a[..]);
+            continue;
         }
-        commit_fetch_writes();
+        var retry = false;
+        for i in SCRIPTW_SLOTS {
+            let job = g_fetch.jobs[i];
+            if job.state == FETCH_WAIT && !g_fetch.busy[job.shard] && !start_batch(job.shard) { retry = true; }
+        }
+        if !retry { break; }
     }
-    g_fetch.jobs.clear();
+}
+
+fn drain_fetches() {
+    var poll = tcp::PollSet {};
+    while g_fetch.active > 0 {
+        pump_fetches();
+        if g_fetch.active == 0 { break; }
+        tcp::reset(poll);
+        tcp::watch(poll, g_fetch.fd, false);
+        let _n = tcp::wait(poll, 250);
+        let _fd = tcp::completion_fd();
+    }
 }

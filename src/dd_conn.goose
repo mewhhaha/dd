@@ -21,6 +21,9 @@ struct ConnEntry {
     role: i64 = 0,          // 0 = public, 1 = private, >= 100 = dev worker_idx + 100
     mode: i64 = CONN_HTTP,
     close_after_write: bool = false,
+    fetch_pending: bool = false,
+    fetch_deferred: bool = false,
+    eof: bool = false,
     stream_id: i64 = 0,
     stream_req_chunked: bool = false,
     stream_req_done: bool = false,
@@ -391,6 +394,6 @@ fn pool_active_count(p: const ConnPool&) -> i64 {
 
 fn pool_watch(p: const ConnPool&, poll: tcp::PollSet&) {
     for conn in p.conns {
-        if conn.active { tcp::watch(poll, conn.handle, p.slots[conn.out_slot].len > 0); }
+        if conn.active && !conn.fetch_pending && !conn.fetch_deferred { tcp::watch(poll, conn.handle, p.slots[conn.out_slot].len > 0); }
     }
 }
