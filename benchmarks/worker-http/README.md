@@ -20,7 +20,9 @@ The runner deploys the same workers to the release's default JS runtime and to G
 
 [The KV worker](kv.js) reads or overwrites one hot key with a 32-byte value, alternating values between write rounds. The client checks every response and reads the key back after each write round. Output includes each round's requests per second, the median, and median server process CPU time per request in microseconds. The rates include Python client overhead, scheduling, HTTP, worker execution and any storage operations. They measure warm end-to-end throughput at the chosen concurrency. Use `--directory /dev/shm` to investigate filesystem effects separately.
 
-To isolate storage, run `./build.sh storage-bench && ./out/dd_storage_bench`. This measures elapsed time for checked reads and writes to one 32-byte value in an in-memory Turso database, including the Goose storage layer and host calls. The final untimed check simulates a writer with a stale version and verifies that the write advances the persisted version and becomes visible.
+To compare execution threads, run the eight-connection command with `DD_SCRIPTW_THREADS=1`, then with `DD_SCRIPTW_THREADS=2` or higher. One thread keeps grouped commits enabled and gives a baseline for thread scheduling overhead. The private metrics `dd_scriptw_parallel_requests` and `dd_kv_group_commits` show whether the server grouped requests and writes.
+
+To isolate storage, run `./build.sh storage-bench && ./out/dd_storage_bench`. This measures elapsed time for checked reads, individual writes and groups of eight writes to one 32-byte value in an in-memory Turso database, including the Goose storage layer and host calls. Untimed checks verify that a failed group rolls back and that a writer with a stale version can still advance the persisted floor and publish its update.
 
 ## Historical Rust dd and workerd comparison
 

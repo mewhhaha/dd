@@ -1,10 +1,12 @@
 //! Native execution for Scriptw-generated modules. The cache keeps compiled code
-//! and a reset instance for workers with replayable initialization.
+//! and per-slot reset instances for workers with replayable initialization.
 //! A suspension returns control to Goose for binding access.
 use super::{
     HostState, Out, arg_i64, arg_u64, get_mem, host_err, read_slice_arg, reserve_and_append,
 };
 use std::collections::VecDeque;
+use std::sync::{Arc, Weak, mpsc};
+use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use wtime_aot_host::{
     Caller, Config, Engine, Extern, HostSuspension, Instance, InstancePre, Linker, Memory, Module,
@@ -53,17 +55,87 @@ fn fd_write(mut c: Caller<'_, Guest>, fd: i32, vec: i32, n: i32, written: i32) -
     Ok(0)
 }
 
+type Program = Arc<InstancePre<Guest>>;
+type Outcome = (i64, [Vec<u8>; 3]);
+
 struct Compiled {
     bytes: Vec<u8>,
-    pre: InstancePre<Guest>,
-    ready: Option<Invocation>,
+    pre: Program,
 }
 
+// Only the server thread compiles code and touches Goose memory. The workers
+// share immutable instance plans. Stores and suspensions stay on one thread.
 pub(super) struct Runtime {
     engine: Engine,
     linker: Linker<Guest>,
     modules: VecDeque<Compiled>,
-    pending: Option<(Invocation, HostSuspension<i64>)>,
+    local: Executor,
+    workers: Vec<Worker>,
+    slots: Vec<Slot>,
+    parallelism: usize,
+}
+
+struct Executor {
+    ready: VecDeque<(Weak<InstancePre<Guest>>, Invocation)>,
+    capacity: usize,
+    pending: Option<(Program, Invocation, HostSuspension<i64>)>,
+}
+
+const SLOTS: usize = 8;
+
+struct Job {
+    slot: usize,
+    program: Option<Program>,
+    input: Vec<u8>,
+    status: i32,
+}
+
+// More than one request can be suspended per thread. Routing each slot
+// consistently keeps its Wasm stack and reset instance on the owning thread.
+struct Slot {
+    local: Executor,
+    ready: Option<Outcome>,
+    busy: bool,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            local: Executor::new(1),
+            ready: None,
+            busy: false,
+        }
+    }
+}
+
+struct Worker {
+    tx: mpsc::SyncSender<Job>,
+    rx: mpsc::Receiver<(usize, Outcome)>,
+}
+
+fn start_worker(index: usize) -> Result<Worker> {
+    let (results, rx) = mpsc::sync_channel(SLOTS);
+    let (tx, jobs) = mpsc::sync_channel::<Job>(SLOTS);
+    thread::Builder::new()
+        .name(format!("dd-scriptw-{index}"))
+        .spawn(move || {
+            let mut slots = std::array::from_fn::<_, SLOTS, _>(|_| Executor::new(1));
+            while let Ok(job) = jobs.recv() {
+                let result = slots[job.slot].run(job.program, &job.input, job.status);
+                if results
+                    .send((job.slot, result.unwrap_or_else(failure)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .map_err(|e| host_err(format!("start Scriptw worker: {e}")))?;
+    Ok(Worker { tx, rx })
+}
+
+fn failure(e: wtime_aot_host::Error) -> Outcome {
+    (-1, [e.to_string().into_bytes(), Vec::new(), Vec::new()])
 }
 
 impl Runtime {
@@ -113,11 +185,21 @@ impl Runtime {
             engine,
             linker,
             modules: VecDeque::new(),
-            pending: None,
+            local: Executor::new(16),
+            workers: Vec::new(),
+            slots: (0..SLOTS).map(|_| Slot::new()).collect(),
+            parallelism: std::env::var("DD_SCRIPTW_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(1)
+                .clamp(1, SLOTS),
         })
     }
 
-    fn instantiate(&mut self, wasm: &[u8], fetch: bool) -> Result<(Invocation, i32)> {
+    fn program(&mut self, wasm: &[u8]) -> Result<Option<Program>> {
+        if wasm.is_empty() {
+            return Ok(None);
+        }
         if wasm.len() > 16 << 20 {
             return Err(host_err("Scriptw module too large"));
         }
@@ -133,8 +215,7 @@ impl Runtime {
             let pre = self.linker.instantiate_pre(&module)?;
             self.modules.push_front(Compiled {
                 bytes: wasm.to_vec(),
-                pre,
-                ready: None,
+                pre: Arc::new(pre),
             });
             self.modules.truncate(16);
             let mut size = 0;
@@ -143,11 +224,85 @@ impl Runtime {
                 size <= 16 << 20
             });
         }
-        if fetch && let Some(inv) = self.modules[0].ready.take() {
-            return Ok((inv, 0));
+        Ok(Some(Arc::clone(&self.modules[0].pre)))
+    }
+
+    fn submit(&mut self, lane: usize, wasm: &[u8], input: &[u8], status: i32) -> Result<()> {
+        if !(1..SLOTS).contains(&lane) {
+            return Err(host_err("invalid Scriptw worker"));
+        }
+        let program = self.program(wasm)?;
+        let slot = &mut self.slots[lane];
+        if slot.busy {
+            return Err(host_err("Scriptw worker already running"));
+        }
+        let thread = lane % self.parallelism;
+        if thread == 0 {
+            let result = slot
+                .local
+                .run(program, input, status)
+                .unwrap_or_else(failure);
+            slot.ready = Some(result);
+        } else {
+            while self.workers.len() < thread {
+                self.workers.push(start_worker(self.workers.len() + 1)?);
+            }
+            self.workers[thread - 1]
+                .tx
+                .send(Job {
+                    slot: lane,
+                    program,
+                    input: input.to_vec(),
+                    status,
+                })
+                .map_err(|_| host_err("Scriptw worker stopped"))?;
+        }
+        slot.busy = true;
+        Ok(())
+    }
+
+    fn collect(&mut self, lane: usize) -> Result<Outcome> {
+        let slot = self
+            .slots
+            .get_mut(lane)
+            .filter(|s| s.busy)
+            .ok_or_else(|| host_err("no outstanding Scriptw job"))?;
+        slot.busy = false;
+        if let Some(result) = slot.ready.take() {
+            return Ok(result);
+        }
+        // Goose submits and collects in the same slot order. Check identity
+        // before delivering any result to a connection.
+        let thread = lane % self.parallelism;
+        let (index, result) = self.workers[thread - 1]
+            .rx
+            .recv()
+            .map_err(|_| host_err("Scriptw worker stopped"))?;
+        if index != lane {
+            return Err(host_err("out-of-order Scriptw result"));
+        }
+        Ok(result)
+    }
+}
+
+impl Executor {
+    fn new(capacity: usize) -> Self {
+        Self {
+            ready: VecDeque::new(),
+            capacity,
+            pending: None,
+        }
+    }
+
+    fn instantiate(&mut self, program: &Program, fetch: bool) -> Result<(Invocation, i32)> {
+        if fetch {
+            let key = Arc::downgrade(program);
+            if let Some(i) = self.ready.iter().position(|(id, _)| id.ptr_eq(&key)) {
+                return Ok((self.ready.remove(i).unwrap().1, 0));
+            }
         }
         let mut store = Store::new(
-            &self.engine,
+            program.module().engine(),
             Guest {
                 limits: StoreLimitsBuilder::new()
                     .memory_size(64 << 20)
@@ -161,7 +316,7 @@ impl Runtime {
         );
         store.limiter(|s| &mut s.limits);
         store.set_fuel(10_000_000)?;
-        let instance = self.modules[0].pre.instantiate(&mut store)?;
+        let instance = program.instantiate(&mut store)?;
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| host_err("missing Scriptw memory"))?;
@@ -180,23 +335,10 @@ impl Runtime {
         Ok((inv, init))
     }
 
-    fn run(&mut self, wasm: &[u8], data: &[u8], status: i32) -> Result<(i64, [Vec<u8>; 3])> {
-        let (mut inv, outcome) = if wasm.is_empty() {
-            let (mut inv, pending) = self
-                .pending
-                .take()
-                .ok_or_else(|| host_err("no suspended Scriptw request"))?;
-            inv.store.data_mut().reply = data.to_vec();
-            let rc = if status == 0 {
-                data.len() as i32
-            } else {
-                status
-            };
-            let next = pending.resume(&mut inv.store, &[Val::I32(rc)])?;
-            (inv, next)
-        } else {
+    fn run(&mut self, program: Option<Program>, data: &[u8], status: i32) -> Result<Outcome> {
+        let (program, mut inv, outcome) = if let Some(program) = program {
             self.pending = None;
-            let (mut inv, init) = self.instantiate(wasm, !data.is_empty())?;
+            let (mut inv, init) = self.instantiate(&program, !data.is_empty())?;
             if init != 0 || data.is_empty() {
                 return inv.finish(None, init != 0);
             }
@@ -209,15 +351,28 @@ impl Runtime {
                 .get_tag(&mut inv.store, "dd_bridge")
                 .ok_or_else(|| host_err("missing Scriptw bridge"))?;
             let next = call.call_resumable_tags(&mut inv.store, args, &[bridge])?;
-            (inv, next)
+            (program, inv, next)
+        } else {
+            let (program, mut inv, pending) = self
+                .pending
+                .take()
+                .ok_or_else(|| host_err("no suspended Scriptw request"))?;
+            inv.store.data_mut().reply = data.to_vec();
+            let rc = if status == 0 {
+                data.len() as i32
+            } else {
+                status
+            };
+            let next = pending.resume(&mut inv.store, &[Val::I32(rc)])?;
+            (program, inv, next)
         };
         match outcome {
             RunOutcome::Returned(packed) => {
                 let result = inv.finish(Some(packed as u64), packed < 0)?;
-                // There is at most one suspended call. A new call discards it
-                // before changing the front of the module cache.
                 if result.0 == -2 && inv.reset() {
-                    self.modules[0].ready = Some(inv);
+                    self.ready.retain(|(id, _)| id.strong_count() > 0);
+                    self.ready.push_front((Arc::downgrade(&program), inv));
+                    self.ready.truncate(self.capacity);
                 }
                 Ok(result)
             }
@@ -231,7 +386,7 @@ impl Runtime {
                 for (i, field) in fields.iter_mut().enumerate() {
                     *field = inv.read(arg_u64(args, 1 + 2 * i)?, arg_u64(args, 2 + 2 * i)?)?;
                 }
-                self.pending = Some((inv, pending));
+                self.pending = Some((program, inv, pending));
                 Ok((op, fields))
             }
         }
@@ -357,17 +512,26 @@ impl Invocation {
     }
 }
 
-pub(super) fn step(caller: &mut Caller<'_, HostState>, args: &[Val], wide: bool) -> Result<Out> {
-    let stride = if wide { 2 } else { 1 };
-    let (ptr, len) = read_slice_arg(args, 0, wide)?;
-    let (p, n) = read_slice_arg(args, stride, wide)?;
-    let status = arg_i64(args, 2 * stride)? as i32;
-    let mem = get_mem(caller)?;
+pub(super) fn dispatch(
+    name: &str,
+    caller: &mut Caller<'_, HostState>,
+    args: &[Val],
+) -> Result<Out> {
     let mut runtime = caller.data_mut().scriptw.take();
     let result = (|| {
         if runtime.is_none() {
             runtime = Some(Runtime::new()?);
         }
+        let rt = runtime.as_mut().unwrap();
+        if name == "dd_scriptw_collect" {
+            return rt.collect(arg_u64(args, 0)? as usize);
+        }
+        let submit = name == "dd_scriptw_submit";
+        let offset = usize::from(submit);
+        let (ptr, len) = read_slice_arg(args, offset, true)?;
+        let (p, n) = read_slice_arg(args, offset + 2, true)?;
+        let status = arg_i64(args, offset + 4)? as i32;
+        let mem = get_mem(caller)?;
         let bytes = mem.data(&*caller);
         let wasm = bytes
             .get(ptr as usize..)
@@ -377,13 +541,20 @@ pub(super) fn step(caller: &mut Caller<'_, HostState>, args: &[Val], wide: bool)
             .get(p as usize..)
             .and_then(|b| b.get(..n))
             .ok_or_else(|| host_err("invalid Scriptw data"))?;
-        runtime.as_mut().unwrap().run(wasm, data, status)
+        if submit {
+            rt.submit(arg_u64(args, 0)? as usize, wasm, data, status)?;
+            return Ok((0, Default::default()));
+        }
+        let program = rt.program(wasm)?;
+        rt.local.run(program, data, status)
     })();
     caller.data_mut().scriptw = runtime;
-    let (rc, fields) =
-        result.unwrap_or_else(|e| (-1, [e.to_string().into_bytes(), Vec::new(), Vec::new()]));
-    for (i, field) in fields.iter().enumerate() {
-        reserve_and_append(caller, arg_u64(args, 2 * stride + 1 + i)?, field, wide)?;
+    let (rc, fields) = result.unwrap_or_else(failure);
+    if name != "dd_scriptw_submit" {
+        let offset = if name == "dd_scriptw_collect" { 1 } else { 5 };
+        for (i, field) in fields.iter().enumerate() {
+            reserve_and_append(caller, arg_u64(args, offset + i)?, field, true)?;
+        }
     }
     Ok(Out::Int(rc))
 }

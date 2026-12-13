@@ -2,6 +2,9 @@
 """Exercise acknowledged KV and memory transactions across SIGKILL in a disposable store."""
 
 import argparse
+from contextlib import closing, ExitStack
+import http.client
+import signal
 import json
 import os
 from pathlib import Path
@@ -32,6 +35,57 @@ def request(port, path, *, worker=None, payload=None, method=None):
     )
     with urllib.request.urlopen(command, timeout=10) as response:
         return json.loads(response.read())
+
+
+# These distinct keys share a shard for parallel.STATE. They let us verify
+# every result independently after a grouped commit and a hard restart.
+KEYS = ["0", "29", "66", "85", "129", "146", "157", "212"]
+PARALLEL = """
+let calls = 0;
+export default {
+  async fetch(req, env) {
+    calls++;
+    const key = req.headers.get("x-key");
+    if (req.method === "PUT") await env.STATE.put(key, await req.text());
+    if (req.method === "DELETE") await env.STATE.delete(key);
+    return Response.json({ calls, key, value: await env.STATE.get(key) });
+  }
+};
+"""
+
+
+def parallel_round(server, public, private, method, present):
+    with ExitStack() as stack:
+        clients = [stack.enter_context(closing(http.client.HTTPConnection(
+            "127.0.0.1", public, timeout=15))) for _ in KEYS]
+        # Ensure the sockets have been accepted. Queue the burst together
+        # without relying on client scheduling or a fixed sleep.
+        for client in clients:
+            client.request("GET", "/healthz")
+            assert client.getresponse().read()
+        server.send_signal(signal.SIGSTOP)
+        try:
+            _, status = os.waitpid(server.pid, os.WUNTRACED)
+            assert os.WIFSTOPPED(status)
+            for key, client in zip(KEYS, clients):
+                client.request(method, "/", ("value-" + key).encode() if method == "PUT" else None,
+                               {"Host": "parallel.example.com", "X-Key": key})
+        finally:
+            server.send_signal(signal.SIGCONT)
+        for key, client in zip(KEYS, clients):
+            reply = client.getresponse()
+            body = reply.read()
+            assert reply.status == 200 and json.loads(body) == {
+                "calls": 1, "key": key, "value": "value-" + key if present else None
+            }, (method, key, body)
+    if method != "GET":
+        command = urllib.request.Request(f"http://127.0.0.1:{private}/metrics",
+                                         headers={"Authorization": "Bearer crash-recovery-probe"})
+        with urllib.request.urlopen(command, timeout=10) as response:
+            counters = dict(line.split() for line in response.read().decode().splitlines()
+                            if line.startswith("dd_"))
+        assert int(counters["dd_kv_group_commits"]) > 0, counters
+        assert int(counters["dd_scriptw_parallel_requests"]) > 1, counters
 
 
 def main():
@@ -75,7 +129,9 @@ export default {
                          "--bind-private-addr", f"127.0.0.1:{private_port}",
                          "--private-token", "crash-recovery-probe"],
                         cwd=directory, stdout=log, stderr=log,
-                        env={**os.environ, "DD_OTEL_ENABLED": "false"},
+                        env={**os.environ, "DD_OTEL_ENABLED": "false",
+                             "DD_DATA_DIR": str(Path(directory) / "data"),
+                             "DD_SCRIPTW_THREADS": "3" if generation != 1 else "1"},
                     )
                     deadline = time.monotonic() + 20
                     while True:
@@ -119,6 +175,18 @@ export default {
                         assert request(public_port, "/memory", worker="writer") is None, "acknowledged memory deletion was lost"
                         assert request(public_port, "/", worker="neighbor") is None, "worker KV namespaces overlap"
                         assert request(public_port, "/memory", worker="neighbor") is None, "worker memory namespaces overlap"
+                    if generation == 0:
+                        request(private_port, "/v1/deploy", payload={
+                            "name": "parallel", "source": PARALLEL,
+                            "config": {"public": True, "runtime": "scriptw",
+                                       "bindings": [{"type": "kv", "binding": "STATE"}]},
+                        })
+                        parallel_round(server, public_port, private_port, "PUT", True)
+                    elif generation == 1:
+                        parallel_round(server, public_port, private_port, "GET", True)
+                        parallel_round(server, public_port, private_port, "DELETE", False)
+                    elif generation == 2:
+                        parallel_round(server, public_port, private_port, "GET", False)
                     server.kill()
                     server.wait(timeout=10)
                     server = None
@@ -126,7 +194,7 @@ export default {
                 if server is not None:
                     server.kill()
                     server.wait(timeout=10)
-    print("PASS: acknowledged KV/memory writes and deletes survive SIGKILL; commands replay once and worker namespaces remain isolated")
+    print("PASS: grouped Scriptw and individual KV/memory writes and deletes survive SIGKILL; commands replay once and worker namespaces remain isolated")
 
 
 if __name__ == "__main__":

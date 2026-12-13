@@ -160,7 +160,9 @@ fn dispatch_import(
     params: &[ValType],
 ) -> Result<Out, Error> {
     match (module, name) {
-        ("env", "dd_scriptw_step") => scriptw::step(caller, args, true),
+        ("env", "dd_scriptw_step" | "dd_scriptw_submit" | "dd_scriptw_collect") => {
+            scriptw::dispatch(name, caller, args)
+        }
         ("env", n) if n.starts_with("dd_db_") => turso::dispatch(name, caller, args),
         ("env", n) if n.starts_with("posix_") || n.starts_with("evp_") || n == "http_perform" => {
             native::dispatch(name, caller, args)

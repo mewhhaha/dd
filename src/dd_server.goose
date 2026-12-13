@@ -11,6 +11,7 @@ import dd_http;
 import dd_storage;
 import dd_worker;
 import dd_conn;
+import dd_scheduler;
 import platform.process;
 import platform.tcp;
 
@@ -189,6 +190,10 @@ fn write_metrics_text(out: u8[>..]&) {
     format_int(out, g_rt.restore_failures);
     out.append("\n# HELP dd_state_committed_commands Committed Turso state commands.\n# TYPE dd_state_committed_commands counter\ndd_state_committed_commands ");
     format_int(out, g_storage.committed_commands);
+    out.append("\n# TYPE dd_kv_group_commits counter\ndd_kv_group_commits ");
+    format_int(out, g_storage.group_commits);
+    out.append("\n# TYPE dd_scriptw_parallel_requests counter\ndd_scriptw_parallel_requests ");
+    format_int(out, g_fetch.parallel_requests);
     out.push('\n');
 }
 
@@ -566,6 +571,13 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
         }
     }
 
+    // WebSocket and front-cache handling stay on the synchronous path.
+    if w.scriptw && !is_ws && !w.cache_enabled {
+        queue_fetch(cidx, worker_idx, full_url, req);
+        return;
+    }
+    drain_fetches();
+
     // 3. Invoke JS or pure-Wasm worker.
     var st: i64 = 200;
     var hdrs: u8[>..] = [];
@@ -895,6 +907,7 @@ fn route_public(cidx: i64, req: const HttpRequest&) {
         return;
     }
     if m == "POST" && path == "/v1/deploy" {
+        drain_fetches();
         handle_deploy_request(cidx, req, true, is_head);
         return;
     }
@@ -948,9 +961,14 @@ fn process_connection_input(cidx: i64) {
         }
         pool_slot_consume(g_pool, g_pool.conns[cidx].in_slot, req.consumed);
         if g_pool.conns[cidx].role == ROLE_PRIVATE {
+            drain_fetches();
             route_private(cidx, req);
         } else {
             route_public(cidx, req);
+            // Preserve HTTP pipelining order before parsing another request.
+            if g_pool.conns[cidx].active && g_pool.slots[g_pool.conns[cidx].in_slot].len > 0 {
+                drain_fetches();
+            }
         }
         if g_pool.conns[cidx].active && g_pool.conns[cidx].mode == CONN_WS {
             pool_pump_ws_frames(g_pool, cidx);
@@ -1049,10 +1067,12 @@ fn main() {
                     process_connection_input(cidx);
                 }
                 if closed && g_pool.conns[cidx].active {
+                    drain_fetches();
                     pool_close_conn(g_pool, cidx);
                 }
             }
         }
+        drain_fetches();
         if g_srv.shutting_down { break; }
     }
 
