@@ -273,7 +273,6 @@ root struct RtPlan {
     imp_fd_write: i64 = -1,
     imp_proc_exit: i64 = -1,
     imp_clock_time_get: i64 = -1,
-    imp_dd_bridge: i64 = -1,
     imp_dd_bridge_read: i64 = -1,
     dd_mode: bool = false,
 
@@ -306,6 +305,7 @@ root struct RtPlan {
     // Tag & Stack-Switching types.
     tag_js_exn: i64 = -1,
     tag_await: i64 = -1,
+    tag_dd_bridge: i64 = -1,
     ty_async_fn: i64 = -1,
     ct_async: i64 = -1,
     ty_resume_fn: i64 = -1,

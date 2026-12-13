@@ -1,6 +1,6 @@
 // Host OS bridge declarations provided by `dd-host` (wtime-aot-host + Turso).
-// All business logic lives in Goose; the host provides only non-blocking TCP/poll,
-// local Turso SQL execution, outbound HTTPS, native WebCrypto, and signal status.
+// Goose owns application logic. The host provides TCP/poll, local Turso SQL,
+// outbound HTTPS, WebCrypto, signal status and native Scriptw execution.
 
 import os;
 
@@ -33,3 +33,8 @@ extern fn dd_crypto_op(op: i64, payload: const u8[:], out: u8[>..]&) -> i64 = "d
 extern fn dd_os_cwd(out: u8[>..]&) -> i64 = "dd_os_cwd";
 extern fn dd_os_pid() -> i64 = "dd_os_pid";
 extern fn dd_os_exit(code: i64) = "dd_os_exit";
+
+// Pass module bytes to start a fresh invocation, or an empty module to resume
+// with a bridge reply. Ops 0..4 return three arguments. On completion (-2)
+// or failure (-1) the fields contain the result or error, stdout and stderr.
+extern fn dd_scriptw_step(wasm: const u8[:], data: const u8[:], status: i64, a: u8[>..]&, b: u8[>..]&, c: u8[>..]&) -> i64 = "dd_scriptw_step";

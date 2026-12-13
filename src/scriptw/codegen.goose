@@ -976,7 +976,7 @@ fn codegen_module_ex(m: Model&, ir: const IrModule&, dd_mode: bool, out: u8[>..]
     var p_call: u8[5] = [WT_I64, WT_I64, WT_I32, WT_I32, WT_I64];
     var p_async_start: u8[5] = [WT_I32, WT_I32, WT_I64, WT_I32, WT_I32];
     var p_async_tramp: u8[6] = [WT_I32, WT_I32, WT_I64, WT_I32, WT_I32, WT_I64];
-    var p_dd_bridge: u8[9] = [WT_I32, WT_I32, WT_I32, WT_I32, WT_I32, WT_I32, WT_I32, WT_I32, WT_I32];
+    var p_dd_bridge: u8[7] = [WT_I32, WT_I32, WT_I32, WT_I32, WT_I32, WT_I32, WT_I32];
 
     rt.ty_void_void = wm_add_type(wm, empty[..], empty[..]);
     let ty_void_i32 = wm_add_type(wm, empty[..], p_i32[..]);
@@ -1033,18 +1033,18 @@ fn codegen_module_ex(m: Model&, ir: const IrModule&, dd_mode: bool, out: u8[>..]
     let ty_async_attach = wm_add_type_raw(wm, 2, res_on_suspend[..], 0, empty[..]);
     wm.cont_table_type_idx = rt.ct_resume;
 
-    // 2. Register WASI Preview 1 imports (+ dd::bridge when dd_mode).
+    // 2. Register WASI Preview 1 imports (+ dd::bridge_read when dd_mode).
     rt.imp_fd_write = wm_add_import_func(wm, "wasi_snapshot_preview1", "fd_write", ty_fd_write);
     rt.imp_proc_exit = wm_add_import_func(wm, "wasi_snapshot_preview1", "proc_exit", ty_i32_void);
     rt.imp_clock_time_get = wm_add_import_func(wm, "wasi_snapshot_preview1", "clock_time_get", ty_clock);
     if dd_mode {
-        rt.imp_dd_bridge = wm_add_import_func(wm, "dd", "bridge", ty_dd_bridge);
         rt.imp_dd_bridge_read = wm_add_import_func(wm, "dd", "bridge_read", rt.ty_i32_i32_void);
     }
 
     // 3. Register JS exception tag & stack-switching await tag.
     rt.tag_js_exn = wm_add_tag(wm, rt.ty_exn_tag);
     rt.tag_await = wm_add_tag(wm, ty_await_tag);
+    if dd_mode { rt.tag_dd_bridge = wm_add_tag(wm, ty_dd_bridge); }
 
     // 4. Register runtime globals.
     rt.g_heap_ptr = wm_add_global_i32(wm, true, 0);
@@ -1192,6 +1192,7 @@ fn codegen_module_ex(m: Model&, ir: const IrModule&, dd_mode: bool, out: u8[>..]
     wm_add_export(wm, "_start", DESC_FUNC, rt.fn_start);
     if dd_mode {
         wm_add_export(wm, "dd_alloc", DESC_FUNC, rt.fn_alloc);
+        wm_add_export(wm, "dd_bridge", DESC_TAG, rt.tag_dd_bridge);
         wm_add_export(wm, "dd_init", DESC_FUNC, rt.fn_dd_init);
         wm_add_export(wm, "dd_call", DESC_FUNC, rt.fn_dd_call);
         wm_add_export(wm, "dd_get_global_str", DESC_FUNC, rt.fn_dd_get_global_str);

@@ -379,7 +379,7 @@ fn emit_rt_init_realm(wm: WasmModule&, rt: RtPlan&, m: Model&) {
     w_def_builtin(b, wm, rt, m, 0, "decodeURI", BI_DECODE_URI_COMP, 1);
     w_def_builtin(b, wm, rt, m, 0, "eval", BI_UNSUPPORTED_EVAL, 1);
     if rt.dd_mode {
-        w_def_builtin(b, wm, rt, m, 0, "__dd_bridge", BI_DD_BRIDGE, 5);
+        w_def_builtin(b, wm, rt, m, 0, "__dd_bridge", BI_DD_BRIDGE, 4);
         w_def_builtin(b, wm, rt, m, 0, "__dd_drain_microtasks", BI_PROMISE_DRAIN, 0);
     }
     w_local_get(b, 0); w_push_static_str(b, wm, rt, m, "globalThis"); w_local_get(b, 0); w_i64_extend_i32_u(b); w_i64_const(b, TAG_OBJ); w_i64_or(b); w_i32_const(b, PDF_WRITABLE | PDF_CONFIG); w_call(b, rt.fn_prop_def_raw);
@@ -2925,9 +2925,9 @@ fn emit_rt_call_builtin(wm: WasmModule&, rt: RtPlan&, m: Model&) {
             w_i64_const(b, JS_UNDEF); w_return(b);
         w_end(b);
         w_bi_case(b, BI_DD_BRIDGE);
-            // Push op: i32 + 4 pairs of (ptr: i32, len: i32) onto Wasm stack for dd::bridge!
+            // Suspend to Goose with the operation and three (pointer, length) pairs.
             w_bi_arg(b, 0); w_call(b, rt.fn_to_num); w_i32_trunc_sat_f64_s(b);
-            for k in 4 {
+            for k in 3 {
                 w_bi_arg(b, k + 1); w_local_tee(b, 15);
                 w_i64_const(b, JS_UNDEF); w_i64_eq(b);
                 w_local_get(b, 15); w_i64_const(b, JS_NULL); w_i64_eq(b); w_i32_or(b);
@@ -2942,7 +2942,7 @@ fn emit_rt_call_builtin(wm: WasmModule&, rt: RtPlan&, m: Model&) {
                 w_local_get(b, 9);
                 w_local_get(b, 10);
             }
-            w_call(b, rt.imp_dd_bridge); w_local_tee(b, 8);
+            w_suspend(b, rt.tag_dd_bridge); w_local_tee(b, 8);
             w_i32_const(b, -1); w_i32_eq(b); w_if(b, WT_VOID); w_i64_const(b, JS_UNDEF); w_return(b); w_end(b);
             w_local_get(b, 8); w_i32_const(b, -2); w_i32_eq(b); w_if(b, WT_VOID); w_i64_const(b, JS_NULL); w_return(b); w_end(b);
             w_local_get(b, 8); w_i32_const(b, -3); w_i32_eq(b); w_if(b, WT_VOID); w_i64_const(b, JS_FALSE); w_return(b); w_end(b);

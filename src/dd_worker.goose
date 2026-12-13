@@ -423,8 +423,7 @@ fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> 
     var body: u8[>..] = [];
     if !base64::decode(body, encoded) { err.append("invalid Wasm body"); return false; }
     var s = wrt::Store {};
-    var host = WorkerHost {};
-    let inst, e = wasm_start(s, host, w.module_id, false);
+    let inst, e = wasm_start(s, w.module_id);
     if !wtype::err_is_ok(e) { wtype::format_error(err, e); return false; }
     let mem, found = wrt::store_instance_export(s, inst, "memory");
     if !found || mem.kind != wtype::ExternalKind.Memory { err.append("missing Wasm memory"); return false; }
@@ -439,11 +438,11 @@ fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> 
         payload.append(url);
     }
     payload.append(body[..]);
-    let ptr = wasm_copy_in(s, host, inst, mem.addr, payload[..], err);
+    let ptr = wasm_copy_in(s, inst, mem.addr, payload[..], err);
     if err.len > 0 { return false; }
     let args: wtype::Value[>..] = [wtype::val_u32(ptr), wtype::val_u32(payload.len as! u32)];
     let fn_name: const u8[:] = if fetch { "dd_fetch" } else { "dd_handle" };
-    let packed = wasm_invoke(s, host, inst, fn_name, args, wtype::ValKind.I64, err);
+    let packed = wasm_invoke(s, inst, fn_name, args, wtype::ValKind.I64, err);
     var raw: u8[>..] = [];
     if !wasm_copy_out(s, mem.addr, packed, raw, err) { return false; }
     var pos: i64 = 0;

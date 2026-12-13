@@ -31,6 +31,7 @@ const DESC_FUNC: u8 = 0x00;
 const DESC_TABLE: u8 = 0x01;
 const DESC_MEM: u8 = 0x02;
 const DESC_GLOBAL: u8 = 0x03;
+const DESC_TAG: u8 = 0x04;
 
 fn wb_u32(out: u8[>..]&, val: i64) {
     var v: u64 = (val as! u32);

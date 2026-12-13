@@ -502,6 +502,7 @@ export default {
   async fetch(req, env) {
     count++;
     const old = await env.STORE.get("k");
+    if (req.url.endsWith("/spin")) { while (true) {} }
     const result = await nested(await req.text());
     await env.STORE.put("k", result);
     return Response.json({
@@ -519,6 +520,10 @@ export default {
             }))
             run_cli(args.cli, priv_url, admin_token, ["deploy-config", str(compiled_config)])
             compiled_host = {"Host": "compiled.example.com", "x-test": "present"}
+            # Exhaust fuel after resuming from KV. The next invocation must
+            # start with fresh fuel and globals, and without a pending reply.
+            st, _, body = http_req(pub_port, "GET", "/spin", compiled_host)
+            assert st == 500 and b"fuel" in body.lower(), (st, body)
             for text, old in [("first", None), ("second", "first!")]:
                 st, hdrs, body = http_req(pub_port, "POST", "/check?q=1", compiled_host, text.encode())
                 assert st == 201 and hdrs["x-origin"] == "scriptw", (st, hdrs, body)
@@ -532,6 +537,10 @@ export default {
             rejected = run_cli(args.cli, priv_url, admin_token,
                                ["deploy", "compiled", str(invalid), "--scriptw"], expect_ok=False)
             assert rejected.returncode and "bundled worker" in rejected.stdout, rejected
+            invalid.write_text("throw new Error('init failed'); export default { fetch() {} };")
+            rejected = run_cli(args.cli, priv_url, admin_token,
+                               ["deploy", "compiled", str(invalid), "--scriptw"], expect_ok=False)
+            assert rejected.returncode and "init failed" in rejected.stdout, rejected
             bad_abi = tmp_path / "module.wasm"
             bad_abi.write_bytes(build_add_wasm_module())
             rejected = run_cli(args.cli, priv_url, admin_token,

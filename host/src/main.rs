@@ -8,6 +8,7 @@ mod crypto;
 mod db;
 mod float;
 mod net;
+mod scriptw;
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -47,6 +48,7 @@ struct HostState {
     rt: tokio::runtime::Runtime,
     db: db::DbTable,
     net: net::NetTable,
+    scriptw: Option<scriptw::Runtime>,
 }
 
 impl HostState {
@@ -69,6 +71,7 @@ impl HostState {
             rt,
             db: db::DbTable::new(),
             net: net::NetTable::new(),
+            scriptw: None,
         })
     }
 }
@@ -781,6 +784,8 @@ fn dispatch_import(
             Ok(Out::Int(rc))
         }
         ("env", "dd_signal_interrupted") => Ok(Out::Int(i64::from(net::is_interrupted()))),
+
+        ("env", "dd_scriptw_step") => scriptw::step(caller, args, header_wide),
 
         // --- dd host Turso SQL bridge ---
         ("env", "dd_db_open") => {

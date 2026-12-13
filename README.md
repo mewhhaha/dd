@@ -16,7 +16,7 @@ Public requests reach workers by hostname (`<worker>.<base-domain>`), and worker
   - `src/dd_http.goose`, `src/dd_conn.goose`, `src/dd_crypto.goose`, `src/dd_common.goose` — Pure-Goose HTTP/1.1 parser/serializer, incremental chunked streaming, RFC 6455 WebSocket framing, SHA-256/HMAC-SHA256/SHA-1, and DeployConfig validation.
   - `src/dd_test.goose` — Standalone Goose unit test suite compiled directly via `goosew` + `wtime-aot --backend x64` into a statically linked zero-libc native ELF (`out/dd_test`).
 - **Thin `wtime-aot-host` + Turso runner (`host/`)**:
-  - Minimal ~1.5k-LOC Rust host binary (`dd-host`) built once, providing `wtime-aot` native AOT compilation + on-disk `.wtaot` caching, local `turso` SQL access (`busy_timeout` + bounded retry backoff), non-blocking POSIX TCP/poll, outbound HTTPS (`reqwest`), and WebCrypto (`aws-lc-rs`).
+  - The Rust host (`dd-host`) compiles dd with `wtime-aot` and caches the result in `.wtaot` files. It provides non-blocking POSIX TCP/poll, outbound HTTPS (`reqwest`), WebCrypto (`aws-lc-rs`) and local Turso access. Each database connection caches prepared statements and retains its busy timeout and bounded retries.
 
 ## Quickstart
 
@@ -51,7 +51,9 @@ For a pure Wasm worker, pass its `.wasm` file to the same command (`./out/dd dep
 curl -H 'Host: router.example.com' --data 'hello' http://127.0.0.1:8080/echo
 ```
 
-The equivalent deployment setting is `"config": { "runtime": "scriptw" }`. This experimental option accepts one bundled module with a default object export and a `fetch` method. It supports buffered text and JSON, headers, URL parsing, async handlers and text KV bindings. Each invocation gets a fresh Wasm store. Persist data in KV.
+The equivalent deployment setting is `"config": { "runtime": "scriptw" }`. This experimental option accepts one bundled module with a default object export and a `fetch` method. It supports buffered text and JSON, headers, URL parsing, async handlers and text KV bindings. Persist data in KV.
+
+At deployment, Goose compiles the worker with Scriptw and validates its Wasm with wtime. The host then compiles it to native code with `wtime-aot` and checks initialization before dd publishes the deployment. The process caches up to 16 compiled modules keyed by their exact Wasm bytes. A restart or eviction requires recompilation. Each invocation gets a fresh store with a 64 MiB linear memory limit and a 10 million fuel budget. The worker suspends for KV operations so Goose can check the binding and perform the operation.
 
 Use the default JavaScript runtime for module graphs, binary bodies, streaming, WebSockets, Memory, outbound fetch, service clients and the Cache API. Default workers can call Scriptw workers through service bindings. A failed Scriptw compilation rejects the deployment and leaves the active version in place.
 

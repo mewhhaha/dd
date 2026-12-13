@@ -12,7 +12,7 @@ This repository includes adapted components from the following projects:
   90ca82430e7414e32ac68b79a6e4260ddfc4ddc7
   MIT license in src/scriptw/LICENSE
 
-- wtime decoder, validator, interpreter and WASI support (src/wtime/)
+- wtime decoder, validator and interpreter (src/wtime/)
   https://github.com/mewhhaha/wtime/pull/7
   ca1b52adfb635fc4a22a73058f0e5caae1af5fb4
   MIT license in src/wtime/LICENSE-MIT
