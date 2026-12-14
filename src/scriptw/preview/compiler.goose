@@ -10,14 +10,8 @@ import scriptw.lower;
 import scriptw.opt;
 import scriptw.codegen;
 
-fn compile_dd_worker_js(src: const u8[:], source_start: i64, out_wasm: u8[>..]&, out_err: u8[>..]&) -> bool {
-    var m = Model {};
-    model_init(m);
-    m.src.append(src);
-    m.src.append("\n;globalThis.__dd_handler = __dd_default_export;");
-    m.src.append("if (!globalThis.__dd_handler || typeof globalThis.__dd_handler.fetch !== 'function') throw new TypeError('missing fetch handler');");
+fn compile_dd_worker_js(m: Model&, out_wasm: u8[>..]&, out_err: u8[>..]&) -> bool {
     var opts = CompileOptions {};
-    m.source_start = source_start;
     opts.is_module = true;
     var a = Ast {};
     parse_program(m, a, opts, 0);
@@ -39,10 +33,6 @@ fn compile_dd_worker_js(src: const u8[:], source_start: i64, out_wasm: u8[>..]&,
                 out_err.append("Scriptw expects one default export expression");
                 return false;
             }
-            // Upstream represents a default expression as a synthetic
-            // const binding. Give it a name the appended handoff can use.
-            let pat = a.var_decls[decl.a].pat;
-            a.pats[pat].a = model_intern(m, "__dd_default_export");
             has_default = true;
         }
     }

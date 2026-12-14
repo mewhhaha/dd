@@ -266,8 +266,6 @@ const BI_PROMISE_REJECT_CB: i64 = 226;
 const BI_TARR_SUBARRAY: i64 = 227;
 const BI_ABUF_IS_VIEW: i64 = 228;
 const BI_ABUF_SLICE: i64 = 229;
-const BI_DD_BRIDGE: i64 = 230;
-const BI_PROMISE_DRAIN: i64 = 231;
 
 root struct RtPlan {
     // Imports.
@@ -443,8 +441,8 @@ root struct RtPlan {
     fn_async_resume: i64 = -1,
     fn_await: i64 = -1,
     fn_dd_init: i64 = -1,
-    fn_http_request: i64 = -1,
-    fn_http_response: i64 = -1,
+    fn_web: i64 = -1,
+    fn_worker_fetch: i64 = -1,
     fn_dd_fetch: i64 = -1,
     fn_dd_result: i64 = -1,
     fn_init_realm: i64 = -1,

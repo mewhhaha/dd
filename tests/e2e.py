@@ -741,6 +741,10 @@ export default {
             rejected = run_cli(args.cli, priv_url, admin_token,
                                ["deploy", "compiled", str(invalid), "--scriptw"], expect_ok=False)
             assert rejected.returncode and "bundled worker" in rejected.stdout, rejected
+            invalid.write_text("export default { fetch: 123 };")
+            rejected = run_cli(args.cli, priv_url, admin_token,
+                               ["deploy", "compiled", str(invalid), "--scriptw"], expect_ok=False)
+            assert rejected.returncode and "missing fetch handler" in rejected.stdout, rejected
             invalid.write_text("throw new Error('init failed'); export default { fetch() {} };")
             rejected = run_cli(args.cli, priv_url, admin_token,
                                ["deploy", "compiled", str(invalid), "--scriptw"], expect_ok=False)
@@ -758,6 +762,54 @@ export default {
             payload = ("α\x00\n\\\"猫" * 2048).encode()
             st, hdrs, body = http_req(pub_port, "POST", "/echo", {"Host": "compiled-router.example.com"}, payload)
             assert st == 200 and hdrs["content-type"] == "text/plain" and body == payload, (st, hdrs, len(body))
+
+            # The compiler supplies the web constructors and KV methods.
+            # Exercise them across an async boundary, including two bindings
+            # with the same key and a rejected background task.
+            api = tmp_path / "web-api.js"
+            api.write_text(r"""
+export default {
+  async fetch(req, env, ctx) {
+    if (req.url.endsWith("/reject")) {
+      ctx.waitUntil(Promise.reject(new Error("task failed")));
+      return new Response("unreachable");
+    }
+    if (req.url.endsWith("/pending")) return new Promise(() => {});
+    const h = new Headers([["X-A", "first"], ["x-A", "second"], ["X-Drop", "x"]]);
+    h.delete("x-drop");
+    h.set("x-a", "kept");
+    try { h.set("x-a", "bad\nvalue"); } catch (e) {}
+    const copy = new Request(req.url, {method: "PUT", headers: h, body: await req.text()});
+    h.append("x-late", "only in original");
+    const data = await copy.json();
+    const write = env.LEFT.put, read = env.RIGHT.get;
+    await write("k", data.left);
+    await env.RIGHT.put("k", data.right);
+    let caught = false;
+    const invalid = new Response("{").json();
+    try { await invalid; } catch (e) { caught = true; }
+    return Response.json([
+      req instanceof Request, copy.headers instanceof Headers, copy.method,
+      copy.headers.get("X-A"), h.has("X-DROP"), copy.headers.has("x-late"), caught,
+      await env.LEFT.get("k"), await read("k")
+    ], {status: 201, headers: {"X-Worker": "web"}});
+  }
+};
+""")
+            run_cli(args.cli, priv_url, admin_token, [
+                "deploy", "web-api", str(api), "--scriptw", "--public",
+                "--kv-binding", "LEFT", "--kv-binding", "RIGHT",
+            ])
+            api_host = {"Host": "web-api.example.com"}
+            for path, error in [("/reject", "task failed"), ("/pending", "did not settle")]:
+                st, _, body = http_req(pub_port, "GET", path, api_host)
+                assert st == 500 and error in json.loads(body)["error"], (st, body)
+            for left, right in [("café", ""), ("", "猫")]:
+                raw = json.dumps({"left": left, "right": right}).encode()
+                st, hdrs, body = http_req(pub_port, "POST", "/", api_host, raw)
+                assert st == 201 and hdrs["x-worker"] == "web", (st, hdrs, body)
+                assert hdrs["content-type"] == "application/json"
+                assert json.loads(body) == [True, True, "PUT", "kept", False, False, True, left, right], body
 
             print("PASS 6/10: wtime Wasm ABI, Scriptw async fetch, KV, and deployment validation")
 

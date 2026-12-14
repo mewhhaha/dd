@@ -367,8 +367,7 @@ fn rt_lookup_asset(worker_idx: i64, req_path: const u8[:], out_status: i64&, out
     return true;
 }
 
-// No guest-supplied worker names. Recheck the requested binding against
-// the active deployment even if the worker calls the bridge directly.
+// Resolve the worker on the host and verify its declared binding on every KV call.
 fn rt_scriptw_bound(idx: i64, binding: const u8[:]) -> bool {
     if idx < 0 { return false; }
     let w = g_rt.workers[idx];
@@ -904,7 +903,10 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         if idx < 0 || !g_rt.workers[idx].is_wasm || req.len < 2 { return v_null(), true; }
         var out: u8[>..] = [];
         var err: u8[>..] = [];
-        if !rt_run_wasm(idx, req[..], out, err) {
+        let ok = if g_rt.workers[idx].scriptw {
+            scriptw_service(idx, req[..], out, err)
+        } else { rt_run_wasm(idx, req[..], out, err) };
+        if !ok {
             out.clear();
             out.append("{\"error\":");
             json::format_string(out, err[..]);
@@ -1468,8 +1470,56 @@ fn rt_rollback(name: const u8[:], dep_id: const u8[:], err_out: u8[>..]&) -> i64
     return ERR_OK;
 }
 
-// Direct Scriptw requests start with a zero byte, followed by little-endian
-// u32-length-prefixed byte strings. Service calls keep their JSON envelope.
+// Scriptw uses the same binary frame for direct HTTP and service calls.
+// Only the ES runtime side of the service boundary uses JSON and base64.
+fn scriptw_service(idx: i64, data: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, parse_err = json::parse(data, doc, dec);
+    if parse_err.len > 0 || !root { return false; }
+    let method = json::member(root, "method");
+    let url = json::member(root, "url");
+    let body = json::member(root, "body_b64");
+    let headers = json::member(root, "headers");
+    if !method || !url || !body || !headers { return false; }
+    let verb, ok1 = json::as_string(method);
+    let target, ok2 = json::as_string(url);
+    let encoded, ok3 = json::as_string(body);
+    var raw: u8[>..] = [];
+    if !ok1 || !ok2 || !ok3 || !base64::decode(raw, encoded) { return false; }
+    var input: u8[>..] = [];
+    input.push(0);
+    put_bytes_u32(input, verb);
+    put_bytes_u32(input, target);
+    put_bytes_u32(input, raw[..]);
+    var pair .= headers.first;
+    while pair {
+        let key .= pair.first;
+        if !key { return false; }
+        let val .= key.next;
+        if !val { return false; }
+        let name, ok4 = json::as_string(key);
+        let value, ok5 = json::as_string(val);
+        if !ok4 || !ok5 || !scriptw_header_valid(name, value) { return false; }
+        put_bytes_u32(input, name);
+        put_bytes_u32(input, value);
+        pair .= pair.next;
+    }
+    var response: u8[>..] = [];
+    if !rt_run_wasm(idx, input[..], response, err) { return false; }
+    var status: i64 = 0;
+    var pairs: u8[>..] = [];
+    raw.clear();
+    if !scriptw_response(response[..], status, pairs, raw, true) {
+        err.append("invalid Scriptw service response");
+        return false;
+    }
+    out.append("{\"status\":"); format_int(out, status);
+    out.append(",\"headers\":["); out.append(pairs[..]);
+    out.append("],\"body_b64\":\""); base64::encode(out, raw[..]); out.append("\"}");
+    return true;
+}
+
 fn scriptw_request(req: const HttpRequest&, method: const u8[:], url: const u8[:], out: u8[>..]&) -> bool {
     out.push(0);
     put_bytes_u32(out, method);
@@ -1498,7 +1548,7 @@ fn scriptw_header_valid(name: const u8[:], value: const u8[:]) -> bool {
         && find_byte(name, '\n', 0) < 0 && find_byte(value, '\r', 0) < 0 && find_byte(value, '\n', 0) < 0;
 }
 
-fn scriptw_response(data: const u8[:], status: i64&, headers: u8[>..]&, body: u8[>..]&) -> bool {
+fn scriptw_response(data: const u8[:], status: i64&, headers: u8[>..]&, body: u8[>..]&, service: bool) -> bool {
     if data.len < 8 { return false; }
     status = get_u32_le(data, 0);
     if status < 100 || status > 599 { return false; }
@@ -1516,7 +1566,13 @@ fn scriptw_response(data: const u8[:], status: i64&, headers: u8[>..]&, body: u8
         if pos + m > data.len { return false; }
         let value = data[pos..pos + m];
         if !scriptw_header_valid(name, value) { return false; }
-        headers.append(name); headers.append(": "); headers.append(value); headers.push('\n');
+        if service {
+            if headers.len > 0 { headers.push(','); }
+            headers.push('['); json::format_string(headers, name); headers.push(',');
+            json::format_string(headers, value); headers.push(']');
+        } else {
+            headers.append(name); headers.append(": "); headers.append(value); headers.push('\n');
+        }
         pos += m;
     }
     body.append(data[pos..]);
@@ -1550,7 +1606,7 @@ fn rt_invoke_fetch(
         var output: u8[>..] = [];
         if !scriptw_request(req, method, full_url, input) { err_out.append("invalid request header"); return false; }
         if !rt_run_wasm(worker_idx, input[..], output, err_out) { return false; }
-        if !scriptw_response(output[..], out_status, out_headers, out_body) {
+        if !scriptw_response(output[..], out_status, out_headers, out_body, false) {
             err_out.append("invalid Scriptw response");
             return false;
         }

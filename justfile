@@ -43,7 +43,6 @@ check:
   cargo fmt --all -- --check
   cargo clippy --workspace --all-targets -- -D warnings
   node --check src/dd_web_runtime.js
-  node --check src/dd_scriptw.js
   node --check src/dd_url.js
   just test
   just check-js

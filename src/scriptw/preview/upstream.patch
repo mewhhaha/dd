@@ -12,26 +12,38 @@
 +    dd_imports(wm, rt);
      // 3. Register JS exception tag.
      rt.tag_js_exn = wm_add_tag(wm, rt.ty_exn_tag);
-@@ -2668,5 +2670,10 @@
+@@ -2668,5 +2670,6 @@
      // 9. Emit `_start` last (after all static string data segments are placed!).
      if embedded { emit_embedded(wm, rt, m, ir, ty_void_i64); }
-+    // Finish allocating static strings before cg_emit_start places the heap.
-+    let _ = rt_static_str(wm, rt, m, "__dd_fetch");
-+    let _ = rt_static_str(wm, rt, m, "__dd_last_result");
-+    let _ = rt_static_str(wm, rt, m, "__dd_last_error");
      cg_emit_start(wm, rt, m, ir, embedded);
 +    dd_exports(wm, rt, m, ir, ty_i32_i32_i64, ty_i32_i64);
      emit_gc(wm, rt);
 
+--- a/lower.goose
++++ b/lower.goose
+@@ -3263,9 +3263,10 @@
+     if s.kind == STMT_EXPORT_DEFAULT {
+         if (s.flags & SF_EXPORT_STMT) != 0 {
+-            low_stmt(lc, m, a, r, ir, ctx, s.a);
++            // dd accepts the synthetic const binding for a default expression.
++            low_expr(lc, m, a, r, ir, ctx, a.var_decls[a.stmts[s.a].a].init);
+         } else {
+             low_expr(lc, m, a, r, ir, ctx, s.a);
+-            ir_emit(ir, IR_POP, 0, 0, 0);
+         }
++        ir_emit(ir, IR_GLOBAL_SET, model_intern(m, "__dd_handler"), 0, 0);
+         return;
+     }
 --- a/model.goose
 +++ b/model.goose
-@@ -133,4 +133,5 @@
+@@ -133,4 +133,6 @@
      atoms: AtomInfo[>..] = [],
      atom_buckets: i64[>..] = [],
 +    source_start: i64 = 0,
++    dd_bindings: i64[>..] = [],
      diags: Diagnostic[>..] = [],
      diag_bytes: u8[>..] = [],
-@@ -296,5 +297,5 @@
+@@ -296,5 +298,5 @@
      var col: i64 = 1;
      let limit = min(pos, m.src.len);
 -    var i: i64 = 0;
@@ -43,19 +55,19 @@
 @@ -2,4 +2,5 @@
  import std;
  import model;
-+import adapter;
++import web;
  import rt_foreign;
  import ir;
 @@ -1450,4 +1451,5 @@
 
      // Global functions & values
-+    w_def_builtin(b, wm, rt, m, 0, "__dd_bridge", BI_DD_BRIDGE, 4);
++    web_install(b, wm, rt, m);
      w_def_builtin(b, wm, rt, m, 0, "print", BI_PRINT, 1);
      w_def_builtin(b, wm, rt, m, 0, "isNaN", BI_IS_NAN, 1);
 @@ -2452,4 +2454,5 @@
      rx_between(b, 0, BI_JSON_STRINGIFY, BI_JSON_IS_RAW);
      w_if(b, WT_VOID); w_builtin_tail(b, json); w_end(b);
-+    dd_bridge(b, wm, rt, m);
++    web_dispatch(b, rt);
      foreign_dispatch(b, wm, rt, m);
      if rt.extended_globals {
 --- a/rt_calendar.goose
@@ -69,11 +81,13 @@
      emit_pingqi(wm, rt);
 --- a/rt_layout.goose
 +++ b/rt_layout.goose
-@@ -984,4 +984,6 @@
+@@ -984,4 +984,8 @@
 
      // Tag.
 +    tag_dd_bridge: i64 = -1,
 +    imp_dd_bridge_read: i64 = -1,
++    fn_web: i64 = -1,
++    fn_worker_fetch: i64 = -1,
      tag_js_exn: i64 = -1,
 
 --- a/rt_locale.goose

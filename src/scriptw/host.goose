@@ -3,7 +3,7 @@
 // ID zero resumes the current invocation with a bridge reply.
 const SCRIPTW_COLD: i64 = -5;
 
-// Ops 0..4 return three arguments. On completion (-2)
+// KV ops 1..3 return three arguments. On completion (-2)
 // or failure (-1) the fields contain the result or error, stdout and stderr.
 extern fn dd_scriptw_step(module_key: i64, wasm: const u8[:], data: const u8[:], status: i64, a: u8[>..]&, b: u8[>..]&, c: u8[>..]&) -> i64 = "dd_scriptw_step";
 

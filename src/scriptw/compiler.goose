@@ -10,14 +10,8 @@ import scriptw.lower;
 import scriptw.opt;
 import scriptw.codegen;
 
-// One-shot helper: compile JS source into a dd-ABI Wasm 3.0 binary!
-fn compile_dd_worker_js(src: const u8[:], source_start: i64, out_wasm: u8[>..]&, out_err: u8[>..]&) -> bool {
-    var m = Model {};
-    model_init(m);
-    m.src.append(src);
-    m.src.append("\n;if (!globalThis.__dd_handler || typeof globalThis.__dd_handler.fetch !== 'function') throw new TypeError('missing fetch handler');");
+fn compile_dd_worker_js(m: Model&, out_wasm: u8[>..]&, out_err: u8[>..]&) -> bool {
     var opts = CompileOptions {};
-    m.source_start = source_start;
     opts.is_module = true;
     var a = Ast {};
     parse_program(m, a, opts);

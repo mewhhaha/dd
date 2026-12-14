@@ -1,10 +1,8 @@
 // Validate both worker formats in Goose. Only the interpreter needs to keep
 // decoded instructions across requests.
 import std;
-import json;
 import dd_common;
 import os;
-import base64;
 import wtime.types.error;
 import wtime.types.features;
 import wtime.types.types;
@@ -15,9 +13,9 @@ import wtime.runtime.store;
 import wtime.runtime.exec;
 import scriptw.host;
 import scriptw.compiler;
+import scriptw.model;
 
 const URL_JS: const u8[:] = embed_file("dd_url.js");
-const SCRIPTW_JS: const u8[:] = embed_file("dd_scriptw.js");
 var g_wtime = wrt::Engine {};
 
 fn wasm_compile(bytes: const u8[:], err: u8[>..]&) -> i64 {
@@ -37,23 +35,22 @@ fn wasm_compile(bytes: const u8[:], err: u8[>..]&) -> i64 {
 }
 
 fn scriptw_compile(source: const u8[:], bindings: const u8[:], bytes: u8[>..]&, err: u8[>..]&) -> bool {
-    var js: u8[>..] = [];
-    js.append(URL_JS);
-    js.append("\n;globalThis.__dd_bindings = [");
+    var model = sw::Model {};
+    sw::model_init(model);
+    // Binding names are compiler data. They never enter the JS source.
     var pos: i64 = 0;
     while pos < bindings.len {
-        if pos > 0 { js.push(','); }
         let n: i64 = get_u32_le(bindings, pos);
         pos += 4;
-        json::format_string(js, bindings[pos..pos + n]);
+        let name = sw::model_intern(model, bindings[pos..pos + n]);
+        model.dd_bindings.push(name);
         pos += n;
     }
-    js.append("];\n");
-    js.append(SCRIPTW_JS);
-    js.push('\n');
-    let source_start = js.len;
-    js.append(source);
-    if !sw::compile_dd_worker_js(js[..], source_start, bytes, err) { return false; }
+    model.src.append(URL_JS);
+    model.src.push('\n');
+    model.source_start = model.src.len;
+    model.src.append(source);
+    if !sw::compile_dd_worker_js(model, bytes, err) { return false; }
     var cfg = wtype::config_untrusted_worker();
     cfg.features.stack_switching = true;
     var m = wdec::Module {};
@@ -185,14 +182,7 @@ fn scriptw_run(module_key: i64, wasm: const u8[:], worker: i64, request: const u
     }
     while op >= 0 {
         reply.clear();
-        var rc: i32 = 0;
-        if op == 0 {
-            base64::encode(reply, arg[..]);
-        } else if op == 4 {
-            if !base64::decode(reply, arg[..]) { rc = -2; }
-        } else {
-            rc = rt_scriptw_kv(worker, op as! i32, arg[..], key[..], value[..], reply);
-        }
+        let rc = rt_scriptw_kv(worker, op as! i32, arg[..], key[..], value[..], reply);
         arg.clear();
         key.clear();
         value.clear();

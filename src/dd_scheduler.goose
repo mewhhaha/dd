@@ -2,7 +2,6 @@
 // sockets, worker metadata and the per-shard queues.
 import std;
 import dd_memo;
-import base64;
 import dd_common;
 import dd_http;
 import dd_conn;
@@ -80,7 +79,7 @@ fn finish_fetch(slot: i64, job: FetchJob, op: i64, result: const u8[:], logs: co
     var status: i64 = 0;
     var headers: u8[>..] = [];
     var body: u8[>..] = [];
-    if !scriptw_response(result, status, headers, body) {
+    if !scriptw_response(result, status, headers, body, false) {
         send_error(job.conn, ERR_RUNTIME, "invalid Scriptw response", job.head, job.keep);
         return;
     }
@@ -198,15 +197,7 @@ fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8
         return;
     }
     // Only a single successful KV operation can be represented.
-    if op == 0 || op == 4 || g_fetch.jobs[slot].shard >= 0 { g_fetch.jobs[slot].can_memoize = false; }
-    if op == 0 || op == 4 {
-        var reply: u8[>..] = [];
-        var rc: i64 = 0;
-        if op == 0 { base64::encode(reply, a); }
-        else if !base64::decode(reply, a) { rc = -2; }
-        submit_fetch(slot, 0, reply[..], rc);
-        return;
-    }
+    if g_fetch.jobs[slot].shard >= 0 { g_fetch.jobs[slot].can_memoize = false; }
     var job = g_fetch.jobs[slot];
     if !rt_scriptw_bound(job.worker, a) {
         g_fetch.jobs[slot].can_memoize = false;

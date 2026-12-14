@@ -16,6 +16,7 @@ import scriptw.wasm_enc;
 import scriptw.rt_layout;
 import scriptw.rt_core;
 import scriptw.http;
+import scriptw.web;
 import scriptw.rt_obj;
 import scriptw.rt_extra;
 import scriptw.rt_builtins;
@@ -860,7 +861,8 @@ fn cg_emit_start(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&) {
                 w_i64_const(bi, JS_UNDEF);
                 w_call(bi, rt.js_wasm_funcs[0]);
                 w_drop(bi);
-                w_call(bi, rt.fn_promise_drain);
+                web_check_handler(bi, wm, rt, m);
+                drain_jobs(bi, rt);
             w_end(bi);
             w_i32_const(bi, 0); w_return(bi);
             w_end(bi);
@@ -885,74 +887,7 @@ fn cg_emit_start(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&) {
             w_i32_const(bi, 0);
             wm_set_func_body(wm, rt.fn_dd_init, 0, 2, 0, bi[..]);
         }
-        // Emit dd_fetch(arg_ptr: i32, arg_len: i32) -> packed result (i64)
-        {
-            var bc: u8[>..] = [];
-            // params: 0=arg_ptr, 1=arg_len
-            // local i32: 2=sp; locals i64: 3=fn_val, 4=arg_val, 5=exn, 6=sval
-            w_block(bc, WT_VOID);
-            w_block(bc, WT_I64);
-            w_try_table_catch(bc, WT_VOID, rt.tag_js_exn, 0);
-                w_push_static_str(bc, wm, rt, m, "__dd_fetch");
-                w_call(bc, rt.fn_global_get); w_local_set(bc, 3);
-                w_local_get(bc, 0); w_local_get(bc, 1); w_call(bc, rt.fn_http_request); w_local_set(bc, 4);
-                w_global_get(bc, rt.g_arg_sp); w_local_tee(bc, 2);
-                w_local_get(bc, 4); w_i64_store(bc, 0);
-                w_local_get(bc, 2); w_i32_const(bc, 8); w_i32_add(bc); w_global_set(bc, rt.g_arg_sp);
-                w_local_get(bc, 3); w_i64_const(bc, JS_UNDEF); w_local_get(bc, 2); w_i32_const(bc, 1); w_i64_const(bc, JS_UNDEF);
-                w_call(bc, rt.fn_call); w_drop(bc);
-                w_local_get(bc, 2); w_global_set(bc, rt.g_arg_sp);
-                w_call(bc, rt.fn_promise_drain);
-            w_end(bc);
-            // Preserve errors even when the worker also published a result.
-            w_i32_const(bc, 1); w_call(bc, rt.fn_dd_result);
-            w_i64_const(bc, 32); w_i64_shr_u(bc); w_i32_wrap_i64(bc);
-            w_if(bc, WT_VOID); w_i64_const(bc, 0); w_return(bc); w_end(bc);
-            w_i32_const(bc, 0); w_call(bc, rt.fn_dd_result); w_return(bc);
-            w_end(bc);
-            w_local_set(bc, 5);
-            w_i32_const(bc, rt.arg_stack_base); w_global_set(bc, rt.g_arg_sp);
-            w_block(bc, WT_VOID);
-            w_block(bc, WT_I64);
-            w_try_table_catch(bc, WT_VOID, rt.tag_js_exn, 0);
-                w_local_get(bc, 5); w_call(bc, rt.fn_to_str); w_local_set(bc, 6);
-            w_end(bc);
-            w_br(bc, 1);
-            w_end(bc);
-            w_drop(bc);
-            w_i64_const(bc, TAG_STR | fallback_ptr); w_local_set(bc, 6);
-            w_end(bc);
-            w_push_static_str(bc, wm, rt, m, "__dd_last_error");
-            w_local_get(bc, 6);
-            w_i32_const(bc, 0);
-            w_call(bc, rt.fn_global_set);
-            w_i64_const(bc, -1); w_return(bc);
-            w_end(bc);
-            w_i64_const(bc, 0);
-            wm_set_func_body(wm, rt.fn_dd_fetch, 1, 4, 0, bc[..]);
-        }
-        // Emit dd_result(error: i32) -> i64 ((data_ptr) | (len << 32))
-        {
-            var bg: u8[>..] = [];
-            // params: 0=error; local i32: 1=sptr; local i64: 2=val
-            w_global_get(bg, rt.g_global_obj); w_i64_extend_i32_u(bg); w_i64_const(bg, TAG_OBJ); w_i64_or(bg);
-            w_local_get(bg, 0);
-            w_if(bg, WT_I64); w_push_static_str(bg, wm, rt, m, "__dd_last_error");
-            w_else(bg); w_push_static_str(bg, wm, rt, m, "__dd_last_result"); w_end(bg);
-            w_call(bg, rt.fn_prop_get); w_local_set(bg, 2);
-            w_has_tag_local(bg, 2, TAG_ARR); w_local_get(bg, 0); w_i32_eqz(bg); w_i32_and(bg);
-            w_if(bg, WT_VOID); w_local_get(bg, 2); w_call(bg, rt.fn_http_response); w_return(bg); w_end(bg);
-            w_has_tag_local(bg, 2, TAG_STR);
-            w_if(bg, WT_VOID);
-                w_local_get(bg, 2); w_i32_wrap_i64(bg); w_local_tee(bg, 1);
-                w_i32_const(bg, 8); w_i32_add(bg); w_i64_extend_i32_u(bg);
-                w_local_get(bg, 1); w_i32_load(bg, 0); w_i64_extend_i32_u(bg);
-                w_i64_const(bg, 32); w_i64_shl(bg); w_i64_or(bg);
-                w_return(bg);
-            w_end(bg);
-            w_i64_const(bg, 0);
-            wm_set_func_body(wm, rt.fn_dd_result, 1, 1, 0, bg[..]);
-        }
+        emit_web_exports(wm, rt, m, rt.fn_dd_fetch, rt.fn_dd_result, fallback_ptr);
     }
     wm.min_pages = ((rt.heap_start + 131072) + 65535) >> 16;
     if wm.min_pages < 4 { wm.min_pages = 4; }
@@ -1238,8 +1173,6 @@ fn codegen_module_ex(m: Model&, ir: const IrModule&, dd_mode: bool, out: u8[>..]
     rt.fn_await = wm_reserve_func(wm, rt.ty_i64_i64);
     if dd_mode {
         rt.fn_dd_init = wm_reserve_func(wm, ty_void_i32);
-        rt.fn_http_request = emit_http_request(wm, rt, ty_i32_i32_i64);
-        rt.fn_http_response = emit_http_response(wm, rt);
         rt.fn_dd_fetch = wm_reserve_func(wm, ty_i32_i32_i64);
         rt.fn_dd_result = wm_reserve_func(wm, ty_i32_i64);
     }

@@ -426,7 +426,7 @@ impl Executor {
             RunOutcome::Suspended(pending) => {
                 let args = pending.payload();
                 let op = arg_i64(args, 0)?;
-                if !(0..=4).contains(&op) {
+                if !(1..=3).contains(&op) {
                     return Err(host_err("unknown Scriptw bridge operation"));
                 }
                 let mut fields = [Vec::new(), Vec::new(), Vec::new()];
