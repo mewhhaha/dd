@@ -2,13 +2,14 @@
 // sockets, worker metadata and the per-shard queues.
 import std;
 import dd_memo;
+import runtime.executor;
 import dd_common;
 import dd_http;
 import dd_conn;
 import dd_worker;
 import dd_storage;
 import scriptw.host;
-import turso.host;
+import sqlite.host;
 import platform.tcp;
 
 const SCRIPTW_SLOTS: i64 = 8;
@@ -24,10 +25,12 @@ struct FetchJob {
     head: bool = false,
     keep: bool = false,
     state: i64 = FETCH_FREE,
+    deadline: i64 = 0,
     request_bytes: i64 = 0,
     overlapped: bool = false,
     can_memoize: bool = false,
     read_version: i64 = -1,
+    external_version: i64 = -1,
     raw_size: i64 = 0,
     replay_write: bool = false,
     deliver_failure: bool = false,
@@ -56,6 +59,8 @@ var g_pending = ConnPool {};
 
 fn init_fetches() {
     g_fetch.fd = tcp::completion_fd();
+    executor::init(g_srv.script_threads);
+    qlimit<ScriptResult>(SCRIPTW_SLOTS);
     memo_init();
     for _ in SCRIPTW_SLOTS {
         g_fetch.jobs.push(FetchJob {});
@@ -105,7 +110,12 @@ fn defer_fetch(cidx: i64) {
 
 fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], errors: const u8[:]) {
     let job = g_fetch.jobs[slot];
-    if job.replay_write {
+    if executor::expired(job.deadline) {
+        var response: u8[>..] = [];
+        http_write_response(504, "Gateway Timeout", "", "Scriptw deadline exceeded", job.head, job.keep, response);
+        if !job.keep { g_pool.conns[job.conn].close_after_write = true; }
+        pool_send_response(g_pool, job.conn, response[..]);
+    } else if job.replay_write {
         let saved = pool_slot_slice(g_pending, SCRIPTW_SLOTS + slot);
         pool_send_response(g_pool, job.conn, saved[job.request_bytes..]);
     } else {
@@ -125,7 +135,7 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
 
 fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
     g_fetch.jobs[slot].state = FETCH_JS;
-    var rc = dd_scriptw_submit(slot, module_key, "", input, status);
+    var rc = dd_scriptw_submit(slot, module_key, "", input, status, g_fetch.jobs[slot].deadline);
     if rc == SCRIPTW_COLD {
         var code: u8[>..] = [];
         var err: u8[>..] = [];
@@ -133,7 +143,7 @@ fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
             complete_fetch(slot, -1, err[..], "", "");
             return;
         }
-        rc = dd_scriptw_submit(slot, module_key, code[..], input, status);
+        rc = dd_scriptw_submit(slot, module_key, code[..], input, status, g_fetch.jobs[slot].deadline);
     }
     if rc != 0 {
         complete_fetch(slot, -1, "Scriptw worker unavailable", "", "");
@@ -141,11 +151,19 @@ fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
 }
 
 fn admit_fetch(cidx: i64, worker: i64, head: bool, keep: bool, size: i64) -> i64 {
-    // Give the first slot to a background worker when parallelism is enabled.
-    var slot: i64 = if g_srv.parallel_scriptw { 1 } else { 0 };
-    while g_fetch.jobs[slot].state != FETCH_FREE { slot = (slot + 1) % SCRIPTW_SLOTS; }
+    // Prefer a free lane that already has this module decoded.
+    var slot: i64 = -1;
+    for i in SCRIPTW_SLOTS {
+        if g_fetch.jobs[i].state != FETCH_FREE { continue; }
+        if slot < 0 || script_keys[i] < script_keys[slot] { slot = i; }
+        if script_keys[i] == g_rt.workers[worker].scriptw_id {
+            slot = i;
+            break;
+        }
+    }
+    assert(slot >= 0);
     g_fetch.jobs[slot] = FetchJob { worker: worker, conn: cidx, head: head, keep: keep,
-        request_bytes: size, state: FETCH_JS };
+        state: FETCH_JS, deadline: executor::deadline(g_srv.script_timeout_ms), request_bytes: size };
     g_fetch.active += 1;
     g_fetch.input_bytes += size;
     if g_fetch.active > 1 {
@@ -258,6 +276,11 @@ fn start_batch(shard: i64) -> bool {
         slot = next_waiter(shard);
     }
     let db = ensure_state_shard(g_storage, shard);
+    // Capture before the read so an intervening commit can only cause a miss.
+    if !write && g_memo.enabled {
+        let version = memo_version(shard);
+        for i in slots { g_fetch.jobs[i].external_version = version; }
+    }
     var batch: u8[>..] = [];
     if write { kv_batch_begin(batch, g_storage.shard_versions[shard], slots.len); }
     var p = SqlParams {};
@@ -364,6 +387,27 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:]) {
     }
 }
 
+// Runnable guests check their own deadline. Only a queued operation
+// needs the event loop to wake up before its shard becomes available.
+fn fetch_wait_ms(maximum: i64) -> i64 {
+    if g_srv.script_timeout_ms == 0 { return maximum; }
+    var delay = maximum;
+    for job in g_fetch.jobs {
+        if job.state == FETCH_WAIT { delay = executor::wait_ms(job.deadline, delay); }
+    }
+    return delay;
+}
+
+fn cancel_expired() {
+    for slot in SCRIPTW_SLOTS {
+        let job = g_fetch.jobs[slot];
+        if job.state != FETCH_WAIT || !executor::expired(job.deadline) { continue; }
+        pool_slot_consume(g_pending, slot, g_pending.slots[slot].len);
+        if job.replay_write { complete_fetch(slot, -1, "", "", ""); }
+        else { submit_fetch(slot, 0, "", -3); }
+    }
+}
+
 fn pump_fetches() {
     var a: u8[>..] = [];
     var b: u8[>..] = [];
@@ -380,6 +424,7 @@ fn pump_fetches() {
             finish_batch(if done >= 0 { done } else { -2 - done }, done >= 0, a[..]);
             continue;
         }
+        if g_srv.script_timeout_ms > 0 { cancel_expired(); }
         var retry = false;
         for i in SCRIPTW_SLOTS {
             let job = g_fetch.jobs[i];
@@ -396,7 +441,7 @@ fn drain_fetches() {
         if g_fetch.active == 0 { break; }
         tcp::reset(poll);
         tcp::watch(poll, g_fetch.fd, false);
-        let _n = tcp::wait(poll, 250);
+        let _n = tcp::wait(poll, fetch_wait_ms(250));
         let _fd = tcp::completion_fd();
     }
 }

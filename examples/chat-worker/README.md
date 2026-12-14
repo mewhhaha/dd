@@ -15,7 +15,7 @@ This example is a small browser chat built with:
 
 ```bash
 export DD_PRIVATE_TOKEN=dev-token
-cargo run -p cli -- --server http://127.0.0.1:8081 deploy chat examples/chat-worker/src/worker.js --memory-binding CHAT_ROOM --public --assets-dir examples/chat-worker/assets
+./out/dd --server http://127.0.0.1:8081 deploy chat examples/chat-worker/src/worker.js --memory-binding CHAT_ROOM --public --assets-dir examples/chat-worker/assets
 ```
 
 If you are deploying into the Fly app through the private proxy:
@@ -29,7 +29,7 @@ The equivalent config-driven deploy uses the same source, binding, assets, and
 production endpoint as CI:
 
 ```bash
-DD_TOKEN=dddt_... cargo run -p cli -- deploy-config examples/chat-worker/dd.json
+DD_TOKEN=dddt_... ./out/dd deploy-config examples/chat-worker/dd.json
 ```
 
 ## CI deploy

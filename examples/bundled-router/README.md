@@ -13,13 +13,13 @@ pnpm run build
 ## Deploy
 
 ```bash
-cargo run -p cli -- deploy bundled-router examples/bundled-router/dist/worker.js
+./out/dd deploy bundled-router examples/bundled-router/dist/worker.js
 ```
 
 ## Invoke
 
 ```bash
-cargo run -p cli -- invoke bundled-router --method GET --path /
-cargo run -p cli -- invoke bundled-router --method GET --path /health
-printf "hello" | cargo run -p cli -- invoke bundled-router --method POST --path /echo --header "content-type: text/plain" --body-file -
+./out/dd invoke bundled-router --method GET --path /
+./out/dd invoke bundled-router --method GET --path /health
+printf "hello" | ./out/dd invoke bundled-router --method POST --path /echo --header "content-type: text/plain" --body-file -
 ```

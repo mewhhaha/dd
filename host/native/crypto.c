@@ -14,19 +14,19 @@ static const EVP_MD *hash(int64_t id) {
     }
 }
 
-int64_t evp_digest(int64_t id, Bytes data, Bytes out) {
+uint8_t evp_digest(int64_t id, Bytes data, Bytes out) {
     const EVP_MD *md = hash(id);
     return md && out.len == (size_t)EVP_MD_get_size(md) &&
         EVP_Digest(data.ptr, data.len, out.ptr, NULL, md, NULL) == 1;
 }
 
-int64_t evp_hmac(int64_t id, Bytes key, Bytes data, Bytes out) {
+uint8_t evp_hmac(int64_t id, Bytes key, Bytes data, Bytes out) {
     const EVP_MD *md = hash(id);
     return md && key.len <= INT_MAX && out.len == (size_t)EVP_MD_get_size(md) &&
         HMAC(md, key.ptr, key.len, data.ptr, data.len, out.ptr, NULL) != NULL;
 }
 
-int64_t evp_pbkdf2(int64_t id, int64_t rounds, Bytes key, Bytes salt, Bytes out) {
+uint8_t evp_pbkdf2(int64_t id, int64_t rounds, Bytes key, Bytes salt, Bytes out) {
     const EVP_MD *md = hash(id);
     return md && rounds > 0 && rounds <= INT_MAX && key.len <= INT_MAX &&
         salt.len <= INT_MAX && out.len <= INT_MAX &&
@@ -34,7 +34,7 @@ int64_t evp_pbkdf2(int64_t id, int64_t rounds, Bytes key, Bytes salt, Bytes out)
                           rounds, md, out.len, out.ptr) == 1;
 }
 
-int64_t evp_hkdf(int64_t id, Bytes key, Bytes salt, Bytes info, Bytes out) {
+uint8_t evp_hkdf(int64_t id, Bytes key, Bytes salt, Bytes info, Bytes out) {
     const EVP_MD *md = hash(id);
     if (!md || key.len > INT_MAX || salt.len > INT_MAX || info.len > INT_MAX) return 0;
     EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
@@ -49,7 +49,7 @@ int64_t evp_hkdf(int64_t id, Bytes key, Bytes salt, Bytes info, Bytes out) {
     return ok;
 }
 
-int64_t evp_gcm(int64_t encrypt, Bytes key, Bytes iv, Bytes aad, Bytes data, Bytes out) {
+uint8_t evp_gcm(int64_t encrypt, Bytes key, Bytes iv, Bytes aad, Bytes data, Bytes out) {
     if (iv.len != 12 || aad.len > INT_MAX || data.len > INT_MAX ||
         (encrypt ? out.len != data.len + 16 : data.len != out.len + 16)) return 0;
     const EVP_CIPHER *cipher = key.len == 16 ? EVP_aes_128_gcm() :

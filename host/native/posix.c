@@ -23,7 +23,7 @@ void posix_signals(void) {
     signal(SIGPIPE, SIG_IGN);
 }
 
-int64_t posix_interrupted(void) { return interrupted; }
+uint8_t posix_interrupted(void) { return interrupted; }
 
 static int nonblocking(int fd) {
     int flags = fcntl(fd, F_GETFL);
@@ -109,9 +109,30 @@ _Static_assert(sizeof(struct pollfd) == 8 && offsetof(struct pollfd, events) == 
                "unsupported pollfd ABI");
 
 int64_t posix_poll(Bytes fds, int64_t timeout) {
+    if (fds.len > INT_MAX) return -1;
+    fds.len *= sizeof(int64_t);
     if (fds.len % sizeof(struct pollfd) || (uintptr_t)fds.ptr % _Alignof(struct pollfd) ||
         fds.len / sizeof(struct pollfd) > INT_MAX) return -1;
     if (interrupted) return 0;
     int n = poll((struct pollfd *)fds.ptr, fds.len / sizeof(struct pollfd), timeout);
     return n < 0 && errno == EINTR ? 0 : n;
+}
+
+// A level-triggered notification for the typed Goose queues. Payloads are
+// published before the write, so a full pipe already guarantees a wakeup.
+#include <stdlib.h>
+static int events[2] = {-1, -1};
+void process_exit(int64_t code) { exit((int)code); }
+
+int64_t dd_completion_fd(void) {
+    if (events[0] == -1) {
+        if (pipe(events) || configure(events[0]) < 0 || configure(events[1]) < 0) abort();
+    }
+    char data[256];
+    while (read(events[0], data, sizeof data) > 0) {}
+    return events[0];
+}
+
+void dd_notify(void) {
+    while (write(events[1], "!", 1) < 0 && errno == EINTR) {}
 }

@@ -10,7 +10,7 @@ This example shows the deploy-time asset flow:
 
 ```bash
 export DD_PRIVATE_TOKEN=dev-token
-cargo run -p cli -- --server http://127.0.0.1:8081 deploy static-assets-site examples/static-assets-site/worker.js --public --assets-dir examples/static-assets-site/assets
+./out/dd --server http://127.0.0.1:8081 deploy static-assets-site examples/static-assets-site/worker.js --public --assets-dir examples/static-assets-site/assets
 ```
 
 If you are deploying into the Fly app through the private proxy:

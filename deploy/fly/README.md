@@ -159,8 +159,8 @@ rejected.
 Equivalent raw CLI:
 
 ```bash
-cargo run -p cli -- --server http://127.0.0.1:18081 deploy hello examples/hello.js --public
-cargo run -p cli -- --server http://127.0.0.1:18081 deploy static-assets-site examples/static-assets-site/worker.js --public --assets-dir examples/static-assets-site/assets
+./out/dd --server http://127.0.0.1:18081 deploy hello examples/hello.js --public
+./out/dd --server http://127.0.0.1:18081 deploy static-assets-site examples/static-assets-site/worker.js --public --assets-dir examples/static-assets-site/assets
 ```
 
 ## 7) Mint a public token
@@ -193,16 +193,16 @@ and/or `--max-uses` for short-lived release tokens.
 Token admin stays on the private control plane:
 
 ```bash
-cargo run -p cli -- --server http://127.0.0.1:18081 list-tokens
-cargo run -p cli -- --server http://127.0.0.1:18081 get-token github-actions-chat
-cargo run -p cli -- --server http://127.0.0.1:18081 delete-token github-actions-chat
+./out/dd --server http://127.0.0.1:18081 list-tokens
+./out/dd --server http://127.0.0.1:18081 get-token github-actions-chat
+./out/dd --server http://127.0.0.1:18081 delete-token github-actions-chat
 ```
 
 Deploy a generated Vite config through the public endpoint:
 
 ```bash
 export DD_TOKEN=dddt_...
-cargo run -p cli -- --server https://your-dd-app.fly.dev deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd --server https://your-dd-app.fly.dev deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
 For local machines, put the public app URL in `dd.json` or the generated
@@ -215,8 +215,8 @@ For local machines, put the public app URL in `dd.json` or the generated
 ```
 
 ```bash
-cargo run -p cli -- auth login
-cargo run -p cli -- deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd auth login
+./out/dd deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
 Helper:
@@ -263,7 +263,7 @@ PUBLIC_BASE_DOMAIN = "example.com"
 - list tokens through tunnel: `just fly-worker-list-tokens`
 - delete token through tunnel: `just fly-worker-delete-token <token-name>`
 - deploy through public endpoint: `DD_TOKEN=... just fly-worker-public-deploy-config <app> <config>`
-- invoke private worker: `cargo run -p cli -- --server http://127.0.0.1:18081 invoke <name> --method GET --path /`
+- invoke private worker: `./out/dd --server http://127.0.0.1:18081 invoke <name> --method GET --path /`
 - consistent volume snapshot: `DD_PRIVATE_TOKEN=... just fly-snapshot <app> <volume-id>`
 
 To roll back the platform, find the previous image with

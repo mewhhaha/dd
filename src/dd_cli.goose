@@ -1,5 +1,4 @@
 // `dd` CLI — Control-plane client & deploy packager rewritten in Goose.
-// Compiled via `goosew` (Direct Wasm64) + `wtime-aot` (`dd-host`).
 
 import std;
 import os;
@@ -194,6 +193,7 @@ fn join_rel(base_dir: const u8[:], rel: const u8[:], out: u8[>..]&) {
 }
 
 fn main() {
+    process::install_signals();
     let argc = arg_count();
     if argc < 2 {
         print_usage();

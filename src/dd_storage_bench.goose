@@ -1,9 +1,9 @@
-// Measure Goose + the local Turso adapter independently of HTTP and Scriptw.
+// Measure Goose + the local SQLite adapter independently of HTTP and Scriptw.
 import std;
 import os;
 import dd_common;
 import dd_storage;
-import turso.host;
+import sqlite.host;
 import platform.process;
 import platform.tcp;
 
@@ -109,7 +109,9 @@ fn benchmark() -> bool {
 }
 
 fn main() {
-    if !benchmark() {
+    let ok = benchmark();
+    storage_close(store);
+    if !ok {
         write_stderr("KV value or version check failed\n");
         process::exit(1);
     }

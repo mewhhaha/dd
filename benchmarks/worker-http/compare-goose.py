@@ -1,4 +1,4 @@
-"""Compare release dd and Goose Scriptw with verified, warm HTTP requests."""
+"""Compare release dd and Goose with verified, warm HTTP requests."""
 import argparse
 from contextlib import closing, contextmanager, ExitStack
 import http.client
@@ -106,7 +106,10 @@ def main():
     parser.add_argument("--server", type=Path, default=Path("out/dd_server"))
     parser.add_argument("--cli", type=Path, default=Path("out/dd"))
     parser.add_argument("--previous-goose", type=Path)
-    parser.add_argument("--directory", type=Path, help="parent directory for fresh Turso databases")
+    parser.add_argument("--default-runtime", action="store_true", help="use ordinary JavaScript on both builds")
+    parser.add_argument("--pause-ms", type=float, default=0,
+                        help="pause between individual requests and report latency instead of throughput")
+    parser.add_argument("--directory", type=Path, help="parent directory for fresh databases")
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--requests", type=int, default=400)
     parser.add_argument("--writes", type=int, default=60)
@@ -116,14 +119,16 @@ def main():
     parser.add_argument("--distinct-keys", action="store_true",
                         help="run KV routes with one key on a separate Goose shard per connection")
     args = parser.parse_args()
+    if args.pause_ms < 0 or (args.pause_ms and args.connections != 1):
+        parser.error("paced measurements require one connection and a positive pause")
     if args.distinct_keys and (args.connections > len(KEYS) or args.writes < args.connections):
         parser.error("distinct keys require at most eight connections and at least one write per connection")
     if min(args.rounds, args.requests, args.writes, args.connections) < 1:
         parser.error("counts must be positive")
     builds = [("release", args.baseline_server, args.baseline_cli, False),
-              ("goose", args.server, args.cli, True)]
+              ("goose", args.server, args.cli, not args.default_runtime)]
     if args.previous_goose:
-        builds.append(("previous", args.previous_goose, args.cli, True))
+        builds.append(("previous", args.previous_goose, args.cli, not args.default_runtime))
 
     def run(name, clients, path, expected, count):
         request(clients, path, expected, count, distinct=args.distinct_keys,
@@ -139,6 +144,7 @@ def main():
         for route in routes:
             n = args.writes if route == "/write" else args.requests
             samples = {name: [] for name, *_ in servers}
+            durations = {name: [] for name, *_ in servers}
             for name, conn, _ in servers:
                 run(name, conn, "/a", b"a" * 32, keys)
                 run(name, conn, route if route != "/write" else "/a",
@@ -150,7 +156,14 @@ def main():
                     body = EXPECTED.get(path, (b"b" if path == "/b" else b"a") * 32)
                     tick = time.clock_gettime_ns(cpu)
                     start = time.perf_counter_ns()
-                    run(name, conn, path, body, n)
+                    if args.pause_ms:
+                        for _ in range(n):
+                            time.sleep(args.pause_ms / 1000)
+                            sent = time.perf_counter_ns()
+                            run(name, conn, path, body, 1)
+                            durations[name].append((time.perf_counter_ns() - sent) / 1000)
+                    else:
+                        run(name, conn, path, body, n)
                     elapsed = time.perf_counter_ns() - start
                     used = time.clock_gettime_ns(cpu) - tick
                     if route == "/write":
@@ -158,6 +171,13 @@ def main():
                     samples[name].append((n * 1e9 / elapsed, used / n / 1000))
             for name, values in samples.items():
                 rates, costs = zip(*values)
+                if args.pause_ms:
+                    times = sorted(durations[name])
+                    print(json.dumps(dict(route=route, build=name, count=len(times),
+                                          median_us=round(statistics.median(times), 2),
+                                          p99_us=round(times[(99 * len(times) - 1) // 100], 2),
+                                          cpu_us=round(statistics.median(costs), 2))), flush=True)
+                    continue
                 print(json.dumps(dict(route=route, build=name, connections=args.connections,
                                       unique_requests=args.unique_requests, keys=0 if route in EXPECTED else keys,
                                       rps=round(statistics.median(rates)),

@@ -4,7 +4,7 @@ default_app := "your-dd-app"
 default_fly_config := "deploy/fly/fly.toml"
 default_private_server := "http://127.0.0.1:18081"
 
-# Build all Goose targets (dd_server, dd_dev_runtime, dd CLI, dd_test) via goosew + wtime-aot.
+# Build all Goose targets (dd_server, dd_dev_runtime, dd CLI, dd_test) with goosew and standalone tests with wtime-aot.
 build *targets:
   ./build.sh {{targets}}
 
@@ -40,8 +40,6 @@ test:
 # Contributor check path.
 check:
   bash scripts/check_public_memory_naming.sh
-  cargo fmt --all -- --check
-  cargo clippy --workspace --all-targets -- -D warnings
   node --check src/dd_web_runtime.js
   node --check src/dd_url.js
   just test

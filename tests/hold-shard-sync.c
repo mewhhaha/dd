@@ -7,7 +7,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-int fsync(int fd) {
+static void hold(int fd) {
     if (access("hold-sync", F_OK) == 0) {
         char name[64], path[4096];
         snprintf(name, sizeof(name), "/proc/self/fd/%d", fd);
@@ -20,5 +20,14 @@ int fsync(int fd) {
             }
         }
     }
+}
+
+int fdatasync(int fd) {
+    hold(fd);
+    return syscall(SYS_fdatasync, fd);
+}
+
+int fsync(int fd) {
+    hold(fd);
     return syscall(SYS_fsync, fd);
 }

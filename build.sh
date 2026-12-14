@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
 
-mkdir -p toolchain out out/goose-cache out/aot-inc
+mkdir -p toolchain out out/goose-cache
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
@@ -112,72 +112,8 @@ resolve_wtime_aot() {
   echo "$ROOT/toolchain/wtime/wtime-aot"
 }
 
-find_host_bin() {
-  if [[ -x "$ROOT/target/release/dd-host" ]]; then
-    echo "$ROOT/target/release/dd-host"
-  elif [[ -x "$ROOT/host/target/release/dd-host" ]]; then
-    echo "$ROOT/host/target/release/dd-host"
-  else
-    echo ""
-  fi
-}
-
-build_host() {
-  local existing
-  existing="$(find_host_bin)"
-  if [[ "${DD_FORCE_HOST_BUILD:-0}" != "1" && -n "$existing" ]]; then
-    if [[ -z "$(find "$ROOT/host/src" "$ROOT/host/native" "$ROOT/host/build.rs" "$ROOT/host/Cargo.toml" "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" -type f -newer "$existing" 2>/dev/null)" ]]; then
-      echo "$existing"
-      return
-    fi
-  fi
-  if grep -q 'members.*=.*\["host"\]' "$ROOT/Cargo.toml" 2>/dev/null; then
-    cargo build --release --manifest-path "$ROOT/Cargo.toml" >&2
-    echo "$ROOT/target/release/dd-host"
-  else
-    cargo build --release --manifest-path "$ROOT/host/Cargo.toml" >&2
-    echo "$ROOT/host/target/release/dd-host"
-  fi
-}
-
-# The host cache stamp includes the optimization level. Use the same mode
-# for precompilation and every launch of the resulting wrapper.
-AOT_MODE=""
-if [[ "${DD_FAST:-0}" == 1 ]]; then
-  AOT_MODE=--fast
-fi
-
-write_wrapper() {
-  local wrapper_path="$1" wasm_name="$2"
-  cat > "$wrapper_path" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-DIR="\$(cd "\$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
-REPO="\$(cd "\$DIR/.." && pwd)"
-HOST_BIN="\$REPO/target/release/dd-host"
-if [[ ! -x "\$HOST_BIN" ]]; then
-  HOST_BIN="\$REPO/host/target/release/dd-host"
-fi
-exec "\$HOST_BIN" ${AOT_MODE} --cache "\$DIR/${wasm_name}.wtaot" --inc-cache "\$DIR/aot-inc" "\$DIR/${wasm_name}.wasm" -- "\$@"
-EOF
-  chmod +x "$wrapper_path"
-}
-
-build_hosted_module() {
-  local src="$1" base="$2" wrapper="$3" max_pages="${4:-262144}"
-  "$GOOSEW_BIN" "$src" \
-    --target wasm-direct \
-    --wasm-memory64 \
-    --wasm-max-pages "$max_pages" \
-    --cache-dir "$ROOT/out/goose-cache" \
-    -O2 \
-    -o "$ROOT/out/${base}.wasm"
-  "$HOST_BIN" \
-    --precompile ${AOT_MODE} \
-    --cache "$ROOT/out/${base}.wtaot" \
-    --inc-cache "$ROOT/out/aot-inc" \
-    "$ROOT/out/${base}.wasm"
-  write_wrapper "$ROOT/out/${wrapper}" "$base"
+build_native() {
+  python3 scripts/build-native.py "$GOOSEW_BIN" "$1" "$ROOT/out/$2"
 }
 
 build_standalone_test() {
@@ -199,25 +135,19 @@ if [[ ${#TARGETS[@]} -eq 0 ]]; then
 fi
 
 GOOSEW_BIN="$(resolve_goosew)"
-HOST_BIN=""
 WTIME_AOT_BIN=""
 
 for target in "${TARGETS[@]}"; do
   case "$target" in
     all)
-      HOST_BIN="$(build_host)"
       WTIME_AOT_BIN="$(resolve_wtime_aot)"
-      build_hosted_module src/dd_server.goose dd_server dd_server
-      build_hosted_module src/dd_dev_runtime.goose dd_dev_runtime dd_dev_runtime
-      build_hosted_module src/dd_cli.goose dd_cli dd
+      build_native src/dd_server.goose dd_server
+      build_native src/dd_dev_runtime.goose dd_dev_runtime
+      build_native src/dd_cli.goose dd
       build_standalone_test
       ;;
-    host)
-      DD_FORCE_HOST_BUILD=1 build_host >/dev/null
-      ;;
     server)
-      HOST_BIN="$(build_host)"
-      build_hosted_module src/dd_server.goose dd_server dd_server
+      build_native src/dd_server.goose dd_server
       ;;
     wtime-preview)
       # Bootstrap the Goose AOT compiler from the same commit as src/wtime.
@@ -240,28 +170,24 @@ for target in "${TARGETS[@]}"; do
       fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
         e19c6e0e00b4fd8ba83b45bcc5c76077e6ebb09cc0fb40814f2220cf5a969ae7
       python3 scripts/prepare-scriptw-preview.py "$archive" "$rev"
-      HOST_BIN="$(build_host)"
-      build_hosted_module out/scriptw-preview/dd_server.goose dd_server_scriptw dd_server_scriptw
-      build_hosted_module src/dd_cli.goose dd_cli dd
+      build_native out/scriptw-preview/dd_server.goose dd_server_scriptw
+      build_native src/dd_cli.goose dd
       ;;
     dev)
-      HOST_BIN="$(build_host)"
-      build_hosted_module src/dd_dev_runtime.goose dd_dev_runtime dd_dev_runtime
+      build_native src/dd_dev_runtime.goose dd_dev_runtime
       ;;
     cli)
-      HOST_BIN="$(build_host)"
-      build_hosted_module src/dd_cli.goose dd_cli dd
+      build_native src/dd_cli.goose dd
       ;;
     storage-bench)
-      HOST_BIN="$(build_host)"
-      build_hosted_module src/dd_storage_bench.goose dd_storage_bench dd_storage_bench
+      build_native src/dd_storage_bench.goose dd_storage_bench
       ;;
     test)
       WTIME_AOT_BIN="$(resolve_wtime_aot)"
       build_standalone_test
       ;;
     *)
-      echo "unknown target: $target (expected: all, host, server, scriptw-preview, wtime-preview, dev, cli, test, storage-bench)" >&2
+      echo "unknown target: $target (expected: all, server, scriptw-preview, wtime-preview, dev, cli, test, storage-bench)" >&2
       exit 1
       ;;
   esac

@@ -4,25 +4,37 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Rust owns the response buffers and copies them into Goose after perform.
-typedef void Sink;
-extern void platform_append(Sink *, const void *, size_t);
+// Goose allocates each output once the transfer has completed.
+typedef struct { uint8_t *ptr; size_t len, cap; } Sink;
+static Sink response[3];
+static CURL *easy;
 
-static size_t append(char *p, size_t size, size_t count, void *sink) {
-    platform_append(sink, p, size * count);
-    return size * count;
+static size_t append(char *p, size_t size, size_t count, void *ctx) {
+    Sink *s = ctx;
+    if (size && count > (SIZE_MAX - s->len) / size) return 0;
+    size_t n = size * count;
+    if (n + s->len > s->cap) {
+        size_t cap = n + s->len;
+        if (cap < 4096) cap = 4096;
+        if (cap < s->cap * 2) cap = s->cap * 2;
+        uint8_t *ptr = realloc(s->ptr, cap);
+        if (!ptr) return 0;
+        s->ptr = ptr;
+        s->cap = cap;
+    }
+    if (n) memcpy(s->ptr + s->len, p, n);
+    s->len += n;
+    return n;
 }
 
-CURL *http_open(void) {
-    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return NULL;
-    CURL *easy = curl_easy_init();
-    if (!easy) curl_global_cleanup();
-    return easy;
-}
+int64_t http_size(int64_t i) { return response[i].len; }
 
-void http_close(CURL *easy) {
-    curl_easy_cleanup(easy);
-    curl_global_cleanup();
+void http_take(int64_t i, Bytes dst) {
+    Sink *s = &response[i];
+    if (dst.len != s->len) abort();
+    if (dst.len) memcpy(dst.ptr, s->ptr, dst.len);
+    free(s->ptr);
+    *s = (Sink){0};
 }
 
 static char *string(Bytes src) {
@@ -36,8 +48,14 @@ static char *string(Bytes src) {
 }
 
 // Keep the connection pool between transfers, never the request options.
-int64_t http_perform(CURL *easy, Bytes method, Bytes url, Bytes headers, Bytes body,
-                     int64_t timeout, int64_t redirects, Sink *effective, Sink *head, Sink *data) {
+int64_t http_perform(Bytes method, Bytes url, Bytes headers, Bytes body,
+                     int64_t timeout, int64_t redirects) {
+    if (!easy) {
+        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return -1;
+        easy = curl_easy_init();
+        if (!easy) return -1;
+    }
+    Sink *effective = response, *head = response+1, *data = response+2;
     char *verb = string(method), *target = string(url), *lines = string(headers);
     struct curl_slist *list = NULL;
     CURLcode rc = CURLE_BAD_FUNCTION_ARGUMENT;
@@ -81,7 +99,7 @@ int64_t http_perform(CURL *easy, Bytes method, Bytes url, Bytes headers, Bytes b
     rc = curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
     if (rc) goto done;
     rc = curl_easy_getinfo(easy, CURLINFO_EFFECTIVE_URL, &final_url);
-    if (!rc && final_url) platform_append(effective, final_url, strlen(final_url));
+    if (!rc && final_url) append(final_url, 1, strlen(final_url), effective);
 done:
     curl_easy_reset(easy);
     curl_slist_free_all(list);
@@ -90,7 +108,7 @@ done:
     free(verb);
     if (rc) {
         const char *msg = curl_easy_strerror(rc);
-        platform_append(effective, msg, strlen(msg));
+        append((char *)msg, 1, strlen(msg), effective);
         return -1;
     }
     return status;

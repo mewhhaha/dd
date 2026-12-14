@@ -16,6 +16,8 @@ for clients in 1 8; do
 done
 ```
 
+To compare latency at a paced load use `--pause-ms 3 --connections 1 --unique-requests`. Each request gets a distinct header. The runner reports median and p99 latency excluding the pause, plus CPU time per request. Add `--default-runtime` to test ordinary JavaScript deployments on both servers.
+
 The runner deploys the same workers to the release's default JS runtime and to Goose with `--scriptw`. Add `--previous-goose /path/to/previous/out/dd_server` for a third build compatible with the current Goose CLI. Each build uses its own fresh data directory, full durability and persistent HTTP/1.1 connections. Each round rotates the order of the servers. The client keeps up to one request outstanding per connection and reads responses in rotation. Adjust CPU affinity to your machine.
 
 [The KV worker](kv.js) reads or overwrites one hot key with a 32-byte value, alternating values between write rounds. The client checks every response and reads the key back after each write round. Output includes each round's requests per second, the median, and median server process CPU time per request in microseconds. The rates include Python client overhead, scheduling, HTTP and any worker execution and storage operations. They measure warm end-to-end throughput at the chosen concurrency. Use `--directory /dev/shm` to investigate filesystem effects separately.

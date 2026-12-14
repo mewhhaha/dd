@@ -1,6 +1,5 @@
 // Pure-Goose cryptographic primitives: SHA-256, HMAC-SHA256, SHA-1 (RFC 6455),
 // hex encoding, Base64URL encoding, UUIDv4, and constant-time equality.
-// Works both under `dd-host` and in standalone `wtime-aot --backend x64` ELFs.
 
 import std;
 import os;

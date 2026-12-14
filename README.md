@@ -1,8 +1,8 @@
 # dd
 
-`dd` runs JavaScript and WebAssembly workers on a single machine, written in [Goose](https://github.com/mewhhaha/goose-to-wasm) and compiled with `goosew` (Direct WebAssembly memory64) and [wtime-aot](https://github.com/mewhhaha/wtime) with incremental compilation.
+`dd` runs JavaScript and WebAssembly workers on a single machine. It is written in [Goose](https://github.com/mewhhaha/goose-to-wasm). The server, development runtime and CLI use the native backend of `goosew`. The standalone test suite uses `goosew` and [wtime-aot](https://github.com/mewhhaha/wtime).
 
-Public requests reach workers by hostname (`<worker>.<base-domain>`), and workers call each other through service bindings. KV, the Cache API, and keyed memory transactions keep durable state in local [Turso](https://github.com/tursodatabase/turso) databases across 32 fixed state shards.
+Public requests reach workers by hostname (`<worker>.<base-domain>`), and workers call each other through service bindings. KV, the Cache API, and keyed memory transactions keep durable state in local SQLite databases across 32 fixed state shards.
 
 ## Architecture
 
@@ -10,21 +10,21 @@ Public requests reach workers by hostname (`<worker>.<base-domain>`), and worker
   - `src/dd_server.goose` — Dual-port public/private HTTP/1.1 + RFC 6455 WebSocket server, control plane (`/v1/deploy`, `/v1/admin/*`, `/v1/invoke/*`, `/healthz`, `/readyz`, `/metrics`), scoped deploy tokens, hostname routing, static assets + `_headers`, and front cache.
   - `src/dd_dev_runtime.goose` — `dd-vite` development runtime (`--stdio` NDJSON control protocol + per-worker loopback HTTP/1.1 full-duplex streaming & WebSocket servers).
   - `src/dd_cli.goose` — Control-plane CLI (`deploy`, `deploy-config`, `invoke`, `list-deployments`, `inspect-deployment`, `rollback`, `undeploy`, `mint-token`, `list-tokens`, `get-token`, `delete-token`, `auth`).
-  - `src/dd_storage.goose` — `control.db`, `cache.db`, and 32 fixed Turso state shards (`state_00.db`..`state_31.db`) with write-last monotonic version ordering, persisted `state_floor` across restarts, and contention-safe transactional memory + idempotency replay.
+  - `src/dd_storage.goose` — `control.db`, `cache.db`, and 32 SQLite state shards (`state/shard-00.db` through `state/shard-31.db`) with write-last monotonic version ordering, persisted `state_floor` across restarts, and contention-safe transactional memory + idempotency replay.
   - `src/dd_wasm.goose` runs Wasm workers using the Goose [wtime rewrite](https://github.com/mewhhaha/wtime/pull/7). The Goose [Scriptw compiler](https://github.com/mewhhaha/scriptw/pull/57) can also compile a JavaScript worker to Wasm at deployment.
   - `src/dd_worker.goose` + `src/dd_web_runtime.js` + `src/es_*.goose` — Pure-Goose ES202x + WebAssembly VM hosting ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`), service bindings, and Web Platform APIs (`fetch`, `Request`, `Response`, `Headers`, `URL`, `ReadableStream`/`WritableStream`/`TransformStream`, `caches.default`, `crypto.subtle`, `WebAssembly`, `structuredClone`).
   - `src/dd_http.goose`, `src/dd_conn.goose`, `src/dd_crypto.goose`, `src/dd_common.goose` — Pure-Goose HTTP/1.1 parser/serializer, incremental chunked streaming, RFC 6455 WebSocket framing, SHA-256/HMAC-SHA256/SHA-1, and DeployConfig validation.
   - `src/dd_test.goose` — Standalone Goose unit test suite compiled directly via `goosew` + `wtime-aot --backend x64` into a statically linked zero-libc native ELF (`out/dd_test`).
 - **Platform and host** — [Runtime boundaries](docs/architecture.md#4-platform-and-host-boundaries) separate Goose application code from each native dependency.
   - `src/platform/` handles socket readiness, process control, outbound HTTP requests and WebCrypto argument handling. Small C adapters in `host/native/` call POSIX, libcurl and OpenSSL.
-  - The Rust launcher links the Goose runtime to wtime and caches compiled code in `.wtaot` files. Scriptw execution and local Turso access each have their own host module. Only Turso starts a Tokio runtime.
+  - Goose owns the event loop, execution permits, deadlines, typed queues, Scriptw execution and SQLite transactions. The SQLite adapter in `host/native/sqlite.c` owns the connection and prepared statement handles.
 
 ## Quickstart
 
-Building the host requires Rust 1.99, a C11 compiler, `pkg-config`, libcurl 7.85+ and OpenSSL 3+ development files. On Linux x86-64, the pinned toolchain needs glibc 2.38 for `goosew` and 2.39 for the standalone `wtime-aot` test build. On Debian Trixie or Ubuntu 24.04, install the native dependencies with the following command.
+Install Python 3, Clang, `pkg-config`, SQLite 3.35+, libcurl 7.85+ and OpenSSL 3+ development files. On Linux x86-64, the pinned toolchain needs glibc 2.38 for `goosew` and 2.39 for the standalone `wtime-aot` test build. On Debian Trixie or Ubuntu 24.04, install the native dependencies with the following command.
 
 ```sh
-sudo apt-get install build-essential pkg-config libcurl4-openssl-dev libssl-dev ca-certificates
+sudo apt-get install build-essential python3 clang curl pkg-config libsqlite3-dev libcurl4-openssl-dev libssl-dev ca-certificates
 ```
 
 Build all targets (fetches pinned `goosew` and `wtime-aot` automatically into `toolchain/` on first run):
@@ -62,9 +62,9 @@ The equivalent deployment setting is `"config": { "runtime": "scriptw" }`. This 
 
 Both Scriptw builds use [Goose code](src/scriptw/web.goose) to emit the worker’s `Request`, `Response`, `Headers`, `waitUntil` and KV methods as Wasm. They share the [JavaScript URL implementation](src/dd_url.js) with the default runtime.
 
-At deployment, Goose compiles the worker with Scriptw and validates its Wasm with wtime. The host then compiles it to native code with `wtime-aot` and checks initialization before dd publishes the deployment. The process caches up to 16 compiled modules. Each deployment gets a unique ID. After a restart or cache eviction, dd recompiles from the original JavaScript and binding names. Every invocation starts from isolated worker state with a 64 MiB linear memory limit and a 10 million fuel budget including initialization. For eligible workers, dd [restores an initialized instance](docs/architecture.md#wasm-and-scriptw) between requests. The worker suspends for KV operations so Goose can check the binding and perform the operation.
+At deployment, Scriptw compiles JavaScript to Wasm. Goose wtime validates the module and runs its initializer before publication. Each execution thread caches its most recent module. Every invocation starts from isolated worker state with a 64 MiB linear memory limit and a 10 million fuel budget including initialization. For eligible workers, dd [restores an initialized instance](docs/architecture.md#wasm-and-scriptw) between requests. The worker suspends for KV operations so Goose can check the binding and perform the operation.
 
-For direct HTTP requests without the front cache, dd can run up to eight Scriptw requests concurrently. While one Turso shard commits, other shards can serve requests. Ready writes on the same shard can share a transaction. Workers resume only after their write commits or fails. Set `DD_SCRIPTW_THREADS` to 1–8 on the server to tune CPU usage. The default interleaves requests on the server thread. Higher values enable parallel execution and include the server thread in the count. See [scheduling and durability](docs/architecture.md#scheduling-and-durable-kv-commits) for ordering and limits.
+For direct HTTP requests without the front cache, dd can run up to eight Scriptw requests concurrently. While one SQLite shard commits, other shards can serve requests. Ready writes on the same shard can share a transaction. `DD_SCRIPTW_THREADS` limits concurrent guest execution to 1–8 tasks (default 1). Waiting for KV releases a permit. The optional `DD_SCRIPTW_TIMEOUT_MS` sets a deadline for scheduled fetches. A timed-out transaction may already have committed. See [scheduling and durability](docs/architecture.md#scheduling-and-durable-kv-commits) for ordering and limits.
 
 For byte-identical public GET requests, dd can reuse a deterministic Scriptw result. A KV read requires the same shard version and an idle shard. A repeated put or delete still takes a new version and waits for a full-sync commit. Set `DD_SCRIPTW_MEMO=0` to disable both [result and row reuse](docs/architecture.md#scriptw-result-reuse). The private metric `dd_scriptw_reused_results` counts reused responses and mutation plans.
 
@@ -96,11 +96,11 @@ Run `just test-scriptw-preview` to build this server and exercise the full end-t
 
 ## Fast-turnaround compilation & tests
 
-Once `dd-host` is built, Goose edits go through `goosew` and `wtime-aot` without re-invoking Cargo. The default optimized build reuses compiled functions. For larger edits that invalidate the AOT cache, `DD_FAST=1` skips native optimization at the cost of slower execution. Rerun the normal build to switch back.
+`./build.sh` downloads pinned tools. It emits C for the threaded programs, compiles independent units in parallel, and reuses unchanged objects under `out/native/`. The resulting binaries run directly. Run a normal build after using `DD_FAST=1` to restore optimization.
 
 ```sh
 ./build.sh server      # rebuild only dd_server
-DD_FAST=1 ./build.sh server  # quick unoptimized AOT build
+DD_FAST=1 ./build.sh server  # quick build without C optimization
 ./build.sh dev         # rebuild only dd_dev_runtime
 ./build.sh cli         # rebuild only dd CLI
 ./build.sh test        # rebuild standalone zero-libc out/dd_test
@@ -111,7 +111,7 @@ python3 scripts/verify-durable-state.py --server out/dd_server # 5-gen SIGKILL c
 node scripts/check-dd-dev-transport.mjs                      # dd-vite dev runtime + streaming + WS + chat
 ```
 
-The server embeds the decoder, validator and interpreter from [wtime PR #7](https://github.com/mewhhaha/wtime/pull/7) at `194877f`. On Linux, run `./build.sh wtime-preview && ./out/dd_test_wtime` to try its Goose AOT compiler too. The build verifies the pinned archive, bootstraps the compiler with the released `wtime-aot` and produces a separate standalone test binary. Hosted binaries and native Scriptw execution still use the Rust wtime host libraries.
+The server embeds the decoder, validator and interpreter from [wtime PR #7](https://github.com/mewhhaha/wtime/pull/7) at `194877f`. On Linux, run `./build.sh wtime-preview && ./out/dd_test_wtime` to try its Goose AOT compiler too. The build verifies the pinned archive, bootstraps the compiler with the released `wtime-aot` and produces a separate standalone test binary.
 
 See the [worker examples](examples/), [architecture](docs/architecture.md), [Vite and Vitest guide](docs/development.md#vite-and-vitest-worker-development), and [Fly deployment guide](deploy/fly/README.md).
 

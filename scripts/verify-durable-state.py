@@ -141,6 +141,27 @@ def blocked_commit(public, directory):
         for client in reads:
             check(client, "committing")
         check(send("0", "value-0"), "value-0")
+
+        # An admitted transaction must finish, even if its caller times
+        # out. A mutation still waiting for the shard must never start.
+        (directory / "hold-sync").touch()
+        admitted = send("0", "admitted")
+        deadline = time.monotonic() + 5
+        while not waiting.exists():
+            assert time.monotonic() < deadline, "second commit did not reach sync"
+            time.sleep(0.001)
+        try:
+            queued = send("0", "expired").getresponse()
+            assert queued.status == 504, queued.read()
+            queued.read()
+            assert request(public, "/healthz")["ok"]
+        finally:
+            waiting.unlink()
+        completed = admitted.getresponse()
+        assert completed.status == 504, completed.read()
+        completed.read()
+        check(send("0"), "admitted")
+        check(send("0", "value-0"), "value-0")
     print("PASS: another shard and health probes progressed during a blocked commit")
 
 
@@ -183,7 +204,7 @@ export default {
                 fixture = Path(__file__).resolve().parents[1] / "tests" / "hold-shard-sync.c"
                 library = Path(directory) / "hold-shard-sync.so"
                 subprocess.run(["cc", "-shared", "-fPIC", str(fixture), "-o", str(library)], check=True)
-                sync_env = {"LD_PRELOAD": str(library)}
+                sync_env = {"LD_PRELOAD": str(library), "DD_SCRIPTW_TIMEOUT_MS": "1500"}
             try:
                 for generation in range(5):
                     server = subprocess.Popen(

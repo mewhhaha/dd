@@ -5,7 +5,14 @@ import platform.ascii;
 // The native transfer returns the effective URL (or an error), raw response
 // headers and the decoded body. Builders remain owned by the caller.
 extern fn transfer(method: const u8[:], url: const u8[:], headers: const u8[:], body: const u8[:],
-    timeout_ms: i64, max_redirects: i64, effective: u8[>..]&, head: u8[>..]&, data: u8[>..]&) -> i64 = "http_perform";
+    timeout_ms: i64, max_redirects: i64) -> i64 = "http_perform";
+extern fn http_size(i: i64) -> i64 = "http_size";
+extern fn http_take(i: i64, dst: u8[:]) = "http_take";
+
+fn take(i: i64, out: u8[>..]&) {
+    out.resize(http_size(i), 0);
+    http_take(i, out[..]);
+}
 
 root struct Request {
     headers: u8[>..] = [],
@@ -55,7 +62,10 @@ fn send(req: const Request&, method: const u8[:], url: const u8[:], body: const 
     }
     var effective: u8[>..] = [];
     res.status = transfer(method, url, req.headers[..], body, req.timeout_ms,
-        if req.follow { 20 } else { 0 }, effective, res.headers, res.body);
+        if req.follow { 20 } else { 0 });
+    take(0, effective);
+    take(1, res.headers);
+    take(2, res.body);
     if res.status <= 0 {
         res.error.append(effective[..]);
         return false;

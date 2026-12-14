@@ -718,6 +718,8 @@ root struct Store {
     // Sparse pages are packed in allocation order. Only the last page
     // of a memory can be short. Bucket zero is empty, others hold id+1.
     fast_mem0: u32[>..] = [],
+    // Scriptw can opt in to a larger dense region for instance snapshots.
+    dense_limit: u64 = 1048576,
     mem_chunks: u8[>..] = [],
     mem_pages: SparsePage[>..<] = [],
     mem_buckets: i64[>..<] = [],
@@ -1396,7 +1398,7 @@ fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
     }
     let addr = s.mems.len as u32;
     var flat0 = false;
-    if addr == 0 && byte_len <= 1048576 && (byte_len & 3) == 0 {
+    if addr == 0 && byte_len <= s.dense_limit && (byte_len & 3) == 0 {
         flat0 = true;
         s.fast_mem0.resize((byte_len >> 2) as i64, 0);
     }
@@ -1429,7 +1431,7 @@ fn mem_grow(s: Store&, mem_addr: u32, delta: u64) -> u64, bool {
     // A dense to sparse migration allocates using the new visible length.
     s.mems[mem_addr].byte_len = new_bytes;
     if mem_addr == 0 && mi.is_flat0 {
-        if new_bytes <= 1048576 && (new_bytes & 3) == 0 {
+        if new_bytes <= s.dense_limit && (new_bytes & 3) == 0 {
             s.fast_mem0.resize((new_bytes >> 2) as i64, 0);
         } else {
             // Migrate non-zero flat words to sparse chunk table before exceeding 1 MiB

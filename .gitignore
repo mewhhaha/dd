@@ -27,4 +27,3 @@ benchmarks/results/*.json
 /out/
 /toolchain/
 /data/
-host/target/

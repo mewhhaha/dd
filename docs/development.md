@@ -4,12 +4,12 @@ Contributor-focused notes moved here so the root README can stay product- and us
 
 ## Prerequisites
 
-- Rust 1.99 (selected by `rust-toolchain.toml`)
+- [Native toolchain and libraries](../README.md#quickstart) for `./build.sh`
 - Node.js 24 or newer and the pnpm version declared in `package.json`
 
 ## Local run
 
-`cargo run -p dd_server` defaults to:
+`./out/dd_server` defaults to:
 
 - public listener: `http://127.0.0.1:8080`
 - private listener: `http://127.0.0.1:8081`
@@ -19,7 +19,8 @@ Private control plane bearer auth is required by default:
 
 ```bash
 export DD_PRIVATE_TOKEN=dev-token
-cargo run -p dd_server
+./build.sh server cli
+./out/dd_server
 ```
 
 CLI default server is `http://127.0.0.1:8081`. To override it, pass `--server`,
@@ -50,9 +51,9 @@ default. `base_url` is not secret; deploy tokens should live in env vars or the
 OS credential store:
 
 ```bash
-cargo run -p cli -- auth login
-cargo run -p cli -- auth status
-cargo run -p cli -- auth logout
+./out/dd auth login
+./out/dd auth status
+./out/dd auth logout
 ```
 
 Runtime fields at the top level of `dd.json` replace the corresponding nested
@@ -60,75 +61,17 @@ Runtime fields at the top level of `dd.json` replace the corresponding nested
 `bindings: []` clears nested bindings. An explicit Vite plugin `config` replaces
 the resolved project runtime configuration.
 
-Runtime response declarations are generated from the serialized Rust structs.
-After changing those structs, run `pnpm generate:runtime-types`; `just check-js`
-verifies that the checked-in declarations match.
+The default JavaScript worker uses the Goose ES VM with `src/dd_web_runtime.js`. For single-module workers, `--scriptw` selects the optional compiler and Goose wtime interpreter. See [runtime architecture](architecture.md) for the execution and database boundaries.
 
-JavaScript workers run on `scriptw` and `wtime-aot-host` through
-`crates/dd_v8`. The worker platform bindings live in `crates/runtime/js/web`.
-Their Rust operations live in `crates/runtime/src/web`. The guest keeps JS
-object identity, callbacks and promises. Rust handles the URL parser,
-character encodings, multipart framing, backing bytes and cryptography.
+## Distribution builds
 
-`crates/runtime/src/web/scripts.rs` lists the bindings used both to compile
-the startup snapshot and to load individual scripts. The specifier is
-`ext:` followed by the path under `crates/runtime/js`, for example
-`ext:web/streams.js`. The execute-worker units run together as
-`ext:execute_worker`.
-
-Optional tracing env:
-
-```bash
-export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
-export DD_OTEL_COLLECTOR_VERIFIED=true
-```
-
-Set `RUST_LOG=info` to include `http.invoke` span context in local logs.
-Default local logging emits the request events without that context. A
-verified exporter receives invocation spans when the log filter enables them.
-
-## Distribution Builds
-
-Shipped server artifacts use the `dist` Cargo profile rather than the ordinary
-developer release profile. Default and Fly production builds include WebSocket
-and OTEL support. The lean server disables optional server features.
-TLS terminates at the deployment edge.
-
-```bash
-just server-full
-just server-lean
-```
-
-Those commands write stable artifacts at `target/dist/dd_server-full` and
-`target/dist/dd_server-lean`. To only run Cargo directly:
-
-```bash
-cargo build --locked --profile dist -p dd_server --no-default-features --features websocket,otel
-cargo build --locked --profile dist -p dd_server --no-default-features
-```
-
-Generate reproducible size reports for both server variants with:
-
-```bash
-just size-report-all
-```
-
-Reports are written to `target/size-report/<git-sha>/<profile>/<variant>/` and
-include exact unstripped/stripped bytes, section sizes, dependency trees, and
-optional `cargo bloat`/`bloaty` output when those tools are installed.
-
-For a tagged release, the tag, Cargo workspace version, and every publishable
-npm package must agree. Check before tagging with
-`node scripts/check-release-version.mjs v0.1.0` (substitute the release version).
-The release workflow creates a missing GitHub Release, restores executable
-permissions lost during artifact transfer, and extracts and smoke-tests the
-Linux downloads before upload. npm publishing follows successful GitHub upload.
+Run `./build.sh all` for the server, CLI, development runtime and standalone tests. The release workflow packages the native binaries and smoke-tests a deployment in a temporary directory. The Fly image installs the runtime libraries and runs `dd_server` directly.
 
 ## Vite and Vitest worker development
 
 The repo includes a native dev runtime and a source-only Vite package:
 
-- [crates/api/src/bin/dd_dev_runtime.rs](../crates/api/src/bin/dd_dev_runtime.rs)
+- [src/dd_dev_runtime.goose](../src/dd_dev_runtime.goose)
 - [packages/dd-vite](../packages/dd-vite)
 - [packages/dd-runtime](../packages/dd-runtime)
 
@@ -141,9 +84,7 @@ bodies in both directions; disconnects cancel the native invocation.
 platform-specific optional dependencies such as `@mewhhaha/dd-linux-x64`,
 `@mewhhaha/dd-linux-arm64`, `@mewhhaha/dd-darwin-arm64`, and
 `@mewhhaha/dd-win32-x64`, so package managers install only the runtime binary for
-the current `os` and `cpu`. In this source checkout, the JS client still falls
-back to `cargo run -p dd_server --no-default-features --features websocket --bin dd_dev_runtime` when no packaged binary is
-installed.
+the current `os` and `cpu`. In a source checkout, run `./build.sh dev` to build `out/dd_dev_runtime` for the JS client.
 
 Vitest example:
 
@@ -282,9 +223,9 @@ dd({
 Package or deploy the generated config with:
 
 ```bash
-cargo run -p cli -- package-deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
-cargo run -p cli -- deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
-cargo run -p cli -- deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root --temporary
+./out/dd package-deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root --temporary
 just fly-worker-deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
@@ -300,7 +241,7 @@ For CI, mint a scoped token once through the private control plane, then
 deploy through the public endpoint:
 
 ```bash
-cargo run -p cli -- --server http://127.0.0.1:18081 mint-token \
+./out/dd --server http://127.0.0.1:18081 mint-token \
   --name my-worker-ci \
   --worker my-worker \
   --public \
@@ -310,7 +251,7 @@ cargo run -p cli -- --server http://127.0.0.1:18081 mint-token \
   --max-asset-bytes 16777216
 
 export DD_TOKEN=dddt_...
-cargo run -p cli -- --server https://your-dd-app.fly.dev deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd --server https://your-dd-app.fly.dev deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
 The token capability set controls worker names, public/private deploys,
@@ -320,14 +261,14 @@ for listing, reading, and deleting the token. Omit expiry for a long-lived
 repository token. For local use, store the returned token with:
 
 ```bash
-cargo run -p cli -- --server https://your-dd-app.fly.dev auth login
-cargo run -p cli -- deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd --server https://your-dd-app.fly.dev auth login
+./out/dd deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
 Revoke with:
 
 ```bash
-cargo run -p cli -- --server http://127.0.0.1:18081 delete-token my-worker-ci
+./out/dd --server http://127.0.0.1:18081 delete-token my-worker-ci
 ```
 
 Deployment history and deploy-token metadata live in the durable
@@ -335,10 +276,10 @@ Deployment history and deploy-token metadata live in the durable
 The private control plane exposes the matching lifecycle commands:
 
 ```bash
-cargo run -p cli -- list-deployments --worker my-worker
-cargo run -p cli -- inspect-deployment DEPLOYMENT_ID
-cargo run -p cli -- rollback my-worker DEPLOYMENT_ID
-cargo run -p cli -- undeploy my-worker
+./out/dd list-deployments --worker my-worker
+./out/dd inspect-deployment DEPLOYMENT_ID
+./out/dd rollback my-worker DEPLOYMENT_ID
+./out/dd undeploy my-worker
 ```
 
 On the first startup after upgrading, recognized `workers/*.json` and
@@ -354,19 +295,18 @@ For faster startup outside this source checkout, build the bridge once and point
 the JS client at it:
 
 ```bash
-cargo build -p dd_server --no-default-features --features websocket --bin dd_dev_runtime
-export DD_DEV_RUNTIME_BIN="$PWD/target/debug/dd_dev_runtime"
+./build.sh dev
+export DD_DEV_RUNTIME_BIN="$PWD/out/dd_dev_runtime"
 ```
 
-To produce the package runtime binary for the current host, use the size-oriented
-runtime profile:
+To produce the package runtime binary for the current host, run the package helper.
 
 ```bash
-just build-dd-runtime-package
+./scripts/build-dd-runtime-package.sh
 ```
 
 That writes the binary into the matching `packages/dd-runtime-*/bin` directory.
-The `dev-runtime` profile favors package size over peak execution performance.
+
 
 ### Debugging workers
 
@@ -422,13 +362,6 @@ Requests whose `Host` is not an IP address or `localhost` are refused, which
 keeps web pages from reaching it through DNS rebinding. `dd_server` never
 creates an inspector.
 
-## Library embedding
-
-`dd_server` can run as library through `dd_server::run(ServerConfig { ... })`. Runtime/storage config lives in typed Rust config, not env wiring. See:
-
-- [crates/api/src/lib.rs](../crates/api/src/lib.rs)
-- [crates/runtime/src/service.rs](../crates/runtime/src/service.rs)
-
 ## Raw deploy/invoke API
 
 Deploy:
@@ -466,84 +399,7 @@ curl -H "host: hello.example.com" http://127.0.0.1:8080/
 
 ## Contributor checks
 
-- main repo check: `just check`
-- JS package syntax check: `just check-js`
-- Vite example smokes: `pnpm smoke:vite-examples`
-- runtime benchmark: `cargo run -p runtime --bin bench --release`
-- keyed memory benchmark: `cargo run -p runtime --bin bench_memory_storage`
-- real HTTP/1 server benchmark: `cargo run -p dd_server --bin bench_http_server --release`
-- public naming guard: `bash scripts/check_public_memory_naming.sh`
-- web-platform-tests: `just wpt` (see below)
-
-## Web platform tests
-
-`just wpt` runs [web-platform-tests](https://github.com/web-platform-tests/wpt)
-for the web APIs workers get (streams, fetch's classes, URL, URLPattern,
-encoding, Web Crypto, events and abort, Blob and File, structuredClone,
-atob, hr-time, console) and compares the results with
-`wpt/expectations.json`. CI runs it in the `wpt` job.
-
-- `wpt/WPT_SHA` pins the WPT commit. `scripts/wpt/fetch.sh` makes a shallow,
-  blob-less, sparse checkout of that commit into `.cache/wpt` (gitignored;
-  `WPT_DIR` overrides it) and does nothing when the checkout is already there.
-  The runner refuses a checkout at any other commit, so the pin is the only
-  thing that changes test inputs. Nothing in the checkout is executed except
-  as test input.
-- `wpt/config.json` lists the directories to run and the files to skip, each
-  with its reason: tests that need wptserve or XMLHttpRequest, and the few
-  that crash or never finish because of a known bug.
-- The runner (`crates/runtime/src/bin/wpt`) runs every `.any.js` file that
-  wptserve would also run in a worker, and every `.worker.js` file, in a
-  fresh worker isolate configured as production configures one (no `eval`, no
-  internals). It loads them as wptserve's classic worker wrapper does:
-  testharness.js, the `// META: script=` includes, the test, `done()`, once per
-  `// META: variant=`. The per-file timeout is 10 s (60 s for
-  `// META: timeout=long`), tripled in debug builds. `.window.js` tests need a
-  document and are not run.
-- The test isolate gets a `location` and, for `.worker.js` files,
-  `importScripts`, since tests are written against a served page. A test's
-  `fetch` of a `.json` or `.idl` data file is answered from the checkout;
-  every other fetch, and every fetch in `fetch/`'s own tests, is dd's.
-
-`wpt/expectations.json` records, for every file run (and variant), how many
-subtests it has, how many pass, and the names of those that do not (left
-out when none passes), plus `"harness": "fail"` when the harness itself did
-not finish. Every difference fails the run: a subtest that fails without
-being listed, a listed one that now passes or no longer exists, and a change
-in either count, so the expectations stay current. After a change that fixes
-(or breaks) conformance on purpose, regenerate and commit them:
-
-```bash
-just wpt --update
-just wpt streams/piping -v      # one directory, with every failure's message
-```
-
-Bumping the pin is the same: edit `wpt/WPT_SHA`, then `just wpt --update`.
-
-The File API, encoding, streams and URL Web IDL harnesses registered 438
-subtests across five files at WPT revision `6a3c46c7` on November 29, 2026.
-Of those, 232 passed.
-In 197 cases the harness itself calls `eval` to construct a test object
-and encounters the worker's code-generation restriction. The separate
-`encodeInto` suite passes 110 of 111 cases. Its detached-output case uses
-`MessageChannel`, which dd does not yet expose. This run used two isolates and
-`--timeout-multiplier 20` on the shared benchmark host.
-
-### Fuzzing dd_v8
-
-`crates/dd_v8` is the only path from worker JavaScript into Rust, so it has
-cargo-fuzz targets in `crates/dd_v8/fuzz` (a separate crate, outside the
-workspace). Install `cargo-fuzz` and a nightly toolchain, then run one:
-
-```bash
-just fuzz-dd-v8 deserialize                       # bytes into op_deserialize, storage and message mode
-just fuzz-dd-v8 serde_roundtrip                   # Rust values through Scriptw and structured clone
-just fuzz-dd-v8 js_values -- -max_total_time=300  # a byte grammar of JS values and buffers fed to every op
-```
-
-The corpus lands in `crates/dd_v8/fuzz/corpus/<target>` and crashing inputs in
-`crates/dd_v8/fuzz/artifacts/<target>`. Git ignores both directories.
-Run the deterministic regression cases with `cargo test -p dd_v8`.
+Run `just check` for the standalone suite, storage and version checks, HTTP integration, crash recovery and development transport tests. `just test-scriptw-preview` also tests the pinned upstream Scriptw compiler. See [the HTTP benchmark](../benchmarks/worker-http/README.md) for release comparisons.
 
 ## Fly helpers
 

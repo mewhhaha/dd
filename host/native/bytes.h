@@ -2,7 +2,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-// Borrowed Wasm memory. The linker checks every range before the call.
+// Goose native foreign slice. Lengths count elements of the declared type.
 // A native function must never retain a pointer after returning.
 typedef struct {
     uint8_t *ptr;

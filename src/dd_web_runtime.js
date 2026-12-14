@@ -1119,10 +1119,10 @@
         redirect = input.redirect;
       } else {
         url = String(input);
-        headers = new Headers();
       }
       if (init && init.method !== undefined) method = String(init.method).toUpperCase();
       if (init && init.headers !== undefined) headers = new Headers(init.headers);
+      else if (!headers) headers = new Headers();
       if (init && init.signal !== undefined) signal = init.signal;
       if (init && init.redirect !== undefined) redirect = String(init.redirect);
       if (init && init.body !== undefined) {
@@ -2192,7 +2192,7 @@
       });
   };
 
-  G.__dd_invoke_fetch = function (key, workerName, reqJson, devUnscoped) {
+  G.__dd_invoke_fetch = async function (key, workerName, reqJson, devUnscoped) {
     G.__dd_last_done = false;
     G.__dd_last_error = "";
     G.__dd_last_result = "";
@@ -2210,45 +2210,41 @@
       ? entry.config.egress_allow_hosts : null;
     currentDevUnscopedFetch = !!devUnscoped;
 
-    const reqData = JSON.parse(reqJson);
-    const bodyBytes = reqData.body_b64 ? base64ToBytes(reqData.body_b64) : undefined;
-    const method = (reqData.method || "GET").toUpperCase();
-    const request = new Request(reqData.url, {
-      method,
-      headers: reqData.headers || [],
-      body: method !== "GET" && method !== "HEAD" && bodyBytes && bodyBytes.length > 0 ? bodyBytes : undefined,
-    });
-    const env = buildEnv(workerName, entry.config);
-    const waitList = [];
-    const ctx = {
-      waitUntil(p) { waitList.push(Promise.resolve(p).catch(() => {})); },
-      passThroughOnException() {},
-    };
-
-    Promise.resolve()
-      .then(() => entry.handler.fetch(request, env, ctx))
-      .then(async (resp) => {
-        if (!(resp instanceof Response)) throw new TypeError("Worker fetch() must return a Response");
-        const isNull = NULL_BODY_STATUSES.has(resp.status) || method === "HEAD";
-        const respBytes = isNull ? new Uint8Array(0) : await resp._consumeBytes();
-        if (waitList.length > 0) await Promise.all(waitList);
-        G.__dd_last_result = JSON.stringify({
-          status: resp.status,
-          headers: resp.headers._toPairs(),
-          body_b64: bytesToBase64(respBytes),
-          ws_handle: resp._wsHandle || "",
-        });
-        G.__dd_last_done = true;
-      })
-      .catch((e) => {
-        G.__dd_last_error = e && e.stack ? String(e.stack) : String(e);
-        G.__dd_last_done = true;
-      })
-      .finally(() => {
-        currentWorkerName = prevWorker;
-        currentEgressAllow = prevEgress;
-        currentDevUnscopedFetch = prevUnscoped;
+    try {
+      const reqData = JSON.parse(reqJson);
+      const bodyBytes = reqData.body_b64 ? base64ToBytes(reqData.body_b64) : undefined;
+      const method = (reqData.method || "GET").toUpperCase();
+      const request = new Request(reqData.url, {
+        method,
+        headers: reqData.headers || [],
+        body: method !== "GET" && method !== "HEAD" && bodyBytes && bodyBytes.length > 0 ? bodyBytes : undefined,
       });
+      const env = buildEnv(workerName, entry.config);
+      const waitList = [];
+      const ctx = {
+        waitUntil(p) { waitList.push(Promise.resolve(p).catch(() => {})); },
+        passThroughOnException() {},
+      };
+
+      const resp = await entry.handler.fetch(request, env, ctx);
+      if (!(resp instanceof Response)) throw new TypeError("Worker fetch() must return a Response");
+      const isNull = NULL_BODY_STATUSES.has(resp.status) || method === "HEAD";
+      const respBytes = isNull ? new Uint8Array(0) : await resp._consumeBytes();
+      if (waitList.length > 0) await Promise.all(waitList);
+      G.__dd_last_result = JSON.stringify({
+        status: resp.status,
+        headers: resp.headers._toPairs(),
+        body_b64: bytesToBase64(respBytes),
+        ws_handle: resp._wsHandle || "",
+      });
+    } catch (e) {
+      G.__dd_last_error = e && e.stack ? String(e.stack) : String(e);
+    } finally {
+      currentWorkerName = prevWorker;
+      currentEgressAllow = prevEgress;
+      currentDevUnscopedFetch = prevUnscoped;
+      G.__dd_last_done = true;
+    }
   };
 
   // --- Full-duplex streaming fetch hooks (used by dd_dev_runtime) ---

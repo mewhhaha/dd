@@ -26,14 +26,6 @@ def populate_valid_artifacts(artifacts: Path, payload: bytes) -> None:
         platform_bin.chmod(0o644)
     (platform / "dd-linux-x64.spdx.json").write_text("{}\n")
 
-    runtime_only = artifacts / "dd-linux-runtime-only"
-    (runtime_only / "assets").mkdir(parents=True)
-    ro_bin = runtime_only / "dd_server"
-    ro_bin.write_bytes(payload)
-    ro_bin.chmod(0o644)
-    for asset in ("bootstrap.wtmn", "scriptw-runtime.so", "intl-data.pack"):
-        (runtime_only / "assets" / asset).write_bytes(b"asset-bytes")
-
 
 class ReleaseArtifactsTest(unittest.TestCase):
     def test_downloaded_binaries_are_executable_after_packaging(self):
@@ -76,15 +68,7 @@ class ReleaseArtifactsTest(unittest.TestCase):
 
             with tarfile.open(output / "dd-server-runtime-only-linux-x64.tar.gz") as archive:
                 names = set(archive.getnames())
-                self.assertEqual(
-                    names,
-                    {
-                        "dd_server",
-                        "assets/bootstrap.wtmn",
-                        "assets/scriptw-runtime.so",
-                        "assets/intl-data.pack",
-                    },
-                )
+                self.assertEqual(names, {"dd_server"})
                 server_member = archive.getmember("dd_server")
                 self.assertEqual(server_member.mode & 0o777, 0o755)
 
@@ -104,18 +88,13 @@ class ReleaseArtifactsTest(unittest.TestCase):
             ):
                 self.assertIn(f"  {expected}\n", checksums)
 
-    def test_rejects_missing_runtime_only_artifact(self):
+    def test_rejects_missing_server(self):
         payload = b"#!/bin/sh\nprintf 'dd runtime help\\n'\n"
         with tempfile.TemporaryDirectory(prefix="dd-release-missing-ro-") as root_name:
             root = Path(root_name)
             artifacts, output = root / "artifacts", root / "release"
             populate_valid_artifacts(artifacts, payload)
-            for path in sorted((artifacts / "dd-linux-runtime-only").rglob("*"), reverse=True):
-                if path.is_file():
-                    path.unlink()
-                else:
-                    path.rmdir()
-            (artifacts / "dd-linux-runtime-only").rmdir()
+            (artifacts / "dd-linux-platform" / "target" / "dist" / "dd_server").unlink()
 
             result = subprocess.run(
                 [
@@ -130,7 +109,7 @@ class ReleaseArtifactsTest(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("missing runtime-only artifact directory", result.stderr)
+            self.assertIn("missing platform binary dd-server-linux-x64", result.stderr)
 
     def test_rejects_symlink_inputs(self):
         payload = b"#!/bin/sh\nprintf 'dd runtime help\\n'\n"
@@ -140,7 +119,7 @@ class ReleaseArtifactsTest(unittest.TestCase):
             populate_valid_artifacts(artifacts, payload)
             target = root / "outside.bin"
             target.write_bytes(payload)
-            asset_path = artifacts / "dd-linux-runtime-only" / "assets" / "bootstrap.wtmn"
+            asset_path = artifacts / "dd-linux-platform" / "target" / "dist" / "dd_server"
             asset_path.unlink()
             os.symlink(target, asset_path)
 

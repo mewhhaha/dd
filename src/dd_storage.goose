@@ -1,4 +1,4 @@
-// Complete persistent storage layer in Goose backed by local Turso (`dd_db_*`).
+// Complete persistent storage layer in Goose backed by local SQLite (`dd_db_*`).
 // Implements:
 //   - Control DB (`control.db`): deployments, active generations, rollback, deploy tokens
 //   - 32 fixed State Shards (`state/shard-00.db` .. `shard-31.db`):
@@ -12,7 +12,7 @@ import json;
 import base64;
 import dd_common;
 import dd_crypto;
-import turso.host;
+import sqlite.host;
 
 const STATE_SHARDS: i64 = 32;
 
@@ -1094,6 +1094,7 @@ fn storage_checkpoint_json(st: DdStorage&, out: u8[>..]&) -> bool {
 }
 
 fn storage_close(st: DdStorage&) {
+    db_drain_workers();
     if st.control_db >= 0 { dd_db_close(st.control_db); st.control_db = -1; }
     if st.cache_db >= 0 { dd_db_close(st.cache_db); st.cache_db = -1; }
     for i in STATE_SHARDS {

@@ -26,6 +26,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import struct
 import subprocess
 import sys
@@ -775,8 +776,27 @@ export default {
             assert fetch_replay("/set", "one") == b"one"
             for _ in range(3):
                 assert fetch_replay("/") == b"one"
-            if os.environ.get("DD_SCRIPTW_MEMO") != "0" and "LIMBO_DISABLE_FILE_LOCK" not in os.environ:
+            if os.environ.get("DD_SCRIPTW_MEMO") != "0":
                 assert reused() == hits + 2
+
+            # Another SQLite writer can commit while both the row and
+            # complete response are cached. Both must observe its commit.
+            for shard in (data_dir / "state").glob("shard-*.db"):
+                db = sqlite3.connect(shard)
+                try:
+                    row = "worker='replay' AND binding='STORE' AND key='k'"
+                    if not db.execute(f"SELECT 1 FROM worker_kv WHERE {row}").fetchone():
+                        continue
+                    with db:
+                        db.execute("UPDATE state_floor SET version=version+1 WHERE singleton=1")
+                        db.execute(f"UPDATE worker_kv SET value=?, version=(SELECT version FROM state_floor) WHERE {row}",
+                                   (b"external",))
+                    break
+                finally:
+                    db.close()
+            else:
+                raise AssertionError("missing replay shard")
+            assert fetch_replay("/") == b"external"
             assert fetch_replay("/set", "two") == b"two"
             assert fetch_replay("/") == b"two"
             assert fetch_replay("/set", "one") == b"one"
@@ -1151,7 +1171,7 @@ export default {
             assert st == 200, st
             st, _, _ = http_req(priv_port, "GET", "/readyz")
             assert st == 200, st
-            # Reopen the same Turso data directory, including deployments
+            # Reopen the same SQLite data directory, including deployments
             # whose attempted replacement failed to compile or link.
             proc.terminate()
             proc.wait(timeout=5)
@@ -1176,7 +1196,7 @@ export default {
             st, _, body = http_req(pub_port, "GET", "/x", {"Host": "wasm-f.example.com"})
             assert (st, body) == (201, b"wasm-fetch-ok"), (st, body)
 
-            # Replace a worker enough times to evict the earlier native
+            # Replace a worker enough times to evict the earlier decoded
             # modules. A cached version must never serve a newer deployment.
             changing = tmp_path / "changing.js"
             for version in range(17):
@@ -1204,7 +1224,7 @@ export default {
                                    ["deploy", "report", str(invalid), "--scriptw"], expect_ok=False)
                 assert rejected.returncode and "bundled worker" in rejected.stdout, rejected
                 print("PASS Scriptw preview: private fields, iteration, Unicode, Intl and isolated requests")
-            print("PASS 10/10: deployment lifecycle, admin controls, restart and native cache eviction")
+            print("PASS 10/10: deployment lifecycle, admin controls, restart and module cache eviction")
             print("\nALL 10 E2E SUITES PASSED!")
         except Exception:
             log_f.flush()

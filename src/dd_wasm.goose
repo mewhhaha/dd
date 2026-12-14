@@ -223,7 +223,7 @@ fn scriptw_rebuild(worker: i64, wasm: u8[>..]&, err: u8[>..]&) -> bool {
         g_rt.str_buf[w.bindings_off..w.bindings_off + w.bindings_len], wasm, err);
 }
 
-// Native code suspends for host operations. Keep binding authorization and
+// The guest suspends for host operations. Keep binding authorization and
 // storage in Goose, and never retry a request after it may have written KV.
 fn scriptw_run(module_key: i64, wasm: const u8[:], worker: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
     var arg: u8[>..] = [];

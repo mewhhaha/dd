@@ -217,8 +217,8 @@ dd({
 With the default layout, deploy the entry worker from its output directory:
 
 ```bash
-cargo run -p cli -- package-deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
-cargo run -p cli -- deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd package-deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
 The flag permits the generated config to include its sibling `../client`
@@ -254,7 +254,7 @@ Store the deploy token once with the OS credential store instead of putting it
 in `dd.json`:
 
 ```bash
-cargo run -p cli -- auth login
+./out/dd auth login
 ```
 
 Runtime binary resolution order:
@@ -262,7 +262,7 @@ Runtime binary resolution order:
 1. `runtimeOptions.binary`
 2. `DD_DEV_RUNTIME_BIN`
 3. the optional `@mewhhaha/dd` platform binary
-4. `cargo run -p dd_server --no-default-features --features websocket --bin dd_dev_runtime` inside this source checkout
+4. `out/dd_dev_runtime` inside this source checkout
 
 Packaged runtime binaries are built for small install size, not maximum runtime
 throughput. Set `DD_DEV_RUNTIME_BIN=/path/to/dd_dev_runtime` to test a custom

@@ -1,5 +1,4 @@
 // `dd_server` — Single-node worker platform server rewritten in Goose.
-// Compiled via `goosew` (Direct Wasm64) + `wtime-aot` (`dd-host` + Turso).
 
 import std;
 import os;
@@ -26,7 +25,8 @@ root struct ServerState {
     data_dir: u8[>..] = [],
     allow_insecure_private_loopback: bool = false,
     max_body_bytes: i64 = 67108864,
-    parallel_scriptw: bool = false,
+    script_threads: i64 = 1,
+    script_timeout_ms: i64 = 0,
     draining: bool = false,
     shutting_down: bool = false,
     public_listener: i64 = -1,
@@ -60,7 +60,12 @@ fn parse_server_args() -> bool {
     var threads: u8[>..] = [];
     if env("DD_SCRIPTW_THREADS", threads) {
         let n, valid = parse_i64_decimal(threads[..]);
-        g_srv.parallel_scriptw = valid && n > 1;
+        if valid && n >= 1 && n <= SCRIPTW_SLOTS { g_srv.script_threads = n; }
+    }
+    var timeout: u8[>..] = [];
+    if env("DD_SCRIPTW_TIMEOUT_MS", timeout) {
+        let n, valid = parse_i64_decimal(timeout[..]);
+        if valid && n > 0 && n <= 86400000 { g_srv.script_timeout_ms = n; }
     }
 
     var tok: u8[>..] = [];
@@ -195,7 +200,7 @@ fn write_metrics_text(out: u8[>..]&) {
     format_int(out, rt_active_worker_count());
     out.append("\n# HELP dd_runtime_restore_failures Persisted workers that failed restoration.\n# TYPE dd_runtime_restore_failures gauge\ndd_runtime_restore_failures ");
     format_int(out, g_rt.restore_failures);
-    out.append("\n# HELP dd_state_committed_commands Committed Turso state commands.\n# TYPE dd_state_committed_commands counter\ndd_state_committed_commands ");
+    out.append("\n# HELP dd_state_committed_commands Committed SQLite state commands.\n# TYPE dd_state_committed_commands counter\ndd_state_committed_commands ");
     format_int(out, g_storage.committed_commands);
     out.append("\n# TYPE dd_kv_group_commits counter\ndd_kv_group_commits ");
     format_int(out, g_storage.group_commits);
@@ -581,9 +586,7 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
     }
 
     // WebSocket and front-cache handling stay on the synchronous path.
-    // Single-threaded workers without KV can finish inline. Track their
-    // effects through the scheduler only when a repeat might be useful.
-    if w.scriptw && !is_ws && !w.cache_enabled && (repeated || g_srv.parallel_scriptw || w.bindings_len > 0) {
+    if w.scriptw && !is_ws && !w.cache_enabled {
         queue_fetch(cidx, worker_idx, full_url, req, repeated);
         return;
     }
@@ -1003,6 +1006,7 @@ fn accept_all(listener: i64, role: i64) {
 }
 
 fn main() {
+    process::install_signals();
     if !parse_server_args() { return; }
     if !rt_init(g_srv.data_dir[..], false, false) {
         write_stderr("dd_server: failed to initialize storage/runtime\n");
@@ -1064,7 +1068,7 @@ fn main() {
         tcp::watch(poll, g_srv.private_listener, false);
         pool_watch(g_pool, poll);
         let poll_ms: i64 = if g_fetch.buffered.len > 0 && !fetch_full() { 0 } else { 250 };
-        let n = tcp::wait(poll, poll_ms);
+        let n = tcp::wait(poll, fetch_wait_ms(poll_ms));
         if process::interrupted() { break; }
         if n < 0 { write_stderr("poll failed\n"); break; }
         for i in poll.handles.len {
@@ -1120,11 +1124,12 @@ fn main() {
         if g_srv.shutting_down { break; }
     }
 
-    // Graceful shutdown: checkpoint Turso stores and close listeners.
+    // Graceful shutdown: checkpoint SQLite stores and close listeners.
     drain_fetches();
     var cp_out: u8[>..] = [];
     let _cp = storage_checkpoint_json(g_storage, cp_out);
     tcp::close(g_srv.public_listener);
     tcp::close(g_srv.private_listener);
+    script_shutdown();
     storage_close(g_storage);
 }

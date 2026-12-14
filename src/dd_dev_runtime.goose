@@ -445,6 +445,7 @@ fn drain_stdin_lines() {
 }
 
 fn main() {
+    process::install_signals();
     let argc = arg_count();
     for i in 1..argc {
         var a: u8[>..] = [];
@@ -552,5 +553,6 @@ fn main() {
             tcp::close(g_rt.workers[i].listener_handle);
         }
     }
+    script_shutdown();
     storage_close(g_storage);
 }
