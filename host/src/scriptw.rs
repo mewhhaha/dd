@@ -61,7 +61,7 @@ type Outcome = (i64, [Vec<u8>; 3]);
 
 struct Compiled {
     module_key: u64,
-    bytes: Vec<u8>,
+    wasm_size: usize,
     pre: Program,
 }
 
@@ -214,40 +214,35 @@ impl Runtime {
     }
 
     fn program(&mut self, module_key: u64, wasm: &[u8]) -> Result<Option<Program>> {
-        if wasm.is_empty() {
+        if module_key == 0 {
             return Ok(None);
         }
         if wasm.len() > 16 << 20 {
             return Err(host_err("Scriptw module too large"));
         }
-        // Published Scriptw code lives in an append-only arena. Its offset
-        // survives relocation and is never recycled in this runtime. A zero
-        // key is an unpublished deployment and always checks the bytes.
-        let hit = self
-            .modules
-            .iter()
-            .position(|m| module_key != 0 && m.module_key == module_key)
-            .or_else(|| self.modules.iter().position(|m| m.bytes == wasm));
-        if let Some(i) = hit {
-            if module_key != 0 {
-                self.modules[i].module_key = module_key;
-            }
+        // A deployment gets a fresh ID before initialization. Only the
+        // main server thread installs or evicts plans. Eviction drops
+        // the code, while a running job retains its own Arc.
+        if let Some(i) = self.modules.iter().position(|m| m.module_key == module_key) {
             if i != 0 {
                 let entry = self.modules.remove(i).unwrap();
                 self.modules.push_front(entry);
             }
         } else {
+            if wasm.is_empty() {
+                return Ok(None);
+            }
             let module = Module::new(&self.engine, wasm)?;
             let pre = self.linker.instantiate_pre(&module)?;
             self.modules.push_front(Compiled {
                 module_key,
-                bytes: wasm.to_vec(),
+                wasm_size: wasm.len(),
                 pre: Arc::new(pre),
             });
             self.modules.truncate(16);
             let mut size = 0;
             self.modules.retain(|m| {
-                size += m.bytes.len();
+                size += m.wasm_size;
                 size <= 16 << 20
             });
         }
@@ -257,15 +252,13 @@ impl Runtime {
     fn submit(
         &mut self,
         lane: usize,
-        module_key: u64,
-        wasm: &[u8],
+        program: Option<Program>,
         input: &[u8],
         status: i32,
     ) -> Result<()> {
         if lane >= SLOTS {
             return Err(host_err("invalid Scriptw worker"));
         }
-        let program = self.program(module_key, wasm)?;
         let slot = &mut self.slots[lane];
         if slot.busy {
             return Err(host_err("Scriptw worker already running"));
@@ -448,7 +441,8 @@ impl Executor {
 }
 
 struct Image {
-    memory: Vec<u8>,
+    size: usize,
+    regions: Vec<(usize, Vec<u8>)>,
     fuel: u64,
     remaining: u32,
 }
@@ -461,9 +455,8 @@ struct Invocation {
 }
 
 impl Invocation {
-    // The compiler emits dd_state for this ABI only. Its table check rejects
-    // outstanding continuations. Replaying a clock read or console output at
-    // module scope would be observable, so those modules always initialize.
+    // Only the trusted compiler emits this ABI. No pending timers,
+    // randomness, clock reads or initializer output can be replayed.
     fn state(&mut self, save: bool) -> Result<bool> {
         let f = self
             .instance
@@ -474,17 +467,45 @@ impl Invocation {
 
     fn capture(&mut self) -> Result<()> {
         let guest = self.store.data();
-        if guest.clock_read
-            || !guest.stdout.is_empty()
-            || !guest.stderr.is_empty()
-            || self.memory.data_size(&self.store) > 1024 * 1024
-        {
+        if guest.clock_read || !guest.stdout.is_empty() || !guest.stderr.is_empty() {
+            return Ok(());
+        }
+        // Only the preview compiler has a large static data section.
+        let tables = self.instance.get_func(&mut self.store, "dd_lookup_table");
+        let limit = if tables.is_some() { 2 << 20 } else { 1 << 20 };
+        if self.memory.data_size(&self.store) > limit {
             return Ok(());
         }
         let fuel = self.store.get_fuel()?;
         if self.state(true)? {
+            // Exclude only the immutable Unicode, locale and calendar
+            // tables identified by the trusted compiler. The original
+            // compiler always uses a full memory snapshot.
+            let size = self.memory.data_size(&self.store);
+            let mut start = 0;
+            let mut regions = Vec::new();
+            if let Some(tables) = tables {
+                let table = tables.typed::<i32, i64>(&self.store)?;
+                for index in 0.. {
+                    let packed = table.call(&mut self.store, index)? as u64;
+                    if packed == 0 {
+                        break;
+                    }
+                    let end = packed as u32 as usize;
+                    let next = end + (packed >> 32) as usize;
+                    if end < start || next <= end || next > size {
+                        return Err(host_err("invalid Scriptw table range"));
+                    }
+                    if start < end {
+                        regions.push((start, self.memory.data(&self.store)[start..end].to_vec()));
+                    }
+                    start = next;
+                }
+            }
+            regions.push((start, self.memory.data(&self.store)[start..].to_vec()));
             self.image = Some(Image {
-                memory: self.memory.data(&self.store).to_vec(),
+                size,
+                regions,
                 fuel,
                 // Periodically release any internal Wasm runtime allocations.
                 remaining: 1024,
@@ -498,16 +519,17 @@ impl Invocation {
             return false;
         };
         if image.remaining == 0
-            || self.memory.data_size(&self.store) != image.memory.len()
+            || self.memory.data_size(&self.store) != image.size
             || !self.state(false).unwrap_or(false)
         {
             return false;
         }
         let image = self.image.as_mut().unwrap();
         image.remaining -= 1;
-        self.memory
-            .data_mut(&mut self.store)
-            .copy_from_slice(&image.memory);
+        let memory = self.memory.data_mut(&mut self.store);
+        for (start, bytes) in &image.regions {
+            memory[*start..*start + bytes.len()].copy_from_slice(bytes);
+        }
         let guest = self.store.data_mut();
         guest.reply.clear();
         guest.clock_read = false;
@@ -607,11 +629,16 @@ pub(super) fn dispatch(
             .get(p as usize..)
             .and_then(|b| b.get(..n))
             .ok_or_else(|| host_err("invalid Scriptw data"))?;
+        let program = rt.program(module_key, wasm)?;
+        // A zero key resumes a suspension. For a fresh request, an
+        // absent plan asks Goose to compile before any worker code runs.
+        if module_key != 0 && program.is_none() {
+            return Ok((-5, Default::default()));
+        }
         if submit {
-            rt.submit(arg_u64(args, 0)? as usize, module_key, wasm, data, status)?;
+            rt.submit(arg_u64(args, 0)? as usize, program, data, status)?;
             return Ok((0, Default::default()));
         }
-        let program = rt.program(module_key, wasm)?;
         rt.local.run(program, data, status)
     })();
     caller.data_mut().scriptw = runtime;

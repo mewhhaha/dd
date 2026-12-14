@@ -114,3 +114,8 @@ fly-worker-deploy-at server name file +flags:
 # Deploy a generated worker config through an explicitly chosen private proxy endpoint.
 fly-worker-deploy-config-at server config *flags:
   ./out/dd --server {{server}} deploy-config {{config}} {{flags}}
+
+# Exercise the pinned upstream Goose compiler with the full HTTP and KV suite.
+test-scriptw-preview:
+  ./build.sh scriptw-preview
+  python3 tests/e2e.py --server out/dd_server_scriptw --scriptw-preview

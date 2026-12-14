@@ -23,6 +23,9 @@ fetch_verified() {
     printf '%s  %s\n' "$sha256" "$dest" | sha256sum --check --status
   elif command -v shasum >/dev/null 2>&1; then
     printf '%s  %s\n' "$sha256" "$dest" | shasum -a 256 --check --status
+  else
+    echo "install sha256sum or shasum to verify $dest" >&2
+    return 1
   fi
 }
 
@@ -217,6 +220,17 @@ for target in "${TARGETS[@]}"; do
       HOST_BIN="$(build_host)"
       build_hosted_module src/dd_server.goose dd_server dd_server
       ;;
+    scriptw-preview)
+      # Pin the tested head of Scriptw PR #57. Never build a moving branch.
+      rev=8763534ab4fc569cc71cd439b13cbbfb599ad911
+      archive="$ROOT/toolchain/scriptw-$rev.tar.gz"
+      fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
+        e19c6e0e00b4fd8ba83b45bcc5c76077e6ebb09cc0fb40814f2220cf5a969ae7
+      python3 scripts/prepare-scriptw-preview.py "$archive" "$rev"
+      HOST_BIN="$(build_host)"
+      build_hosted_module out/scriptw-preview/dd_server.goose dd_server_scriptw dd_server_scriptw
+      build_hosted_module src/dd_cli.goose dd_cli dd
+      ;;
     dev)
       HOST_BIN="$(build_host)"
       build_hosted_module src/dd_dev_runtime.goose dd_dev_runtime dd_dev_runtime
@@ -234,7 +248,7 @@ for target in "${TARGETS[@]}"; do
       build_standalone_test
       ;;
     *)
-      echo "unknown target: $target (expected: all, host, server, dev, cli, test, storage-bench)" >&2
+      echo "unknown target: $target (expected: all, host, server, scriptw-preview, dev, cli, test, storage-bench)" >&2
       exit 1
       ;;
   esac

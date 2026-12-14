@@ -1,7 +1,9 @@
-// module_key is the offset of immutable Wasm in the append-only worker
-// arena plus one. Use zero for validation, before publication, and resumes.
-// Pass module bytes to start a fresh invocation, or an empty module to resume
-// with a bridge reply. Ops 0..4 return three arguments. On completion (-2)
+// A positive ID starts an invocation. Supply Wasm at deployment and
+// on SCRIPTW_COLD, which is returned before the host executes any JS.
+// ID zero resumes the current invocation with a bridge reply.
+const SCRIPTW_COLD: i64 = -5;
+
+// Ops 0..4 return three arguments. On completion (-2)
 // or failure (-1) the fields contain the result or error, stdout and stderr.
 extern fn dd_scriptw_step(module_key: i64, wasm: const u8[:], data: const u8[:], status: i64, a: u8[>..]&, b: u8[>..]&, c: u8[>..]&) -> i64 = "dd_scriptw_step";
 

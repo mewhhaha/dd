@@ -43,8 +43,10 @@ struct WorkerEntry {
     hdrs_off: i64 = 0,
     hdrs_len: i64 = 0,
     module_id: i64 = -1,
-    wasm_off: i64 = 0,
-    wasm_len: i64 = 0,
+    // Original JS source for Scriptw, binary bytes for Wasm.
+    scriptw_id: i64 = 0,
+    code_off: i64 = 0,
+    code_len: i64 = 0,
     scriptw: bool = false,
     bindings_off: i64 = 0,
     bindings_len: i64 = 0,
@@ -103,6 +105,7 @@ root struct DdRuntime {
     dev_mode: bool = false,
     str_buf: u8[>..] = [],
     workers: WorkerEntry[>..] = [],
+    next_scriptw_id: i64 = 1,
     // WebSocket state
     ws_buf: u8[>..] = [],
     ws_sessions: WsSessionRec[>..] = [],
@@ -397,10 +400,10 @@ fn rt_scriptw_kv(idx: i64, op: i32, binding: const u8[:], key: const u8[:], valu
 // Direct requests and JS service bindings use the same guest ABI.
 fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
     var w = g_rt.workers[idx];
-    let wasm = g_rt.str_buf[w.wasm_off..w.wasm_off + w.wasm_len];
     if w.scriptw {
-        return scriptw_run(wasm, idx, request, out, err);
+        return scriptw_run(w.scriptw_id, "", idx, request, out, err);
     }
+    let wasm = g_rt.str_buf[w.code_off..w.code_off + w.code_len];
     if w.module_id < 0 {
         w.module_id = wasm_compile(wasm, err);
         if w.module_id < 0 { return false; }
@@ -1219,7 +1222,6 @@ fn rt_prepare_worker(
 
     var scriptw = false;
     var kv_names: u8[>..] = [];
-    var js_names: u8[>..] = [];
     var is_public = false;
     var cache_enabled = false;
     if config_json.len > 0 {
@@ -1246,8 +1248,6 @@ fn rt_prepare_worker(
                         let key, valid = json::as_string(bn);
                         if !valid || key.len == 0 { err_out.append("invalid binding name"); return false; }
                         put_bytes_u32(kv_names, key);
-                        if js_names.len > 0 { js_names.push(','); }
-                        json::format_string(js_names, key);
                         b .= b.next;
                     }
                 }
@@ -1268,14 +1268,18 @@ fn rt_prepare_worker(
     key.append(dep_id);
 
     var module_id: i64 = -1;
+    var scriptw_id: i64 = 0;
     if scriptw {
         if server_modules_json.len > 2 || is_wasm {
             err_out.append("Scriptw expects a single bundled JavaScript worker");
             return false;
         }
-        if !scriptw_compile(source, js_names[..], wasm_bytes, err_out) { return false; }
+        if !scriptw_compile(source, kv_names[..], wasm_bytes, err_out) { return false; }
         var unused: u8[>..] = [];
-        if !scriptw_run(wasm_bytes[..], -1, "", unused, err_out) { return false; }
+        // Never reuse an ID, even if initialization or persistence fails.
+        scriptw_id = g_rt.next_scriptw_id;
+        g_rt.next_scriptw_id += 1;
+        if !scriptw_run(scriptw_id, wasm_bytes[..], -1, "", unused, err_out) { return false; }
         is_wasm = true;
     } else if is_wasm {
         module_id = wasm_compile(wasm_bytes[..], err_out);
@@ -1317,7 +1321,7 @@ fn rt_prepare_worker(
     let coff, clen = rt_push_str(config_json);
     let aoff, alen = rt_push_str(assets_json);
     let hoff, hlen = rt_push_str(asset_headers);
-    let woff, wlen = rt_push_str(wasm_bytes[..]);
+    let woff, wlen = rt_push_str(if scriptw { source } else { wasm_bytes[..] });
     let boff, blen = rt_push_str(kv_names[..]);
 
     candidate = WorkerEntry {
@@ -1328,9 +1332,9 @@ fn rt_prepare_worker(
         cfg_off: coff, cfg_len: clen,
         assets_off: aoff, assets_len: alen,
         hdrs_off: hoff, hdrs_len: hlen,
-        module_id: module_id, scriptw: scriptw,
+        module_id: module_id, scriptw: scriptw, scriptw_id: scriptw_id,
         bindings_off: boff, bindings_len: blen,
-        wasm_off: woff, wasm_len: wlen,
+        code_off: woff, code_len: wlen,
         is_wasm: is_wasm,
         is_public: is_public,
         cache_enabled: cache_enabled,

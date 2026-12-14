@@ -1,0 +1,152 @@
+--- a/codegen.goose
++++ b/codegen.goose
+@@ -3,4 +3,5 @@
+ // (no interpreter or VM embedded; minimal ~180B WASI fast path for pure constant programs).
+ import std;
++import adapter;
+ import ast;
+ import generator;
+@@ -2003,4 +2004,5 @@
+     }
+
++    dd_imports(wm, rt);
+     // 3. Register JS exception tag.
+     rt.tag_js_exn = wm_add_tag(wm, rt.ty_exn_tag);
+@@ -2668,5 +2670,10 @@
+     // 9. Emit `_start` last (after all static string data segments are placed!).
+     if embedded { emit_embedded(wm, rt, m, ir, ty_void_i64); }
++    // Finish allocating static strings before cg_emit_start places the heap.
++    let _ = rt_static_str(wm, rt, m, "__dd_fetch");
++    let _ = rt_static_str(wm, rt, m, "__dd_last_result");
++    let _ = rt_static_str(wm, rt, m, "__dd_last_error");
+     cg_emit_start(wm, rt, m, ir, embedded);
++    dd_exports(wm, rt, m, ir, ty_i32_i32_i64, ty_i32_i64);
+     emit_gc(wm, rt);
+
+--- a/model.goose
++++ b/model.goose
+@@ -133,4 +133,5 @@
+     atoms: AtomInfo[>..] = [],
+     atom_buckets: i64[>..] = [],
++    source_start: i64 = 0,
+     diags: Diagnostic[>..] = [],
+     diag_bytes: u8[>..] = [],
+@@ -296,5 +297,5 @@
+     var col: i64 = 1;
+     let limit = min(pos, m.src.len);
+-    var i: i64 = 0;
++    var i: i64 = if pos >= m.source_start { m.source_start } else { 0 };
+     while i < limit {
+         let c = m.src[i];
+--- a/rt_builtins.goose
++++ b/rt_builtins.goose
+@@ -2,4 +2,5 @@
+ import std;
+ import model;
++import adapter;
+ import rt_foreign;
+ import ir;
+@@ -1450,4 +1451,5 @@
+
+     // Global functions & values
++    w_def_builtin(b, wm, rt, m, 0, "__dd_bridge", BI_DD_BRIDGE, 4);
+     w_def_builtin(b, wm, rt, m, 0, "print", BI_PRINT, 1);
+     w_def_builtin(b, wm, rt, m, 0, "isNaN", BI_IS_NAN, 1);
+@@ -2452,4 +2454,5 @@
+     rx_between(b, 0, BI_JSON_STRINGIFY, BI_JSON_IS_RAW);
+     w_if(b, WT_VOID); w_builtin_tail(b, json); w_end(b);
++    dd_bridge(b, wm, rt, m);
+     foreign_dispatch(b, wm, rt, m);
+     if rt.extended_globals {
+--- a/rt_calendar.goose
++++ b/rt_calendar.goose
+@@ -358,5 +358,5 @@
+     let dangi = rt.data_end + bytes.len; calendar_dangi(bytes);
+     let bases: i64[2] = [chinese, dangi];
+-    wm_add_data(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
++    wm_add_lookup_table(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
+     var b: u8[>..] = [];
+     emit_pingqi(wm, rt);
+--- a/rt_layout.goose
++++ b/rt_layout.goose
+@@ -984,4 +984,6 @@
+
+     // Tag.
++    tag_dd_bridge: i64 = -1,
++    imp_dd_bridge_read: i64 = -1,
+     tag_js_exn: i64 = -1,
+
+--- a/rt_locale.goose
++++ b/rt_locale.goose
+@@ -64,8 +64,8 @@
+         w_local_get(b, 1); w_i32_const(b, k); w_i32_eq(b);
+         w_if(b, WT_VOID); w_i32_const(b, offset); w_local_set(b, 2); w_end(b);
+-        if !rt.intl_globals { wm_add_data(wm, offset, bytes[index[k]..end]); }
++        if !rt.intl_globals { wm_add_lookup_table(wm, offset, bytes[index[k]..end]); }
+         offset += end - index[k];
+     }
+-    if rt.intl_globals { wm_add_data(wm, start, bytes[..]); }
++    if rt.intl_globals { wm_add_lookup_table(wm, start, bytes[..]); }
+     rt.data_end = rt_align8(offset);
+     loc_expand(b, rt);
+--- a/rt_segmenter.goose
++++ b/rt_segmenter.goose
+@@ -20,5 +20,5 @@
+     var data: u8[>..] = [];
+     let base = rt.data_end;
+-    break_data_bytes(data); wm_add_data(wm, base, data[..]); rt.data_end = rt_align8(base + data.len);
++    break_data_bytes(data); wm_add_lookup_table(wm, base, data[..]); rt.data_end = rt_align8(base + data.len);
+     var b: u8[>..] = [];
+     let offsets: i64[3] = [BREAK_TABLE_0,BREAK_TABLE_1,BREAK_TABLE_2];
+--- a/rt_timezone.goose
++++ b/rt_timezone.goose
+@@ -200,5 +200,5 @@
+     zone_data(bytes);
+     let base = rt.data_end;
+-    wm_add_data(wm, base, bytes[..]); rt.data_end = rt_align8(base + bytes.len);
++    wm_add_lookup_table(wm, base, bytes[..]); rt.data_end = rt_align8(base + bytes.len);
+     emit_zone_table(wm, rt, base); emit_zone_names(wm, rt, base); emit_zone_query(wm, rt, base); emit_zone_wall(wm, rt);
+ }
+--- a/rt_unicode.goose
++++ b/rt_unicode.goose
+@@ -83,5 +83,5 @@
+         rt.uc_pairs = rt.data_end + bytes.len; unicode_pairs(bytes);
+     }
+-    wm_add_data(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
++    wm_add_lookup_table(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
+     emit_unicode_lookup(wm, rt); emit_case_context(wm, rt);
+     if normalize { emit_uc_compose(wm, rt); emit_normalize(wm, rt, m); }
+--- a/wasm_enc.goose
++++ b/wasm_enc.goose
+@@ -31,4 +31,5 @@
+ const DESC_MEM: u8 = 0x02;
+ const DESC_GLOBAL: u8 = 0x03;
++const DESC_TAG: u8 = 0x04;
+
+ fn wb_u32(out: u8[>..]&, val: i64) {
+@@ -93,4 +94,5 @@
+ fn w_if(b: u8[>..]&, bt: u8) { b.push(0x04); b.push(bt); }
+ fn w_else(b: u8[>..]&) { b.push(0x05); }
++fn w_suspend(b: u8[>..]&, tag_idx: i64) { b.push(0xE2); wb_u32(b, tag_idx); }
+ fn w_throw(b: u8[>..]&, tag_idx: i64) { b.push(0x08); wb_u32(b, tag_idx); }
+ fn w_end(b: u8[>..]&) { b.push(0x0B); }
+@@ -288,4 +290,5 @@
+     data_bytes: u8[>..] = [],
+     data_segs: WasmDataSeg[>..] = [],
++    lookup_tables: WasmDataSeg[>..] = [],
+     // Memory initial pages.
+     shared: bool = false,
+@@ -385,4 +388,13 @@
+ }
+
++// Only mark static, read-only compiler tables that cannot be exposed
++// as writable JavaScript values. All other data participates in reset.
++fn wm_add_lookup_table(wm: WasmModule&, offset: i64, bytes: const u8[:]) {
++    wm_add_data(wm, offset, bytes);
++    if bytes.len >= 4096 {
++        wm.lookup_tables.push(WasmDataSeg { offset: offset, len: bytes.len });
++    }
++}
++
+ fn wm_emit(wm: const WasmModule&, out: u8[>..]&) {
+     // Magic + version 1.

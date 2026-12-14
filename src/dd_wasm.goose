@@ -1,6 +1,8 @@
 // Validate both worker formats in Goose. Only the interpreter needs to keep
 // decoded instructions across requests.
 import std;
+import json;
+import dd_common;
 import os;
 import base64;
 import wtime.types.error;
@@ -12,7 +14,7 @@ import wtime.validate.validator;
 import wtime.runtime.store;
 import wtime.runtime.exec;
 import scriptw.host;
-import scriptw.codegen;
+import scriptw.compiler;
 
 const URL_JS: const u8[:] = embed_file("dd_url.js");
 const SCRIPTW_JS: const u8[:] = embed_file("dd_scriptw.js");
@@ -38,13 +40,19 @@ fn scriptw_compile(source: const u8[:], bindings: const u8[:], bytes: u8[>..]&, 
     var js: u8[>..] = [];
     js.append(URL_JS);
     js.append("\n;globalThis.__dd_bindings = [");
-    js.append(bindings);
+    var pos: i64 = 0;
+    while pos < bindings.len {
+        if pos > 0 { js.push(','); }
+        let n: i64 = get_u32_le(bindings, pos);
+        pos += 4;
+        json::format_string(js, bindings[pos..pos + n]);
+        pos += n;
+    }
     js.append("];\n");
     js.append(SCRIPTW_JS);
     js.push('\n');
     let source_start = js.len;
     js.append(source);
-    js.append("\n;if (!globalThis.__dd_handler || typeof globalThis.__dd_handler.fetch !== 'function') throw new TypeError('missing fetch handler');");
     if !sw::compile_dd_worker_js(js[..], source_start, bytes, err) { return false; }
     var cfg = wtype::config_untrusted_worker();
     cfg.features.stack_switching = true;
@@ -154,15 +162,27 @@ fn wasm_copy_out(s: const wrt::Store&, mem: u32, packed: u64, out: u8[>..]&, err
     return true;
 }
 
+// Only the bounded host cache retains generated modules. After eviction,
+// compile from the same source and binding names used at deployment.
+fn scriptw_rebuild(worker: i64, wasm: u8[>..]&, err: u8[>..]&) -> bool {
+    let w = g_rt.workers[worker];
+    return scriptw_compile(g_rt.str_buf[w.code_off..w.code_off + w.code_len],
+        g_rt.str_buf[w.bindings_off..w.bindings_off + w.bindings_len], wasm, err);
+}
+
 // Native code suspends for host operations. Keep binding authorization and
 // storage in Goose, and never retry a request after it may have written KV.
-fn scriptw_run(wasm: const u8[:], worker: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
+fn scriptw_run(module_key: i64, wasm: const u8[:], worker: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
     var arg: u8[>..] = [];
     var key: u8[>..] = [];
     var value: u8[>..] = [];
     var reply: u8[>..] = [];
-    let module_key = if worker >= 0 { g_rt.workers[worker].wasm_off + 1 } else { 0 };
     var op = dd_scriptw_step(module_key, wasm, request, 0, arg, key, value);
+    if op == SCRIPTW_COLD && worker >= 0 {
+        var code: u8[>..] = [];
+        if !scriptw_rebuild(worker, code, err) { return false; }
+        op = dd_scriptw_step(module_key, code[..], request, 0, arg, key, value);
+    }
     while op >= 0 {
         reply.clear();
         var rc: i32 = 0;

@@ -124,10 +124,19 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
     }
 }
 
-fn submit_fetch(slot: i64, wasm: const u8[:], input: const u8[:], status: i64) {
+fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
     g_fetch.jobs[slot].state = FETCH_JS;
-    let key = if wasm.len > 0 { g_rt.workers[g_fetch.jobs[slot].worker].wasm_off + 1 } else { 0 };
-    if dd_scriptw_submit(slot, key, wasm, input, status) != 0 {
+    var rc = dd_scriptw_submit(slot, module_key, "", input, status);
+    if rc == SCRIPTW_COLD {
+        var code: u8[>..] = [];
+        var err: u8[>..] = [];
+        if !scriptw_rebuild(g_fetch.jobs[slot].worker, code, err) {
+            complete_fetch(slot, -1, err[..], "", "");
+            return;
+        }
+        rc = dd_scriptw_submit(slot, module_key, code[..], input, status);
+    }
+    if rc != 0 {
         complete_fetch(slot, -1, "Scriptw worker unavailable", "", "");
     }
 }
@@ -176,7 +185,7 @@ fn queue_fetch(cidx: i64, worker: i64, url: const u8[:], req: const HttpRequest&
         pool_slot_append(g_pending, SCRIPTW_SLOTS + slot, input[..]);
     }
     let w = g_rt.workers[worker];
-    submit_fetch(slot, g_rt.str_buf[w.wasm_off..w.wasm_off + w.wasm_len], input[..], 0);
+    submit_fetch(slot, w.scriptw_id, input[..], 0);
 }
 
 fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8[:]) {
@@ -185,7 +194,7 @@ fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8
         // The first mutation already failed. Deliver the rejection at the
         // original await so catch/finally run without retrying the write.
         g_fetch.jobs[slot].deliver_failure = false;
-        submit_fetch(slot, "", "", -3);
+        submit_fetch(slot, 0, "", -3);
         return;
     }
     // Only a single successful KV operation can be represented.
@@ -195,13 +204,13 @@ fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8
         var rc: i64 = 0;
         if op == 0 { base64::encode(reply, a); }
         else if !base64::decode(reply, a) { rc = -2; }
-        submit_fetch(slot, "", reply[..], rc);
+        submit_fetch(slot, 0, reply[..], rc);
         return;
     }
     var job = g_fetch.jobs[slot];
     if !rt_scriptw_bound(job.worker, a) {
         g_fetch.jobs[slot].can_memoize = false;
-        submit_fetch(slot, "", "", -2);
+        submit_fetch(slot, 0, "", -2);
         return;
     }
     let w = g_rt.workers[job.worker];
@@ -216,7 +225,7 @@ fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8
         job.read_version = g_storage.shard_versions[job.shard];
         g_fetch.jobs[slot] = job;
         let row = pool_slot_slice(g_results, MEMO_COUNT + job.shard);
-        submit_fetch(slot, "", row[job.key_end..], 0);
+        submit_fetch(slot, 0, row[job.key_end..], 0);
         return;
     }
     job.state = FETCH_WAIT;
@@ -331,7 +340,7 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:]) {
             let job = g_fetch.jobs[slot];
             if !committed { g_fetch.jobs[slot].can_memoize = false; }
             if !job.replay_write {
-                submit_fetch(slot, "", "", if committed { -4 } else { -3 });
+                submit_fetch(slot, 0, "", if committed { -4 } else { -3 });
             } else if committed {
                 complete_fetch(slot, -2, "", "", "");
             } else {
@@ -340,7 +349,7 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:]) {
                 g_fetch.jobs[slot].replay_write = false;
                 g_fetch.jobs[slot].deliver_failure = true;
                 let input = pool_slot_slice(g_pending, SCRIPTW_SLOTS + slot);
-                submit_fetch(slot, g_rt.str_buf[w.wasm_off..w.wasm_off + w.wasm_len], input[..job.request_bytes], 0);
+                submit_fetch(slot, w.scriptw_id, input[..job.request_bytes], 0);
             }
         }
         return;
@@ -356,10 +365,10 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:]) {
         pool_slot_consume(g_pending, slot, g_pending.slots[slot].len);
         if found {
             g_fetch.jobs[slots[i]].read_version = g_storage.shard_versions[shard];
-            submit_fetch(slots[i], "", sql_cell_bytes(res, 0, 0), 0);
+            submit_fetch(slots[i], 0, sql_cell_bytes(res, 0, 0), 0);
         } else {
             g_fetch.jobs[slots[i]].can_memoize = false;
-            submit_fetch(slots[i], "", "", -2);
+            submit_fetch(slots[i], 0, "", -2);
         }
     }
 }

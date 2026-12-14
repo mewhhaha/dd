@@ -12,6 +12,12 @@ This repository includes adapted components from the following projects:
   90ca82430e7414e32ac68b79a6e4260ddfc4ddc7
   MIT license in src/scriptw/LICENSE
 
+- Optional Scriptw preview (./build.sh scriptw-preview)
+  https://github.com/mewhhaha/scriptw/pull/57
+  8763534ab4fc569cc71cd439b13cbbfb599ad911
+  The build preserves LICENSE and THIRD-PARTY-NOTICES.md under
+  out/scriptw-preview/scriptw/ alongside the adapted compiler.
+
 - wtime decoder, validator and interpreter (src/wtime/)
   https://github.com/mewhhaha/wtime/pull/7
   ca1b52adfb635fc4a22a73058f0e5caae1af5fb4

@@ -302,6 +302,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--server", default=str(ROOT / "out" / "dd_server"))
     parser.add_argument("--cli", default=str(ROOT / "out" / "dd"))
+    parser.add_argument("--scriptw-preview", action="store_true",
+                        help="Also check the compiler from the pinned Scriptw Goose PR")
     args = parser.parse_args()
 
     pub_port = free_port()
@@ -1066,6 +1068,21 @@ export default {
                 assert (st, body) == (200, str(version).encode()), (version, st, body)
             st, _, body = http_req(pub_port, "POST", "/evicted", compiled_host, b"fifth")
             assert st == 201 and json.loads(body)["old"] == "fourth!", (st, body)
+            if args.scriptw_preview:
+                run_cli(args.cli, priv_url, admin_token,
+                        ["deploy", "report", "examples/scriptw-preview.js", "--scriptw", "--public"])
+                # Different inputs force execution against the restored realm.
+                # The Map must start empty, and Unicode and locale tables must
+                # still give the same answer after the preceding invocation.
+                for amount in (12000, 7000):
+                    raw = json.dumps([["café", amount], ["cafe\u0301", 345]]).encode()
+                    st, _, body = http_req(pub_port, "POST", "/", {"Host": "report.example.com"}, raw)
+                    assert st == 200 and json.loads(body) == [["café", f"{amount + 345:,}"]], body
+                invalid.write_text("export default { fetch() { return import('./missing.js'); } };")
+                rejected = run_cli(args.cli, priv_url, admin_token,
+                                   ["deploy", "report", str(invalid), "--scriptw"], expect_ok=False)
+                assert rejected.returncode and "bundled worker" in rejected.stdout, rejected
+                print("PASS Scriptw preview: private fields, iteration, Unicode, Intl and isolated requests")
             print("PASS 10/10: deployment lifecycle, admin controls, restart and native cache eviction")
             print("\nALL 10 E2E SUITES PASSED!")
         except Exception:
