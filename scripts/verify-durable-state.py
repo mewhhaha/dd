@@ -4,7 +4,7 @@
 import argparse
 from contextlib import closing, ExitStack
 import http.client
-import signal
+import sqlite3
 import select
 import sys
 import json
@@ -61,24 +61,37 @@ export default {
 """
 
 
-def parallel_round(server, public, private, method, present):
+def metrics(private):
+    command = urllib.request.Request(f"http://127.0.0.1:{private}/metrics",
+                                     headers={"Authorization": "Bearer crash-recovery-probe"})
+    with urllib.request.urlopen(command, timeout=10) as response:
+        return {key: int(value) for key, value in
+                (line.split() for line in response.read().decode().splitlines() if line.startswith("dd_"))}
+
+
+def parallel_round(directory, public, private, method, present):
     with ExitStack() as stack:
         clients = [stack.enter_context(closing(http.client.HTTPConnection(
             "127.0.0.1", public, timeout=15))) for _ in KEYS]
-        # Ensure the sockets have been accepted. Queue the burst together
-        # without relying on client scheduling or a fixed sleep.
-        for client in clients:
-            client.request("GET", "/healthz")
-            assert client.getresponse().read()
-        server.send_signal(signal.SIGSTOP)
-        try:
-            _, status = os.waitpid(server.pid, os.WUNTRACED)
-            assert os.WIFSTOPPED(status)
+        # The server may finish a full-sync commit faster than the next
+        # handler can suspend. Hold SQLite's writer lock until the requests
+        # actually reach the shard, independent of CPU and disk speeds.
+        with ExitStack() as locks:
+            if method != "GET":
+                before = metrics(private)["dd_kv_group_commits"]
+                shards = list((Path(directory) / "data/state").glob("shard-*.db"))
+                assert shards, "expected the preceding read to open the shard"
+                for shard in shards:
+                    db = locks.enter_context(closing(sqlite3.connect(shard)))
+                    db.execute("BEGIN IMMEDIATE")
             for key, client in zip(KEYS, clients):
                 client.request(method, "/", ("value-" + key).encode() if method == "PUT" else None,
                                {"Host": "parallel.example.com", "X-Key": key})
-        finally:
-            server.send_signal(signal.SIGCONT)
+            if method != "GET":
+                deadline = time.monotonic() + 3
+                while (pending := metrics(private)["dd_kv_pending_writes"]) != len(KEYS):
+                    assert time.monotonic() < deadline, f"only {pending} writes reached the shard"
+                    time.sleep(0.005)
         for key, client in zip(KEYS, clients):
             reply = client.getresponse()
             body = reply.read()
@@ -86,13 +99,9 @@ def parallel_round(server, public, private, method, present):
                 "calls": 1, "key": key, "value": "value-" + key if present else None
             }, (method, key, body)
     if method != "GET":
-        command = urllib.request.Request(f"http://127.0.0.1:{private}/metrics",
-                                         headers={"Authorization": "Bearer crash-recovery-probe"})
-        with urllib.request.urlopen(command, timeout=10) as response:
-            counters = dict(line.split() for line in response.read().decode().splitlines()
-                            if line.startswith("dd_"))
-        assert int(counters["dd_kv_group_commits"]) > 0, counters
-        assert int(counters["dd_scriptw_parallel_requests"]) > 1, counters
+        counters = metrics(private)
+        assert counters["dd_kv_group_commits"] > before, counters
+        assert counters["dd_scriptw_parallel_requests"] > 1, counters
 
 
 def blocked_commit(public, directory):
@@ -264,14 +273,15 @@ export default {
                             "config": {"public": True, "runtime": "scriptw",
                                        "bindings": [{"type": "kv", "binding": "STATE"}]},
                         })
-                        parallel_round(server, public_port, private_port, "PUT", True)
+                        parallel_round(directory, public_port, private_port, "GET", False)
+                        parallel_round(directory, public_port, private_port, "PUT", True)
                         if sync_env:
                             blocked_commit(public_port, Path(directory))
                     elif generation == 1:
-                        parallel_round(server, public_port, private_port, "GET", True)
-                        parallel_round(server, public_port, private_port, "DELETE", False)
+                        parallel_round(directory, public_port, private_port, "GET", True)
+                        parallel_round(directory, public_port, private_port, "DELETE", False)
                     elif generation == 2:
-                        parallel_round(server, public_port, private_port, "GET", False)
+                        parallel_round(directory, public_port, private_port, "GET", False)
                     server.kill()
                     server.wait(timeout=10)
                     server = None
