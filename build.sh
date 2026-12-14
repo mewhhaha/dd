@@ -8,6 +8,8 @@ mkdir -p toolchain out out/goose-cache out/aot-inc
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
+WTIME_BACKEND=x64
+if [[ "$ARCH" == arm64 || "$ARCH" == aarch64 ]]; then WTIME_BACKEND=aarch64; fi
 
 GOOSE_VERSION="v2026.6-2"
 WTIME_VERSION="v0.14.0"
@@ -179,10 +181,7 @@ build_hosted_module() {
 }
 
 build_standalone_test() {
-  local backend="x64"
-  if [[ "$ARCH" == "arm64" || "$ARCH" == "aarch64" ]]; then
-    backend="aarch64"
-  fi
+  local output="${1:-dd_test}"
   "$GOOSEW_BIN" "$ROOT/src/dd_test.goose" \
     --target wasm-direct \
     --wasm-bundled-host \
@@ -191,7 +190,7 @@ build_standalone_test() {
     --cache-dir "$ROOT/out/goose-cache" \
     -O2 \
     -o "$ROOT/out/dd_test.wasm"
-  "$WTIME_AOT_BIN" "$ROOT/out/dd_test.wasm" --backend "$backend" -o "$ROOT/out/dd_test"
+  "$WTIME_AOT_BIN" "$ROOT/out/dd_test.wasm" --backend "$WTIME_BACKEND" -o "$ROOT/out/$output"
 }
 
 TARGETS=("$@")
@@ -219,6 +218,20 @@ for target in "${TARGETS[@]}"; do
     server)
       HOST_BIN="$(build_host)"
       build_hosted_module src/dd_server.goose dd_server dd_server
+      ;;
+    wtime-preview)
+      # Bootstrap the Goose AOT compiler from the same commit as src/wtime.
+      rev=194877f38255c3f9fe77a64e1525d79a1fa168e6
+      archive="$ROOT/toolchain/wtime-$rev.tar.gz"
+      stage="$ROOT/out/wtime-$rev"
+      fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
+        591aeec84c6938563222ae03f39f51448d1a22e236a02a3d689e9fac057cba03
+      mkdir -p "$stage"
+      tar -xzf "$archive" -C "$stage" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
+      python3 "$stage/scripts/build.py" --target wtime-aot --backend "$WTIME_BACKEND" \
+        --goosew "$GOOSEW_BIN" --wtime-aot "$(resolve_wtime_aot)"
+      WTIME_AOT_BIN="$stage/build/wtime-aot"
+      build_standalone_test dd_test_wtime
       ;;
     scriptw-preview)
       # Pin the tested head of Scriptw PR #57. Never build a moving branch.
@@ -248,7 +261,7 @@ for target in "${TARGETS[@]}"; do
       build_standalone_test
       ;;
     *)
-      echo "unknown target: $target (expected: all, host, server, scriptw-preview, dev, cli, test, storage-bench)" >&2
+      echo "unknown target: $target (expected: all, host, server, scriptw-preview, wtime-preview, dev, cli, test, storage-bench)" >&2
       exit 1
       ;;
   esac

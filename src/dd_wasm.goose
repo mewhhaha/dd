@@ -1,6 +1,7 @@
 // Validate both worker formats in Goose. Only the interpreter needs to keep
 // decoded instructions across requests.
 import std;
+import dictionary;
 import dd_common;
 import os;
 import wtime.types.error;
@@ -9,6 +10,7 @@ import wtime.types.types;
 import wtime.decode.module;
 import wtime.decode.decoder;
 import wtime.validate.validator;
+import wtime.runtime.engine;
 import wtime.runtime.store;
 import wtime.runtime.exec;
 import scriptw.host;
@@ -16,21 +18,72 @@ import scriptw.compiler;
 import scriptw.model;
 
 const URL_JS: const u8[:] = embed_file("dd_url.js");
-var g_wtime = wrt::Engine {};
+var g_pool_wasm = wdec::Module {};
+var g_wtime = wrt::Engine { pool: g_pool_wasm, .. };
 
-fn wasm_compile(bytes: const u8[:], err: u8[>..]&) -> i64 {
+// Only called between invocations. Reuse storage, but give the next pool
+// a fresh identity so stale worker handles can never alias a new module.
+fn wasm_reset_pool(eng: wrt::Engine&) {
+    eng.module_pool_id = 0;
+    eng.modules.clear();
+    eng.hint_offsets.clear();
+    eng.lowered.clear();
+    eng.controls.clear();
+    eng.plans.clear();
+    eng.function_plans.clear();
+    eng.label_plans.clear();
+    eng.engine_id = 0;
+    eng.canonical_ids.clear();
+    eng.canonical_parents.clear();
+    eng.canonical_groups.clear();
+    eng.canonical_keys.clear();
+    eng.canonical_buckets.clear();
+    eng.canonical_bytes = 0;
+    eng.block_costs.clear();
+    eng.fast_loops.clear();
+    eng.fast_code.clear();
+    eng.fast_consts.clear();
+    eng.fast_body_order.clear();
+    eng.fast_fns.clear();
+    eng.pool.bytes.clear();
+    eng.pool.customs.clear();
+    eng.pool.subtypes.clear();
+    eng.pool.type_groups.clear();
+    eng.pool.val_types.clear();
+    eng.pool.fields.clear();
+    eng.pool.imports.clear();
+    eng.pool.functions.clear();
+    eng.pool.tables.clear();
+    eng.pool.memories.clear();
+    eng.pool.globals.clear();
+    eng.pool.exports.clear();
+    eng.pool.elements.clear();
+    eng.pool.elem_exprs.clear();
+    eng.pool.data.clear();
+    eng.pool.bodies.clear();
+    eng.pool.tags.clear();
+    eng.pool.insns.clear();
+    eng.pool.insn_offsets.clear();
+    eng.pool.u32_pool.clear();
+    eng.pool.catches.clear();
+    eng.pool.resume_handlers.clear();
+    eng.pool.local_types.clear();
+    eng.pool.root_maps.clear();
+    eng.pool.root_words.clear();
+}
+
+fn wasm_compile(bytes: const u8[:], err: u8[>..]&) -> wrt::ModuleHandle {
     // Bound the decoded pool across hot reloads. Published workers keep
     // their compact binaries and revalidate lazily after eviction.
-    if g_wtime.modules.len >= 16 || g_wtime.insns.len >= 500000 || g_wtime.bytes.len >= 16777216 {
-        wrt::engine_clear(g_wtime);
-        for i in g_rt.workers.len { g_rt.workers[i].module_id = -1; }
+    if g_wtime.modules.len >= 16 || g_wtime.pool.insns.len >= 500000 || g_wtime.pool.bytes.len >= 16777216 {
+        wasm_reset_pool(g_wtime);
     }
     var cfg = wtype::config_untrusted_worker();
     cfg.features.stack_switching = false;
     let init = wrt::engine_init(g_wtime, cfg);
-    if !wtype::err_is_ok(init) { wtype::format_error(err, init); return -1; }
+    if !wtype::err_is_ok(init) { wtype::format_error(err, init); return wrt::ModuleHandle {}; }
     let id, e = wrt::engine_compile_module(g_wtime, bytes);
-    if !wtype::err_is_ok(e) { wtype::format_error(err, e); return -1; }
+    if !wtype::err_is_ok(e) { wtype::format_error(err, e); return wrt::ModuleHandle {}; }
     return id;
 }
 
@@ -64,16 +117,19 @@ fn scriptw_compile(source: const u8[:], bindings: const u8[:], bytes: u8[>..]&, 
 const DD_LOG: u32 = 1;
 const DD_NOW: u32 = 2;
 
-fn wasm_start(s: wrt::Store&, mod_id: i64) -> i64, wtype::Error {
+fn wasm_start(s: wrt::Store&, mod_id: wrt::ModuleHandle) -> i64, wtype::Error {
     wrt::store_init(s, g_wtime);
     let i = wtype::vt_i32();
     let none: wtype::ValType[>..] = [];
     let two: wtype::ValType[>..] = [i, i];
     let wide: wtype::ValType[>..] = [wtype::vt_i64()];
-    let _ = wrt::store_add_host_func(s, "dd", "log", wrt::HOST_GOOSE, DD_LOG, two, none);
-    let _ = wrt::store_add_host_func(s, "dd", "now_ms", wrt::HOST_GOOSE, DD_NOW, none, wide);
-    let _ = wrt::store_add_host_func(s, "env", "log", wrt::HOST_GOOSE, DD_LOG, two, none);
-    let _ = wrt::store_add_host_func(s, "env", "now_ms", wrt::HOST_GOOSE, DD_NOW, none, wide);
+    for i in 2 {
+        let ns = if i == 0 { "dd" } else { "env" };
+        let log = wrt::store_add_host_func(g_wtime, s, ns, "log", wrt::HOST_GOOSE, DD_LOG, two, none);
+        if !wtype::err_is_ok(log) { return -1, log; }
+        let now = wrt::store_add_host_func(g_wtime, s, ns, "now_ms", wrt::HOST_GOOSE, DD_NOW, none, wide);
+        if !wtype::err_is_ok(now) { return -1, now; }
+    }
     return wrt::instantiate_module_with_host(g_wtime, s, mod_id) { k, id => wasm_dispatch(s, id) };
 }
 
@@ -97,12 +153,12 @@ fn wasm_check_export(s: const wrt::Store&, inst: i64, name: const u8[:], params:
     let sig = wrt::eng_subtype(g_wtime, f.mod_id, f.type_idx);
     if sig.len1 != params || sig.len2 != 1 { return false; }
     for i in params {
-        if g_wtime.val_types[sig.start1 + i].kind != wtype::ValKind.I32 { return false; }
+        if g_wtime.pool.val_types[sig.start1 + i].kind != wtype::ValKind.I32 { return false; }
     }
-    return g_wtime.val_types[sig.start2].kind == result;
+    return g_wtime.pool.val_types[sig.start2].kind == result;
 }
 
-fn wasm_check_worker(id: i64, err: u8[>..]&) -> bool {
+fn wasm_check_worker(id: wrt::ModuleHandle, err: u8[>..]&) -> bool {
     var s = wrt::Store {};
     let inst, e = wasm_start(s, id);
     if !wtype::err_is_ok(e) { wtype::format_error(err, e); return false; }

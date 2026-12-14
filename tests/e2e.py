@@ -196,6 +196,48 @@ def build_pure_wasm_handle_worker() -> bytes:
     return b"\x00asm\x01\x00\x00\x00" + type_sec + func_sec + mem_sec + exp_sec + code_sec + data_sec
 
 
+def build_wasm_sum_worker() -> bytes:
+    """Sum a nonempty POST body backwards and return its little-endian i32 sum."""
+    code = bytes.fromhex(
+        "01 01 7f 03 40 "                 # local sum, loop
+        "20 02 20 01 41 01 6b 22 01 "     # sum, --len
+        "20 00 6a 2d 00 00 6a 21 02 "     # sum += load8_u(len + ptr)
+        "20 01 0d 00 0b "                 # repeat while len
+        "41 00 20 02 36 02 00 "           # store sum at 0
+        "42 80 80 80 80 c0 00 0b"         # return 4 << 32
+    )
+    return (
+        b"\x00asm\x01\x00\x00\x00"
+        + wasm_section(1, wasm_vec([b"\x60\x02\x7f\x7f\x01\x7e"]))
+        + wasm_section(3, wasm_vec([b"\x00"]))
+        + wasm_section(5, wasm_vec([b"\x00\x01"]))
+        + wasm_section(7, wasm_vec([wasm_str("memory") + b"\x02\x00", wasm_str("dd_handle") + b"\x00\x00"]))
+        + wasm_section(10, wasm_vec([leb_u32(len(code)) + code]))
+    )
+
+
+def build_wasm_clock_worker() -> bytes:
+    """Call the imported clock via a table, then increment a byte in guest memory."""
+    addr = b"\x41\xc0\x00"  # i32.const 64
+    code = (
+        b"\x00" + addr + addr + b"\x2d\x00\x00"  # load8_u
+        b"\x41\x00\x11\x00\x00"  # call_indirect type 0, table 0, slot 0
+        b"\x42\x00\x55\x6a\x3a\x00\x00"  # add (now_ms() > 0) and store8
+        b"\x42\xc0\x80\x80\x80\x10\x0b"  # return (1 << 32) | 64
+    )
+    return (
+        b"\x00asm\x01\x00\x00\x00"
+        + wasm_section(1, wasm_vec([b"\x60\x00\x01\x7e", b"\x60\x02\x7f\x7f\x01\x7e"]))
+        + wasm_section(2, wasm_vec([wasm_str("dd") + wasm_str("now_ms") + b"\x00\x00"]))
+        + wasm_section(3, wasm_vec([b"\x01"]))
+        + wasm_section(4, wasm_vec([b"\x70\x00\x01"]))  # funcref table
+        + wasm_section(5, wasm_vec([b"\x00\x01"]))
+        + wasm_section(7, wasm_vec([wasm_str("memory") + b"\x02\x00", wasm_str("dd_handle") + b"\x00\x01"]))
+        + wasm_section(9, wasm_vec([b"\x00\x41\x00\x0b\x01\x00"]))  # slot 0 = imported clock
+        + wasm_section(10, wasm_vec([leb_u32(len(code)) + code]))
+    )
+
+
 def build_pure_wasm_fetch_worker() -> bytes:
     """Minimal pure-Wasm worker exporting memory, dd_alloc(i32)->i32, dd_fetch(i32,i32)->i64.
     Returns binary HTTP frame: status=201, 1 header ("x-wasm":"yes"), body="wasm-fetch-ok".
@@ -535,6 +577,28 @@ export default {
                 hdrs,
                 body,
             )
+            # Fill the 16-module pool and reuse both original slots with a
+            # different worker. A stale handle must reload the original worker.
+            clock_path = tmp_path / "clock.wasm"
+            clock = build_wasm_clock_worker()
+            for generation in range(16):
+                clock_path.write_bytes(clock + wasm_section(0, wasm_str(str(generation))))
+                run_cli(args.cli, priv_url, admin_token, ["deploy", "clock", str(clock_path), "--public"])
+            for _ in range(2):
+                st, _, body = http_req(pub_port, "GET", "/", {"Host": "clock.example.com"})
+                assert (st, body) == (200, b"\x01"), (st, body)  # fresh memory each time
+            st, _, body = http_req(pub_port, "POST", "/", {"Host": "wasm-h.example.com"}, b"in")
+            assert (st, body) == (200, b"wasm-handle-ok"), (st, body)
+            st, _, body = http_req(pub_port, "GET", "/x", {"Host": "wasm-f.example.com"})
+            assert (st, body) == (201, b"wasm-fetch-ok"), (st, body)
+
+            sum_path = tmp_path / "sum.wasm"
+            sum_path.write_bytes(build_wasm_sum_worker())
+            run_cli(args.cli, priv_url, admin_token, ["deploy", "wasm-sum", str(sum_path), "--public"])
+            for payload in (bytes(range(256)) * 2, b"\xff", b"second request"):
+                st, _, body = http_req(pub_port, "POST", "/", {"Host": "wasm-sum.example.com"}, payload)
+                assert (st, body) == (200, sum(payload).to_bytes(4, "little")), (st, body)
+
             # A bundled JS worker compiled by Scriptw. The inner promise is
             # pending at await, so completing this request requires resumption.
             compiled = tmp_path / "compiled.js"
@@ -1092,8 +1156,11 @@ export default {
             proc.terminate()
             proc.wait(timeout=5)
             proc = subprocess.Popen(proc.args, stdout=log_f, stderr=log_f)
-            deadline = time.time() + 15
-            while time.time() < deadline and proc.poll() is None:
+            # Startup recompiles every active Scriptw deployment before
+            # listening. The preview also compiles Unicode and Intl support.
+            restore_timeout = 60 if args.scriptw_preview else 15
+            deadline = time.monotonic() + restore_timeout
+            while time.monotonic() < deadline and proc.poll() is None:
                 try:
                     if http_req(priv_port, "GET", "/readyz")[0] == 200:
                         break
@@ -1101,7 +1168,9 @@ export default {
                     pass
                 time.sleep(0.05)
             else:
-                raise RuntimeError("dd_server failed to restore deployments")
+                if proc.poll() is not None:
+                    raise RuntimeError(f"dd_server exited during restore with status {proc.returncode}")
+                raise RuntimeError(f"dd_server restore exceeded {restore_timeout}s")
             st, _, body = http_req(pub_port, "POST", "/after", compiled_host, b"fourth")
             assert st == 201 and json.loads(body)["old"] == "third!", (st, body)
             st, _, body = http_req(pub_port, "GET", "/x", {"Host": "wasm-f.example.com"})

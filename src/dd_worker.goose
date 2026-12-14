@@ -16,6 +16,7 @@ import es_typed;
 import es_wasm_run;
 import dd_common;
 import dd_wasm;
+import wtime.runtime.engine;
 import wtime.runtime.store;
 import wtime.runtime.exec;
 import wtime.types.types;
@@ -42,7 +43,7 @@ struct WorkerEntry {
     assets_len: i64 = 0,
     hdrs_off: i64 = 0,
     hdrs_len: i64 = 0,
-    module_id: i64 = -1,
+    wasm_module: wrt::ModuleHandle = wrt::ModuleHandle {},
     // Original JS source for Scriptw, binary bytes for Wasm.
     scriptw_id: i64 = 0,
     code_off: i64 = 0,
@@ -403,10 +404,10 @@ fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> 
         return scriptw_run(w.scriptw_id, "", idx, request, out, err);
     }
     let wasm = g_rt.str_buf[w.code_off..w.code_off + w.code_len];
-    if w.module_id < 0 {
-        w.module_id = wasm_compile(wasm, err);
-        if w.module_id < 0 { return false; }
-        g_rt.workers[idx].module_id = w.module_id;
+    if !wrt::module_handle_valid(g_wtime, w.wasm_module) {
+        w.wasm_module = wasm_compile(wasm, err);
+        if w.wasm_module.index < 0 { return false; }
+        g_rt.workers[idx].wasm_module = w.wasm_module;
     }
     var doc: json::Node[>..] = [];
     var dec: u8[>..] = [];
@@ -422,7 +423,7 @@ fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> 
     var body: u8[>..] = [];
     if !base64::decode(body, encoded) { err.append("invalid Wasm body"); return false; }
     var s = wrt::Store {};
-    let inst, e = wasm_start(s, w.module_id);
+    let inst, e = wasm_start(s, w.wasm_module);
     if !wtype::err_is_ok(e) { wtype::format_error(err, e); return false; }
     let mem, found = wrt::store_instance_export(s, inst, "memory");
     if !found || mem.kind != wtype::ExternalKind.Memory { err.append("missing Wasm memory"); return false; }
@@ -1269,7 +1270,7 @@ fn rt_prepare_worker(
     key.push('@');
     key.append(dep_id);
 
-    var module_id: i64 = -1;
+    var wasm_module: wrt::ModuleHandle = wrt::ModuleHandle {};
     var scriptw_id: i64 = 0;
     if scriptw {
         if server_modules_json.len > 2 || is_wasm {
@@ -1284,8 +1285,8 @@ fn rt_prepare_worker(
         if !scriptw_run(scriptw_id, wasm_bytes[..], -1, "", unused, err_out) { return false; }
         is_wasm = true;
     } else if is_wasm {
-        module_id = wasm_compile(wasm_bytes[..], err_out);
-        if module_id < 0 || !wasm_check_worker(module_id, err_out) { return false; }
+        wasm_module = wasm_compile(wasm_bytes[..], err_out);
+        if wasm_module.index < 0 || !wasm_check_worker(wasm_module, err_out) { return false; }
     } else {
         // Validate & load JS worker into Goose ES VM.
         host_clock(g_es);
@@ -1334,7 +1335,7 @@ fn rt_prepare_worker(
         cfg_off: coff, cfg_len: clen,
         assets_off: aoff, assets_len: alen,
         hdrs_off: hoff, hdrs_len: hlen,
-        module_id: module_id, scriptw: scriptw, scriptw_id: scriptw_id,
+        wasm_module: wasm_module, scriptw: scriptw, scriptw_id: scriptw_id,
         bindings_off: boff, bindings_len: blen,
         code_off: woff, code_len: wlen,
         is_wasm: is_wasm,

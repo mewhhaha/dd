@@ -45,6 +45,10 @@ jobs:
         run: ./build.sh all storage-bench
       - name: Run standalone zero-libc Goose unit tests (out/dd_test)
         run: ./out/dd_test
+      - name: Run standalone tests compiled with the pinned Goose wtime-aot
+        run: |
+          ./build.sh wtime-preview
+          ./out/dd_test_wtime
       - name: Verify KV values and version ordering
         run: ./out/dd_storage_bench
       - name: Run 10-suite end-to-end integration tests

@@ -20,5 +20,5 @@ This repository includes adapted components from the following projects:
 
 - wtime decoder, validator and interpreter (src/wtime/)
   https://github.com/mewhhaha/wtime/pull/7
-  ca1b52adfb635fc4a22a73058f0e5caae1af5fb4
+  194877f38255c3f9fe77a64e1525d79a1fa168e6
   MIT license in src/wtime/LICENSE-MIT

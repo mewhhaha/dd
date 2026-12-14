@@ -111,6 +111,8 @@ python3 scripts/verify-durable-state.py --server out/dd_server # 5-gen SIGKILL c
 node scripts/check-dd-dev-transport.mjs                      # dd-vite dev runtime + streaming + WS + chat
 ```
 
+The server embeds the decoder, validator and interpreter from [wtime PR #7](https://github.com/mewhhaha/wtime/pull/7) at `194877f`. On Linux, run `./build.sh wtime-preview && ./out/dd_test_wtime` to try its Goose AOT compiler too. The build verifies the pinned archive, bootstraps the compiler with the released `wtime-aot` and produces a separate standalone test binary. Hosted binaries and native Scriptw execution still use the Rust wtime host libraries.
+
 See the [worker examples](examples/), [architecture](docs/architecture.md), [Vite and Vitest guide](docs/development.md#vite-and-vitest-worker-development), and [Fly deployment guide](deploy/fly/README.md).
 
 ## Prior art

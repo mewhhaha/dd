@@ -5,6 +5,23 @@ import math;
 import binary;
 import wtime.types.error;
 
+fn compare_i32(op: u16, a: u32, b: u32) -> bool {
+    let sa = a as! i32;
+    let sb = b as! i32;
+    var r = false;
+    if op == 0x46 { r = a == b; }
+    else if op == 0x47 { r = a != b; }
+    else if op == 0x48 { r = sa < sb; }
+    else if op == 0x49 { r = a < b; }
+    else if op == 0x4A { r = sa > sb; }
+    else if op == 0x4B { r = a > b; }
+    else if op == 0x4C { r = sa <= sb; }
+    else if op == 0x4D { r = a <= b; }
+    else if op == 0x4E { r = sa >= sb; }
+    else { r = a >= b; }
+    return r;
+}
+
 // ---- Integer bit ops ----
 
 fn clz32(x: u32) -> u32 {
@@ -188,20 +205,13 @@ fn f64_is_nan_bits(b: u64) -> bool {
     (b & 0x7FF0000000000000) == 0x7FF0000000000000 && (b & 0x000FFFFFFFFFFFFF) != 0
 }
 
-fn f32_canon_nan(v: f32) -> u32 {
-    let b = binary::bits_of_f32(v);
-    if f32_is_nan_bits(b) { return CANON_F32_NAN; }
-    return b;
-}
-
-fn f64_canon_nan(v: f64) -> u64 {
-    let b = binary::bits_of_f64(v);
-    if f64_is_nan_bits(b) { return CANON_F64_NAN; }
-    return b;
-}
+// Rounding quiets signaling NaNs but retains the sign and payload.
+// Min and max have separate canonical NaN rules.
+fn f32_quiet_nan(bits: u32) -> u32 { bits | 0x00400000 }
+fn f64_quiet_nan(bits: u64) -> u64 { bits | 0x0008000000000000 }
 
 fn f32_nearest_bits(bits: u32) -> u32 {
-    if f32_is_nan_bits(bits) { return CANON_F32_NAN; }
+    if f32_is_nan_bits(bits) { return f32_quiet_nan(bits); }
     let x = binary::f32_of_bits(bits);
     if !is_finite(x) { return bits; }
     if x == 0.0 { return bits; }
@@ -221,7 +231,7 @@ fn f32_nearest_bits(bits: u32) -> u32 {
 }
 
 fn f64_nearest_bits(bits: u64) -> u64 {
-    if f64_is_nan_bits(bits) { return CANON_F64_NAN; }
+    if f64_is_nan_bits(bits) { return f64_quiet_nan(bits); }
     let x = binary::f64_of_bits(bits);
     if !is_finite(x) { return bits; }
     if x == 0.0 { return bits; }
@@ -287,8 +297,12 @@ fn f64_max_bits(a_bits: u64, b_bits: u64) -> u64 {
 
 // ---- Float to integer conversions (trapping & saturating) ----
 
+fn invalid_integer_conversion() -> wtype::Error {
+    return wtype::err_trap(wtype::TrapCode.InvalidConversionToInteger, "invalid integer conversion");
+}
+
 fn i32_trunc_f32_s(bits: u32) -> i32, wtype::Error {
-    if f32_is_nan_bits(bits) { return 0, wtype::err_trap(wtype::TrapCode.InvalidConversionToInteger, "invalid conversion to integer"); }
+    if f32_is_nan_bits(bits) { return 0, invalid_integer_conversion(); }
     let x: f64 = binary::f32_of_bits(bits);
     if !is_finite(x) { return 0, wtype::err_trap(wtype::TrapCode.IntegerOverflow, "integer overflow"); }
     let t = trunc(x);
@@ -297,7 +311,7 @@ fn i32_trunc_f32_s(bits: u32) -> i32, wtype::Error {
 }
 
 fn i32_trunc_f32_u(bits: u32) -> u32, wtype::Error {
-    if f32_is_nan_bits(bits) { return 0, wtype::err_trap(wtype::TrapCode.InvalidConversionToInteger, "invalid conversion to integer"); }
+    if f32_is_nan_bits(bits) { return 0, invalid_integer_conversion(); }
     let x: f64 = binary::f32_of_bits(bits);
     if !is_finite(x) { return 0, wtype::err_trap(wtype::TrapCode.IntegerOverflow, "integer overflow"); }
     let t = trunc(x);
@@ -306,7 +320,7 @@ fn i32_trunc_f32_u(bits: u32) -> u32, wtype::Error {
 }
 
 fn i32_trunc_f64_s(bits: u64) -> i32, wtype::Error {
-    if f64_is_nan_bits(bits) { return 0, wtype::err_trap(wtype::TrapCode.InvalidConversionToInteger, "invalid conversion to integer"); }
+    if f64_is_nan_bits(bits) { return 0, invalid_integer_conversion(); }
     let x = binary::f64_of_bits(bits);
     if !is_finite(x) { return 0, wtype::err_trap(wtype::TrapCode.IntegerOverflow, "integer overflow"); }
     let t = trunc(x);
@@ -315,7 +329,7 @@ fn i32_trunc_f64_s(bits: u64) -> i32, wtype::Error {
 }
 
 fn i32_trunc_f64_u(bits: u64) -> u32, wtype::Error {
-    if f64_is_nan_bits(bits) { return 0, wtype::err_trap(wtype::TrapCode.InvalidConversionToInteger, "invalid conversion to integer"); }
+    if f64_is_nan_bits(bits) { return 0, invalid_integer_conversion(); }
     let x = binary::f64_of_bits(bits);
     if !is_finite(x) { return 0, wtype::err_trap(wtype::TrapCode.IntegerOverflow, "integer overflow"); }
     let t = trunc(x);
@@ -341,7 +355,7 @@ fn u64_trunc_f64_u_val(x: f64) -> u64 {
 }
 
 fn i64_trunc_f32_s(bits: u32) -> i64, wtype::Error {
-    if f32_is_nan_bits(bits) { return 0, wtype::err_trap(wtype::TrapCode.InvalidConversionToInteger, "invalid conversion to integer"); }
+    if f32_is_nan_bits(bits) { return 0, invalid_integer_conversion(); }
     let x: f64 = binary::f32_of_bits(bits);
     if !is_finite(x) { return 0, wtype::err_trap(wtype::TrapCode.IntegerOverflow, "integer overflow"); }
     let t = trunc(x);
@@ -350,7 +364,7 @@ fn i64_trunc_f32_s(bits: u32) -> i64, wtype::Error {
 }
 
 fn i64_trunc_f32_u(bits: u32) -> u64, wtype::Error {
-    if f32_is_nan_bits(bits) { return 0, wtype::err_trap(wtype::TrapCode.InvalidConversionToInteger, "invalid conversion to integer"); }
+    if f32_is_nan_bits(bits) { return 0, invalid_integer_conversion(); }
     let x: f64 = binary::f32_of_bits(bits);
     if !is_finite(x) { return 0, wtype::err_trap(wtype::TrapCode.IntegerOverflow, "integer overflow"); }
     let t = trunc(x);
@@ -359,7 +373,7 @@ fn i64_trunc_f32_u(bits: u32) -> u64, wtype::Error {
 }
 
 fn i64_trunc_f64_s(bits: u64) -> i64, wtype::Error {
-    if f64_is_nan_bits(bits) { return 0, wtype::err_trap(wtype::TrapCode.InvalidConversionToInteger, "invalid conversion to integer"); }
+    if f64_is_nan_bits(bits) { return 0, invalid_integer_conversion(); }
     let x = binary::f64_of_bits(bits);
     if !is_finite(x) { return 0, wtype::err_trap(wtype::TrapCode.IntegerOverflow, "integer overflow"); }
     let t = trunc(x);
@@ -368,7 +382,7 @@ fn i64_trunc_f64_s(bits: u64) -> i64, wtype::Error {
 }
 
 fn i64_trunc_f64_u(bits: u64) -> u64, wtype::Error {
-    if f64_is_nan_bits(bits) { return 0, wtype::err_trap(wtype::TrapCode.InvalidConversionToInteger, "invalid conversion to integer"); }
+    if f64_is_nan_bits(bits) { return 0, invalid_integer_conversion(); }
     let x = binary::f64_of_bits(bits);
     if !is_finite(x) { return 0, wtype::err_trap(wtype::TrapCode.IntegerOverflow, "integer overflow"); }
     let t = trunc(x);

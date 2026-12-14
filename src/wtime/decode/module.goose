@@ -29,13 +29,54 @@ struct Instruction {
     aux: u8 = 0,
     a: u32 = 0,
     b: u32 = 0,
+    // Type immediates are mutually exclusive with memory and SIMD operands.
+    // Share their index slots to keep scalar instructions compact. A cast
+    // also needs a label in a and flags in aux. try_table needs both pools.
+    heap_kind: wtype::HeapKind = wtype::HeapKind.Func,
+    cast_kind: wtype::HeapKind = wtype::HeapKind.Func,
+    nullable: bool = false,
     u64_val: u64 = 0,
     u64_val2: u64 = 0,
     pool_start: i64 = 0,
-    pool_len: i64 = 0,
-    heap1: wtype::HeapType = wtype::HeapType {},
-    heap2: wtype::HeapType = wtype::HeapType {},
-    vt: wtype::ValType = wtype::ValType {},
+}
+
+// Branch tables, typed selects, catches and resume handlers never use
+// a second SIMD word or a cast target. Store the length there and keep
+// the full-width pool offset for relocation when linking modules.
+fn set_pool(ins: Instruction&, start: i64, len: i64) {
+    ins.pool_start = start;
+    ins.u64_val2 = len as u64;
+}
+
+fn pool_len(ins: const Instruction&) -> i64 { ins.u64_val2 as i64 }
+
+fn set_heap(ins: Instruction&, h: wtype::HeapType) {
+    ins.heap_kind = h.kind;
+    ins.b = h.idx;
+}
+
+fn heap_immediate(ins: const Instruction&) -> wtype::HeapType {
+    return wtype::HeapType { kind: ins.heap_kind, idx: ins.b };
+}
+
+fn set_cast_target(ins: Instruction&, h: wtype::HeapType) {
+    ins.cast_kind = h.kind;
+    ins.u64_val2 = h.idx;
+}
+
+fn cast_target(ins: const Instruction&) -> wtype::HeapType {
+    return wtype::HeapType { kind: ins.cast_kind, idx: ins.u64_val2 as u32 };
+}
+
+// Only 0x63/0x64 use this explicit block type form. Other block types
+// retain their signed type code or function type index in u64_val.
+fn set_block_ref(ins: Instruction&, rt: wtype::RefType) {
+    set_heap(ins, rt.heap);
+    ins.nullable = rt.nullable;
+}
+
+fn block_ref_type(ins: const Instruction&) -> wtype::ValType {
+    return wtype::vt_ref(wtype::RefType { nullable: ins.nullable, heap: heap_immediate(ins) });
 }
 
 struct CatchRec {
@@ -112,6 +153,7 @@ struct DataRec {
 }
 
 struct ElementRec {
+    function_indices: bool = false,
     mode: SegmentModeKind = SegmentModeKind.Passive,
     table_idx: u32 = 0,
     offset_expr: ExprSpan = ExprSpan {},
@@ -121,12 +163,26 @@ struct ElementRec {
     items_len: i64 = 0,
 }
 
+// Typed operand layout just before a call or allocation. Offsets count
+// eight-byte words from the top. Locals are shared by all sites in a body.
+struct RootMap {
+    instruction: i64,
+    words: u32,
+    start: i64,
+    end: i64,
+}
+
 struct FunctionBodyRec {
     locals_start: i64 = 0,
     locals_len: i64 = 0,
     insns_start: i64 = 0,
     insns_len: i64 = 0,
     body_span: wtype::Span = wtype::Span {},
+    // Recorded by runtime and codegen validation. Counts are Wasm values and frames.
+    stack_peak: i64 = 0,
+    maximum_nesting: i64 = 0,
+    // Codegen needs a saved block height if a taken edge discards operands.
+    needs_stack_restore: bool = false,
 }
 
 struct BranchHintRec {
@@ -144,7 +200,21 @@ root struct BranchHints {
     diag_bytes: u8[>..] = [],
 }
 
+// Retained while streaming bodies so that section and body costs add up.
+// Budget failures are reported after checking the entire binary syntax.
+struct DecodeBudget {
+    instructions: i64 = 0,
+    immediates: i64 = 0,
+    element_items: u64 = 0,
+    over_instructions: bool = false,
+    over_locals: bool = false,
+    over_total_locals: bool = false,
+    over_declarations: bool = false,
+    over_group: bool = false,
+}
+
 root struct Module {
+    budget: DecodeBudget = DecodeBudget {},
     bytes: u8[>..] = [],
     customs: CustomSectionRec[>..] = [],
     subtypes: wtype::SubTypeRec[>..] = [],
@@ -175,6 +245,9 @@ root struct Module {
     catches: CatchRec[>..] = [],
     resume_handlers: ResumeHandlerRec[>..] = [],
     local_types: wtype::ValType[>..] = [],
+    root_maps_complete: bool = false,
+    root_maps: RootMap[>..] = [],
+    root_words: u32[>..] = [],
 
     // Precomputed import counts
     imported_funcs: u32 = 0,
@@ -298,4 +371,21 @@ fn mod_total_globals(m: const Module&) -> u32 {
 
 fn mod_total_tags(m: const Module&) -> u32 {
     m.imported_tags + (m.tags.len as u32)
+}
+
+// Classify operations with only vector inputs and a vector output. The
+// decoder maps the relaxed subopcodes 256..275 to 0xFA00..0xFA13.
+fn simd_unary(op: u16) -> bool {
+    if op < 0xFD00 { return op >= 0xFA01 && op <= 0xFA04; }
+    let sub = op & 0xFF;
+    return sub == 77 || (sub >= 94 && sub <= 98) || (sub >= 103 && sub <= 106)
+        || sub == 116 || sub == 117 || sub == 122 || (sub >= 124 && sub <= 129)
+        || (sub >= 135 && sub <= 138) || sub == 148 || sub == 160 || sub == 161
+        || (sub >= 167 && sub <= 170) || sub == 192 || sub == 193 || (sub >= 199 && sub <= 202)
+        || sub == 224 || sub == 225 || sub == 227 || sub == 236 || sub == 237 || sub == 239
+        || sub >= 248;
+}
+
+fn simd_ternary(op: u16) -> bool {
+    op == 0xFD52 || (op >= 0xFA05 && op <= 0xFA0C) || op == 0xFA13
 }
