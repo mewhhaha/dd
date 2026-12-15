@@ -175,10 +175,10 @@ for target in "${TARGETS[@]}"; do
       ;;
     scriptw-preview)
       # Pin the tested head of Scriptw PR #57. Never build a moving branch.
-      rev=980518196ccb4dea6aeabf3b1b9537aad70f8d49
+      rev=62de065518bd958a8e951b4fb1a093f9b3ebbbaa
       archive="$ROOT/toolchain/scriptw-$rev.tar.gz"
       fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
-        d8fa19a8dfdc4fd1b7f94f4939e62038956507b73406924423c99b5227523958
+        b91cbb970fc8b910e76e9b29c6b9d63970b1ddeba5f0e5c523b39abfc0c3eba3
       python3 scripts/prepare-scriptw-preview.py "$archive" "$rev"
       build_native out/scriptw-preview/dd_server.goose dd_server_scriptw
       build_native src/dd_cli.goose dd
