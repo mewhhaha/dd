@@ -1,6 +1,8 @@
 // Each lane owns its wtime engine. A suspended job waits on the same inbox
 // for its KV reply. Only the server thread has access to worker bindings.
 import std;
+import binary;
+import guest.abi;
 import os;
 import runtime.notify;
 import runtime.executor;
@@ -83,13 +85,39 @@ fn script_publish(lane: i64, op: i64, a: const u8[:], b: const u8[:], c: const u
     }
 }
 
+extern fn dd_guest_interrupt(lane: i64, expired: i64) = "dd_guest_interrupt";
+extern fn dd_guest_reset(h: i64, lane: i64, fuel: u64, pages: u64) -> i64 = "dd_guest_reset";
+extern fn dd_guest_close(lane: i64) = "dd_guest_close";
+extern fn dd_guest_open(lane: i64, key: i64, tag: u64, wasm: const u8[:]) -> i64 = "dd_guest_open";
+extern fn dd_guest_read(h: i64, op: i64, pos: u64, dst: u8[:]) -> i64 = "dd_guest_bytes";
+extern fn dd_guest_write(h: i64, op: i64, pos: u64, src: const u8[:]) -> i64 = "dd_guest_bytes";
+extern fn dd_guest_step(h: i64, op: i64, a: u64, b: u64, words: u64[:]) -> i64 = "dd_guest_step";
+
 root struct ScriptIO {
+    native: i64 = 0,
     reply: u8[>..] = [],
     logs: u8[>..] = [],
     errors: u8[>..] = [],
     clock: bool = false,
     repeatable: bool = false,
     deadline: i64 = 0,
+}
+
+fn script_read(s: wrt::Store&, io: const ScriptIO&, pos: u64, len: u64, dst: u8[>..]&) -> wtype::Error {
+    if io.native == 0 { return wrt::mem_read_slice(s,0,pos,len,dst); }
+    let start = dst.len;
+    if len <= 67108864 {
+        dst.resize(start+(len as i64),0);
+        if dd_guest_read(io.native,guest::READ,pos,dst[start..]) == 0 { return wtype::err_ok(); }
+        dst.resize(start,0);
+    }
+    return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds,"out of bounds");
+}
+
+fn script_write(s: wrt::Store&, io: const ScriptIO&, pos: u64, src: const u8[:]) -> wtype::Error {
+    if io.native == 0 { return wrt::mem_write_slice(s,0,pos,src); }
+    if dd_guest_write(io.native,guest::WRITE,pos,src) == 0 { return wtype::err_ok(); }
+    return wtype::err_trap(wtype::TrapCode.MemoryOutOfBounds,"out of bounds");
 }
 
 fn script_host(s: wrt::Store&, io: ScriptIO&, kind: u32, id: u32) -> wtype::Error {
@@ -108,19 +136,22 @@ fn script_host(s: wrt::Store&, io: ScriptIO&, kind: u32, id: u32) -> wtype::Erro
         if n > 1024 { return wtype::err_new(wtype::ErrorKind.Host, "too many log buffers"); }
         for i in (n as i64) {
             let at = (vec as u64) + (i as u64)*8;
-            let ptr, ep = wrt::mem_load_u32(s, 0, at);
-            if !wtype::err_is_ok(ep) { return ep; }
-            let len, el = wrt::mem_load_u32(s, 0, at+4);
-            if !wtype::err_is_ok(el) { return el; }
+            var pair: u8[>..] = [];
+            let read = script_read(s,io,at,8,pair);
+            if !wtype::err_is_ok(read) { return read; }
+            let ptr = binary::u32le(pair,0);
+            let len = binary::u32le(pair,4);
             if len > 1048576 || io.logs.len + io.errors.len + len > 1048576 {
                 return wtype::err_new(wtype::ErrorKind.Host, "Scriptw log limit");
             }
-            let e = if fd == 1 { wrt::mem_read_slice(s, 0, ptr, len, io.logs) }
-                else { wrt::mem_read_slice(s, 0, ptr, len, io.errors) };
+            let e = if fd == 1 { script_read(s, io, ptr, len, io.logs) }
+                else { script_read(s, io, ptr, len, io.errors) };
             if !wtype::err_is_ok(e) { return e; }
             count += len;
         }
-        let e = wrt::mem_store_u32(s, 0, dst, count);
+        var bytes: u8[>..] = [];
+        binary::write_u32le(bytes,count);
+        let e = script_write(s,io,dst,bytes);
         if !wtype::err_is_ok(e) { return e; }
     } else if id == 2 {
         return wtype::err_new(wtype::ErrorKind.Host, "Scriptw exited");
@@ -129,12 +160,14 @@ fn script_host(s: wrt::Store&, io: ScriptIO&, kind: u32, id: u32) -> wtype::Erro
         let kind = wtype::val_as_u32(s.stack.pop());
         io.clock = true;
         let ns = if kind == 0 { time_ns() } else { clock_ns() };
-        let e = wrt::mem_store_u64(s, 0, dst, ns as! u64);
+        var bytes: u8[>..] = [];
+        binary::write_u64le(bytes,ns as! u64);
+        let e = script_write(s,io,dst,bytes);
         if !wtype::err_is_ok(e) { return e; }
     } else if id == 4 {
         let ptr = wtype::val_as_u32(s.stack.pop());
         if dst != io.reply.len { return wtype::err_new(wtype::ErrorKind.Host, "invalid Scriptw reply length"); }
-        let e = wrt::mem_write_slice(s, 0, ptr, io.reply[..]);
+        let e = script_write(s,io,ptr,io.reply[..]);
         io.reply.clear();
         return e;
     } else { return wtype::err_new(wtype::ErrorKind.Host, "unknown Scriptw import"); }
@@ -159,7 +192,38 @@ fn script_link(eng: wrt::Engine&, s: wrt::Store&) -> wtype::Error {
     return wrt::store_add_host_func(eng,s,"dd","bridge_read",wrt::HOST_GOOSE,4,two,none);
 }
 
+// A native yield returns through the same host handlers and lane inbox as
+// the interpreter. No library call stays active while SQLite owns the job.
+fn script_native_call(s: wrt::Store&, io: ScriptIO&, op: i64, a: u64, b: u64) -> wrt::RunOutcome {
+    var words: u64[8] = [0;8];
+    words[0] = s.fuel_remaining;
+    var event = dd_guest_step(io.native,op,a,b,words);
+    while event > 0 && event < guest::KV {
+        let n = if event == 1 { 4 } else if event == 2 { 1 } else if event == 3 { 3 } else { 2 };
+        for i in n { s.stack.push(wtype::val_u64(words[1+i])); }
+        let e = script_host(s,io,wrt::HOST_GOOSE,event as u32);
+        s.stack.clear();
+        if !wtype::err_is_ok(e) { return wrt::stack_result(e); }
+        event = dd_guest_step(io.native,guest::RESUME,0,0,words);
+    }
+    if event == guest::FUEL { return wrt::host_error("Scriptw out of fuel"); }
+    if event < 0 { return wrt::host_error("Scriptw native execution trapped"); }
+    s.fuel_remaining = words[0];
+    s.last_results.clear();
+    if event == guest::KV {
+        for i in 7 { s.last_results.push(wtype::val_u32(words[i+1] as! u32)); }
+        return wrt::RunOutcome { kind: wrt::OutcomeKind.Suspended, results_len: 7, .. };
+    }
+    s.last_results.push(wtype::val_u64(words[1]));
+    return wrt::RunOutcome { results_len: 1, .. };
+}
+
 fn script_call(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, name: const u8[:], args: const wtype::Value[:]) -> wrt::RunOutcome {
+    if io.native != 0 {
+        let op = if name == "dd_fetch" { guest::FETCH } else if name == "dd_init" { guest::INIT }
+            else if name == "dd_alloc" { guest::ALLOC } else if name == "dd_result" { guest::RESULT } else { guest::STATE };
+        return script_native_call(s,io,op,if args.len > 0 { args[0].lo } else { 0 },if args.len > 1 { args[1].lo } else { 0 });
+    }
     let ex, found = wrt::store_instance_export(s, 0, name);
     if !found { return wrt::host_error("missing Scriptw function"); }
     // dd_init, allocation and fetch share one allowance.
@@ -168,8 +232,10 @@ fn script_call(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, name: const u8[
 }
 
 fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r: wrt::RunOutcome) -> wrt::RunOutcome {
-    let tag, found = wrt::store_instance_export(s, 0, "dd_bridge");
-    if !found || r.tag.addr != tag.addr || r.results_len != 7 { return wrt::host_error("unexpected Scriptw suspension"); }
+    if io.native == 0 {
+        let tag, found = wrt::store_instance_export(s, 0, "dd_bridge");
+        if !found || r.tag.addr != tag.addr || r.results_len != 7 { return wrt::host_error("unexpected Scriptw suspension"); }
+    }
     let pos = r.results_start;
     let op = wtype::val_as_u32(s.last_results[pos]);
     if op < 1 || op > 3 { return wrt::host_error("invalid Scriptw operation"); }
@@ -178,10 +244,11 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
     for i in 3 {
         let ptr = wtype::val_as_u32(s.last_results[pos+1+i*2]);
         let len = wtype::val_as_u32(s.last_results[pos+2+i*2]);
-        let e = wrt::mem_read_slice(s,0,ptr,len,buf);
+        let e = script_read(s,io,ptr,len,buf);
         if !wtype::err_is_ok(e) { return wrt::stack_result(e); }
         ends[i] = buf.len;
     }
+    if executor::expired(io.deadline) { return wrt::host_error("Scriptw deadline exceeded"); }
     if lane != SYNC_LANE { executor::release(); }
     script_publish(lane,op,buf[..ends[0]],buf[ends[0]..ends[1]],buf[ends[1]..]);
     let reply = script_receive(lane);
@@ -191,6 +258,7 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
     io.reply.clear();
     io.reply.append(reply.data);
     let status = if reply.status == 0 { reply.data.len } else { reply.status };
+    if io.native != 0 { return script_native_call(s,io,guest::RESUME,status as! u32,0); }
     s.stack.push(wtype::val_i32(status as! i32));
     var event = wrt::RunOutcome {};
     let e = wrt::install_segment(eng,s,r.continuation.idx,-1,1,false,event) { k,id =>
@@ -219,27 +287,38 @@ fn script_failure(r: wrt::RunOutcome) -> wtype::Error {
 fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data: const u8[:],
     io: ScriptIO&, out: u8[>..]&, s: wrt::Store&, image: u32[>..]&, budget: u64&) -> wtype::Error {
     if executor::expired(io.deadline) { return wtype::err_new(wtype::ErrorKind.ResourceLimit, "Scriptw deadline exceeded"); }
-    var initialized = image.len > 0;
+    var initialized = budget > 0;
     if !initialized {
-        wrt::store_init(s,eng);
-        s.dense_limit = 2 << 20;
-        if io.deadline > 0 {
-            s.poll_interrupt = true;
-            s.quantum = 16384;
+        if io.native != 0 {
+            s.fuel_remaining = eng.config.limits.fuel;
+            if dd_guest_reset(io.native,lane,s.fuel_remaining,eng.config.limits.max_memory_pages) != 0 {
+                return wtype::err_new(wtype::ErrorKind.Host,"Scriptw native instantiation failed");
+            }
+        } else {
+            wrt::store_init(s,eng);
+            s.dense_limit = 2 << 20;
+            if io.deadline > 0 {
+                s.poll_interrupt = true;
+                s.quantum = 16384;
+            }
+            let link = script_link(eng,s);
+            if !wtype::err_is_ok(link) { return link; }
+            let inst, e = wrt::instantiate_module_with_host(eng,s,module) { k,id => script_host(s,io,k,id) };
+            if !wtype::err_is_ok(e) { return e; }
         }
-        let link = script_link(eng,s);
-        if !wtype::err_is_ok(link) { return link; }
-        let inst, e = wrt::instantiate_module_with_host(eng,s,module) { k,id => script_host(s,io,k,id) };
-        if !wtype::err_is_ok(e) { return e; }
         let empty: wtype::Value[>..] = [];
         let init = script_call(eng,s,io,"dd_init",empty);
         if init.kind != wrt::OutcomeKind.Returned { return script_failure(init); }
         initialized = wtype::val_as_i32(s.last_results[init.results_start]) == 0;
         if initialized && data.len == 0 { return wtype::err_ok(); }
         if initialized && !io.clock && io.logs.len == 0 && io.errors.len == 0 &&
-            script_state(eng,s,io,1) && s.mems[0].is_flat0 {
-            image.append(s.fast_mem0);
-            budget = s.fuel_remaining;
+            script_state(eng,s,io,1) {
+            if io.native != 0 {
+                if dd_guest_step(io.native,guest::SNAPSHOT,0,0,[]) == 0 { budget = s.fuel_remaining; }
+            } else if s.mems[0].is_flat0 {
+                image.append(s.fast_mem0);
+                budget = s.fuel_remaining;
+            }
         }
     } else {
         s.last_results.clear();
@@ -250,7 +329,7 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
         let alloc = script_call(eng,s,io,"dd_alloc",size);
         if alloc.kind != wrt::OutcomeKind.Returned { return script_failure(alloc); }
         let ptr = wtype::val_as_u32(s.last_results[alloc.results_start]);
-        let wrote = wrt::mem_write_slice(s,0,ptr,data);
+        let wrote = script_write(s,io,ptr,data);
         if !wtype::err_is_ok(wrote) { return wrote; }
         let args: wtype::Value[>..] = [wtype::val_u32(ptr),size[0]];
         var r = script_call(eng,s,io,"dd_fetch",args);
@@ -258,13 +337,20 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
         if r.kind != wrt::OutcomeKind.Returned { return script_failure(r); }
         let packed = s.last_results[r.results_start].lo;
         if packed >> 32 != 0 && packed != 0xffffffffffffffff {
-            let read = wrt::mem_read_slice(s,0,packed as! u32,packed >> 32,out);
+            let read = script_read(s,io,packed as! u32,packed >> 32,out);
             if !wtype::err_is_ok(read) { return read; }
-            io.repeatable = !io.clock && io.logs.len == 0 && io.errors.len == 0 && script_state(eng,s,io,0);
-            if io.repeatable && image.len > 0 && s.mems[0].is_flat0 && image.len == s.fast_mem0.len {
+            // Clock reads and logs during fetch must happen on every request.
+            // They do not invalidate a clean snapshot taken before fetch.
+            let reset = script_state(eng,s,io,0);
+            io.repeatable = reset && !io.clock && io.logs.len == 0 && io.errors.len == 0;
+            if !reset || budget == 0 {
+                budget = 0;
+            } else if io.native != 0 {
+                if dd_guest_step(io.native,guest::RESTORE,0,0,[]) != 0 { budget = 0; }
+            } else if s.mems[0].is_flat0 && image.len == s.fast_mem0.len {
                 s.fast_mem0.clear();
                 s.fast_mem0.append(image);
-            } else { image.clear(); }
+            } else { budget = 0; }
             return wtype::err_ok();
         }
     }
@@ -272,12 +358,14 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
     let error = script_call(eng,s,io,"dd_result",index);
     if error.kind != wrt::OutcomeKind.Returned { return script_failure(error); }
     let packed = s.last_results[error.results_start].lo;
-    let read = wrt::mem_read_slice(s,0,packed as! u32,packed >> 32,out);
+    let read = script_read(s,io,packed as! u32,packed >> 32,out);
     if !wtype::err_is_ok(read) { return read; }
     return wtype::err_new(wtype::ErrorKind.Host, "Scriptw fetch did not settle");
 }
 
 thread_fn script_thread(lane: i64) {
+    var mode: u8[>..] = [];
+    let _mode = env("DD_SCRIPTW_NATIVE",mode);
     var task = script_receive(lane);
     while task.key > 0 {
         if lane != SYNC_LANE { executor::acquire(); }
@@ -288,15 +376,32 @@ thread_fn script_thread(lane: i64) {
         cfg.features.stack_switching = true;
         let _init = wrt::engine_init(eng,cfg);
         let module, err = wrt::engine_compile_module(eng,task.data[..task.code_len]);
+        // Validate against the same worker profile before either execution path.
+        var native: i64 = 0;
+        if wtype::err_is_ok(err) && mode[..] != "0" && !eng.modules[0].has_start &&
+            eng.modules[0].memories_len == 1 && eng.modules[0].imported_tags == 0 {
+            for ex in eng.pool.exports {
+                if ex.kind == wtype::ExternalKind.Tag && wdec::mod_slice(eng.pool,ex.name) == "dd_bridge" {
+                    native = dd_guest_open(lane,key,ex.index,task.data[..task.code_len]);
+                    break;
+                }
+            }
+        }
         while task.key == key {
             // Retire periodically to bound retained exception and continuation arenas.
             var store = wrt::Store {};
             var image: u32[>..] = [];
             var budget: u64 = 0;
-            for _ in 64 {
-                var io = ScriptIO { deadline: task.deadline, .. };
+            // Native restoration additionally checks for live fiber handles
+            // and exception pages. Avoid rebuilding its large Store frame
+            // at the interpreter's much shorter retirement interval.
+            let reuse_limit = if native != 0 { 1024 } else { 64 };
+            for _ in reuse_limit {
+                var io = ScriptIO { native: native, deadline: task.deadline, .. };
                 var out: u8[>..] = [];
-                let e = if wtype::err_is_ok(err) {
+                let e = if native == 0 && mode[..] == "required" && wtype::err_is_ok(err) {
+                    wtype::err_new(wtype::ErrorKind.Host,"Scriptw native execution unavailable")
+                } else if wtype::err_is_ok(err) {
                     script_execute(eng,module,lane,task.data[task.code_len..],io,out,store,image,budget)
                 } else { err };
                 var op: i64 = -2;
@@ -311,9 +416,10 @@ thread_fn script_thread(lane: i64) {
                 task = script_receive(lane);
                 if task.key != key { break; }
                 if lane != SYNC_LANE { executor::acquire(); }
-                if image.len == 0 || !wtype::err_is_ok(e) || store.cont_vals.len > 16384 { break; }
+                if budget == 0 || !wtype::err_is_ok(e) || store.cont_vals.len > 16384 { break; }
             }
         }
+        if native != 0 { dd_guest_close(lane); }
     }
 }
 

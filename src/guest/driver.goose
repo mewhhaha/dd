@@ -1,0 +1,267 @@
+namespace wcapi;
+import std;
+import guest.abi;
+import c_api.instances;
+import c_api.handles;
+import c_api.modules;
+import c_api.errors;
+import c_api.native;
+import c_api.linker;
+import c_api.fibers;
+import wasi.store_cont;
+import wasi.store_machine;
+
+// Keep the export arguments, result slot and scheduler cursors alive across
+// returns to the server. No pointers into the host's temporary slices survive.
+let D_ENGINE: u64 = 0;
+let D_LINKER: u64 = 8;
+let D_MODULE: u64 = 16;
+let D_TAG: u64 = 24;
+let D_STORE: u64 = 32;
+let D_INSTANCE: u64 = 40;
+let D_ROOT: u64 = 48;
+let D_CURRENT: u64 = 56;
+let D_ARGS: u64 = 64;
+let D_RESULT: u64 = 80;
+let D_IMAGE: u64 = 88;
+let D_SIZE: u64 = 96;
+let D_RESUME: u64 = 104;
+
+fn dd_drop_instance(h: u64) {
+    // An abandoned suspension can still have a live root. It belongs to
+    // the frame, unlike child stacks which drop_fibers must unmap.
+    let root = load(h+D_ROOT) as! i64;
+    if load(h+D_RESUME) != 0 && root >= 0 {
+        let slot = load(load(h+D_INSTANCE)+8);
+        fn forget(fs: wwasi::FiberStore&) -> i64 {
+            fs.stacks[root] = wwasi::Fiber {};
+            return 0;
+        }
+        let _ = with_fibers(slot+FIBERS,load(h+D_ENGINE),forget);
+    }
+    wtime_instance_delete(load(h+D_INSTANCE));
+    wtime_store_delete(load(h+D_STORE));
+    release(load(h+D_IMAGE));
+    save(h+D_STORE,0);
+    save(h+D_INSTANCE,0);
+    save(h+D_IMAGE,0);
+    save(h+D_RESUME,0);
+}
+
+fn dd_close(h: u64) {
+    dd_drop_instance(h);
+    wtime_module_delete(load(h+D_MODULE));
+    wtime_linker_delete(load(h+D_LINKER));
+    wtime_engine_delete(load(h+D_ENGINE));
+    release(h);
+}
+
+fn dd_link(l: u64, callback_ptr: u64, group: const u8[:], name: const u8[:], params: const u8[:], results: u64, id: u64) -> bool {
+    let scalar: u8[1] = [0];
+    let e = wtime_linker_define_func(l,address(group),address(name),address(params),params.len as u64,
+        address(scalar),results,callback_ptr,id,0);
+    if e == 0 { return true; }
+    wtime_error_delete(e);
+    return false;
+}
+
+fn dd_engine() -> u64 {
+    let cfg = wtime_config_new();
+    if cfg == 0 { return 0; }
+    wtime_config_consume_fuel(cfg,1);
+    wtime_config_epoch_interruption(cfg,1);
+    wtime_config_cont_stack_size(cfg,262144);
+    let eng = wtime_engine_new(cfg,0);
+    wtime_config_delete(cfg);
+    return eng;
+}
+
+fn dd_open(peer: u64, tag: u64, cb: u64, data: u64, len: u64) -> i64 {
+    let eng = if peer != 0 { load(peer+D_ENGINE) } else { dd_engine() };
+    if eng == 0 { return 0; }
+    if peer != 0 { retain_engine(eng); }
+    let h = alloc(112);
+    if h == 0 { wtime_engine_delete(eng); return 0; }
+    save(h+D_ENGINE,eng);
+    save(h+D_TAG,tag);
+    let l = wtime_linker_new(eng,0);
+    save(h+D_LINKER,l);
+    let wasi = "wasi_snapshot_preview1\x00";
+    let i: u8[4] = [0;4];
+    let clock: u8[3] = [0,1,0];
+    if l == 0 || !dd_link(l,cb,wasi,"fd_write\x00",i,1,1) || !dd_link(l,cb,wasi,"proc_exit\x00",i[..1],0,2)
+        || !dd_link(l,cb,wasi,"clock_time_get\x00",clock,1,3) || !dd_link(l,cb,"dd\x00","bridge_read\x00",i[..2],0,4) {
+        dd_close(h);
+        return 0;
+    }
+    let mod = if peer != 0 { load(peer+D_MODULE) } else { wtime_module_new(eng,data,len,0) };
+    if peer != 0 { retain_module(mod); }
+    if mod == 0 { dd_close(h); return 0; }
+    save(h+D_MODULE,mod);
+    return h as i64;
+}
+
+fn dd_reset(h: u64, fuel: u64, pages: u64, interrupt: u64) -> i64 {
+    dd_drop_instance(h);
+    let s = wtime_store_new(load(h+D_ENGINE),0);
+    if s == 0 { return -1; }
+    save(h+D_STORE,s);
+    save(s+BALANCE,fuel);
+    let instance = wtime_linker_instantiate(load(h+D_LINKER),s,load(h+D_MODULE),0);
+    if instance == 0 { return -1; }
+    save(h+D_INSTANCE,instance);
+    let f = load(load(instance+8)+FRAME);
+    if interrupt != 0 { save(f+(wwasi::CTX as u64)+216,interrupt); }
+    if load(f+MEM_MAX) > pages { save(f+MEM_MAX,pages); }
+    return 0;
+}
+
+// ABI 5 exits on imports (-1), memory growth (-2), stack switching (-3)
+// and collection (-4). Only the exported bridge tag escapes to the server.
+// A paused fiber still owns its stack. Return before fiber_transition would
+// search for a Wasm parent handler and report an unhandled suspension.
+fn dd_enter(h: u64, slot: u64, f: u64, words: u64, resume: u64) -> i64 {
+    var status = enter(f,resume);
+    while status == -2 {
+        save(f+336,grow(f,slot));
+        status = enter(f,1);
+    }
+    if status == -1 {
+        let bindings = load(slot+BINDINGS);
+        let idx = load(f+264);
+        if bindings == 0 || idx >= load(bindings) { return 1; }
+        let def = load(bindings+8+8*idx);
+        let n = load(def+PARAMS);
+        if n > 7 { return 1; }
+        native_copy(words+8,load(f+272),n*8);
+        if load(def+RESULTS) > 0 { save(load(f+280),0); }
+        save(h+D_RESUME,load(def+USER));
+        return 0;
+    }
+    if status == -3 && load(f+272) == 5 && load(f+280) == load(h+D_TAG) {
+        var header: u8[>..] = [];
+        header.resize(wwasi::CTX+152,0);
+        copy_in(f,header);
+        let parked = wwasi::fiber_park(header);
+        var payload: u8[>..] = [];
+        if !wwasi::fiber_data(parked,payload) || payload.len < 64 { return 1; }
+        copy_out(words+8,payload[8..64]);
+        save(h+D_RESUME,guest::KV as u64);
+        return 0;
+    }
+    return status;
+}
+
+// Do not deserialize and repack the fiber store for a plain host call.
+// Only Wasm's own stack switches, unwinding and collection need it.
+fn dd_drive(h: u64, slot: u64, f: u64, words: u64, initial: i64) -> i64 {
+    let eng = load(h+D_ENGINE);
+    fn drive(fs: wwasi::FiberStore&) -> i64 {
+        var root = load(h+D_ROOT) as! i64;
+        var current = load(h+D_CURRENT) as! i64;
+        var header: u8[>..] = [];
+        header.resize(wwasi::CTX+152,0);
+        var status = initial;
+        while true {
+            var resume: i64 = 1;
+            if load(h+D_RESUME) != 0 {
+                save(h+D_ROOT,root as! u64);
+                save(h+D_CURRENT,current as! u64);
+                return 0;
+            } else if status == -4 {
+                save(f+336,collect_guest(slot,f,fs));
+            } else if status == -3 || current != root {
+                copy_in(f,header);
+                read_stack_pool(eng,fs.pool);
+                // Keep all 256 KiB child stacks plus ABI buffers within 16 MiB.
+                fs.pool.limit = 16777216 / (fs.pool.bytes + wwasi::FIBER_BUFFERS);
+                resume = wwasi::fiber_transition(fs,header,0,header.len,root,current,status);
+                write_stack_pool(eng,fs.pool);
+                copy_out(f,header);
+            } else {
+                if root >= 0 { fs.stacks[root] = wwasi::Fiber {}; }
+                return status;
+            }
+            status = dd_enter(h,slot,f,words,resume as u64);
+        }
+        return 1;
+    }
+    return with_fibers(slot+FIBERS,eng,drive);
+}
+
+fn dd_start(h: u64, f: u64, name: const u8[:], np: u64, a: u64, b: u64, fuel: u64) -> bool {
+    let ex = lookup_export(load(h+D_MODULE),name,true);
+    if ex == 0 || load(ex+32) != np || load(ex+40) != 1 || load(h+D_RESUME) != 0 { return false; }
+    save(h+D_ROOT,0xffffffffffffffff);
+    save(h+D_CURRENT,0xffffffffffffffff);
+    save(h+D_ARGS,a);
+    save(h+D_ARGS+8,b);
+    save(f+296,load(ex+16));
+    save(f+312,load(ex+24));
+    save(f+320,h+D_ARGS);
+    save(f+328,h+D_RESULT);
+    save(f+232,fuel);
+    return true;
+}
+
+export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i64 {
+    if op == guest::OPEN { return dd_open(h,a,b,data,len); }
+    if op == guest::CLOSE { dd_close(h); return 0; }
+    if op == guest::RESET { return dd_reset(h,a,b,data); }
+    let slot = load(load(h+D_INSTANCE)+8);
+    let f = load(slot+FRAME);
+    let mem = load(slot+MEMORY);
+    let size = load(f+MEM_BYTES);
+    if op == guest::READ || op == guest::WRITE {
+        if a > size || len > size-a { return -1; }
+        if len > 0 {
+            if op == guest::READ { native_copy(data,mem+a,len); }
+            else { native_copy(mem+a,data,len); }
+        }
+        return 0;
+    }
+    if op == guest::SNAPSHOT {
+        if size == 0 || size > 2097152 || load(h+D_IMAGE) != 0 { return -1; }
+        let image = alloc(size);
+        if image == 0 { return -1; }
+        native_copy(image,mem,size);
+        save(h+D_IMAGE,image);
+        save(h+D_SIZE,size);
+        return 0;
+    }
+    if op == guest::RESTORE {
+        // Scriptw checks the continuation table and RNG in dd_state.
+        // Also retire stores retaining native exceptions or fiber handles.
+        let fibers = load(slot+FIBERS);
+        if load(h+D_IMAGE) == 0 || load(h+D_SIZE) != size || load(f+464) != 0 ||
+            (fibers != 0 && load(fibers+FIBER_STATE) != 0) { return -1; }
+        native_copy(mem,load(h+D_IMAGE),size);
+        return 0;
+    }
+    if len != 64 { return -1; }
+    if op == guest::RESUME {
+        let event = load(h+D_RESUME);
+        if event == 0 { return -1; }
+        if event == guest::KV { save(load(f+488)+8,a); }
+        save(h+D_RESUME,0);
+        save(f+336,0);
+    } else {
+        let fuel = load(data);
+        if fuel == 0 { return guest::FUEL; }
+        let name = if op == guest::INIT { "dd_init" } else if op == guest::ALLOC { "dd_alloc" }
+            else if op == guest::FETCH { "dd_fetch" } else if op == guest::RESULT { "dd_result" } else { "dd_state" };
+        let np: u64 = if op == guest::INIT { 0 } else if op == guest::FETCH { 2 } else { 1 };
+        if !dd_start(h,f,name,np,a,b,fuel) { return -1; }
+    }
+    var status = dd_enter(h,slot,f,data,if op == guest::RESUME { 1 } else { 0 });
+    if status < 0 || load(h+D_ROOT) != 0xffffffffffffffff {
+        status = dd_drive(h,slot,f,data,status);
+    }
+    let left = load(f+232);
+    if status == 0x7fff0004 || left > 0x7fffffffffffffff { return guest::FUEL; }
+    if status != 0 { return guest::TRAP; }
+    save(data,left);
+    if load(h+D_RESUME) != 0 { return load(h+D_RESUME) as i64; }
+    save(data+8,load(h+D_RESULT));
+    return 0;
+}

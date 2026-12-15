@@ -26,6 +26,7 @@ struct FetchJob {
     keep: bool = false,
     state: i64 = FETCH_FREE,
     deadline: i64 = 0,
+    interrupted: bool = false,
     request_bytes: i64 = 0,
     overlapped: bool = false,
     can_memoize: bool = false,
@@ -162,6 +163,7 @@ fn admit_fetch(cidx: i64, worker: i64, head: bool, keep: bool, size: i64) -> i64
         }
     }
     assert(slot >= 0);
+    if g_srv.script_timeout_ms > 0 { dd_guest_interrupt(slot,0); }
     g_fetch.jobs[slot] = FetchJob { worker: worker, conn: cidx, head: head, keep: keep,
         state: FETCH_JS, deadline: executor::deadline(g_srv.script_timeout_ms), request_bytes: size };
     g_fetch.active += 1;
@@ -387,13 +389,15 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:]) {
     }
 }
 
-// Runnable guests check their own deadline. Only a queued operation
-// needs the event loop to wake up before its shard becomes available.
+// Interrupt active native code without taking the embedding library lock.
+// Never cancel an operation already submitted to SQLite.
 fn fetch_wait_ms(maximum: i64) -> i64 {
     if g_srv.script_timeout_ms == 0 { return maximum; }
     var delay = maximum;
     for job in g_fetch.jobs {
-        if job.state == FETCH_WAIT { delay = executor::wait_ms(job.deadline, delay); }
+        if job.state == FETCH_WAIT || (job.state == FETCH_JS && !job.interrupted) {
+            delay = executor::wait_ms(job.deadline, delay);
+        }
     }
     return delay;
 }
@@ -401,6 +405,10 @@ fn fetch_wait_ms(maximum: i64) -> i64 {
 fn cancel_expired() {
     for slot in SCRIPTW_SLOTS {
         let job = g_fetch.jobs[slot];
+        if job.state == FETCH_JS && !job.interrupted && executor::expired(job.deadline) {
+            dd_guest_interrupt(slot,1);
+            g_fetch.jobs[slot].interrupted = true;
+        }
         if job.state != FETCH_WAIT || !executor::expired(job.deadline) { continue; }
         pool_slot_consume(g_pending, slot, g_pending.slots[slot].len);
         if job.replay_write { complete_fetch(slot, -1, "", "", ""); }

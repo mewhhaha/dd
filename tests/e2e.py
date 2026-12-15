@@ -735,8 +735,10 @@ export default {
             # read, a single mutation and a read-modify-write on the same key.
             replay = tmp_path / "replay.js"
             replay.write_text("""
+let visits = 0;
 export default {
   async fetch(req, env) {
+    if (++visits !== 1) throw new Error("worker state leaked across fetches");
     if (req.url.endsWith("/clock")) return new Response(String(Date.now()));
     if (req.url.endsWith("/random")) return new Response(String(Math.random()));
     if (req.url.endsWith("/log")) { console.log("called"); return new Response("log"); }
@@ -778,6 +780,11 @@ export default {
                 assert fetch_replay("/") == b"one"
             if os.environ.get("DD_SCRIPTW_MEMO") != "0":
                 assert reused() == hits + 2
+
+            # Vary the input to force a real suspension across the old
+            # 64-request retirement interval. Each fetch mutates JS globals.
+            for index in range(70):
+                assert fetch_replay(f"/fresh/{index}") == b"one"
 
             # Another SQLite writer can commit while both the row and
             # complete response are cached. Both must observe its commit.

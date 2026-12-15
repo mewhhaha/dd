@@ -52,7 +52,9 @@ with tempfile.TemporaryDirectory(dir=cache) as tmp:
     # Link beside the destination so publishing remains an atomic rename.
     with tempfile.TemporaryDirectory(dir=Path(output).parent) as dest:
         binary = Path(dest) / "binary"
-        sp.run([*cc, "-O2", "-pthread", *objects, *sorted(Path("host/native").glob("*.c")),
+        guest = os.environ.get("DD_GUEST_LIB")
+        embed = [f'-DDD_GUEST="{guest}"', "-ldl"] if guest else []
+        sp.run([*cc, "-O2", "-pthread", *embed, *objects, *sorted(Path("host/native").glob("*.c")),
                 "-lm", *libraries, "-o", binary], check=True)
         binary.replace(output)
     for old in cache.glob("*.o"):

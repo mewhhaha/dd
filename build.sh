@@ -112,8 +112,25 @@ resolve_wtime_aot() {
   echo "$ROOT/toolchain/wtime/wtime-aot"
 }
 
+prepare_wtime() {
+  # Bootstrap the Goose AOT compiler from the same commit as src/wtime.
+  rev=194877f38255c3f9fe77a64e1525d79a1fa168e6
+  archive="$ROOT/toolchain/wtime-$rev.tar.gz"
+  stage="$ROOT/out/wtime-$rev"
+  fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
+    591aeec84c6938563222ae03f39f51448d1a22e236a02a3d689e9fac057cba03
+  mkdir -p "$stage"
+  tar -xzf "$archive" -C "$stage" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
+}
+
 build_native() {
-  python3 scripts/build-native.py "$GOOSEW_BIN" "$1" "$ROOT/out/$2"
+  local guest="" rev archive stage
+  if [[ "$OS/$ARCH" == Linux/x86_64 && "$2" =~ ^dd_(server|dev_runtime) && "${DD_BUILD_NATIVE_GUEST:-1}" != 0 ]]; then
+    prepare_wtime
+    python3 scripts/build-guest.py "$stage" "$GOOSEW_BIN" "$(resolve_wtime_aot)"
+    guest="$stage/dd-guest.so"
+  fi
+  DD_GUEST_LIB="$guest" python3 scripts/build-native.py "$GOOSEW_BIN" "$1" "$ROOT/out/$2"
 }
 
 build_standalone_test() {
@@ -150,14 +167,7 @@ for target in "${TARGETS[@]}"; do
       build_native src/dd_server.goose dd_server
       ;;
     wtime-preview)
-      # Bootstrap the Goose AOT compiler from the same commit as src/wtime.
-      rev=194877f38255c3f9fe77a64e1525d79a1fa168e6
-      archive="$ROOT/toolchain/wtime-$rev.tar.gz"
-      stage="$ROOT/out/wtime-$rev"
-      fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
-        591aeec84c6938563222ae03f39f51448d1a22e236a02a3d689e9fac057cba03
-      mkdir -p "$stage"
-      tar -xzf "$archive" -C "$stage" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
+      prepare_wtime
       python3 "$stage/scripts/build.py" --target wtime-aot --backend "$WTIME_BACKEND" \
         --goosew "$GOOSEW_BIN" --wtime-aot "$(resolve_wtime_aot)"
       WTIME_AOT_BIN="$stage/build/wtime-aot"

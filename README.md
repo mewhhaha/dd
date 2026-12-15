@@ -21,7 +21,7 @@ Public requests reach workers by hostname (`<worker>.<base-domain>`), and worker
 
 ## Quickstart
 
-Install Python 3, Clang, `pkg-config`, SQLite 3.35+, libcurl 7.85+ and OpenSSL 3+ development files. On Linux x86-64, the pinned toolchain needs glibc 2.38 for `goosew` and 2.39 for the standalone `wtime-aot` test build. On Debian Trixie or Ubuntu 24.04, install the native dependencies with the following command.
+Install Python 3, Clang, `pkg-config`, SQLite 3.35+, libcurl 7.85+ and OpenSSL 3+ development files. On Linux x86-64, the pinned toolchain needs glibc 2.38 for `goosew` and 2.39 for `wtime-aot` when building native Scriptw support or standalone tests. On Debian Trixie or Ubuntu 24.04, install the native dependencies with the following command.
 
 ```sh
 sudo apt-get install build-essential python3 clang curl pkg-config libsqlite3-dev libcurl4-openssl-dev libssl-dev ca-certificates
@@ -64,7 +64,9 @@ Both Scriptw builds use [Goose code](src/scriptw/web.goose) to emit the worker�
 
 At deployment, Scriptw compiles JavaScript to Wasm. Goose wtime validates the module and runs its initializer before publication. Each execution thread caches its most recent module. Every invocation starts from isolated worker state with a 64 MiB linear memory limit and a 10 million fuel budget including initialization. For eligible workers, dd [restores an initialized instance](docs/architecture.md#wasm-and-scriptw) between requests. The worker suspends for KV operations so Goose can check the binding and perform the operation.
 
-For direct HTTP requests without the front cache, dd can run up to eight Scriptw requests concurrently. While one SQLite shard commits, other shards can serve requests. Ready writes on the same shard can share a transaction. `DD_SCRIPTW_THREADS` limits concurrent guest execution to 1–8 tasks (default 1). Waiting for KV releases a permit. The optional `DD_SCRIPTW_TIMEOUT_MS` sets a deadline for scheduled fetches. A timed-out transaction may already have committed. See [scheduling and durability](docs/architecture.md#scheduling-and-durable-kv-commits) for ordering and limits.
+On Linux x86-64, dd runs Scriptw workers as native code through the embedded Goose wtime compiler. Both the standard and preview compilers support suspension and resumption during KV calls. Other platforms use the interpreter. Set `DD_SCRIPTW_NATIVE=0` to select the interpreter or `DD_SCRIPTW_NATIVE=required` to fail if native execution is unavailable. The default JavaScript VM and direct Wasm workers keep their existing execution paths.
+
+For direct HTTP requests without the front cache, dd can run up to eight Scriptw requests concurrently. While one SQLite shard commits, other shards can serve requests. Ready writes on the same shard can share a transaction. `DD_SCRIPTW_THREADS` limits concurrent guest execution to 1–8 tasks (default 1). Waiting for KV releases a permit. The native wtime library serializes running guest code and releases its lock on suspension. The optional `DD_SCRIPTW_TIMEOUT_MS` sets a deadline for scheduled fetches. A timed-out transaction may already have committed. See [scheduling and durability](docs/architecture.md#scheduling-and-durable-kv-commits) for ordering and limits.
 
 For byte-identical public GET requests, dd can reuse a deterministic Scriptw result. A KV read requires the same shard version and an idle shard. A repeated put or delete still takes a new version and waits for a full-sync commit. Set `DD_SCRIPTW_MEMO=0` to disable both [result and row reuse](docs/architecture.md#scriptw-result-reuse). The private metric `dd_scriptw_reused_results` counts reused responses and mutation plans.
 
@@ -111,7 +113,7 @@ python3 scripts/verify-durable-state.py --server out/dd_server # 5-gen SIGKILL c
 node scripts/check-dd-dev-transport.mjs                      # dd-vite dev runtime + streaming + WS + chat
 ```
 
-The server embeds the decoder, validator and interpreter from [wtime PR #7](https://github.com/mewhhaha/wtime/pull/7) at `194877f`. On Linux, run `./build.sh wtime-preview && ./out/dd_test_wtime` to try its Goose AOT compiler too. The build verifies the pinned archive, bootstraps the compiler with the released `wtime-aot` and produces a separate standalone test binary.
+The server embeds the decoder, validator and interpreter from [wtime PR #7](https://github.com/mewhhaha/wtime/pull/7) at `194877f`. The Linux x86-64 server and dev runtime also include its native embedding library. Use `DD_BUILD_NATIVE_GUEST=0 ./build.sh server` to omit the library. On Linux, run `./build.sh wtime-preview && ./out/dd_test_wtime` to try its Goose AOT compiler too. The build verifies the pinned archive, bootstraps the compiler with the released `wtime-aot` and produces a separate standalone test binary.
 
 See the [worker examples](examples/), [architecture](docs/architecture.md), [Vite and Vitest guide](docs/development.md#vite-and-vitest-worker-development), and [Fly deployment guide](deploy/fly/README.md).
 

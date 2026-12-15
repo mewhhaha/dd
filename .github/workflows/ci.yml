@@ -40,14 +40,16 @@ jobs:
           ./out/dd_test_wtime
       - name: Verify KV values and version ordering
         run: ./out/dd_storage_bench
-      - name: Run 10-suite end-to-end integration tests
-        run: python3 tests/e2e.py
+      - name: Test native Scriptw and interpreter fallback
+        run: |
+          DD_SCRIPTW_NATIVE=required python3 tests/e2e.py
+          DD_SCRIPTW_NATIVE=0 python3 tests/e2e.py
       - name: Test pinned Scriptw Goose preview
         run: |
           ./build.sh scriptw-preview
-          python3 tests/e2e.py --server out/dd_server_scriptw --scriptw-preview
+          DD_SCRIPTW_NATIVE=required python3 tests/e2e.py --server out/dd_server_scriptw --scriptw-preview
       - name: Run 5-generation SIGKILL durable state crash-recovery verification
-        run: python3 scripts/verify-durable-state.py --server out/dd_server
+        run: DD_SCRIPTW_NATIVE=required python3 scripts/verify-durable-state.py --server out/dd_server
       - name: Run dd-vite dev runtime transport, streaming, WebSocket, and chat tests
         run: node scripts/check-dd-dev-transport.mjs
       - name: Run runtime client and JS package checks

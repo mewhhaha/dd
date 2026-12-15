@@ -18,7 +18,8 @@ This repository includes adapted components from the following projects:
   The build preserves LICENSE and THIRD-PARTY-NOTICES.md under
   out/scriptw-preview/scriptw/ alongside the adapted compiler.
 
-- wtime decoder, validator and interpreter (src/wtime/)
+- wtime decoder, validator and interpreter (src/wtime/), native compiler
+  and embedding library (Linux x86-64 builds)
   https://github.com/mewhhaha/wtime/pull/7
   194877f38255c3f9fe77a64e1525d79a1fa168e6
   MIT license in src/wtime/LICENSE-MIT
