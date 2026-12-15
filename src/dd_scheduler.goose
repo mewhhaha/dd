@@ -19,10 +19,12 @@ const FETCH_JS: i64 = 1;
 const FETCH_WAIT: i64 = 2;
 const FETCH_IO: i64 = 3;
 const FETCH_TIMER: i64 = 4;
+const FETCH_WRITE: i64 = 5;
 
 struct FetchJob {
     worker: i64 = -1,
     conn: i64 = -1,
+    stream_handle: i64 = -1,
     head: bool = false,
     keep: bool = false,
     state: i64 = FETCH_FREE,
@@ -82,6 +84,20 @@ fn finish_fetch(slot: i64, job: FetchJob, op: i64, result: const u8[:], logs: co
         if logs.len > 0 { rt_record_console("log", logs); }
         if errors.len > 0 { rt_record_console("error", errors); }
     }
+    if job.stream_handle >= 0 {
+        // Headers are already visible. A failed stream is an incomplete
+        // response, never a second status line or a successful chunk end.
+        if g_pool.conns[job.conn].handle != job.stream_handle { return; }
+        if (op != -2 && op != 5) || executor::expired(job.deadline) {
+            pool_close_conn(g_pool, job.conn);
+            return;
+        }
+        var end: u8[>..] = [];
+        http_write_chunk_end(end);
+        if !job.keep { g_pool.conns[job.conn].close_after_write = true; }
+        pool_send_response(g_pool, job.conn, end[..]);
+        return;
+    }
     if op != -2 && op != 5 {
         send_error(job.conn, ERR_RUNTIME, result, job.head, job.keep);
         return;
@@ -115,7 +131,7 @@ fn defer_fetch(cidx: i64) {
 
 fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], errors: const u8[:]) {
     let job = g_fetch.jobs[slot];
-    if executor::expired(job.deadline) {
+    if job.stream_handle < 0 && executor::expired(job.deadline) {
         var response: u8[>..] = [];
         http_write_response(504, "Gateway Timeout", "", "Scriptw deadline exceeded", job.head, job.keep, response);
         if !job.keep { g_pool.conns[job.conn].close_after_write = true; }
@@ -130,10 +146,11 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
     g_fetch.jobs[slot] = FetchJob {};
     g_fetch.active -= 1;
     g_fetch.input_bytes -= job.request_bytes;
-    g_pool.conns[job.conn].fetch_pending = false;
     let scratch = SCRIPTW_SLOTS + slot;
     pool_slot_consume(g_pending, scratch, g_pending.slots[scratch].len);
     let conn = g_pool.conns[job.conn];
+    if job.stream_handle >= 0 && conn.handle != job.stream_handle { return; }
+    g_pool.conns[job.conn].fetch_pending = false;
     if conn.active && !conn.close_after_write && g_pool.slots[conn.in_slot].len > 0 {
         defer_fetch(job.conn);
     }
@@ -212,8 +229,54 @@ fn queue_fetch(cidx: i64, worker: i64, url: const u8[:], req: const HttpRequest&
     submit_fetch(slot, w.scriptw_id, input[..], 0);
 }
 
+// Only the event loop owns the socket. Keep the guest suspended while a
+// short write drains, so at most one chunk is buffered per active stream.
+fn stream_write(slot: i64, op: i64, data: const u8[:]) {
+    var job = g_fetch.jobs[slot];
+    let conn = g_pool.conns[job.conn];
+    if !conn.active || job.head || executor::expired(job.deadline) ||
+        (job.stream_handle >= 0 && job.stream_handle != conn.handle) ||
+        (op == SCRIPTW_STREAM_START) != (job.stream_handle < 0) {
+        submit_fetch(slot, 0, "", -3);
+        return;
+    }
+    var wire: u8[>..] = [];
+    if op == SCRIPTW_STREAM_START {
+        var status: i64 = 0;
+        var headers: u8[>..] = [];
+        var body: u8[>..] = [];
+        if !scriptw_response(data, status, headers, body, false) || body.len > 0 ||
+            status < 200 || status == 204 || status == 205 || status == 304 {
+            submit_fetch(slot, 0, "", -3);
+            return;
+        }
+        job.can_memoize = false;
+        job.stream_handle = conn.handle;
+        // A half-closed client can still receive the complete response.
+        if conn.close_after_write {
+            job.keep = false;
+            g_pool.conns[job.conn].close_after_write = false;
+        }
+        http_write_chunked_head(status, headers[..], job.keep, wire);
+    } else if data.len > 0 {
+        http_write_chunk(data, wire);
+    }
+    g_fetch.jobs[slot] = job;
+    if wire.len > 0 { pool_send_response(g_pool, job.conn, wire[..]); }
+    if !g_pool.conns[job.conn].active {
+        submit_fetch(slot, 0, "", -3);
+    } else if g_pool.slots[conn.out_slot].len > 0 {
+        g_fetch.jobs[slot].state = FETCH_WRITE;
+        g_fetch.jobs[slot].wake = executor::deadline(30000);
+    } else { submit_fetch(slot, 0, "", 0); }
+}
+
 fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8[:]) {
     if op < 0 || op == 5 { complete_fetch(slot, op, a, b, c); return; }
+    if op == SCRIPTW_STREAM_START || op == SCRIPTW_STREAM_CHUNK {
+        stream_write(slot, op, a);
+        return;
+    }
     if op == 0 {
         g_fetch.jobs[slot].can_memoize = false;
         let delay: i64 = get_u32_le(a, 0);
@@ -485,8 +548,9 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
 fn fetch_wait_ms(maximum: i64) -> i64 {
     var delay = maximum;
     for job in g_fetch.jobs {
-        if job.state == FETCH_TIMER { delay = executor::wait_ms(job.wake, delay); }
-        if job.state == FETCH_TIMER || job.state == FETCH_WAIT || (job.state == FETCH_JS && !job.interrupted) {
+        if job.state == FETCH_TIMER || job.state == FETCH_WRITE { delay = executor::wait_ms(job.wake, delay); }
+        if job.state == FETCH_TIMER || job.state == FETCH_WRITE || job.state == FETCH_WAIT ||
+            (job.state == FETCH_JS && !job.interrupted) {
             delay = executor::wait_ms(job.deadline, delay);
         }
     }
@@ -496,6 +560,17 @@ fn fetch_wait_ms(maximum: i64) -> i64 {
 fn wake_fetches() {
     for slot in SCRIPTW_SLOTS {
         let job = g_fetch.jobs[slot];
+        if job.state == FETCH_WRITE {
+            let conn = g_pool.conns[job.conn];
+            if conn.handle != job.stream_handle || executor::expired(job.wake) || executor::expired(job.deadline) {
+                submit_fetch(slot, 0, "", -3);
+            } else {
+                pool_flush_write(g_pool, job.conn);
+                if !g_pool.conns[job.conn].active { submit_fetch(slot, 0, "", -3); }
+                else if g_pool.slots[conn.out_slot].len == 0 { submit_fetch(slot, 0, "", 0); }
+            }
+            continue;
+        }
         if job.state == FETCH_TIMER && (executor::expired(job.wake) || executor::expired(job.deadline)) {
             submit_fetch(slot, 0, "", 0);
             continue;
@@ -518,9 +593,9 @@ fn pump_fetches() {
     var c: u8[>..] = [];
     while g_fetch.active > 0 {
         a.clear(); b.clear(); c.clear();
-        let event = dd_scriptw_poll(a, b, c);
-        if event >= 0 {
-            handle_bridge(event / 8, event % 8 - 2, a[..], b[..], c[..]);
+        let lane, op = dd_scriptw_poll(a, b, c);
+        if lane >= 0 {
+            handle_bridge(lane, op, a[..], b[..], c[..]);
             continue;
         }
         var memory = MemoryResult {};
@@ -539,6 +614,12 @@ fn pump_fetches() {
     }
 }
 
+fn watch_fetch_writes(poll: tcp::PollSet&) {
+    for job in g_fetch.jobs {
+        if job.state == FETCH_WRITE { tcp::watch_write(poll, job.stream_handle); }
+    }
+}
+
 fn drain_fetches() {
     var poll = tcp::PollSet {};
     while g_fetch.active > 0 {
@@ -546,6 +627,7 @@ fn drain_fetches() {
         if g_fetch.active == 0 { break; }
         tcp::reset(poll);
         tcp::watch(poll, g_fetch.fd, false);
+        watch_fetch_writes(poll);
         let _n = tcp::wait(poll, fetch_wait_ms(250));
         let _fd = tcp::completion_fd();
     }

@@ -1,5 +1,8 @@
 namespace guest;
 
+// Allow one additional MiB for the preview compiler's tables and web modules.
+const SNAPSHOT_LIMIT: u64 = 3 << 20;
+
 // Private ABI between the threaded host and the embedded Goose wtime library.
 // Calls carry eight words. Word zero holds the fuel balance, the remaining
 // words hold either one result or the arguments of a suspended host call.

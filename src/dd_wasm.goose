@@ -17,6 +17,7 @@ import scriptw.host;
 import scriptw.compiler;
 import scriptw.model;
 
+const READABLE_JS: const u8[:] = embed_file("dd_readable.js");
 const STRUCTURED_JS: const u8[:] = embed_file("dd_structured.js");
 const MEMORY_JS: const u8[:] = embed_file("dd_scriptw_memory.js");
 const URL_JS: const u8[:] = embed_file("dd_url.js");
@@ -107,6 +108,8 @@ fn scriptw_compile(source: const u8[:], bindings: const u8[:], bytes: u8[>..]&, 
     }
     model.src.append(URL_JS);
     model.src.append(embed_file("dd_scriptw_timers.js"));
+    model.src.append(READABLE_JS);
+    model.src.append(embed_file("dd_scriptw_body.js"));
     if memory {
         model.src.append(STRUCTURED_JS);
         model.src.append(MEMORY_JS);

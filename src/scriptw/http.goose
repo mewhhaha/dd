@@ -60,18 +60,15 @@ fn http_array(b: u8[>..]&, loc: i64, len: i64) {
     w_local_get(b, loc); w_i32_wrap_i64(b); w_i32_load(b, 32);
 }
 
-// (response, method) -> (byte length << 32) | pointer. Read properties
+// (response, buffered body) -> (byte length << 32) | pointer. Read properties
 // once, then measure and copy the headers and body into one allocation.
 fn emit_http_response(wm: WasmModule&, rt: RtPlan&, m: Model&) -> i64 {
     let f = wm_reserve_func(wm, rt.ty_i64_i64_i64);
     var b: u8[>..] = [];
     // i32: 2=count, 3=headers, 4=i, 5=pair, 6=length, 7=frame,
-    // 8=cursor, 9=string, 10=size. i64: 11=value, 12=status, 13=body.
+    // 8=cursor, 9=string, 10=size. i64: 11=value, 12=status.
     web_get(b, wm, rt, m, 0, "status"); w_local_set(b, 12);
     w_is_num_local(b, 12); http_require(b);
-    w_local_get(b, 1); w_push_static_str(b, wm, rt, m, "HEAD"); w_call(b, rt.fn_seq);
-    w_if(b, WT_I64); w_push_static_str(b, wm, rt, m, "");
-    w_else(b); web_get(b, wm, rt, m, 0, "body"); w_end(b); w_local_set(b, 13);
     web_get(b, wm, rt, m, 0, "headers"); w_local_set(b, 11);
     web_get(b, wm, rt, m, 11, "pairs"); w_local_set(b, 11);
     http_array(b, 11, -1); w_local_set(b, 3);
@@ -96,12 +93,12 @@ fn emit_http_response(wm: WasmModule&, rt: RtPlan&, m: Model&) -> i64 {
             w_local_get(b, 4); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 4);
             w_br(b, 0);
         w_end(b); w_end(b);
-        w_local_get(b, 13);
+        w_local_get(b, 1);
         http_write_field(b, pass == 1, false);
     }
     w_local_get(b, 6); w_i64_extend_i32_u(b); w_i64_const(b, 32); w_i64_shl(b);
     w_local_get(b, 7); w_i64_extend_i32_u(b); w_i64_or(b);
-    wm_set_func_body(wm, f, 9, 3, 0, b[..]);
+    wm_set_func_body(wm, f, 9, 2, 0, b[..]);
     return f;
 }
 

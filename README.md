@@ -58,7 +58,7 @@ For a pure Wasm worker, pass its `.wasm` file to the same command (`./out/dd dep
 curl -H 'Host: router.example.com' --data 'hello' http://127.0.0.1:8080/echo
 ```
 
-The equivalent deployment setting is `"config": { "runtime": "scriptw" }`. This experimental option accepts one bundled module with a default object export and a `fetch` method. It supports buffered text and JSON, headers, URL parsing, async handlers, text KV, transactional Memory and WebSocket rooms. Use `--memory-binding EXAMPLE_MEMORY` or declare `{"type":"memory","binding":"EXAMPLE_MEMORY"}` in the configuration’s bindings array.
+The equivalent deployment setting is `"config": { "runtime": "scriptw" }`. This experimental option accepts one bundled module with a default object export and a `fetch` method. It supports text, JSON, byte buffers, form fields, streaming HTTP responses, headers, URL parsing, async handlers, text KV, transactional Memory and WebSocket rooms. Use `--memory-binding EXAMPLE_MEMORY` or declare `{"type":"memory","binding":"EXAMPLE_MEMORY"}` in the configuration’s bindings array.
 
 A Memory stub supports `read` and `atomic`. Keep the callback synchronous and await the returned promise. dd persists structured values in SQLite and orders updates to the same entity. The following worker increments a durable counter.
 
@@ -79,7 +79,9 @@ export default {
 
 [The Hono benchmark](benchmarks/worker-http/README.md#stateful-hono-cart) uses the **preview** compiler for the bundled storefront. The regular compiler supports the counter above but rejects the larger Hono bundle during Wasm validation.
 
-Both Scriptw builds use [Goose code](src/scriptw/web.goose) to emit the worker’s `Request`, `Response`, `Headers`, `waitUntil` and storage methods as Wasm. They share the [JavaScript URL implementation](src/dd_url.js) with the default runtime.
+Both Scriptw builds use [Goose code](src/scriptw/web.goose) to emit the worker’s `Request`, `Response`, `Headers`, `waitUntil` and storage methods as Wasm. They share the [URL implementation](src/dd_url.js) and [readable streams](src/dd_readable.js) with the default runtime.
+
+Use `await request.arrayBuffer()` to read binary data. Both `Request` and `Response` support `formData()` for URL-encoded and multipart text fields. Multipart file uploads are unsupported. For direct HTTP requests without the front cache, return a `Response` with a `ReadableStream` of byte chunks. Use `new TextEncoder().encode(text)` to turn a string into a chunk. A slow reader pauses the next pull until the previous chunk drains.
 
 At deployment, Scriptw compiles JavaScript to Wasm. Goose wtime validates the module and runs its initializer before publication. Each execution thread caches its most recent module. Every invocation starts from isolated worker state with a 64 MiB linear memory limit and a 10 million fuel budget including initialization. For eligible workers, dd [restores an initialized instance](docs/architecture.md#wasm-and-scriptw) between requests. The worker suspends for KV and Memory operations so Goose can check the binding and perform the operation.
 
@@ -91,11 +93,11 @@ Scriptw supports `crypto.randomUUID()`, `setTimeout` and `clearTimeout`. Pending
 
 For byte-identical public GET requests, dd can reuse a deterministic Scriptw result. A KV read requires the same shard version and an idle shard. A repeated put or delete still takes a new version and waits for a full-sync commit. Set `DD_SCRIPTW_MEMO=0` to disable both [result and row reuse](docs/architecture.md#scriptw-result-reuse). The private metric `dd_scriptw_reused_results` counts reused responses and mutation plans.
 
-Use the default JavaScript runtime for module graphs, binary bodies, streaming, outbound fetch, service clients and the Cache API. Default workers can call Scriptw workers through service bindings. A failed Scriptw compilation rejects the deployment and leaves the active version in place.
+Use the default JavaScript runtime for module graphs, outbound fetch, service clients and the Cache API. Scriptw buffers incoming bodies and requires a buffered response for service calls and the front cache. Default workers can call Scriptw workers through service bindings. A failed Scriptw compilation rejects the deployment and leaves the active version in place.
 
 ### Try the Scriptw Goose preview
 
-The optional server uses [Scriptw PR #57 at `36a0fad`](https://github.com/mewhhaha/scriptw/commit/36a0fad380d032f817c9d65b4aee2a988e49ff2d) for `--scriptw` deployments. The regular server keeps `90ca824`. Both use the Goose ES VM for ordinary JavaScript deployments. The preview supports more JavaScript features, including private fields, generators, Unicode normalization and `Intl.NumberFormat`. Its compiled server module is about twice as large and fresh requests can take longer.
+The optional server uses [Scriptw PR #57 at `9805181`](https://github.com/mewhhaha/scriptw/commit/980518196ccb4dea6aeabf3b1b9537aad70f8d49) for `--scriptw` deployments. The regular server keeps `90ca824`. Both use the Goose ES VM for ordinary JavaScript deployments. The preview supports more JavaScript features, including private fields, generators, Unicode normalization and `Intl.NumberFormat`. Its compiled server module is about twice as large and fresh requests can take longer.
 
 The build downloads and verifies the pinned archive, then applies dd's [HTTP and storage integration](src/scriptw/preview). Use separate ports and a separate data directory so the regular server never has to reload preview-only workers.
 

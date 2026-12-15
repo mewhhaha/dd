@@ -19,11 +19,12 @@ const WEB_REQUEST: i64 = 4102;
 const WEB_RESPONSE: i64 = 4103;
 const WEB_JSON_RESPONSE: i64 = 4104;
 const WEB_WAIT: i64 = 4105;
-const WEB_TEXT: i64 = 4106;
-const WEB_JSON: i64 = 4107;
+const WEB_BYTES: i64 = 4106;
+const WEB_RAW: i64 = 4107;
 const WEB_DELAY: i64 = 4108;
 const WEB_UUID: i64 = 4109;
-const WEB_STORAGE: i64 = 4110; // three method slots per binding
+const WEB_WRITE: i64 = 4110;
+const WEB_STORAGE: i64 = 4111; // three method slots per binding
 
 struct WebRealm {
     headers: i64 = -1,
@@ -70,9 +71,10 @@ fn web_install(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
             web.response_ctor = web_ctor_ref(b, wm);
             w_def_builtin(b, wm, rt, m, 2, "json", WEB_JSON_RESPONSE, 1);
         }
-        w_def_builtin(b, wm, rt, m, 1, "text", WEB_TEXT, 0);
-        w_def_builtin(b, wm, rt, m, 1, "json", WEB_JSON, 0);
     }
+    w_def_builtin(b, wm, rt, m, 0, "__dd_bytes", WEB_BYTES, 2);
+    w_def_builtin(b, wm, rt, m, 0, "__dd_raw", WEB_RAW, 3);
+    w_def_builtin(b, wm, rt, m, 0, "__dd_write", WEB_WRITE, 3);
 
     w_def_builtin(b, wm, rt, m, 0, "__dd_delay", WEB_DELAY, 1);
     w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_i32_wrap_i64(b); w_local_set(b, 1);
@@ -285,6 +287,18 @@ fn emit_headers(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, web: const
     w_end(b);
 }
 
+// Invoke a prelude helper with one or two JS values.
+fn web_helper(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, name: const u8[:], sp: i64, arg: i64, extra: i64) {
+    let count = if extra < 0 { 1 } else { 2 };
+    w_global_get(b, rt.g_arg_sp); w_local_tee(b, sp); w_local_get(b, arg); w_i64_store(b, 0);
+    if extra >= 0 { w_local_get(b, sp); w_local_get(b, extra); w_i64_store(b, 8); }
+    w_local_get(b, sp); w_i32_const(b, count * 8); w_i32_add(b); w_global_set(b, rt.g_arg_sp);
+    w_push_static_str(b, wm, rt, m, name); w_call(b, rt.fn_global_get);
+    w_i64_const(b, JS_UNDEF); w_local_get(b, sp); w_i32_const(b, count); w_i64_const(b, JS_UNDEF);
+    w_call(b, rt.fn_call);
+    w_local_get(b, sp); w_global_set(b, rt.g_arg_sp);
+}
+
 fn emit_messages(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm&) {
     // 12 = body or URL, 13 = init, 14 = headers, 15 = result, 16 = status.
     w_local_get(b, 0); w_i32_const(b, WEB_JSON_RESPONSE); w_i32_le_u(b);
@@ -309,6 +323,11 @@ fn emit_messages(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, web: cons
                 w_if(b, WT_VOID);
                     w_push_static_str(b, wm, rt, m, if i == 0 { "GET" } else { "" }); w_local_set(b, 16);
                 w_end(b);
+                if i == 1 {
+                    w_is_objlike_local(b, 16); w_if(b, WT_VOID);
+                        web_helper(b, wm, rt, m, "__dd_body", 5, 16, 14); w_local_set(b, 16);
+                    w_end(b);
+                }
                 web_field(b, wm, rt, m, 15, key, 16);
             }
             w_local_get(b, 15); w_return(b);
@@ -330,22 +349,27 @@ fn emit_messages(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, web: cons
         w_bi_case(b, WEB_JSON_RESPONSE);
             web_builtin(b, rt, BI_JSON_STRINGIFY, -1, 12, -1); w_local_set(b, 12);
         w_end(b);
-        web_nullish(b, 12); w_i32_eqz(b);
-        w_local_get(b, 0); w_i32_const(b, WEB_JSON_RESPONSE); w_i32_eq(b); w_i32_or(b);
+        w_is_objlike_local(b, 12);
         w_if(b, WT_VOID);
-            w_push_static_str(b, wm, rt, m, "content-type"); w_local_set(b, 17);
-            web_get(b, wm, rt, m, 14, "pairs"); w_local_set(b, 18);
-            web_array_len(b, 18); w_if(b, WT_I32);
-                web_builtin(b, rt, WEB_HAS, 14, 17, -1); w_i64_const(b, JS_FALSE); w_i64_eq(b);
-            w_else(b); w_i32_const(b, 1); w_end(b);
+            web_helper(b, wm, rt, m, "__dd_body", 5, 12, 14); w_local_set(b, 12);
+        w_else(b);
+            web_nullish(b, 12); w_i32_eqz(b);
+            w_local_get(b, 0); w_i32_const(b, WEB_JSON_RESPONSE); w_i32_eq(b); w_i32_or(b);
             w_if(b, WT_VOID);
-                w_bi_case(b, WEB_JSON_RESPONSE); w_push_static_str(b, wm, rt, m, "application/json"); w_local_set(b, 19);
-                w_else(b); w_push_static_str(b, wm, rt, m, "text/plain;charset=UTF-8"); w_local_set(b, 19); w_end(b);
-                web_pair(b, rt, 18, 17, 19);
+                w_push_static_str(b, wm, rt, m, "content-type"); w_local_set(b, 17);
+                web_get(b, wm, rt, m, 14, "pairs"); w_local_set(b, 18);
+                web_array_len(b, 18); w_if(b, WT_I32);
+                    web_builtin(b, rt, WEB_HAS, 14, 17, -1); w_i64_const(b, JS_FALSE); w_i64_eq(b);
+                w_else(b); w_i32_const(b, 1); w_end(b);
+                w_if(b, WT_VOID);
+                    w_bi_case(b, WEB_JSON_RESPONSE); w_push_static_str(b, wm, rt, m, "application/json"); w_local_set(b, 19);
+                    w_else(b); w_push_static_str(b, wm, rt, m, "text/plain;charset=UTF-8"); w_local_set(b, 19); w_end(b);
+                    web_pair(b, rt, 18, 17, 19);
+                w_end(b);
             w_end(b);
+            web_nullish(b, 12); w_if(b, WT_I64); w_push_static_str(b, wm, rt, m, "");
+            w_else(b); w_local_get(b, 12); w_call(b, rt.fn_to_str); w_end(b); w_local_set(b, 12);
         w_end(b);
-        web_nullish(b, 12); w_if(b, WT_I64); w_push_static_str(b, wm, rt, m, "");
-        w_else(b); w_local_get(b, 12); w_call(b, rt.fn_to_str); w_end(b); w_local_set(b, 12);
         web_field(b, wm, rt, m, 15, "body", 12);
         w_local_get(b, 15); w_return(b);
     w_end(b);
@@ -427,12 +451,65 @@ fn emit_web_kv(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
     w_end(b);
 }
 
+// Scriptw stores both HTTP fields and JS strings as length-prefixed UTF-8.
+// Always check the internal ArrayBuffer brand and size before copying. The
+// backing store and length share the same offsets in both compiler versions.
+fn web_buffer(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, loc: i64) {
+    w_is_objlike_local(b, loc);
+    w_if(b, WT_I32);
+        w_local_get(b, loc); w_i32_wrap_i64(b); w_local_tee(b, 6);
+        w_i32_load(b, 0); w_i32_const(b, OK_ABUF); w_i32_eq(b);
+    w_else(b); w_i32_const(b, 0); w_end(b);
+    w_i32_eqz(b); w_if(b, WT_VOID); web_error(b, wm, rt, m, "Expected ArrayBuffer"); w_end(b);
+}
+
+fn emit_web_bytes(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
+    w_bi_case(b, WEB_BYTES);
+        w_bi_arg(b, 0); w_call(b, rt.fn_to_str); w_i32_wrap_i64(b); w_local_tee(b, 7);
+        w_i32_load(b, 0); w_local_set(b, 8);
+        w_local_get(b, 3); w_i32_const(b, 2); w_i32_ge_u(b);
+        w_if(b, WT_VOID);
+            w_bi_arg(b, 1); w_local_set(b, 12); web_buffer(b, wm, rt, m, 12);
+            w_local_get(b, 6); w_i32_load(b, 24); w_local_get(b, 8); w_i32_ne(b);
+            w_if(b, WT_VOID); web_error(b, wm, rt, m, "Invalid destination length"); w_end(b);
+            w_local_get(b, 6); w_i32_load(b, 28);
+            w_local_get(b, 7); w_i32_const(b, 8); w_i32_add(b);
+            w_local_get(b, 8); w_memory_copy(b);
+        w_end(b);
+        w_local_get(b, 8); w_f64_convert_i32_u(b); w_call(b, rt.fn_box_f64); w_return(b);
+    w_end(b);
+    w_local_get(b, 0); w_i32_const(b, WEB_RAW); w_i32_eq(b);
+    w_local_get(b, 0); w_i32_const(b, WEB_WRITE); w_i32_eq(b); w_i32_or(b);
+    w_if(b, WT_VOID);
+        w_bi_arg(b, 0); w_local_set(b, 12);
+        w_bi_arg(b, 1); w_call(b, rt.fn_to_num); w_i32_trunc_sat_f64_u(b); w_local_set(b, 7);
+        w_bi_arg(b, 2); w_call(b, rt.fn_to_num); w_i32_trunc_sat_f64_u(b); w_local_set(b, 8);
+        web_buffer(b, wm, rt, m, 12);
+        w_local_get(b, 6); w_i32_load(b, 24); w_local_tee(b, 9); w_local_get(b, 7); w_i32_lt_u(b);
+        w_local_get(b, 9); w_local_get(b, 7); w_i32_sub(b); w_local_get(b, 8); w_i32_lt_u(b); w_i32_or(b);
+        w_if(b, WT_VOID); web_error(b, wm, rt, m, "Invalid byte range"); w_end(b);
+        w_local_get(b, 6); w_i32_load(b, 28); w_local_get(b, 7); w_i32_add(b);
+        w_local_set(b, 6);
+        w_bi_case(b, WEB_RAW);
+            w_local_get(b, 6); w_local_get(b, 8); w_call(b, rt.fn_str_alloc); w_return(b);
+        w_end(b);
+        // Suspend on the view itself. A temporary string per chunk would
+        // consume guest memory and copy fuel proportional to the stream.
+        w_i32_const(b, 7); w_local_get(b, 6); w_local_get(b, 8);
+        for _ in 4 { w_i32_const(b, 0); }
+        w_suspend(b, rt.tag_dd_bridge);
+        w_if(b, WT_VOID); web_error(b, wm, rt, m, "Stream write failed"); w_end(b);
+        w_i64_const(b, JS_UNDEF); w_return(b);
+    w_end(b);
+}
+
 fn emit_web_methods(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm&) {
     var b: u8[>..] = [];
     // 0..4 = builtin ID, receiver, argv, argc, newTarget.
     // 5..11 = i32 scratch, 12..19 = JS values.
     emit_headers(b, wm, rt, m, web);
     emit_messages(b, wm, rt, m, web);
+    emit_web_bytes(b, wm, rt, m);
     w_bi_case(b, WEB_WAIT);
         w_global_get(b, web.pending); w_bi_arg(b, 0); w_call(b, rt.fn_promise_resolve_val);
         w_call(b, rt.fn_arr_push); w_drop(b);
@@ -460,15 +537,7 @@ fn emit_web_methods(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm
     w_global_get(b, rt.g_arg_sp); w_local_set(b, 11);
     w_block(b, WT_I64);
     w_try_table_catch(b, WT_VOID, rt.tag_js_exn, 0);
-        w_local_get(b, 0); w_i32_const(b, WEB_JSON); w_i32_le_u(b);
-        w_if(b, WT_I64);
-            web_get(b, wm, rt, m, 1, "body"); w_local_set(b, 12);
-            w_local_get(b, 0); w_i32_const(b, WEB_JSON); w_i32_eq(b);
-            w_if(b, WT_I64); web_builtin(b, rt, BI_JSON_PARSE, -1, 12, -1);
-            w_else(b); w_local_get(b, 12); w_end(b);
-        w_else(b);
-            if m.dd_bindings.len > 0 { emit_web_kv(b, wm, rt, m); } else { w_unreachable(b); }
-        w_end(b);
+        if m.dd_bindings.len > 0 { emit_web_kv(b, wm, rt, m); } else { w_unreachable(b); }
         w_call(b, rt.fn_promise_resolve_val); w_return(b);
     w_end(b);
     w_unreachable(b); w_end(b);
@@ -555,6 +624,25 @@ fn emit_worker_fetch(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebReal
         web_await(b, wm, rt, m, 8);
     web_next(b, 3);
     w_local_get(b, 2); w_global_set(b, rt.g_arg_sp);
-    w_local_get(b, 7); web_get(b, wm, rt, m, 4, "method"); w_call(b, response);
+    // Read the body once. A HEAD response never pulls the source, and a
+    // stream sends only metadata until the event loop accepts the response.
+    web_get(b, wm, rt, m, 4, "method"); w_push_static_str(b, wm, rt, m, "HEAD"); w_call(b, rt.fn_seq);
+    w_if(b, WT_I64); w_push_static_str(b, wm, rt, m, "");
+    w_else(b); web_get(b, wm, rt, m, 7, "body"); w_end(b); w_local_set(b, 8);
+    w_has_tag_local(b, 8, TAG_OBJ);
+    w_if(b, WT_I64);
+        w_local_get(b, 7); w_push_static_str(b, wm, rt, m, ""); w_call(b, response); w_local_set(b, 9);
+        w_i32_const(b, 6); w_local_get(b, 9); w_i32_wrap_i64(b);
+        w_local_get(b, 9); w_i64_const(b, 32); w_i64_shr_u(b); w_i32_wrap_i64(b);
+        for _ in 4 { w_i32_const(b, 0); }
+        w_suspend(b, rt.tag_dd_bridge);
+        w_if(b, WT_VOID); web_error(b, wm, rt, m, "Streaming response unavailable"); w_end(b);
+        web_helper(b, wm, rt, m, "__dd_stream", 2, 8, -1); w_local_set(b, 8);
+        drain_jobs(b, rt);
+        web_await(b, wm, rt, m, 8);
+        w_local_get(b, 9);
+    w_else(b);
+        w_local_get(b, 7); w_local_get(b, 8); w_call(b, response);
+    w_end(b);
     wm_set_func_body(wm, rt.fn_worker_fetch, 2, 6, 0, b[..]);
 }

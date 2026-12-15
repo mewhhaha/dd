@@ -998,6 +998,41 @@ export default {
             api.write_text(r"""
 export default {
   async fetch(req, env, ctx) {
+    if (req.url.endsWith("/form")) {
+      // Hono caches the incoming bytes and parses a new Response.
+      const copy = new Response(await req.arrayBuffer(), { headers: req.headers });
+      const fields = await copy.formData();
+      const pairs = [];
+      fields.forEach((value, key) => pairs.push([key, value]));
+      let consumed = false;
+      try { await copy.text(); } catch { consumed = true; }
+      return Response.json([pairs, fields.getAll("name"), req.bodyUsed, consumed]);
+    }
+    if (req.url.endsWith("/binary")) {
+      const data = await req.arrayBuffer();
+      return new Response(new Uint8Array(data, 1, data.byteLength - 2));
+    }
+    if (req.url.endsWith("/stream")) {
+      const encoder = new TextEncoder();
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode("first\n"));
+          setTimeout(() => {
+            controller.enqueue(new Uint8Array(0));
+            controller.enqueue(encoder.encode("second 猫\n"));
+            controller.close();
+          }, 150);
+        }
+      }), { headers: { "X-Stream": "yes", "Content-Length": "1" } });
+    }
+    if (req.url.endsWith("/broken")) {
+      return new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("partial"));
+          setTimeout(() => controller.error(new Error("broken")), 10);
+        }
+      }));
+    }
     if (req.url.endsWith("/reject")) {
       ctx.waitUntil(Promise.reject(new Error("task failed")));
       return new Response("unreachable");
@@ -1029,6 +1064,36 @@ export default {
                 "--kv-binding", "LEFT", "--kv-binding", "RIGHT",
             ])
             api_host = {"Host": "web-api.example.com"}
+            for content_type, payload, pairs in [
+                ("application/x-www-form-urlencoded; charset=UTF-8",
+                 b"name=one+two&name=%E7%8C%AB", [["name", "one two"], ["name", "猫"]]),
+                ('multipart/form-data; boundary="ddtest"',
+                 b'--ddtest\r\nContent-Disposition: form-data; name="name"\r\n\r\nabc\r\n--ddtest--\r\n',
+                 [["name", "abc"]]),
+            ]:
+                st, _, body = http_req(pub_port, "POST", "/form", {**api_host, "Content-Type": content_type}, payload)
+                assert st == 200 and json.loads(body) == [pairs, [v for k, v in pairs], True, True], (st, body)
+            with closing(http.client.HTTPConnection("127.0.0.1", pub_port, timeout=15)) as conn:
+                conn.request("GET", "/stream", headers=api_host)
+                response = conn.getresponse()
+                assert response.status == 200 and response.chunked and response.getheader("X-Stream") == "yes"
+                assert response.getheader("Content-Length") is None
+                assert response.read(6) == b"first\n"
+                first = time.monotonic()
+                assert response.read() == "second 猫\n".encode()
+                assert time.monotonic() - first > 0.03, "response was buffered"
+                # The next response must start exactly after the terminating chunk.
+                conn.request("POST", "/binary", body=b"a\0\x80\xffz", headers=api_host)
+                assert conn.getresponse().read() == b"\0\x80\xff"
+                conn.request("GET", "/broken", headers=api_host)
+                response = conn.getresponse()
+                assert response.read(7) == b"partial"
+                try:
+                    response.read()
+                except http.client.IncompleteRead:
+                    pass
+                else:
+                    raise AssertionError("an errored stream must not send a successful terminator")
             for path, error in [("/reject", "task failed"), ("/pending", "did not settle")]:
                 st, _, body = http_req(pub_port, "GET", path, api_host)
                 assert st == 500 and error in json.loads(body)["error"], (st, body)

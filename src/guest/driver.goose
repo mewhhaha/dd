@@ -221,7 +221,7 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
         return 0;
     }
     if op == guest::SNAPSHOT {
-        if size == 0 || size > 2097152 || load(h+D_IMAGE) != 0 { return -1; }
+        if size == 0 || size > guest::SNAPSHOT_LIMIT || load(h+D_IMAGE) != 0 { return -1; }
         let image = alloc(size);
         if image == 0 { return -1; }
         native_copy(image,mem,size);

@@ -1075,6 +1075,7 @@ fn main() {
         tcp::watch(poll, g_srv.public_listener, false);
         tcp::watch(poll, g_srv.private_listener, false);
         pool_watch(g_pool, poll);
+        watch_fetch_writes(poll);
         let poll_ms: i64 = if g_fetch.buffered.len > 0 && !fetch_full() { 0 } else { 250 };
         let n = tcp::wait(poll, fetch_wait_ms(poll_ms));
         if process::interrupted() { break; }
@@ -1097,6 +1098,8 @@ fn main() {
             }
             let cidx = pool_find_by_handle(g_pool, h);
             if cidx < 0 { continue; }
+            // pump_fetches handles writable Scriptw streams on the next turn.
+            if g_pool.conns[cidx].fetch_pending { continue; }
             // WebSocket callbacks may invoke the synchronous storage API.
             if g_pool.conns[cidx].mode == CONN_WS { drain_fetches(); }
             if (flags & tcp::WRITE) != 0 {

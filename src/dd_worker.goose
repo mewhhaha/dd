@@ -1208,6 +1208,8 @@ fn rt_init(data_dir: const u8[:], in_memory: bool, dev_mode: bool) -> bool {
     host_clock(g_es);
     let _urls, urls_ok = run_script_text(g_es, URL_JS);
     if !urls_ok { write_stderr("dd_worker: URL initialization failed\n"); return false; }
+    let _streams, streams_ok = run_script_text(g_es, READABLE_JS);
+    if !streams_ok { write_stderr("dd_worker: stream initialization failed\n"); return false; }
     let _codec, codec_ok = run_script_text(g_es, STRUCTURED_JS);
     if !codec_ok { write_stderr("dd_worker: structured codec initialization failed\n"); return false; }
     let _v, ok = run_script_text(g_es, WEB_RUNTIME_JS);

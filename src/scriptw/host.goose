@@ -17,6 +17,8 @@ import wtime.runtime.store;
 import wtime.runtime.exec;
 
 const SCRIPTW_COLD: i64 = -5;
+const SCRIPTW_STREAM_START: i64 = 6;
+const SCRIPTW_STREAM_CHUNK: i64 = 7;
 const SYNC_LANE: i64 = 8;
 
 struct ScriptTask {
@@ -240,7 +242,7 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
     }
     let pos = r.results_start;
     let op = wtype::val_as_u32(s.last_results[pos]);
-    if op > 5 { return wrt::host_error("invalid Scriptw operation"); }
+    if op > SCRIPTW_STREAM_CHUNK { return wrt::host_error("invalid Scriptw operation"); }
     io.reply.clear();
     var status: i64 = 0;
     if op == 5 {
@@ -312,7 +314,7 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
             }
         } else {
             wrt::store_init(s,eng);
-            s.dense_limit = 2 << 20;
+            s.dense_limit = guest::SNAPSHOT_LIMIT;
             if io.deadline > 0 {
                 s.poll_interrupt = true;
                 s.quantum = 16384;
@@ -469,11 +471,11 @@ fn dd_scriptw_step(key: i64, wasm: const u8[:], data: const u8[:], status: i64, 
     return reply.message.op;
 }
 
-fn dd_scriptw_poll(a: u8[>..]&, b: u8[>..]&, c: u8[>..]&) -> i64 {
+fn dd_scriptw_poll(a: u8[>..]&, b: u8[>..]&, c: u8[>..]&) -> i64, i64 {
     let reply, ok = qpoll<ScriptResult>();
-    if !ok { return -1; }
+    if !ok { return -1, 0; }
     script_unpack(reply,a,b,c);
-    return reply.lane * 8 + reply.op + 2;
+    return reply.lane, reply.op;
 }
 
 fn script_shutdown() {
