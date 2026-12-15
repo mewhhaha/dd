@@ -83,32 +83,9 @@ fn web_install(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
     w_local_get(b, 1); w_i64_extend_i32_u(b); w_i64_const(b, TAG_OBJ); w_i64_or(b);
     w_i32_const(b, PDF_DEFAULT); w_call(b, rt.fn_prop_def_raw);
 
-    // A worker instance starts each request with the initialized snapshot.
     web.pending = wm_add_global_i64(wm, true, JS_UNDEF);
-    w_i32_const(b, 2); w_call(b, rt.fn_new_arr); w_global_set(b, web.pending);
     web.context = wm_add_global_i64(wm, true, JS_UNDEF);
-    w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_global_set(b, web.context);
-    w_global_get(b, web.context); w_i32_wrap_i64(b); w_local_set(b, 1);
-    w_def_builtin(b, wm, rt, m, 1, "waitUntil", WEB_WAIT, 1);
-
-    // Encode the binding index in the method ID. Detached methods retain
-    // their original binding. Goose checks access before each storage operation.
     web.env = wm_add_global_i64(wm, true, JS_UNDEF);
-    w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_global_set(b, web.env);
-    for i in m.dd_bindings.len {
-        w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_i32_wrap_i64(b); w_local_set(b, 1);
-        if m.dd_memory[i] {
-            w_def_builtin(b, wm, rt, m, 1, "call", WEB_STORAGE + i * 3, 2);
-        } else {
-            w_def_builtin(b, wm, rt, m, 1, "get", WEB_STORAGE + i * 3, 1);
-            w_def_builtin(b, wm, rt, m, 1, "put", WEB_STORAGE + i * 3 + 1, 2);
-            w_def_builtin(b, wm, rt, m, 1, "delete", WEB_STORAGE + i * 3 + 2, 1);
-        }
-        w_global_get(b, web.env); w_i32_wrap_i64(b);
-        w_push_static_str_atom(b, wm, rt, m, m.dd_bindings[i]);
-        w_local_get(b, 1); w_i64_extend_i32_u(b); w_i64_const(b, TAG_OBJ); w_i64_or(b);
-        w_i32_const(b, PDF_DEFAULT); w_call(b, rt.fn_prop_def_raw);
-    }
     rt.fn_web = wm_reserve_func(wm, rt.ty_builtin);
     emit_web_methods(wm, rt, m, web);
     emit_worker_fetch(wm, rt, m, web);
@@ -511,6 +488,8 @@ fn emit_web_methods(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm
     emit_messages(b, wm, rt, m, web);
     emit_web_bytes(b, wm, rt, m);
     w_bi_case(b, WEB_WAIT);
+        w_local_get(b, 1); w_global_get(b, web.context); w_i64_ne(b);
+        w_if(b, WT_VOID); web_error(b, wm, rt, m, "Invalid waitUntil context"); w_end(b);
         w_global_get(b, web.pending); w_bi_arg(b, 0); w_call(b, rt.fn_promise_resolve_val);
         w_call(b, rt.fn_arr_push); w_drop(b);
         w_i64_const(b, JS_UNDEF); w_return(b);
@@ -567,6 +546,18 @@ fn web_await(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, loc: i64) {
     w_end(b);
 }
 
+// Request methods are allocated at fetch time, outside the compiler's
+// realm initializer. Local 9 holds the receiver and 8 the new method.
+fn web_request_method(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, name: const u8[:], id: i64, arity: i64) {
+    w_i32_const(b, 0); w_i32_const(b, 0); w_i32_const(b, arity); w_i32_const(b, id);
+    w_call(b, rt.fn_new_fn); w_local_tee(b, 8); w_i32_wrap_i64(b);
+    w_i32_const(b, OF_NO_CTOR); w_i32_store(b, 20);
+    w_local_get(b, 8); w_i32_wrap_i64(b); w_push_static_str_atom(b, wm, rt, m, ATOM_NAME);
+    w_push_static_str(b, wm, rt, m, name); w_i32_const(b, PDF_CONFIG); w_call(b, rt.fn_prop_def_raw);
+    w_local_get(b, 9); w_i32_wrap_i64(b); w_push_static_str(b, wm, rt, m, name);
+    w_local_get(b, 8); w_i32_const(b, PDF_WRITABLE | PDF_CONFIG); w_call(b, rt.fn_prop_def_raw);
+}
+
 fn emit_worker_fetch(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm&) {
     var b: u8[>..] = [];
     var params: u8[2] = [WT_I32, WT_I32];
@@ -574,23 +565,32 @@ fn emit_worker_fetch(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebReal
     let ty = wm_add_type(wm, params[..], result[..]);
     rt.fn_worker_fetch = wm_reserve_func(wm, ty);
     let response = emit_http_response(wm, rt, m);
+    // Scriptw traces Wasm globals, not this frame's locals, between promise
+    // jobs. Keep both live values reachable across every drain and timer.
+    let request_root = wm_add_global_i64(wm, true, JS_UNDEF);
+    let response_root = wm_add_global_i64(wm, true, JS_UNDEF);
     // 0..1 = input frame, 2 = length then sp, 3 = task index,
     // 4 = request, 5 = headers, 6 = handler, 7 = response, 8..9 = scratch.
     emit_http_request(b, wm, rt, m, web);
-    // Construct stubs in the isolated request realm. The factory receives
-    // only the method for this binding, never a caller-selected worker name.
+    w_local_get(b, 4); w_global_set(b, request_root);
+    // Each invocation owns its context, task list and binding objects.
+    w_i32_const(b, 2); w_call(b, rt.fn_new_arr); w_global_set(b, web.pending);
+    w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_local_tee(b, 9); w_global_set(b, web.context);
+    web_request_method(b, wm, rt, m, "waitUntil", WEB_WAIT, 1);
+    w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_global_set(b, web.env);
     for i in m.dd_bindings.len {
-        if !m.dd_memory[i] { continue; }
-        w_global_get(b, rt.g_arg_sp); w_local_set(b, 2);
-        w_local_get(b, 2); w_global_get(b, web.env);
-        w_push_static_str_atom(b, wm, rt, m, m.dd_bindings[i]); w_call(b, rt.fn_prop_get); w_i64_store(b, 0);
-        w_local_get(b, 2); w_i32_const(b, 8); w_i32_add(b); w_global_set(b, rt.g_arg_sp);
-        w_push_static_str(b, wm, rt, m, "__dd_makeMemory"); w_call(b, rt.fn_global_get);
-        w_i64_const(b, JS_UNDEF); w_local_get(b, 2); w_i32_const(b, 1); w_i64_const(b, JS_UNDEF);
-        w_call(b, rt.fn_call); w_local_set(b, 7);
-        w_local_get(b, 2); w_global_set(b, rt.g_arg_sp);
+        w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_local_set(b, 9);
+        let id = WEB_STORAGE + i * 3;
+        if m.dd_memory[i] {
+            web_request_method(b, wm, rt, m, "call", id, 2);
+            web_helper(b, wm, rt, m, "__dd_makeMemory", 2, 9, -1); w_local_set(b, 9);
+        } else {
+            web_request_method(b, wm, rt, m, "get", id, 1);
+            web_request_method(b, wm, rt, m, "put", id + 1, 2);
+            web_request_method(b, wm, rt, m, "delete", id + 2, 1);
+        }
         w_global_get(b, web.env); w_i32_wrap_i64(b); w_push_static_str_atom(b, wm, rt, m, m.dd_bindings[i]);
-        w_local_get(b, 7); w_i32_const(b, PDF_DEFAULT); w_call(b, rt.fn_prop_def_raw);
+        w_local_get(b, 9); w_i32_const(b, PDF_DEFAULT); w_call(b, rt.fn_prop_def_raw);
     }
     w_push_static_str(b, wm, rt, m, "__dd_handler"); w_call(b, rt.fn_global_get); w_local_set(b, 6);
     w_local_get(b, 3); w_if(b, WT_I64);
@@ -609,9 +609,11 @@ fn emit_worker_fetch(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebReal
     w_if(b, WT_VOID);
         w_local_get(b, 7); w_call(b, rt.fn_promise_resolve_val); w_local_set(b, 7);
     w_end(b);
+    w_local_get(b, 7); w_global_set(b, response_root);
     drain_jobs(b, rt);
     w_local_get(b, 3); w_if(b, WT_VOID);
         web_await(b, wm, rt, m, 7);
+        w_local_get(b, 7); w_global_set(b, response_root);
         w_local_get(b, 7); w_global_get(b, web.response_ctor); w_call(b, rt.fn_instanceof);
         w_i64_const(b, JS_TRUE); w_i64_ne(b);
         w_if(b, WT_VOID); web_error(b, wm, rt, m, "fetch must return a Response"); w_end(b);
@@ -637,12 +639,23 @@ fn emit_worker_fetch(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebReal
         for _ in 4 { w_i32_const(b, 0); }
         w_suspend(b, rt.tag_dd_bridge);
         w_if(b, WT_VOID); web_error(b, wm, rt, m, "Streaming response unavailable"); w_end(b);
-        web_helper(b, wm, rt, m, "__dd_stream", 2, 8, -1); w_local_set(b, 8);
+        // The stream now needs only the packed headers and its promise.
+        w_local_get(b, 9); w_global_set(b, request_root);
+        web_helper(b, wm, rt, m, "__dd_stream", 2, 8, -1); w_local_tee(b, 8); w_global_set(b, response_root);
         drain_jobs(b, rt);
         web_await(b, wm, rt, m, 8);
         w_local_get(b, 9);
     w_else(b);
         w_local_get(b, 7); w_local_get(b, 8); w_call(b, response);
     w_end(b);
+    // Leave the packed response on the stack while dropping request roots.
+    w_push_static_str(b, wm, rt, m, "__dd_clearTimers"); w_call(b, rt.fn_global_get);
+    w_i64_const(b, JS_UNDEF); w_global_get(b, rt.g_arg_sp); w_i32_const(b, 0); w_i64_const(b, JS_UNDEF);
+    w_call(b, rt.fn_call); w_drop(b);
+    w_i64_const(b, JS_UNDEF); w_global_set(b, request_root);
+    w_i64_const(b, JS_UNDEF); w_global_set(b, response_root);
+    w_i64_const(b, JS_UNDEF); w_global_set(b, web.context);
+    w_i64_const(b, JS_UNDEF); w_global_set(b, web.pending);
+    w_i64_const(b, JS_UNDEF); w_global_set(b, web.env);
     wm_set_func_body(wm, rt.fn_worker_fetch, 2, 6, 0, b[..]);
 }

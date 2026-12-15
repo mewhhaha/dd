@@ -27,7 +27,16 @@ fn dd_exports(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&, ty_f
     let init = wm_reserve_func(wm, ty_init);
     let fetch = wm_reserve_func(wm, ty_fetch);
     let get_result = wm_reserve_func(wm, ty_result);
-    wm_add_export(wm, "dd_alloc", DESC_FUNC, rt.fn_alloc);
+    // Collect between invocations before allocating the next input. The
+    // normal 8 MiB job threshold still applies within a large fetch. At this
+    // boundary the previous request's temporary buffers are no longer live.
+    var alloc: u8[>..] = [];
+    w_global_get(alloc, rt.g_heap_ptr); w_global_get(alloc, rt.g_gc_end); w_i32_sub(alloc);
+    w_global_get(alloc, rt.g_gc_reused); w_i32_add(alloc);
+    w_i32_const(alloc, 1 << 20); w_i32_ge_u(alloc);
+    w_if(alloc, WT_VOID); w_call(alloc, rt.fn_gc_collect); drain_jobs(alloc, rt); w_end(alloc);
+    w_local_get(alloc, 0); w_call(alloc, rt.fn_alloc);
+    embed_export(wm, "dd_alloc", rt.ty_i32_i32, 0, 0, alloc[..]);
     wm_add_export(wm, "dd_init", DESC_FUNC, init);
     wm_add_export(wm, "dd_fetch", DESC_FUNC, fetch);
     wm_add_export(wm, "dd_result", DESC_FUNC, get_result);
@@ -105,6 +114,12 @@ fn emit_dd_state(wm: WasmModule&, rt: const RtPlan&) {
     w_global_get(b, rt.g_trace_depth); w_i32_or(b);
     w_global_get(b, rt.g_gc_running); w_i32_or(b);
     w_if(b, WT_VOID); w_i32_const(b, 0); w_return(b); w_end(b);
+    // Warm instances keep their RNG and heap. Leave at least half the
+    // 64 MiB limit available for the next invocation.
+    w_local_get(b, 0); w_i32_const(b, 2); w_i32_eq(b);
+    w_if(b, WT_VOID);
+        w_memory_size(b); w_i32_const(b, 512); w_i32_le_u(b); w_return(b);
+    w_end(b);
     // Randomness must never be treated as replayable computation, even
     // during module initialization. Discard such realms after the call.
     w_global_get(b, rt.g_rng_state); w_i64_const(b, 88172645463325252); w_i64_ne(b);

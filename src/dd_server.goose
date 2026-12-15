@@ -27,6 +27,7 @@ root struct ServerState {
     max_body_bytes: i64 = 67108864,
     script_threads: i64 = 1,
     script_timeout_ms: i64 = 0,
+    script_idle_ms: i64 = 60000,
     draining: bool = false,
     shutting_down: bool = false,
     public_listener: i64 = -1,
@@ -61,6 +62,11 @@ fn parse_server_args() -> bool {
     if env("DD_SCRIPTW_THREADS", threads) {
         let n, valid = parse_i64_decimal(threads[..]);
         if valid && n >= 1 && n <= SCRIPTW_SLOTS { g_srv.script_threads = n; }
+    }
+    var idle: u8[>..] = [];
+    if env("DD_SCRIPTW_IDLE_MS", idle) {
+        let n, valid = parse_i64_decimal(idle[..]);
+        if valid && n >= 0 && n <= 86400000 { g_srv.script_idle_ms = n; }
     }
     var timeout: u8[>..] = [];
     if env("DD_SCRIPTW_TIMEOUT_MS", timeout) {

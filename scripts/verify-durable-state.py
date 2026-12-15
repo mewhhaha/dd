@@ -43,19 +43,22 @@ def request(port, path, *, worker=None, payload=None, method=None):
 # every result independently after a grouped commit and a hard restart.
 KEYS = ["0", "29", "66", "85", "129", "146", "157", "212"]
 PARALLEL = """
-let calls = 0;
+let busy = false;
 export default {
   async fetch(req, env) {
-    calls++;
-    const key = req.headers.get("x-key");
-    if (req.url.endsWith("/set")) {
-      const value = req.headers.get("x-value");
-      await env.STATE.put(key, value);
-      return Response.json({ value });
-    }
-    if (req.method === "PUT") await env.STATE.put(key, await req.text());
-    if (req.method === "DELETE") await env.STATE.delete(key);
-    return Response.json({ calls, key, value: await env.STATE.get(key) });
+    if (busy) throw new Error("concurrent fetches on one instance");
+    busy = true;
+    try {
+      const key = req.headers.get("x-key");
+      if (req.url.endsWith("/set")) {
+        const value = req.headers.get("x-value");
+        await env.STATE.put(key, value);
+        return Response.json({ value });
+      }
+      if (req.method === "PUT") await env.STATE.put(key, await req.text());
+      if (req.method === "DELETE") await env.STATE.delete(key);
+      return Response.json({ key, value: await env.STATE.get(key) });
+    } finally { busy = false; }
   }
 };
 """
@@ -96,7 +99,7 @@ def parallel_round(directory, public, private, method, present):
             reply = client.getresponse()
             body = reply.read()
             assert reply.status == 200 and json.loads(body) == {
-                "calls": 1, "key": key, "value": "value-" + key if present else None
+                "key": key, "value": "value-" + key if present else None
             }, (method, key, body)
     if method != "GET":
         counters = metrics(private)
@@ -121,7 +124,7 @@ def blocked_commit(public, directory):
             body = response.read()
             assert response.status == 200 and json.loads(body)["value"] == expected, body
 
-        # Warm the write plan and then overwrite it. The repeated request
+        # Repeat a write and then overwrite it. The repeated request
         # must commit again before it can return its earlier result.
         for _ in range(2):
             check(send("0", "committing"), "committing")

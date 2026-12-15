@@ -393,6 +393,7 @@ def main() -> None:
                         help="Also check the compiler from the pinned Scriptw Goose PR")
     args = parser.parse_args()
 
+    warm_workers = os.environ.get("DD_SCRIPTW_IDLE_MS") != "0"
     pub_port = free_port()
     priv_port = free_port()
     priv_url = f"http://127.0.0.1:{priv_port}"
@@ -405,41 +406,31 @@ def main() -> None:
         log_path = tmp_path / "server.log"
         log_f = open(log_path, "w+")
 
-        proc = subprocess.Popen(
-            [
-                args.server,
-                "--bind-public-addr",
-                f"127.0.0.1:{pub_port}",
-                "--bind-private-addr",
-                f"127.0.0.1:{priv_port}",
-                "--private-token",
-                admin_token,
-                "--public-base-domain",
-                "example.com",
-                "--data-dir",
-                str(data_dir),
-            ],
-            stdout=log_f,
-            stderr=log_f,
-        )
+        def start_server(directory, **env):
+            return subprocess.Popen(
+                [args.server, "--bind-public-addr", f"127.0.0.1:{pub_port}",
+                 "--bind-private-addr", f"127.0.0.1:{priv_port}",
+                 "--private-token", admin_token, "--public-base-domain", "example.com",
+                 "--data-dir", str(directory)],
+                env=dict(os.environ, **env), stdout=log_f, stderr=log_f,
+            )
 
-        try:
-            # Wait for /readyz
-            deadline = time.time() + 15
-            while time.time() < deadline:
+        def wait_ready(proc, timeout=15):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline and proc.poll() is None:
                 try:
-                    st, _, _ = http_req(priv_port, "GET", "/readyz")
-                    if st == 200:
-                        break
+                    if http_req(priv_port, "GET", "/readyz")[0] == 200:
+                        return
                 except OSError:
                     pass
-                if proc.poll() is not None:
-                    log_f.seek(0)
-                    raise RuntimeError(f"dd_server exited early:\n{log_f.read()}")
                 time.sleep(0.05)
-            else:
-                log_f.seek(0)
-                raise RuntimeError(f"dd_server did not become ready:\n{log_f.read()}")
+            if proc.poll() is not None:
+                raise RuntimeError(f"dd_server exited during startup with status {proc.returncode}")
+            raise RuntimeError(f"dd_server startup exceeded {timeout}s")
+
+        proc = start_server(data_dir)
+        try:
+            wait_ready(proc)
 
             # 1. Health, metrics, unauthorized deploy check
             st, _, body = http_req(pub_port, "GET", "/healthz")
@@ -687,7 +678,7 @@ export default {
                     "old": old, "count": 1, "result": text + "!", "path": "/check", "test": "present"
                 }, body
 
-            # Memory is shared across isolated invocations. Exercise the same
+            # Memory is shared across worker instances. Exercise the same
             # entity on multiple lanes and check that repeated GETs stay live.
             stateful = tmp_path / "stateful.js"
             stateful.write_text("""
@@ -763,7 +754,7 @@ export default {
 
             with ThreadPoolExecutor(max_workers=4) as clients:
                 assert sorted(map(int, clients.map(state, ["/inc"] * 8))) == list(range(1, 9))
-            # Force memory.grow twice. Each fresh request must see zeroed pages.
+            # Two large allocations must each start zeroed.
             for path in ("/grow1", "/grow2"):
                 assert json.loads(state(path)) == [0, 123]
             ids = set()
@@ -780,8 +771,8 @@ export default {
             assert state("/profile") == b"stored"
             assert json.loads(state("/read")) == ["tea", 255, "blue", True]
 
-            # The same compiled module can serve multiple worker names. Reset
-            # nested JS state, keep persisted bindings scoped to the caller,
+            # The same compiled module can serve multiple worker names. Keep
+            # nested JS state and persisted bindings scoped to the deployment,
             # and wait for async work even when fetch returns synchronously.
             warm = tmp_path / "warm.js"
             warm.write_text(r"""
@@ -789,6 +780,8 @@ const state = { calls: 0 };
 async function save(env, value) { await env.STORE.put("k", value); }
 export default {
   fetch(req, env, ctx) {
+    if (env.marker || env.STORE.marker || ctx.marker) throw new Error("stale request context");
+    env.marker = env.STORE.marker = ctx.marker = true;
     state.calls++;
     const value = req.headers.get("x-value");
     if (value) ctx.waitUntil(save(env, value));
@@ -807,14 +800,15 @@ export default {
                              b"GET /healthz HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
                 conn.shutdown(socket.SHUT_WR)
                 with conn.makefile("rb") as stream:
-                    for expected in [b"line\n1\nfirst", b"line\n1\nsecond", b'{"ok":true}']:
+                    second = b"line\n2\nsecond" if warm_workers else b"line\n1\nsecond"
+                    for expected in [b"line\n1\nfirst", second, b'{"ok":true}']:
                         assert stream.readline().startswith(b"HTTP/1.1 200 ")
                         headers = http.client.parse_headers(stream)
                         assert stream.read(int(headers["Content-Length"])) == expected
 
-            for name, value in [("warm-a", "one"), ("warm-b", "two"), ("warm-a", "three")]:
+            for name, value, count in [("warm-a", "one", 3), ("warm-b", "two", 1), ("warm-a", "three", 4)]:
                 st, _, body = http_req(pub_port, "GET", "/", {"Host": name + ".example.com", "X-Value": value})
-                assert (st, body) == (200, b"line\n1\n" + value.encode()), (st, body)
+                assert (st, body) == (200, f"line\n{count if warm_workers else 1}\n{value}".encode()), (st, body)
             for name, value in [("warm-a", "three"), ("warm-b", "two")]:
                 run_cli(args.cli, priv_url, admin_token,
                         ["deploy", name, str(compiled), "--scriptw", "--public", "--kv-binding", "STORE"])
@@ -859,23 +853,34 @@ export default {
                 response = client.getresponse()
                 assert response.status == 400 and response.read() == b"bad json"
 
-            # Time-dependent initializers must run again for each request.
+            # A time-dependent initializer runs once per live instance.
             clock = tmp_path / "clock.js"
             clock.write_text("const t = Date.now(); export default { fetch() { return new Response(String(t)); } };")
             run_cli(args.cli, priv_url, admin_token, ["deploy", "clock", str(clock), "--scriptw", "--public"])
             st, _, first = http_req(pub_port, "GET", "/", {"Host": "clock.example.com"})
             time.sleep(0.03)
             st2, _, second = http_req(pub_port, "GET", "/", {"Host": "clock.example.com"})
-            assert st == st2 == 200 and float(second) > float(first), (st, first, st2, second)
+            assert st == st2 == 200
+            assert (first == second if warm_workers else float(second) > float(first)), (first, second)
 
-            # Exact requests can reuse deterministic execution. Exercise a
+            # Warm instances must execute even byte-identical requests. Exercise a
             # read, a single mutation and a read-modify-write on the same key.
             replay = tmp_path / "replay.js"
             replay.write_text("""
 let visits = 0;
 export default {
   async fetch(req, env) {
-    if (++visits !== 1) throw new Error("worker state leaked across fetches");
+    visits++;
+    if (req.url.endsWith("/visits")) return new Response(String(visits));
+    if (req.url.endsWith("/leave")) {
+      setTimeout(() => { visits = -100; }, 0);
+      return new Response(String(visits));
+    }
+    if (req.url.endsWith("/wait")) {
+      await new Promise(resolve => setTimeout(resolve, 2));
+      return new Response(String(visits));
+    }
+    if (req.url.endsWith("/fail")) throw new Error("retire this instance");
     if (req.url.endsWith("/clock")) return new Response(String(Date.now()));
     if (req.url.endsWith("/random")) return new Response(String(Math.random()));
     if (req.url.endsWith("/log")) { console.log("called"); return new Response("log"); }
@@ -907,6 +912,13 @@ export default {
                 return int(next(line.split()[1] for line in rows.splitlines()
                                 if line.startswith(b"dd_scriptw_reused_results ")))
 
+            for i in range(1, 5):
+                assert int(fetch_replay("/visits")) == (i if warm_workers else 1)
+            assert int(fetch_replay("/leave")) == (5 if warm_workers else 1)
+            assert int(fetch_replay("/wait")) == (6 if warm_workers else 1)
+            assert http_req(pub_port, "GET", "/fail", {"Host": "replay.example.com"})[0] == 500
+            assert fetch_replay("/visits") == b"1"
+
             # A first observation records only a fingerprint. Repeat it
             # to store the plan and exercise the hit on the third call.
             for _ in range(2):
@@ -915,7 +927,9 @@ export default {
             assert fetch_replay("/set", "one") == b"one"
             for _ in range(3):
                 assert fetch_replay("/") == b"one"
-            if os.environ.get("DD_SCRIPTW_MEMO") != "0":
+            if warm_workers:
+                assert reused() == hits
+            elif os.environ.get("DD_SCRIPTW_MEMO") != "0":
                 assert reused() == hits + 2
 
             # Vary the input to force a real suspension across the old
@@ -1348,22 +1362,10 @@ export default {
             # whose attempted replacement failed to compile or link.
             proc.terminate()
             proc.wait(timeout=5)
-            proc = subprocess.Popen(proc.args, stdout=log_f, stderr=log_f)
+            proc = start_server(data_dir)
             # Startup recompiles every active Scriptw deployment before
             # listening. The preview also compiles Unicode and Intl support.
-            restore_timeout = 60 if args.scriptw_preview else 15
-            deadline = time.monotonic() + restore_timeout
-            while time.monotonic() < deadline and proc.poll() is None:
-                try:
-                    if http_req(priv_port, "GET", "/readyz")[0] == 200:
-                        break
-                except OSError:
-                    pass
-                time.sleep(0.05)
-            else:
-                if proc.poll() is not None:
-                    raise RuntimeError(f"dd_server exited during restore with status {proc.returncode}")
-                raise RuntimeError(f"dd_server restore exceeded {restore_timeout}s")
+            wait_ready(proc, 60 if args.scriptw_preview else 15)
             assert state("/once") == b"9" and state("/inc") == b"10"
             assert json.loads(state("/read")) == ["tea", 255, "blue", True]
             st, _, body = http_req(pub_port, "POST", "/after", compiled_host, b"fourth")
@@ -1371,34 +1373,85 @@ export default {
             st, _, body = http_req(pub_port, "GET", "/x", {"Host": "wasm-f.example.com"})
             assert (st, body) == (201, b"wasm-fetch-ok"), (st, body)
 
-            # Replace a worker enough times to evict the earlier decoded
-            # modules. A cached version must never serve a newer deployment.
+            # Fill the eight lanes, refresh the oldest one and force eviction.
+            # Then replace one name repeatedly to check deployment isolation.
             changing = tmp_path / "changing.js"
+            def visit(name, version, count):
+                st, _, body = http_req(pub_port, "GET", "/", {"Host": name + ".example.com"})
+                assert (st, body) == (200, f"{version}/{count if warm_workers else 1}".encode()), (name, st, body)
+
             for version in range(17):
+                name = f"lane-{version}" if version < 8 else "changing"
                 changing.write_text(
-                    'export default { fetch() { return new Response("' + str(version) + '"); } };'
+                    'let n = 0; export default { fetch() { return new Response("' + str(version) + '/" + (++n)); } };'
                 )
                 run_cli(args.cli, priv_url, admin_token,
-                        ["deploy", "changing", str(changing), "--scriptw", "--public"])
-                st, _, body = http_req(pub_port, "GET", "/", {"Host": "changing.example.com"})
-                assert (st, body) == (200, str(version).encode()), (version, st, body)
+                        ["deploy", name, str(changing), "--scriptw", "--public"])
+                visit(name, version, 1)
+                if version == 7:
+                    visit("lane-0", 0, 2)
+                if version == 8:
+                    visit("lane-0", 0, 3)
+                    visit("lane-1", 1, 1)
             st, _, body = http_req(pub_port, "POST", "/evicted", compiled_host, b"fifth")
             assert st == 201 and json.loads(body)["old"] == "fourth!", (st, body)
             if args.scriptw_preview:
                 run_cli(args.cli, priv_url, admin_token,
                         ["deploy", "report", "examples/scriptw-preview.js", "--scriptw", "--public"])
-                # Different inputs force execution against the restored realm.
+                # The worker creates a new report for each request.
                 # The Map must start empty, and Unicode and locale tables must
                 # still give the same answer after the preceding invocation.
                 for amount in (12000, 7000):
                     raw = json.dumps([["café", amount], ["cafe\u0301", 345]]).encode()
                     st, _, body = http_req(pub_port, "POST", "/", {"Host": "report.example.com"}, raw)
                     assert st == 200 and json.loads(body) == [["café", f"{amount + 345:,}"]], body
+                # Exercise collection between fetches with large temporary
+                # buffers and a response held live while waitUntil runs.
+                pressure = tmp_path / "pressure.js"
+                pressure.write_text("""
+let visits = 0;
+export default {
+  fetch(req, env, ctx) {
+    const scratch = new Uint8Array(1800000);
+    scratch[0] = 15;
+    const result = new Response(req.headers.get("x-check") + "-" + (++visits));
+    ctx.waitUntil(Promise.resolve().then(() => new Response("unused").text()));
+    return result;
+  }
+};
+""")
+                run_cli(args.cli, priv_url, admin_token,
+                        ["deploy", "pressure", str(pressure), "--scriptw", "--public"])
+                for i in range(1, 8):
+                    st, _, body = http_req(pub_port, "GET", "/", {"Host": "pressure.example.com", "x-check": str(i)})
+                    assert (st, body) == (200, f"{i}-{i if warm_workers else 1}".encode()), (i, st, body)
                 invalid.write_text("export default { fetch() { return import('./missing.js'); } };")
                 rejected = run_cli(args.cli, priv_url, admin_token,
                                    ["deploy", "report", str(invalid), "--scriptw"], expect_ok=False)
                 assert rejected.returncode and "bundled worker" in rejected.stdout, rejected
-                print("PASS Scriptw preview: private fields, iteration, Unicode, Intl and isolated requests")
+                print("PASS Scriptw preview: private fields, iteration, Unicode, Intl and request-local reports")
+            # Use a short idle timeout in a separate data directory. A
+            # suspended fetch is still busy even after the timeout elapses.
+            proc.terminate()
+            proc.wait(timeout=5)
+            proc = start_server(tmp_path / "expiry", DD_SCRIPTW_IDLE_MS="250")
+            wait_ready(proc)
+            changing.write_text("""
+let n = 0;
+export default {
+  async fetch(req) {
+    if (req.url.endsWith("/pause")) await new Promise(resolve => setTimeout(resolve, 350));
+    return new Response(String(++n));
+  }
+};
+""")
+            run_cli(args.cli, priv_url, admin_token, ["deploy", "idle", str(changing), "--scriptw", "--public"])
+            idle_host = {"Host": "idle.example.com"}
+            assert http_req(pub_port, "GET", "/", idle_host)[2] == b"1"
+            assert http_req(pub_port, "GET", "/pause", idle_host)[2] == b"2"
+            assert http_req(pub_port, "GET", "/", idle_host)[2] == b"3"
+            time.sleep(0.4)
+            assert http_req(pub_port, "GET", "/", idle_host)[2] == b"1"
             print("PASS 10/10: deployment lifecycle, admin controls, restart and module cache eviction")
             print("\nALL 10 E2E SUITES PASSED!")
         except Exception:

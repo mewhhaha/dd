@@ -19,6 +19,7 @@ const ALLOC: i64 = 9;
 const FETCH: i64 = 10;
 const RESULT: i64 = 11;
 const STATE: i64 = 12;
+const CAN_REUSE: i64 = 13;
 
 // Positive events 1..4 use the same IDs as script_host.
 const BRIDGE: i64 = 5;

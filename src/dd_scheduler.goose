@@ -53,6 +53,7 @@ struct FetchJob {
 root struct FetchQueue {
     jobs: FetchJob[>..] = [],
     busy: bool[32] = [false; 32],
+    idle_since: i64[8] = [0; 8],
     active: i64 = 0,
     sequence: i64 = 0,
     fd: i64 = -1,
@@ -143,7 +144,12 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
         finish_fetch(slot, job, op, result, logs, errors);
     }
     pool_slot_consume(g_pending, slot, g_pending.slots[slot].len);
-    g_fetch.jobs[slot] = FetchJob {};
+    // Keep only the owner so replacement or undeploy can release the slot.
+    g_fetch.jobs[slot] = FetchJob { worker: job.worker, .. };
+    if g_srv.script_idle_ms > 0 && (op == -1 || executor::expired(job.deadline)) {
+        script_evict(slot);
+    }
+    g_fetch.idle_since[slot] = if script_keys[slot] > 0 { clock_ns() } else { 0 };
     g_fetch.active -= 1;
     g_fetch.input_bytes -= job.request_bytes;
     let scratch = SCRIPTW_SLOTS + slot;
@@ -158,7 +164,7 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
 
 fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
     g_fetch.jobs[slot].state = FETCH_JS;
-    var rc = dd_scriptw_submit(slot, module_key, "", input, status, g_fetch.jobs[slot].deadline);
+    var rc = dd_scriptw_submit(slot, module_key, "", input, status, g_fetch.jobs[slot].deadline, g_srv.script_idle_ms > 0);
     if rc == SCRIPTW_COLD {
         var code: u8[>..] = [];
         var err: u8[>..] = [];
@@ -166,7 +172,7 @@ fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
             complete_fetch(slot, -1, err[..], "", "");
             return;
         }
-        rc = dd_scriptw_submit(slot, module_key, code[..], input, status, g_fetch.jobs[slot].deadline);
+        rc = dd_scriptw_submit(slot, module_key, code[..], input, status, g_fetch.jobs[slot].deadline, g_srv.script_idle_ms > 0);
     }
     if rc != 0 {
         complete_fetch(slot, -1, "Scriptw worker unavailable", "", "");
@@ -174,17 +180,20 @@ fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
 }
 
 fn admit_fetch(cidx: i64, worker: i64, head: bool, keep: bool, size: i64) -> i64 {
-    // Prefer a free lane that already has this module decoded.
+    // Prefer the most recently used matching instance. Otherwise take an
+    // empty lane or replace the least recently used idle deployment.
+    expire_idle_fetches();
+    let key = g_rt.workers[worker].scriptw_id;
     var slot: i64 = -1;
     for i in SCRIPTW_SLOTS {
         if g_fetch.jobs[i].state != FETCH_FREE { continue; }
-        if slot < 0 || script_keys[i] < script_keys[slot] { slot = i; }
-        if script_keys[i] == g_rt.workers[worker].scriptw_id {
-            slot = i;
-            break;
-        }
+        if slot < 0 { slot = i; continue; }
+        if script_keys[i] == key {
+            if script_keys[slot] != key || g_fetch.idle_since[i] > g_fetch.idle_since[slot] { slot = i; }
+        } else if script_keys[slot] != key && g_fetch.idle_since[i] < g_fetch.idle_since[slot] { slot = i; }
     }
     assert(slot >= 0);
+    g_fetch.idle_since[slot] = 0;
     if g_srv.script_timeout_ms > 0 { dd_guest_interrupt(slot,0); }
     g_fetch.jobs[slot] = FetchJob { worker: worker, conn: cidx, head: head, keep: keep,
         state: FETCH_JS, deadline: executor::deadline(g_srv.script_timeout_ms), request_bytes: size };
@@ -587,7 +596,22 @@ fn wake_fetches() {
     }
 }
 
+fn expire_idle_fetches() {
+    if g_srv.script_idle_ms == 0 { return; }
+    let cutoff = clock_ns() - g_srv.script_idle_ms * 1000000;
+    for i in SCRIPTW_SLOTS {
+        let idle = g_fetch.idle_since[i];
+        if idle == 0 || g_fetch.jobs[i].state != FETCH_FREE { continue; }
+        let worker = g_fetch.jobs[i].worker;
+        if idle <= cutoff || !g_rt.workers[worker].active || g_rt.workers[worker].scriptw_id != script_keys[i] {
+            script_evict(i);
+            g_fetch.idle_since[i] = 0;
+        }
+    }
+}
+
 fn pump_fetches() {
+    expire_idle_fetches();
     var a: u8[>..] = [];
     var b: u8[>..] = [];
     var c: u8[>..] = [];

@@ -110,7 +110,9 @@ fn memo_hash(data: const u8[:]) -> u32 {
 // Match only a complete, previously parsed HTTP request, including Host
 // and every header. Pipelined and partial input takes the normal parser.
 fn memo_serve(cidx: i64, repeated: bool&) -> bool {
-    if !g_memo.enabled { return false; }
+    // A warm module may read or mutate globals on any fetch. Only the
+    // version-checked KV row cache is safe when retaining JavaScript state.
+    if g_srv.script_idle_ms > 0 || !g_memo.enabled { return false; }
     let input = pool_slot_slice(g_pool, g_pool.conns[cidx].in_slot);
     if input.len > MEMO_INPUT || input.len < 4 || input[..4] != "GET " { return false; }
     // Keep only a fingerprint on first sight. The second observation

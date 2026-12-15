@@ -22,7 +22,7 @@ The runner deploys the same workers to the release's default JS runtime and to G
 
 [The KV worker](kv.js) reads or overwrites one hot key with a 32-byte value, alternating values between write rounds. The client checks every response and reads the key back after each write round. Output includes each round's requests per second, the median, and median server process CPU time per request in microseconds. The rates include Python client overhead, scheduling, HTTP and any worker execution and storage operations. They measure warm end-to-end throughput at the chosen concurrency. Use `--directory /dev/shm` to investigate filesystem effects separately.
 
-The standard workload repeats identical requests. Goose can reuse a deterministic result, including the computation around a write. Every write still waits for a durable commit. Use the same command with these options to separate the effects.
+The standard workload repeats identical requests. Warm Scriptw instances execute every fetch. Set `DD_SCRIPTW_IDLE_MS=0` to measure isolated snapshots with deterministic result reuse, including the computation around a write. Every write still waits for a durable commit. Use the same command with these options to separate the effects.
 
 - `--unique-requests` changes the X-Request-ID header on every request. It forces fresh worker execution while allowing version-checked KV row hits.
 - `--distinct-keys` runs the [KV routes](kv-shards.js) with one key per connection across up to eight Goose shards. Each key gets a read-back check. Combine with `--unique-requests` to vary the headers too.

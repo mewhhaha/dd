@@ -229,13 +229,13 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
         save(h+D_SIZE,size);
         return 0;
     }
-    if op == guest::RESTORE {
-        // Scriptw checks the continuation table and RNG in dd_state.
-        // Also retire stores retaining native exceptions or fiber handles.
+    if op == guest::RESTORE || op == guest::CAN_REUSE {
+        // Retire stores retaining native exceptions or fiber handles.
         let fibers = load(slot+FIBERS);
+        if load(f+464) != 0 || (fibers != 0 && load(fibers+FIBER_STATE) != 0) { return -1; }
+        if op == guest::CAN_REUSE { return 0; }
         let saved = load(h+D_SIZE);
-        if load(h+D_IMAGE) == 0 || saved > size || load(f+464) != 0 ||
-            (fibers != 0 && load(fibers+FIBER_STATE) != 0) { return -1; }
+        if load(h+D_IMAGE) == 0 || saved > size { return -1; }
         if size > saved {
             // As in wtime's recycle_memory, this is a private anonymous
             // mapping. Discard grown pages before restoring the protection

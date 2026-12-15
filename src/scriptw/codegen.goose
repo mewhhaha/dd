@@ -911,6 +911,12 @@ fn emit_dd_state(wm: WasmModule&, rt: const RtPlan&) {
     w_i32_eqz(b);
     w_if(b, WT_VOID); w_i32_const(b, 0); w_return(b); w_end(b);
 
+    // Warm instances keep their RNG and heap. Leave at least half the
+    // 64 MiB limit available for the next invocation.
+    w_local_get(b, 0); w_i32_const(b, 2); w_i32_eq(b);
+    w_if(b, WT_VOID);
+        w_memory_size(b); w_i32_const(b, 512); w_i32_le_u(b); w_return(b);
+    w_end(b);
     // Randomness must never be treated as replayable computation, even
     // during module initialization. Discard such realms after the call.
     w_global_get(b, rt.g_rng_state); w_i64_const(b, RNG_SEED); w_i64_ne(b);

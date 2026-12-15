@@ -17,6 +17,7 @@ import wtime.runtime.store;
 import wtime.runtime.exec;
 
 const SCRIPTW_COLD: i64 = -5;
+const SCRIPTW_EVICT: i64 = -2;
 const SCRIPTW_STREAM_START: i64 = 6;
 const SCRIPTW_STREAM_CHUNK: i64 = 7;
 const SYNC_LANE: i64 = 8;
@@ -25,6 +26,7 @@ struct ScriptTask {
     key: i64 = 0,
     status: i64 = 0,
     code_len: i64 = 0,
+    warm: bool = false,
     deadline: i64 = 0,
     data: u8[>..] = [],
 }
@@ -286,12 +288,12 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
     return wrt::run_active_frames(eng,s,0,0,0,0) { k,id => wrt::stack_result(script_host(s,io,k,id)) };
 }
 
-// The compiler checks the RNG and continuation table before saving or
-// restoring globals. Housekeeping has a separate, bounded fuel allowance.
-fn script_state(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, save: i32) -> bool {
+// Modes 0/1 restore/save the isolated snapshot. Mode 2 checks whether the
+// live instance can handle another fetch. Housekeeping has separate fuel.
+fn script_state(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, mode: i32) -> bool {
     let remaining = s.fuel_remaining;
     s.fuel_remaining = 4096;
-    let args: wtype::Value[>..] = [wtype::val_i32(save)];
+    let args: wtype::Value[>..] = [wtype::val_i32(mode)];
     let r = script_call(eng,s,io,"dd_state",args);
     s.fuel_remaining = remaining;
     return r.kind == wrt::OutcomeKind.Returned && wtype::val_as_i32(s.last_results[r.results_start]) == 1;
@@ -303,7 +305,7 @@ fn script_failure(r: wrt::RunOutcome) -> wtype::Error {
 }
 
 fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data: const u8[:],
-    io: ScriptIO&, out: u8[>..]&, s: wrt::Store&, image: u32[>..]&, budget: u64&) -> wtype::Error {
+    io: ScriptIO&, out: u8[>..]&, s: wrt::Store&, image: u32[>..]&, budget: u64&, warm: bool) -> wtype::Error {
     if executor::expired(io.deadline) { return wtype::err_new(wtype::ErrorKind.ResourceLimit, "Scriptw deadline exceeded"); }
     var initialized = budget > 0;
     if !initialized {
@@ -329,7 +331,7 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
         if init.kind != wrt::OutcomeKind.Returned { return script_failure(init); }
         initialized = wtype::val_as_i32(s.last_results[init.results_start]) == 0;
         if initialized && data.len == 0 { return wtype::err_ok(); }
-        if initialized && !io.clock && io.logs.len == 0 && io.errors.len == 0 &&
+        if initialized && !warm && !io.clock && io.logs.len == 0 && io.errors.len == 0 &&
             script_state(eng,s,io,1) {
             if io.native != 0 {
                 if dd_guest_step(io.native,guest::SNAPSHOT,0,0,[]) == 0 { budget = s.fuel_remaining; }
@@ -357,6 +359,17 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
         if packed >> 32 != 0 && packed != 0xffffffffffffffff {
             let read = script_read(s,io,packed as! u32,packed >> 32,out);
             if !wtype::err_is_ok(read) { return read; }
+            if warm {
+                // Leave the JS heap intact, but give each fetch fresh fuel.
+                // A suspended task, native exception or oversized heap retires
+                // the instance. Never replay a completed fetch.
+                budget = 0;
+                if script_state(eng,s,io,2) && (io.native == 0 ||
+                    dd_guest_step(io.native,guest::CAN_REUSE,0,0,[]) == 0) {
+                    budget = eng.config.limits.fuel;
+                }
+                return wtype::err_ok();
+            }
             // Clock reads and logs during fetch must happen on every request.
             // They do not invalidate a clean snapshot taken before fetch.
             let reset = script_state(eng,s,io,0);
@@ -385,7 +398,9 @@ thread_fn script_thread(lane: i64) {
     var mode: u8[>..] = [];
     let _mode = env("DD_SCRIPTW_NATIVE",mode);
     var task = script_receive(lane);
-    while task.key > 0 {
+    loop {
+        if task.key == SCRIPTW_EVICT { task = script_receive(lane); }
+        if task.key <= 0 { break; }
         if lane != SYNC_LANE { executor::acquire(); }
         let key = task.key;
         var pool = wdec::Module {};
@@ -420,7 +435,7 @@ thread_fn script_thread(lane: i64) {
                 let e = if native == 0 && mode[..] == "required" && wtype::err_is_ok(err) {
                     wtype::err_new(wtype::ErrorKind.Host,"Scriptw native execution unavailable")
                 } else if wtype::err_is_ok(err) {
-                    script_execute(eng,module,lane,task.data[task.code_len..],io,out,store,image,budget)
+                    script_execute(eng,module,lane,task.data[task.code_len..],io,out,store,image,budget,task.warm)
                 } else { err };
                 var op: i64 = -2;
                 if !wtype::err_is_ok(e) {
@@ -444,13 +459,13 @@ thread_fn script_thread(lane: i64) {
 var script_threads: i64[9] = [-1; 9];
 var script_keys: i64[9] = [0; 9];
 
-fn dd_scriptw_submit(lane: i64, key: i64, wasm: const u8[:], data: const u8[:], status: i64, deadline: i64) -> i64 {
+fn dd_scriptw_submit(lane: i64, key: i64, wasm: const u8[:], data: const u8[:], status: i64, deadline: i64, warm: bool) -> i64 {
     if key != 0 && script_keys[lane] != key && wasm.len == 0 { return SCRIPTW_COLD; }
     if script_threads[lane] < 0 {
         script_threads[lane] = thread_spawn(script_thread,lane);
     }
     if key != 0 { script_keys[lane] = key; }
-    var msg = ScriptTask { key, status, wasm.len, deadline, [] };
+    var msg = ScriptTask { key, status, wasm.len, warm, deadline, [] };
     msg.data.append(wasm);
     msg.data.append(data);
     script_send(lane,msg);
@@ -464,7 +479,7 @@ fn script_unpack(msg: const ScriptResult&, a: u8[>..]&, b: u8[>..]&, c: u8[>..]&
 }
 
 fn dd_scriptw_step(key: i64, wasm: const u8[:], data: const u8[:], status: i64, a: u8[>..]&, b: u8[>..]&, c: u8[>..]&) -> i64 {
-    let rc = dd_scriptw_submit(SYNC_LANE,key,wasm,data,status,0);
+    let rc = dd_scriptw_submit(SYNC_LANE,key,wasm,data,status,0,false);
     if rc != 0 { return rc; }
     let reply = qget<SyncResult>();
     script_unpack(reply.message,a,b,c);
@@ -476,6 +491,15 @@ fn dd_scriptw_poll(a: u8[>..]&, b: u8[>..]&, c: u8[>..]&) -> i64, i64 {
     if !ok { return -1, 0; }
     script_unpack(reply,a,b,c);
     return reply.lane, reply.op;
+}
+
+// Only the event loop evicts, and only between requests. The inbox orders
+// teardown before any subsequent submission, even for the same deployment.
+fn script_evict(lane: i64) {
+    if script_keys[lane] == 0 { return; }
+    script_keys[lane] = 0;
+    let evict = ScriptTask { key: SCRIPTW_EVICT, .. };
+    script_send(lane,evict);
 }
 
 fn script_shutdown() {

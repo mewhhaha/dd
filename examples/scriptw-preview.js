@@ -13,11 +13,9 @@ class Report {
   }
 }
 
-// dd restores the initialized worker between requests.
-const report = new Report();
-
 export default {
   async fetch(request) {
+    const report = new Report();
     for (const [name, amount] of await request.json()) report.add(name, amount);
     return Response.json([...report.rows()]);
   },
