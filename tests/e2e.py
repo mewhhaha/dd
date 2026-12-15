@@ -717,6 +717,12 @@ export default {
       await new Promise(resolve => setTimeout(resolve, 10));
       return Response.json([crypto.randomUUID(), cancelled, Date.now() - start]);
     }
+    if (path === "/observe") {
+      const current = tx => tx.get("requests");
+      const now = await memory.atomic(current);
+      const first = await memory.atomic(current, { idempotencyKey: "observation" });
+      return Response.json([now, first]);
+    }
     if (path === "/pair") {
       const update = tx => { const n = (tx.get("pair") ?? 0) + 1; tx.put("pair", n); return n; };
       return Response.json(await Promise.all([memory.atomic(update), memory.atomic(update)]));
@@ -768,7 +774,9 @@ export default {
             assert len(ids) == 2
             assert state("/abort") == b"8"
             assert json.loads(state("/pair")) == [1, 2]
+            assert json.loads(state("/observe")) == [8, 8]
             assert state("/once") == state("/once") == b"9"
+            assert json.loads(state("/observe")) == [9, 8]
             assert state("/profile") == b"stored"
             assert json.loads(state("/read")) == ["tea", 255, "blue", True]
 
