@@ -1,4 +1,5 @@
 import { Hono, type Context } from "hono";
+import { TrieRouter } from "hono/router/trie-router";
 import type { DdKvNamespace, DdMemoryNamespace, DdMemoryStub } from "@mewhhaha/vite-plugin-dd";
 
 type Env = {
@@ -512,7 +513,7 @@ const styles = `
   }
 `;
 
-const app = new Hono<HonoEnv>();
+const app = new Hono<HonoEnv>({ router: new TrieRouter() });
 
 app.get("/api/storefront/live", async (context) => {
   return await acceptStorefrontLiveSocket(context.req.raw, context.env, WORKER_NAME);

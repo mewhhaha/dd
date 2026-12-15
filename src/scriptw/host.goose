@@ -88,6 +88,7 @@ fn script_publish(lane: i64, op: i64, a: const u8[:], b: const u8[:], c: const u
 extern fn dd_guest_interrupt(lane: i64, expired: i64) = "dd_guest_interrupt";
 extern fn dd_guest_reset(h: i64, lane: i64, fuel: u64, pages: u64) -> i64 = "dd_guest_reset";
 extern fn dd_guest_close(lane: i64) = "dd_guest_close";
+extern fn dd_guest_prepare(lane: i64, key: i64) -> i64 = "dd_guest_prepare";
 extern fn dd_guest_open(lane: i64, key: i64, tag: u64, wasm: const u8[:]) -> i64 = "dd_guest_open";
 extern fn dd_guest_read(h: i64, op: i64, pos: u64, dst: u8[:]) -> i64 = "dd_guest_bytes";
 extern fn dd_guest_write(h: i64, op: i64, pos: u64, src: const u8[:]) -> i64 = "dd_guest_bytes";
@@ -375,15 +376,24 @@ thread_fn script_thread(lane: i64) {
         var cfg = wtype::config_untrusted_worker();
         cfg.features.stack_switching = true;
         let _init = wrt::engine_init(eng,cfg);
-        let module, err = wrt::engine_compile_module(eng,task.data[..task.code_len]);
-        // Validate against the same worker profile before either execution path.
+        var module = wrt::ModuleHandle {};
+        var err = wtype::err_ok();
         var native: i64 = 0;
-        if wtype::err_is_ok(err) && mode[..] != "0" && !eng.modules[0].has_start &&
-            eng.modules[0].memories_len == 1 && eng.modules[0].imported_tags == 0 {
-            for ex in eng.pool.exports {
-                if ex.kind == wtype::ExternalKind.Tag && wdec::mod_slice(eng.pool,ex.name) == "dd_bridge" {
-                    native = dd_guest_open(lane,key,ex.index,task.data[..task.code_len]);
-                    break;
+        if task.code_len == 0 {
+            // Submission retained a validated peer module, with a new store.
+            native = dd_guest_open(lane,key,0,"");
+            if native == 0 { err = wtype::err_new(wtype::ErrorKind.Host,"missing prepared Scriptw worker"); }
+        } else {
+            let decoded, e = wrt::engine_compile_module(eng,task.data[..task.code_len]);
+            module = decoded;
+            err = e;
+            if wtype::err_is_ok(err) && mode[..] != "0" && !eng.modules[0].has_start &&
+                eng.modules[0].memories_len == 1 && eng.modules[0].imported_tags == 0 {
+                for ex in eng.pool.exports {
+                    if ex.kind == wtype::ExternalKind.Tag && wdec::mod_slice(eng.pool,ex.name) == "dd_bridge" {
+                        native = dd_guest_open(lane,key,ex.index,task.data[..task.code_len]);
+                        break;
+                    }
                 }
             }
         }
@@ -427,7 +437,8 @@ var script_threads: i64[9] = [-1; 9];
 var script_keys: i64[9] = [0; 9];
 
 fn dd_scriptw_submit(lane: i64, key: i64, wasm: const u8[:], data: const u8[:], status: i64, deadline: i64) -> i64 {
-    if key != 0 && script_keys[lane] != key && wasm.len == 0 { return SCRIPTW_COLD; }
+    if key != 0 && script_keys[lane] != key && wasm.len == 0 &&
+        dd_guest_prepare(lane,key) == 0 { return SCRIPTW_COLD; }
     if script_threads[lane] < 0 {
         script_threads[lane] = thread_spawn(script_thread,lane);
     }

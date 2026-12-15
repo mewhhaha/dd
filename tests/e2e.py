@@ -1230,6 +1230,25 @@ export default {
                 rejected = run_cli(args.cli, priv_url, admin_token,
                                    ["deploy", "report", str(invalid), "--scriptw"], expect_ok=False)
                 assert rejected.returncode and "bundled worker" in rejected.stdout, rejected
+                # Grow past the snapshot, then allocate the same memory again.
+                # No previous request's writes or mutable globals may survive.
+                growth = tmp_path / "growth.js"
+                growth.write_text("""
+let count = 0;
+export default { async fetch(req) {
+  const size = Number(await req.text());
+  const bytes = new Uint8Array(size);
+  const old = bytes[size - 1];
+  bytes[size - 1] = 93;
+  return Response.json([++count, bytes.length, old, bytes[size - 1]]);
+}};
+""")
+                run_cli(args.cli, priv_url, admin_token,
+                        ["deploy", "growth", str(growth), "--scriptw", "--public"])
+                for size in (450000, 32, 450000, 380000, 450000):
+                    st, _, body = http_req(pub_port, "POST", "/", {"Host": "growth.example.com"},
+                                            str(size).encode())
+                    assert st == 200 and json.loads(body) == [1, size, 0, 93], (st, body)
                 print("PASS Scriptw preview: private fields, iteration, Unicode, Intl and isolated requests")
             print("PASS 10/10: deployment lifecycle, admin controls, restart and module cache eviction")
             print("\nALL 10 E2E SUITES PASSED!")

@@ -221,7 +221,7 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
         return 0;
     }
     if op == guest::SNAPSHOT {
-        if size == 0 || size > 2097152 || load(h+D_IMAGE) != 0 { return -1; }
+        if size == 0 || size > 4194304 || load(h+D_IMAGE) != 0 { return -1; }
         let image = alloc(size);
         if image == 0 { return -1; }
         native_copy(image,mem,size);
@@ -233,9 +233,18 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
         // Scriptw checks the continuation table and RNG in dd_state.
         // Also retire stores retaining native exceptions or fiber handles.
         let fibers = load(slot+FIBERS);
-        if load(h+D_IMAGE) == 0 || load(h+D_SIZE) != size || load(f+464) != 0 ||
+        let saved = load(h+D_SIZE);
+        if load(h+D_IMAGE) == 0 || saved > size || load(f+464) != 0 ||
             (fibers != 0 && load(fibers+FIBER_STATE) != 0) { return -1; }
-        native_copy(mem,load(h+D_IMAGE),size);
+        if size > saved {
+            // Scriptw uses one private memory with 64 KiB pages. Discard
+            // the grown tail so future memory.grow reads fresh zeroes,
+            // then reinstate the original bounds before the next request.
+            if load(slot+MEM_SHIFT) != 16 || advise(mem+saved,size-saved,4) != 0 ||
+                protect(mem+saved,size-saved,0) != 0 { return -1; }
+            save(f+MEM_BYTES,saved);
+        }
+        native_copy(mem,load(h+D_IMAGE),saved);
         return 0;
     }
     if len != 64 { return -1; }

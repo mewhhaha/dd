@@ -74,7 +74,7 @@ Use the default JavaScript runtime for module graphs, binary bodies, streaming, 
 
 ### Try the Scriptw Goose preview
 
-The optional server uses [Scriptw PR #57 at `8763534`](https://github.com/mewhhaha/scriptw/commit/8763534ab4fc569cc71cd439b13cbbfb599ad911) for `--scriptw` deployments. The regular server keeps `90ca824`. Both use the Goose ES VM for ordinary JavaScript deployments. The preview supports more JavaScript features, including private fields, generators, Unicode normalization and `Intl.NumberFormat`. Its compiled server module is about twice as large and fresh requests can take longer.
+The optional server uses [Scriptw PR #57 at `724d592`](https://github.com/mewhhaha/scriptw/commit/724d592d2f20510812da2e55a00d7509ed25cc04) for `--scriptw` deployments. The regular server keeps `90ca824`. Both use the Goose ES VM for ordinary JavaScript deployments. The preview supports more JavaScript features, including private fields, generators, Unicode normalization and `Intl.NumberFormat`. Its compiled server module is about twice as large and fresh requests can take longer.
 
 The build downloads and verifies the pinned archive, then applies dd's [HTTP and KV integration](src/scriptw/preview). Use separate ports and a separate data directory so the regular server never has to reload preview-only workers.
 

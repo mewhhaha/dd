@@ -26,17 +26,27 @@ function withDdHeaders(response: Response, context: DdRequestContext): Response 
   });
 }
 
-const rscPayloadScriptPattern =
-  /<script>\(self\.__FLIGHT_DATA\|\|=\[\]\)\.push\([\s\S]*?\)<\/script>/g;
+const flightStart = "<script>(self.__FLIGHT_DATA||=[]).push(";
+const flightEnd = ")</script>";
 
 function moveRscPayloadScripts(html: string): string {
-  const payloadScripts = html.match(rscPayloadScriptPattern);
-  if (!payloadScripts?.length) {
-    return html;
+  let offset = 0;
+  const content: string[] = [];
+  const scripts: string[] = [];
+  for (;;) {
+    const start = html.indexOf(flightStart, offset);
+    if (start < 0) break;
+    const end = html.indexOf(flightEnd, start + flightStart.length);
+    if (end < 0) break;
+    content.push(html.slice(offset, start));
+    offset = end + flightEnd.length;
+    scripts.push(html.slice(start, offset));
   }
+  if (!scripts.length) return html;
 
-  const htmlWithoutPayloadScripts = html.replace(rscPayloadScriptPattern, "");
-  const payload = payloadScripts.join("");
+  content.push(html.slice(offset));
+  const htmlWithoutPayloadScripts = content.join("");
+  const payload = scripts.join("");
   const bootstrapIndex = htmlWithoutPayloadScripts.indexOf('<script id="_R_">');
   if (bootstrapIndex >= 0) {
     return `${htmlWithoutPayloadScripts.slice(0, bootstrapIndex)}${payload}${htmlWithoutPayloadScripts.slice(bootstrapIndex)}`;

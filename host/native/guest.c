@@ -28,7 +28,8 @@ static pthread_once_t once = PTHREAD_ONCE_INIT;
 // Protect handle lifetimes when adopting an immutable compiled module
 // from another lane. The stores and their mutable state are always private.
 static pthread_mutex_t registry = PTHREAD_MUTEX_INITIALIZER;
-static struct { int64_t key, handle; } live[9];
+struct Guest { int64_t key, handle; uint64_t tag; };
+static struct Guest live[9], pending[9];
 
 static void load_guest(void) {
     int fd = memfd_create("dd-wtime", MFD_CLOEXEC);
@@ -56,17 +57,48 @@ static void *unexpected_import(void *ctx, void *p, size_t np, void *r, size_t nr
 }
 #endif
 
+// Reserve an independent handle before queuing a public or service call.
+// A deployment ID is unique and the peer already passed Wasm validation.
+// Retain the module under the registry lock so a concurrent lane switch
+// cannot invalidate it. Never wait for a compilation on the event loop.
+int64_t dd_guest_prepare(int64_t lane, int64_t key) {
+#ifdef DD_GUEST
+    if ((uint64_t)lane >= 9 || pthread_mutex_trylock(&registry)) return 0;
+    for (int i = 0; i < 9 && !pending[lane].handle; ++i) {
+        struct Guest peer = live[i];
+        if (peer.key != key || !peer.handle) continue;
+        int64_t h = dispatch(peer.handle, 0, peer.tag, (uintptr_t)unexpected_import, NULL, 0);
+        if (h) pending[lane] = (struct Guest){key, h, peer.tag};
+    }
+    int64_t ready = pending[lane].key == key && pending[lane].handle;
+    pthread_mutex_unlock(&registry);
+    return ready;
+#else
+    return 0;
+#endif
+}
+
 int64_t dd_guest_open(int64_t lane, int64_t key, uint64_t tag, Bytes wasm) {
 #ifdef DD_GUEST
     pthread_once(&once, load_guest);
     if (!dispatch || (uint64_t)lane >= 9) return 0;
     pthread_mutex_lock(&registry);
+    if (!wasm.len) {
+        struct Guest next = pending[lane];
+        if (!next.handle || next.key != key) {
+            pthread_mutex_unlock(&registry);
+            return 0;
+        }
+        live[lane] = next;
+        pending[lane] = (struct Guest){0};
+        pthread_mutex_unlock(&registry);
+        return next.handle;
+    }
     int64_t peer = 0;
     for (int i = 0; i < 9; ++i)
         if (live[i].key == key && live[i].handle) peer = live[i].handle;
     int64_t h = dispatch(peer, 0, tag, (uintptr_t)unexpected_import, wasm.ptr, wasm.len);
-    live[lane].key = key;
-    live[lane].handle = h;
+    live[lane] = (struct Guest){key, h, tag};
     pthread_mutex_unlock(&registry);
     return h;
 #endif

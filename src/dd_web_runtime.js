@@ -1125,7 +1125,7 @@
       else if (!headers) headers = new Headers();
       if (init && init.signal !== undefined) signal = init.signal;
       if (init && init.redirect !== undefined) redirect = String(init.redirect);
-      if (init && init.body !== undefined) {
+      if (init && init.body !== undefined && init.body !== null) {
         if (method === "GET" || method === "HEAD") throw new TypeError("Request with GET/HEAD method cannot have body.");
         const b = initBody(init.body, headers);
         bodyBytes = b.bytes;
