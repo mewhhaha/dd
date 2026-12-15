@@ -41,6 +41,9 @@ test:
 check:
   bash scripts/check_public_memory_naming.sh
   node --check src/dd_web_runtime.js
+  node --check src/dd_structured.js
+  node --check src/dd_scriptw_memory.js
+  node --check src/dd_scriptw_timers.js
   node --check src/dd_url.js
   just test
   just check-js

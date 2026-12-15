@@ -21,7 +21,9 @@ const WEB_JSON_RESPONSE: i64 = 4104;
 const WEB_WAIT: i64 = 4105;
 const WEB_TEXT: i64 = 4106;
 const WEB_JSON: i64 = 4107;
-const WEB_KV: i64 = 4108; // get, put and delete for each binding in order
+const WEB_DELAY: i64 = 4108;
+const WEB_UUID: i64 = 4109;
+const WEB_STORAGE: i64 = 4110; // three method slots per binding
 
 struct WebRealm {
     headers: i64 = -1,
@@ -72,6 +74,13 @@ fn web_install(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
         w_def_builtin(b, wm, rt, m, 1, "json", WEB_JSON, 0);
     }
 
+    w_def_builtin(b, wm, rt, m, 0, "__dd_delay", WEB_DELAY, 1);
+    w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_i32_wrap_i64(b); w_local_set(b, 1);
+    w_def_builtin(b, wm, rt, m, 1, "randomUUID", WEB_UUID, 0);
+    w_local_get(b, 0); w_push_static_str(b, wm, rt, m, "crypto");
+    w_local_get(b, 1); w_i64_extend_i32_u(b); w_i64_const(b, TAG_OBJ); w_i64_or(b);
+    w_i32_const(b, PDF_DEFAULT); w_call(b, rt.fn_prop_def_raw);
+
     // A worker instance starts each request with the initialized snapshot.
     web.pending = wm_add_global_i64(wm, true, JS_UNDEF);
     w_i32_const(b, 2); w_call(b, rt.fn_new_arr); w_global_set(b, web.pending);
@@ -86,9 +95,13 @@ fn web_install(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
     w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_global_set(b, web.env);
     for i in m.dd_bindings.len {
         w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_i32_wrap_i64(b); w_local_set(b, 1);
-        w_def_builtin(b, wm, rt, m, 1, "get", WEB_KV + i * 3, 1);
-        w_def_builtin(b, wm, rt, m, 1, "put", WEB_KV + i * 3 + 1, 2);
-        w_def_builtin(b, wm, rt, m, 1, "delete", WEB_KV + i * 3 + 2, 1);
+        if m.dd_memory[i] {
+            w_def_builtin(b, wm, rt, m, 1, "call", WEB_STORAGE + i * 3, 2);
+        } else {
+            w_def_builtin(b, wm, rt, m, 1, "get", WEB_STORAGE + i * 3, 1);
+            w_def_builtin(b, wm, rt, m, 1, "put", WEB_STORAGE + i * 3 + 1, 2);
+            w_def_builtin(b, wm, rt, m, 1, "delete", WEB_STORAGE + i * 3 + 2, 1);
+        }
         w_global_get(b, web.env); w_i32_wrap_i64(b);
         w_push_static_str_atom(b, wm, rt, m, m.dd_bindings[i]);
         w_local_get(b, 1); w_i64_extend_i32_u(b); w_i64_const(b, TAG_OBJ); w_i64_or(b);
@@ -338,13 +351,52 @@ fn emit_messages(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, web: cons
     w_end(b);
 }
 
-// Suspend with the operation and three (pointer, length) pairs. The binding
-// is a compiler-owned static string. Key and value follow JS String coercion.
+// Suspend with an operation and three string slices in locals 12..14.
+// The binding is a compiler-owned static string. Local 9 receives the
+// status or byte count when the host resumes this invocation.
+fn web_suspend(b: u8[>..]&, rt: const RtPlan&) {
+    w_local_get(b, 7);
+    for i in 3 {
+        w_local_get(b, 12 + i); w_i32_wrap_i64(b); w_local_tee(b, 8);
+        w_i32_const(b, 8); w_i32_add(b);
+        w_local_get(b, 8); w_i32_load(b, 0);
+    }
+    w_suspend(b, rt.tag_dd_bridge); w_local_set(b, 9);
+}
+
+fn web_reply(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
+    w_local_get(b, 9); w_if(b, WT_I64);
+        w_local_get(b, 9); w_call(b, rt.fn_alloc); w_local_tee(b, 8);
+        w_local_get(b, 9); w_call(b, rt.imp_dd_bridge_read);
+        w_local_get(b, 8); w_local_get(b, 9); w_call(b, rt.fn_str_alloc);
+    w_else(b); w_push_static_str(b, wm, rt, m, ""); w_end(b);
+}
+
+// Memory's public async method owns the promise. Keep its private calls
+// synchronous inside the guest so no other JS job can enter the same
+// invocation between snapshot and commit. SQLite still runs asynchronously.
+fn emit_web_memory(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
+    for i in m.dd_bindings.len {
+        if !m.dd_memory[i] { continue; }
+        w_bi_case(b, WEB_STORAGE + i * 3);
+            w_push_static_str_atom(b, wm, rt, m, m.dd_bindings[i]); w_local_set(b, 12);
+            w_bi_arg(b, 0); w_call(b, rt.fn_to_str); w_local_set(b, 13);
+            w_bi_arg(b, 1); w_call(b, rt.fn_to_str); w_local_set(b, 14);
+            w_i32_const(b, 4); w_local_set(b, 7);
+            web_suspend(b, rt);
+            w_local_get(b, 9); w_i32_const(b, 0); w_i32_lt_s(b);
+            w_if(b, WT_VOID); web_error(b, wm, rt, m, "Memory operation failed"); w_end(b);
+            web_reply(b, wm, rt, m); w_return(b);
+        w_end(b);
+    }
+}
+
 fn emit_web_kv(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
-    w_local_get(b, 0); w_i32_const(b, WEB_KV); w_i32_sub(b); w_local_tee(b, 6);
+    w_local_get(b, 0); w_i32_const(b, WEB_STORAGE); w_i32_sub(b); w_local_tee(b, 6);
     w_i32_const(b, 3); w_i32_rem_u(b); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 7);
     w_local_get(b, 6); w_i32_const(b, 3); w_i32_div_u(b); w_local_set(b, 6);
     for i in m.dd_bindings.len {
+        if m.dd_memory[i] { continue; }
         w_local_get(b, 6); w_i32_const(b, i); w_i32_eq(b);
         w_if(b, WT_VOID);
             w_push_static_str_atom(b, wm, rt, m, m.dd_bindings[i]); w_local_set(b, 12);
@@ -354,23 +406,13 @@ fn emit_web_kv(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
     w_local_get(b, 7); w_i32_const(b, 2); w_i32_eq(b);
     w_if(b, WT_I64); w_bi_arg(b, 1); w_call(b, rt.fn_to_str);
     w_else(b); w_push_static_str(b, wm, rt, m, ""); w_end(b); w_local_set(b, 14);
-    w_local_get(b, 7);
-    for i in 3 {
-        w_local_get(b, 12 + i); w_i32_wrap_i64(b); w_local_tee(b, 8);
-        w_i32_const(b, 8); w_i32_add(b);
-        w_local_get(b, 8); w_i32_load(b, 0);
-    }
-    w_suspend(b, rt.tag_dd_bridge); w_local_set(b, 9);
+    web_suspend(b, rt);
     w_local_get(b, 7); w_i32_const(b, 1); w_i32_eq(b);
     w_if(b, WT_I64);
         w_local_get(b, 9); w_i32_const(b, 0); w_i32_lt_s(b);
         w_if(b, WT_I64); w_i64_const(b, JS_NULL);
         w_else(b);
-            w_local_get(b, 9); w_if(b, WT_I64);
-                w_local_get(b, 9); w_call(b, rt.fn_alloc); w_local_tee(b, 8);
-                w_local_get(b, 9); w_call(b, rt.imp_dd_bridge_read);
-                w_local_get(b, 8); w_local_get(b, 9); w_call(b, rt.fn_str_alloc);
-            w_else(b); w_push_static_str(b, wm, rt, m, ""); w_end(b);
+            web_reply(b, wm, rt, m);
         w_end(b);
     w_else(b);
         w_local_get(b, 9); w_i32_const(b, -4); w_i32_ne(b);
@@ -397,6 +439,22 @@ fn emit_web_methods(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm
         w_i64_const(b, JS_UNDEF); w_return(b);
     w_end(b);
 
+    w_bi_case(b, WEB_DELAY);
+        w_i32_const(b, 0);
+        w_bi_arg(b, 0); w_call(b, rt.fn_to_num); w_i32_trunc_sat_f64_u(b);
+        for _ in 5 { w_i32_const(b, 0); }
+        w_suspend(b, rt.tag_dd_bridge);
+        w_if(b, WT_VOID); web_error(b, wm, rt, m, "Timer unavailable on this lane"); w_end(b);
+        w_i64_const(b, JS_UNDEF); w_return(b);
+    w_end(b);
+    w_bi_case(b, WEB_UUID);
+        w_i32_const(b, 5);
+        for _ in 6 { w_i32_const(b, 0); }
+        w_suspend(b, rt.tag_dd_bridge); w_local_set(b, 9);
+        web_reply(b, wm, rt, m); w_return(b);
+    w_end(b);
+    emit_web_memory(b, wm, rt, m);
+
     // Async methods must reject on errors, including conversion and parse
     // errors thrown before a KV suspension or the caller's first await.
     w_global_get(b, rt.g_arg_sp); w_local_set(b, 11);
@@ -419,15 +477,22 @@ fn emit_web_methods(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm
     wm_set_func_body(wm, rt.fn_web, 7, 8, 0, b[..]);
 }
 
-// The host only resumes KV operations. Once the job queue is empty, a
+// The host resumes storage operations. Once the job queue is empty, a
 // promise with no producer left cannot settle in this request.
 fn web_await(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, loc: i64) {
     w_is_objlike_local(b, loc);
     w_if(b, WT_VOID);
         w_local_get(b, loc); w_i32_wrap_i64(b); w_i32_load(b, 0); w_i32_const(b, OK_PROMISE); w_i32_eq(b);
         w_if(b, WT_VOID);
-            w_local_get(b, loc); w_i32_wrap_i64(b); w_i32_load(b, 24); w_i32_eqz(b);
-            w_if(b, WT_VOID); web_error(b, wm, rt, m, "Scriptw fetch did not settle"); w_end(b);
+            w_block(b, WT_VOID); w_loop(b, WT_VOID);
+                w_local_get(b, loc); w_i32_wrap_i64(b); w_i32_load(b, 24); w_br_if(b, 1);
+                w_push_static_str(b, wm, rt, m, "__dd_runTimer"); w_call(b, rt.fn_global_get);
+                w_i64_const(b, JS_UNDEF); w_global_get(b, rt.g_arg_sp); w_i32_const(b, 0); w_i64_const(b, JS_UNDEF);
+                w_call(b, rt.fn_call); w_i64_const(b, JS_TRUE); w_i64_ne(b);
+                w_if(b, WT_VOID); web_error(b, wm, rt, m, "Scriptw fetch did not settle"); w_end(b);
+                drain_jobs(b, rt);
+                w_br(b, 0);
+            w_end(b); w_end(b);
             w_local_get(b, loc); w_call(b, rt.fn_await); w_local_set(b, loc);
         w_end(b);
     w_end(b);
@@ -443,8 +508,25 @@ fn emit_worker_fetch(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebReal
     // 0..1 = input frame, 2 = length then sp, 3 = task index,
     // 4 = request, 5 = headers, 6 = handler, 7 = response, 8..9 = scratch.
     emit_http_request(b, wm, rt, m, web);
+    // Construct stubs in the isolated request realm. The factory receives
+    // only the method for this binding, never a caller-selected worker name.
+    for i in m.dd_bindings.len {
+        if !m.dd_memory[i] { continue; }
+        w_global_get(b, rt.g_arg_sp); w_local_set(b, 2);
+        w_local_get(b, 2); w_global_get(b, web.env);
+        w_push_static_str_atom(b, wm, rt, m, m.dd_bindings[i]); w_call(b, rt.fn_prop_get); w_i64_store(b, 0);
+        w_local_get(b, 2); w_i32_const(b, 8); w_i32_add(b); w_global_set(b, rt.g_arg_sp);
+        w_push_static_str(b, wm, rt, m, "__dd_makeMemory"); w_call(b, rt.fn_global_get);
+        w_i64_const(b, JS_UNDEF); w_local_get(b, 2); w_i32_const(b, 1); w_i64_const(b, JS_UNDEF);
+        w_call(b, rt.fn_call); w_local_set(b, 7);
+        w_local_get(b, 2); w_global_set(b, rt.g_arg_sp);
+        w_global_get(b, web.env); w_i32_wrap_i64(b); w_push_static_str_atom(b, wm, rt, m, m.dd_bindings[i]);
+        w_local_get(b, 7); w_i32_const(b, PDF_DEFAULT); w_call(b, rt.fn_prop_def_raw);
+    }
     w_push_static_str(b, wm, rt, m, "__dd_handler"); w_call(b, rt.fn_global_get); w_local_set(b, 6);
-    web_get(b, wm, rt, m, 6, "fetch");
+    w_local_get(b, 3); w_if(b, WT_I64);
+        w_push_static_str(b, wm, rt, m, "__dd_wake"); w_call(b, rt.fn_global_get);
+    w_else(b); web_get(b, wm, rt, m, 6, "fetch"); w_end(b);
     w_global_get(b, rt.g_arg_sp); w_local_tee(b, 2); w_local_get(b, 4); w_i64_store(b, 0);
     w_local_get(b, 2); w_global_get(b, web.env); w_i64_store(b, 8);
     w_local_get(b, 2); w_global_get(b, web.context); w_i64_store(b, 16);

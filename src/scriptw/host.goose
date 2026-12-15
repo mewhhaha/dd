@@ -1,8 +1,10 @@
 // Each lane owns its wtime engine. A suspended job waits on the same inbox
-// for its KV reply. Only the server thread has access to worker bindings.
+// for its storage reply. Only the server thread has access to worker bindings.
 import std;
 import binary;
 import guest.abi;
+import dd_crypto;
+import dd_common;
 import os;
 import runtime.notify;
 import runtime.executor;
@@ -198,7 +200,7 @@ fn script_native_call(s: wrt::Store&, io: ScriptIO&, op: i64, a: u64, b: u64) ->
     var words: u64[8] = [0;8];
     words[0] = s.fuel_remaining;
     var event = dd_guest_step(io.native,op,a,b,words);
-    while event > 0 && event < guest::KV {
+    while event > 0 && event < guest::BRIDGE {
         let n = if event == 1 { 4 } else if event == 2 { 1 } else if event == 3 { 3 } else { 2 };
         for i in n { s.stack.push(wtype::val_u64(words[1+i])); }
         let e = script_host(s,io,wrt::HOST_GOOSE,event as u32);
@@ -210,7 +212,7 @@ fn script_native_call(s: wrt::Store&, io: ScriptIO&, op: i64, a: u64, b: u64) ->
     if event < 0 { return wrt::host_error("Scriptw native execution trapped"); }
     s.fuel_remaining = words[0];
     s.last_results.clear();
-    if event == guest::KV {
+    if event == guest::BRIDGE {
         for i in 7 { s.last_results.push(wtype::val_u32(words[i+1] as! u32)); }
         return wrt::RunOutcome { kind: wrt::OutcomeKind.Suspended, results_len: 7, .. };
     }
@@ -238,26 +240,40 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
     }
     let pos = r.results_start;
     let op = wtype::val_as_u32(s.last_results[pos]);
-    if op < 1 || op > 3 { return wrt::host_error("invalid Scriptw operation"); }
-    var buf: u8[>..] = [];
-    var ends: i64[3] = [0; 3];
-    for i in 3 {
-        let ptr = wtype::val_as_u32(s.last_results[pos+1+i*2]);
-        let len = wtype::val_as_u32(s.last_results[pos+2+i*2]);
-        let e = script_read(s,io,ptr,len,buf);
-        if !wtype::err_is_ok(e) { return wrt::stack_result(e); }
-        ends[i] = buf.len;
-    }
-    if executor::expired(io.deadline) { return wrt::host_error("Scriptw deadline exceeded"); }
-    if lane != SYNC_LANE { executor::release(); }
-    script_publish(lane,op,buf[..ends[0]],buf[ends[0]..ends[1]],buf[ends[1]..]);
-    let reply = script_receive(lane);
-    if lane != SYNC_LANE { executor::acquire(); }
-    if executor::expired(io.deadline) { return wrt::host_error("Scriptw deadline exceeded"); }
-    if reply.key != 0 { return wrt::host_error("unexpected Scriptw reply"); }
+    if op > 5 { return wrt::host_error("invalid Scriptw operation"); }
     io.reply.clear();
-    io.reply.append(reply.data);
-    let status = if reply.status == 0 { reply.data.len } else { reply.status };
+    var status: i64 = 0;
+    if op == 5 {
+        // Randomness is local to this lane and prevents response reuse.
+        io.clock = true;
+        if !try_uuid_v4(io.reply) { return wrt::host_error("random bytes unavailable"); }
+        status = io.reply.len;
+    } else {
+        var buf: u8[>..] = [];
+        var ends: i64[3] = [0; 3];
+        if op == 0 {
+            put_u32_le(buf, wtype::val_as_u32(s.last_results[pos+1]));
+            ends[0] = buf.len;
+            ends[1] = buf.len;
+        } else {
+            for i in 3 {
+                let ptr = wtype::val_as_u32(s.last_results[pos+1+i*2]);
+                let len = wtype::val_as_u32(s.last_results[pos+2+i*2]);
+                let e = script_read(s,io,ptr,len,buf);
+                if !wtype::err_is_ok(e) { return wrt::stack_result(e); }
+                ends[i] = buf.len;
+            }
+        }
+        if executor::expired(io.deadline) { return wrt::host_error("Scriptw deadline exceeded"); }
+        if lane != SYNC_LANE { executor::release(); }
+        script_publish(lane,op,buf[..ends[0]],buf[ends[0]..ends[1]],buf[ends[1]..]);
+        let reply = script_receive(lane);
+        if lane != SYNC_LANE { executor::acquire(); }
+        if executor::expired(io.deadline) { return wrt::host_error("Scriptw deadline exceeded"); }
+        if reply.key != 0 { return wrt::host_error("unexpected Scriptw reply"); }
+        io.reply.append(reply.data);
+        status = if reply.status == 0 { reply.data.len } else { reply.status };
+    }
     if io.native != 0 { return script_native_call(s,io,guest::RESUME,status as! u32,0); }
     s.stack.push(wtype::val_i32(status as! i32));
     var event = wrt::RunOutcome {};

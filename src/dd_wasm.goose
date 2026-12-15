@@ -17,6 +17,8 @@ import scriptw.host;
 import scriptw.compiler;
 import scriptw.model;
 
+const STRUCTURED_JS: const u8[:] = embed_file("dd_structured.js");
+const MEMORY_JS: const u8[:] = embed_file("dd_scriptw_memory.js");
 const URL_JS: const u8[:] = embed_file("dd_url.js");
 var g_pool_wasm = wdec::Module {};
 var g_wtime = wrt::Engine { pool: g_pool_wasm, .. };
@@ -92,7 +94,11 @@ fn scriptw_compile(source: const u8[:], bindings: const u8[:], bytes: u8[>..]&, 
     sw::model_init(model);
     // Binding names are compiler data. They never enter the JS source.
     var pos: i64 = 0;
+    var memory = false;
     while pos < bindings.len {
+        model.dd_memory.push(bindings[pos] == 1);
+        if bindings[pos] == 1 { memory = true; }
+        pos += 1;
         let n: i64 = get_u32_le(bindings, pos);
         pos += 4;
         let name = sw::model_intern(model, bindings[pos..pos + n]);
@@ -100,6 +106,11 @@ fn scriptw_compile(source: const u8[:], bindings: const u8[:], bytes: u8[>..]&, 
         pos += n;
     }
     model.src.append(URL_JS);
+    model.src.append(embed_file("dd_scriptw_timers.js"));
+    if memory {
+        model.src.append(STRUCTURED_JS);
+        model.src.append(MEMORY_JS);
+    }
     model.src.push('\n');
     model.source_start = model.src.len;
     model.src.append(source);
@@ -236,9 +247,27 @@ fn scriptw_run(module_key: i64, wasm: const u8[:], worker: i64, request: const u
         if !scriptw_rebuild(worker, code, err) { return false; }
         op = dd_scriptw_step(module_key, code[..], request, 0, arg, key, value);
     }
+    var expected: i64 = -1;
+    var lease: u8[>..] = [];
     while op >= 0 {
         reply.clear();
-        let rc = rt_scriptw_kv(worker, op as! i32, arg[..], key[..], value[..], reply);
+        var rc: i32 = -3;
+        if op == 4 && rt_scriptw_bound(worker, arg[..], true) {
+            let w = g_rt.workers[worker];
+            var id: u8[>..] = [];
+            put_bytes_u32(id, arg[..]);
+            id.append(key[..]);
+            if (expected < 0 || id[..] == lease[..]) && memory_step(g_storage,
+                g_rt.str_buf[w.name_off..w.name_off + w.name_len], arg[..], key[..], value[..], expected, reply) {
+                scriptw_memory_reply(g_rt.str_buf[w.name_off..w.name_off + w.name_len], arg[..], key[..],
+                    expected, reply, g_rt.ws_pending_conn >= 0);
+                rc = 0;
+                lease.clear();
+                if expected >= 0 { lease.append(id[..]); }
+            }
+        } else if op >= 1 && op <= 3 {
+            rc = rt_scriptw_kv(worker, op as! i32, arg[..], key[..], value[..], reply);
+        }
         arg.clear();
         key.clear();
         value.clear();

@@ -34,7 +34,8 @@ fn check_batch(db: i64, shard: i64, floor: i64) -> bool {
     tcp::watch(poll, tcp::completion_fd(), false);
     if dd_db_submit(db, shard, 1, batch[..]) != 0 || tcp::wait(poll, 5000) <= 0 { return false; }
     var out: u8[>..] = [];
-    if dd_db_poll(out) != -2 - shard { return false; }
+    var memory = MemoryResult {};
+    if dd_db_poll(out, memory) != -2 - shard { return false; }
     var res = SqlResult {};
     sqlp_reset(p);
     if !sql_query(db, "SELECT version FROM state_floor WHERE singleton = 1", p, res)

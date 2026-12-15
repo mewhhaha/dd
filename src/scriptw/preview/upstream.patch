@@ -36,11 +36,12 @@
      }
 --- a/model.goose
 +++ b/model.goose
-@@ -133,4 +133,6 @@
+@@ -133,4 +133,7 @@
      atoms: AtomInfo[>..] = [],
      atom_buckets: i64[>..] = [],
 +    source_start: i64 = 0,
 +    dd_bindings: i64[>..] = [],
++    dd_memory: bool[>..] = [],
      diags: Diagnostic[>..] = [],
      diag_bytes: u8[>..] = [],
 @@ -296,5 +298,5 @@

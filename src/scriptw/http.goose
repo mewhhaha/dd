@@ -29,7 +29,7 @@ fn http_read_field(b: u8[>..]&, rt: const RtPlan&) {
 // emit_worker_fetch, with 4 = request, 5 = headers, 8 = field, 9 = pairs.
 fn emit_http_request(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm&) {
     w_local_get(b, 1); w_i32_const(b, 13); w_i32_ge_u(b); http_require(b);
-    w_local_get(b, 0); w_i32_load8_u(b, 0); w_i32_eqz(b); http_require(b);
+    w_local_get(b, 0); w_i32_load8_u(b, 0); w_local_tee(b, 3); w_i32_const(b, 1); w_i32_le_u(b); http_require(b);
     w_local_get(b, 0); w_local_get(b, 1); w_i32_add(b); w_local_set(b, 1);
     w_local_get(b, 0); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 0);
     w_global_get(b, web.request); w_call(b, rt.fn_new_obj); w_local_set(b, 4);

@@ -234,8 +234,12 @@ fn constant_time_eq(a: const u8[:], b: const u8[:]) -> bool {
 }
 
 fn uuid_v4(out: u8[>..]&) {
+    assert(try_uuid_v4(out));
+}
+
+fn try_uuid_v4(out: u8[>..]&) -> bool {
     var raw: u8[16] = [0; 16];
-    let _ok = random_bytes(raw[..]);
+    if !random_bytes(raw[..]) { return false; }
     raw[6] = (raw[6] & 0x0f) | 0x40;
     raw[8] = (raw[8] & 0x3f) | 0x80;
     for i in 16 {
@@ -245,6 +249,7 @@ fn uuid_v4(out: u8[>..]&) {
         out.push(HEX_LOWER[(raw[i] >> 4) & 0x0f]);
         out.push(HEX_LOWER[raw[i] & 0x0f]);
     }
+    return true;
 }
 
 fn random_token_b64url(out: u8[>..]&) {

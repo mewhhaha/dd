@@ -111,6 +111,7 @@ const ATOM_AGGREGATE_ERROR: i64 = 74;
 root struct Model {
     source_start: i64 = 0,
     dd_bindings: i64[>..] = [],
+    dd_memory: bool[>..] = [],
     src: u8[>..] = [],
     str_bytes: u8[>..] = [],
     atoms: AtomInfo[>..] = [],

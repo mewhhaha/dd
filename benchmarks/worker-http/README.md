@@ -30,7 +30,30 @@ The standard workload repeats identical requests. Goose can reuse a deterministi
 
 To compare execution threads, run the eight-connection command with `DD_SCRIPTW_THREADS=1`, then with `DD_SCRIPTW_THREADS=2` or higher. One thread keeps grouped commits enabled and gives a baseline for thread scheduling overhead. The private metrics `dd_scriptw_parallel_requests` and `dd_kv_group_commits` show whether the server grouped requests and writes.
 
-To isolate storage, run `./build.sh storage-bench && ./out/dd_storage_bench`. This measures elapsed time for checked reads, individual writes and groups of eight writes to one 32-byte value in an in-memory Turso database, including the Goose storage layer and host calls. Untimed checks verify that a failed group rolls back and that a writer with a stale version can still advance the persisted floor and publish its update.
+To isolate storage, run `./build.sh storage-bench && ./out/dd_storage_bench`. This measures elapsed time for checked reads, individual writes and groups of eight writes to one 32-byte value in an in-memory SQLite database, including the Goose storage layer and host calls. Untimed checks verify that a failed group rolls back and that a writer with a stale version can still advance the persisted floor and publish its update.
+
+## Stateful Hono cart
+
+Use the preview compiler and the repository’s installed Hono dependency. The following commands use Bun to bundle the existing TypeScript storefront. The last step spells the default export as an expression, which dd’s single-module loader requires.
+
+```sh
+./build.sh scriptw-preview
+mkdir -p out/bench
+bun build examples/vite-hono/src/worker.ts --target browser --format esm --outfile out/bench/bundle.js
+python3 - <<'PYTHON'
+from pathlib import Path
+bundle = Path("out/bench/bundle.js").read_text()
+prefix, marker, end = bundle.rpartition("export {")
+assert marker and end.split() == ["worker_default", "as", "default", "};"]
+Path("out/bench/store.js").write_text(prefix + "export default worker_default;\n")
+PYTHON
+DD_SCRIPTW_NATIVE=required python3 -B benchmarks/worker-http/compare-goose.py \
+  --baseline-server /path/to/dd-server-linux-x64 --baseline-cli /path/to/dd-cli-linux-x64 \
+  --server out/dd_server_scriptw --hono-worker out/bench/store.js --directory "$PWD/out/bench" \
+  --pause-ms 3 --connections 1 --rounds 5 --requests 20
+```
+
+The runner deploys the same bundle to both servers with `EXAMPLE_MEMORY` and `STORE_DB`. It keeps one session cookie per server, warms up with five requests, then rotates server order each round. Each `GET /api/cart` must render an empty cart and advance `x-memory-count` by exactly one. This includes framework routing, a timer, KV catalog reads, Memory transactions and HTML rendering. It does not measure checkout or streaming.
 
 ## Historical Rust dd and workerd comparison
 

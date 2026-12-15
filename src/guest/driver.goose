@@ -146,7 +146,7 @@ fn dd_enter(h: u64, slot: u64, f: u64, words: u64, resume: u64) -> i64 {
         var payload: u8[>..] = [];
         if !wwasi::fiber_data(parked,payload) || payload.len < 64 { return 1; }
         copy_out(words+8,payload[8..64]);
-        save(h+D_RESUME,guest::KV as u64);
+        save(h+D_RESUME,guest::BRIDGE as u64);
         return 0;
     }
     return status;
@@ -233,16 +233,24 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
         // Scriptw checks the continuation table and RNG in dd_state.
         // Also retire stores retaining native exceptions or fiber handles.
         let fibers = load(slot+FIBERS);
-        if load(h+D_IMAGE) == 0 || load(h+D_SIZE) != size || load(f+464) != 0 ||
+        let saved = load(h+D_SIZE);
+        if load(h+D_IMAGE) == 0 || saved > size || load(f+464) != 0 ||
             (fibers != 0 && load(fibers+FIBER_STATE) != 0) { return -1; }
-        native_copy(mem,load(h+D_IMAGE),size);
+        if size > saved {
+            // As in wtime's recycle_memory, this is a private anonymous
+            // mapping. Discard grown pages before restoring the protection
+            // boundary so a subsequent memory.grow only sees zeroes.
+            if advise(mem+saved,size-saved,4) != 0 || protect(mem+saved,size-saved,0) != 0 { return -1; }
+            save(f+MEM_BYTES,saved);
+        }
+        native_copy(mem,load(h+D_IMAGE),saved);
         return 0;
     }
     if len != 64 { return -1; }
     if op == guest::RESUME {
         let event = load(h+D_RESUME);
         if event == 0 { return -1; }
-        if event == guest::KV { save(load(f+488)+8,a); }
+        if event == guest::BRIDGE { save(load(f+488)+8,a); }
         save(h+D_RESUME,0);
         save(f+336,0);
     } else {
@@ -254,7 +262,9 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
         if !dd_start(h,f,name,np,a,b,fuel) { return -1; }
     }
     var status = dd_enter(h,slot,f,data,if op == guest::RESUME { 1 } else { 0 });
-    if status < 0 || load(h+D_ROOT) != 0xffffffffffffffff {
+    // A second host yield before another stack switch leaves the saved
+    // fiber chain intact (for example bridge_read after a storage reply).
+    if load(h+D_RESUME) == 0 && (status < 0 || load(h+D_ROOT) != 0xffffffffffffffff) {
         status = dd_drive(h,slot,f,data,status);
     }
     let left = load(f+232);

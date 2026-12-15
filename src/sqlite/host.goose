@@ -1,7 +1,6 @@
 import std;
 import os;
 import dd_common;
-import runtime.notify;
 
 extern fn sql_open(path: const u8[:]) -> i64 = "sql_open";
 extern fn dd_db_close(db: i64) = "dd_db_close";
@@ -118,11 +117,7 @@ fn dd_db_open(path: const u8[:]) -> i64 {
     return db;
 }
 
-struct SqlJob { db: i64, token: i64, write: bool, batch: u8[>..] }
-struct SqlDone { token: i64, data: u8[>..] }
-
-fn db_batch(job: const SqlJob&, out: u8[>..]&) -> bool {
-    let data = job.batch[..];
+fn db_batch(db: i64, write: bool, data: const u8[:], out: u8[>..]&) -> bool {
     var pos: i64 = 0;
     while pos < data.len {
         if pos + 4 > data.len { return false; }
@@ -136,63 +131,15 @@ fn db_batch(job: const SqlJob&, out: u8[>..]&) -> bool {
         if pos + size > data.len { return false; }
         let params = data[pos..pos+size];
         pos += size;
-        if job.write && pos < data.len {
-            if dd_db_exec(job.db, sql, params) != 1 { return false; }
+        if write && pos < data.len {
+            if dd_db_exec(db, sql, params) != 1 { return false; }
         } else {
             let mark = out.len;
             put_u32_le(out, 0);
-            if dd_db_query(job.db, sql, params, out) < 0 { return false; }
+            if dd_db_query(db, sql, params, out) < 0 { return false; }
             let len = out.len - mark - 4;
             for i in 4 { out[mark+i] = (len >> (8*i)) as! u8; }
         }
     }
     return pos > 0;
-}
-
-// A shard remains busy until its completion is consumed by the event loop.
-// All operations in a write job are acknowledged together after COMMIT.
-thread_fn sql_worker() {
-    loop {
-        let job = qget<SqlJob>();
-        if job.db == 0 { return; }
-        var rows: u8[>..] = [];
-        var ok = !job.write || dd_db_exec(job.db, "BEGIN IMMEDIATE", "") >= 0;
-        if ok {
-            ok = db_batch(job, rows);
-            if job.write {
-                if ok { ok = dd_db_exec(job.db, "COMMIT", "") >= 0; }
-                if !ok { let _ = dd_db_exec(job.db, "ROLLBACK", ""); }
-            }
-        }
-        if !ok { rows.clear(); }
-        let token = if ok { job.token } else { -2 - job.token };
-        assert(qput(SqlDone { token, copy(rows) }));
-        dd_notify();
-    }
-}
-
-var db_threads: i64[>..] = [];
-
-fn dd_db_submit(db: i64, token: i64, write: i64, batch: const u8[:]) -> i64 {
-    if db_threads.len == 0 {
-        qlimit<SqlJob>(8);
-        qlimit<SqlDone>(8);
-        for _ in 4 { db_threads.push(thread_spawn(sql_worker)); }
-    }
-    var owned: u8[>..] = [];
-    owned.append(batch);
-    return if qput(SqlJob { db, token, write != 0, copy(owned) }) { 0 } else { -1 };
-}
-
-fn dd_db_poll(out: u8[>..]&) -> i64 {
-    let done, ok = qpoll<SqlDone>();
-    if !ok { return -1; }
-    out.append(done.data);
-    return done.token;
-}
-
-fn db_drain_workers() {
-    for _ in db_threads { assert(qput(SqlJob { 0, 0, false, [] })); }
-    for tid in db_threads { thread_wait(tid); }
-    db_threads.clear();
 }

@@ -18,7 +18,7 @@ from run import EXPECTED, WORKER, port
 
 
 @contextmanager
-def serve(server, cli, scriptw, directory, connections, distinct=False):
+def serve(server, cli, scriptw, directory, connections, distinct=False, hono=None):
     public, private = port(), port()
     while private == public:
         private = port()
@@ -42,12 +42,15 @@ def serve(server, cli, scriptw, directory, connections, distinct=False):
                         raise
                     time.sleep(0.05)
             store = WORKER.with_name("kv-shards.js" if distinct else "kv.js")
-            for name, file in [("hello", WORKER), ("store", store)]:
+            workers = [("cart", hono)] if hono else [("hello", WORKER), ("store", store)]
+            for name, file in workers:
                 shutil.copy(file, work)
                 cmd = [cli.resolve(), "--server", f"http://127.0.0.1:{private}",
                        "deploy", name, file.name, "--public"]
                 if name == "store":
                     cmd.extend(["--kv-binding", "STORE"])
+                if name == "cart":
+                    cmd.extend(["--memory-binding", "EXAMPLE_MEMORY", "--kv-binding", "STORE_DB"])
                 if scriptw:
                     cmd.append("--scriptw")
                 subprocess.run(cmd, check=True, timeout=60, cwd=work, env=env,
@@ -99,6 +102,31 @@ def request(clients, path, expected, count=1, *, distinct=False, sequence=None):
             send(i % width)
 
 
+class Cart:
+    """One shopper per server. Verify that every request committed exactly once."""
+
+    def __init__(self):
+        self.count = 0
+        self.headers = {"Host": "cart.example.com"}
+
+    def fetch(self, client):
+        self.count += 1
+        self.headers["X-Request-ID"] = str(self.count)
+        client.request("GET", "/api/cart", headers=self.headers)
+        response = client.getresponse()
+        body = response.read()
+        if response.status != 200 or b"No prints selected" not in body:
+            raise ValueError(f"cart returned {response.status}, {body[:160]!r}")
+        observed = response.getheader("x-memory-count")
+        if observed != str(self.count):
+            raise ValueError(f"expected Memory counter {self.count}, got {observed}")
+        if self.count == 1:
+            cookie = response.getheader("set-cookie")
+            if not cookie or not cookie.startswith("dd_storefront_session="):
+                raise ValueError("missing storefront session")
+            self.headers["Cookie"] = cookie.split(";", 1)[0]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-server", required=True, type=Path)
@@ -118,7 +146,10 @@ def main():
                         help="send a unique header on every request to measure result reuse misses")
     parser.add_argument("--distinct-keys", action="store_true",
                         help="run KV routes with one key on a separate Goose shard per connection")
+    parser.add_argument("--hono-worker", type=Path, help="bundled examples/vite-hono worker for a paced cart comparison")
     args = parser.parse_args()
+    if args.hono_worker and (args.pause_ms <= 0 or args.distinct_keys):
+        parser.error("the Hono cart requires --pause-ms and its own fixed bindings")
     if args.pause_ms < 0 or (args.pause_ms and args.connections != 1):
         parser.error("paced measurements require one connection and a positive pause")
     if args.distinct_keys and (args.connections > len(KEYS) or args.writes < args.connections):
@@ -130,22 +161,33 @@ def main():
     if args.previous_goose:
         builds.append(("previous", args.previous_goose, args.cli, not args.default_runtime))
 
+    carts = {name: Cart() for name, *_ in builds} if args.hono_worker else {}
+
     def run(name, clients, path, expected, count):
+        if carts:
+            for _ in range(count):
+                carts[name].fetch(clients[0])
+            return
         request(clients, path, expected, count, distinct=args.distinct_keys,
                 sequence=sequences[name])
 
     with ExitStack() as stack:
-        servers = [(name, *stack.enter_context(serve(server, cli, scriptw, args.directory, args.connections, args.distinct_keys)))
+        servers = [(name, *stack.enter_context(serve(server, cli, scriptw, args.directory, args.connections, args.distinct_keys, args.hono_worker)))
                    for name, server, cli, scriptw in builds]
         sequences = {name: itertools.count() if args.unique_requests else None
                      for name, _, _ in servers}
         keys = args.connections if args.distinct_keys else 1
         routes = ["/read", "/write"] if args.distinct_keys else [*EXPECTED, "/read", "/write"]
+        if carts:
+            routes = ["/api/cart"]
         for route in routes:
             n = args.writes if route == "/write" else args.requests
             samples = {name: [] for name, *_ in servers}
             durations = {name: [] for name, *_ in servers}
             for name, conn, _ in servers:
+                if carts:
+                    run(name, conn, route, None, 5)
+                    continue
                 run(name, conn, "/a", b"a" * 32, keys)
                 run(name, conn, route if route != "/write" else "/a",
                         EXPECTED.get(route, b"a" * 32), min(n, max(30, args.connections)))

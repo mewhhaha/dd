@@ -13,6 +13,7 @@ import base64;
 import dd_common;
 import dd_crypto;
 import sqlite.host;
+import runtime.notify;
 
 const STATE_SHARDS: i64 = 32;
 
@@ -844,6 +845,7 @@ fn state_mem_commit(
     idem_result_blob: const u8[:],
     outbox_json: const u8[:],
     replay_out: u8[>..]&,
+    expected: i64,
 ) -> i64 {
     let idx = state_shard_index(worker, binding, entity_key);
     let db = ensure_state_shard(st, idx);
@@ -872,6 +874,13 @@ fn state_mem_commit(
             let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
             return 2;
         }
+    }
+
+    // A Scriptw callback runs outside SQLite. Another process can write
+    // during that interval even though dd serializes this entity locally.
+    if expected >= 0 && memory_version(db, worker, binding, entity_key) != expected {
+        let _r = dd_db_exec(db, "ROLLBACK", "");
+        return 0;
     }
 
     let ver = shard_bump_floor(st, idx, db);
@@ -1103,4 +1112,153 @@ fn storage_close(st: DdStorage&) {
             st.shard_dbs[i] = -1;
         }
     }
+}
+
+
+// The snapshot version is kept by Goose and never round-trips through JS.
+fn memory_version(db: i64, worker: const u8[:], binding: const u8[:], entity: const u8[:]) -> i64 {
+    var p = SqlParams {};
+    kv_params(p, worker, binding, entity);
+    var rows = SqlResult {};
+    if !sql_query(db, "SELECT max_version FROM memory_meta WHERE worker = ? AND binding = ? AND entity_key = ?", p, rows) { return -1; }
+    return if rows.row_count == 0 { 0 } else { sql_cell_i64(rows, 0, 0) };
+}
+
+// The synchronous service lane and scheduled fetches use the same protocol.
+// r = read, b = begin with an optional idempotency key, c = commit, a = abort.
+fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity: const u8[:],
+    request: const u8[:], expected: i64&, reply: u8[>..]&) -> bool {
+    if request.len == 0 { return false; }
+    let kind = request[0];
+    let payload = request[1..];
+    if kind == 'a' { expected = -1; return true; }
+    if kind == 'c' {
+        let version = expected;
+        expected = -1;
+        if version < 0 { return false; }
+        var doc: json::Node[>..] = [];
+        var dec: u8[>..] = [];
+        let root, err = json::parse(payload, doc, dec);
+        if err.len > 0 || !root { return false; }
+        let ops = json::member(root, "ops");
+        guard ops else { return false; }
+        if !json_is_arr(ops) { return false; }
+        let key = json::member(root, "idem_key");
+        guard key else { return false; }
+        let result = json::member(root, "idem_result");
+        guard result else { return false; }
+        let k, ok = json::as_string(key);
+        let v, valid = json::as_string(result);
+        if !ok || !valid { return false; }
+        var mutations: u8[>..] = [];
+        json_serialize_node(ops, mutations);
+        var replay: u8[>..] = [];
+        let rc = state_mem_commit(st, worker, binding, entity, mutations[..], k.len > 0, k, v, "[]", replay, version);
+        if rc == 0 { return false; }
+        if rc == 2 { memory_replay(reply, replay[..]); return true; }
+        // Only a freshly committed transaction can publish socket actions.
+        let actions = json::member(root, "actions");
+        if actions && actions.first { json_serialize_node(actions, reply); }
+        else { reply.append("{}"); }
+        return true;
+    }
+    if expected >= 0 || (kind != 'r' && kind != 'b') { return false; }
+    let db = ensure_state_shard(st, state_shard_index(worker, binding, entity));
+    if db < 0 { return false; }
+    if kind == 'b' && payload.len > 0 {
+        var replay: u8[>..] = [];
+        let rc = state_mem_get_command(st, worker, binding, entity, payload, replay);
+        if rc < 0 { return false; }
+        if rc > 0 { memory_replay(reply, replay[..]); return true; }
+    }
+    // Read the version first. A racing writer can cause rejection at commit,
+    // but no earlier snapshot can overwrite a later version.
+    if kind == 'b' {
+        expected = memory_version(db, worker, binding, entity);
+        if expected < 0 { return false; }
+    }
+    reply.append("{\"items\":");
+    if !state_mem_load_snapshot_json(st, worker, binding, entity, reply) { expected = -1; return false; }
+    reply.push('}');
+    return true;
+}
+
+fn memory_replay(reply: u8[>..]&, data: const u8[:]) {
+    reply.append("{\"replay\":");
+    json::format_string(reply, data);
+    reply.push('}');
+}
+
+struct SqlJob {
+    db: i64, token: i64, write: bool,
+    memory: bool = false, floor: i64 = 0, expected: i64 = -1,
+    name_len: i64 = 0, binding_len: i64 = 0, key_end: i64 = 0, batch: u8[>..],
+}
+struct MemoryResult { expected: i64 = -1, floor: i64 = 0, committed: i64 = 0 }
+struct SqlDone { token: i64, memory: MemoryResult, data: u8[>..] }
+
+// A shard remains busy until its completion is consumed by the event loop.
+// All operations in a write job are acknowledged together after COMMIT.
+thread_fn sql_worker() {
+    loop {
+        let job = qget<SqlJob>();
+        if job.db == 0 { return; }
+        var rows: u8[>..] = [];
+        var ok = false;
+        var memory = MemoryResult {};
+        if job.memory {
+            // Borrow this shard exclusively for one operation. Only the
+            // event loop publishes its new floor after the commit.
+            var st = DdStorage {};
+            st.shard_dbs[job.token] = job.db;
+            st.shard_versions[job.token] = job.floor;
+            memory.expected = job.expected;
+            let data = job.batch[job.name_len..];
+            ok = memory_step(st, job.batch[..job.name_len], data[..job.binding_len],
+                data[job.binding_len..job.key_end], data[job.key_end..], memory.expected, rows);
+            memory.floor = st.shard_versions[job.token];
+            memory.committed = st.committed_commands;
+        } else if !job.write || dd_db_exec(job.db, "BEGIN IMMEDIATE", "") >= 0 {
+            ok = db_batch(job.db, job.write, job.batch[..], rows);
+            if job.write {
+                if ok { ok = dd_db_exec(job.db, "COMMIT", "") >= 0; }
+                if !ok { let _ = dd_db_exec(job.db, "ROLLBACK", ""); }
+            }
+        }
+        if !ok { rows.clear(); }
+        let token = if ok { job.token } else { -2 - job.token };
+        assert(qput(SqlDone { token, memory, copy(rows) }));
+        dd_notify();
+    }
+}
+
+var db_threads: i64[>..] = [];
+
+fn start_sql_workers() {
+    if db_threads.len == 0 {
+        qlimit<SqlJob>(8);
+        qlimit<SqlDone>(8);
+        for _ in 4 { db_threads.push(thread_spawn(sql_worker)); }
+    }
+}
+
+fn dd_db_submit(db: i64, token: i64, write: i64, batch: const u8[:]) -> i64 {
+    start_sql_workers();
+    var owned: u8[>..] = [];
+    owned.append(batch);
+    return if qput(SqlJob { db: db, token: token, write: write != 0, batch: copy(owned), .. }) { 0 } else { -1 };
+}
+
+fn dd_db_poll(out: u8[>..]&, memory: MemoryResult&) -> i64 {
+    let done, ok = qpoll<SqlDone>();
+    if !ok { return -1; }
+    memory = done.memory;
+    out.append(done.data);
+    return done.token;
+}
+
+fn db_drain_workers() {
+    for _ in db_threads { assert(qput(SqlJob { db: 0, token: 0, write: false, batch: [], .. })); }
+    for tid in db_threads { thread_wait(tid); }
+    db_threads.clear();
 }

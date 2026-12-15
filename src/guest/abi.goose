@@ -18,6 +18,6 @@ const RESULT: i64 = 11;
 const STATE: i64 = 12;
 
 // Positive events 1..4 use the same IDs as script_host.
-const KV: i64 = 5;
+const BRIDGE: i64 = 5;
 const TRAP: i64 = -1;
 const FUEL: i64 = -2;

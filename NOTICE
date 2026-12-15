@@ -14,7 +14,7 @@ This repository includes adapted components from the following projects:
 
 - Optional Scriptw preview (./build.sh scriptw-preview)
   https://github.com/mewhhaha/scriptw/pull/57
-  8763534ab4fc569cc71cd439b13cbbfb599ad911
+  36a0fad380d032f817c9d65b4aee2a988e49ff2d
   The build preserves LICENSE and THIRD-PARTY-NOTICES.md under
   out/scriptw-preview/scriptw/ alongside the adapted compiler.
 

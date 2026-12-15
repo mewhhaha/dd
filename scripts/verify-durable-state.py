@@ -282,6 +282,24 @@ export default {
                         parallel_round(directory, public_port, private_port, "DELETE", False)
                     elif generation == 2:
                         parallel_round(directory, public_port, private_port, "GET", False)
+                    # Persist through Scriptw, kill the process, then open
+                    # the same entity and replay its command in both VMs.
+                    if generation in (2, 3):
+                        if generation == 3:
+                            assert request(public_port, "/memory", worker="handoff") == 42
+                        config = {"public": True, "bindings": [
+                            {"type": "kv", "binding": "STATE"},
+                            {"type": "memory", "binding": "MEMORY"},
+                        ]}
+                        if generation == 2:
+                            config["runtime"] = "scriptw"
+                        request(private_port, "/v1/deploy", payload={
+                            "name": "handoff", "source": source, "config": config,
+                        })
+                        assert request(public_port, "/memory", worker="handoff", method="PUT") == {
+                            "count": 42, "committed": True,
+                        }
+                        assert request(public_port, "/memory", worker="handoff") == 42
                     server.kill()
                     server.wait(timeout=10)
                     server = None

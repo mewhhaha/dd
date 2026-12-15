@@ -63,7 +63,7 @@ fn compile_dd_worker_js(m: Model&, out_wasm: u8[>..]&, out_err: u8[>..]&) -> boo
     var ir = IrModule {};
     lower_program(m, a, r, ir);
     if m.has_error { model_format_diags(m, out_err); return false; }
-    optimize_ir(m, ir, false);
+    optimize_ir(m, ir, false, false);
     codegen_module(m, ir, out_wasm, false, false, false);
     return true;
 }

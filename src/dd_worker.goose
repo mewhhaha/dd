@@ -111,6 +111,7 @@ root struct DdRuntime {
     ws_buf: u8[>..] = [],
     ws_sessions: WsSessionRec[>..] = [],
     ws_pending_conn: i64 = -1,
+    script_accept: i64 = -1,
     ws_out_buf: u8[>..] = [],
     ws_out: WsOutAction[>..] = [],
     // Console capture
@@ -368,23 +369,25 @@ fn rt_lookup_asset(worker_idx: i64, req_path: const u8[:], out_status: i64&, out
     return true;
 }
 
-// Resolve the worker on the host and verify its declared binding on every KV call.
-fn rt_scriptw_bound(idx: i64, binding: const u8[:]) -> bool {
+// Resolve the worker on the host and verify its declared binding on every storage call.
+fn rt_scriptw_bound(idx: i64, binding: const u8[:], memory: bool) -> bool {
     if idx < 0 { return false; }
     let w = g_rt.workers[idx];
     let bindings = g_rt.str_buf[w.bindings_off..w.bindings_off + w.bindings_len];
     var pos: i64 = 0;
     while pos < bindings.len {
+        let is_memory = bindings[pos] == 1;
+        pos += 1;
         let n: i64 = get_u32_le(bindings, pos);
         pos += 4;
-        if bindings[pos..pos + n] == binding { return true; }
+        if bindings[pos..pos + n] == binding { return memory == is_memory; }
         pos += n;
     }
     return false;
 }
 
 fn rt_scriptw_kv(idx: i64, op: i32, binding: const u8[:], key: const u8[:], value: const u8[:], out: u8[>..]&) -> i32 {
-    if !rt_scriptw_bound(idx, binding) { return -2; }
+    if !rt_scriptw_bound(idx, binding, false) { return -2; }
     let w = g_rt.workers[idx];
     let name = g_rt.str_buf[w.name_off..w.name_off + w.name_len];
     if op == 1 {
@@ -478,6 +481,100 @@ fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> 
     out.append(b64[..]);
     out.append("\"}");
     return true;
+}
+
+fn ws_register(w: const u8[:], b: const u8[:], ent: const u8[:], opened: bool, sid: u8[>..]&) -> i64 {
+    sid.append("ws-");
+    format_int(sid, g_rt.ws_seq);
+    g_rt.ws_seq += 1;
+    let ioff = g_rt.ws_buf.len; g_rt.ws_buf.append(sid[..]);
+    let woff = g_rt.ws_buf.len; g_rt.ws_buf.append(w);
+    let boff = g_rt.ws_buf.len; g_rt.ws_buf.append(b);
+    let eoff = g_rt.ws_buf.len; g_rt.ws_buf.append(ent);
+    g_rt.ws_sessions.push(WsSessionRec {
+        open: opened,
+        id_off: ioff, id_len: sid.len,
+        conn_handle: g_rt.ws_pending_conn,
+        worker_off: woff, worker_len: w.len,
+        binding_off: boff, binding_len: b.len,
+        entity_off: eoff, entity_len: ent.len,
+    });
+    return g_rt.ws_sessions.len - 1;
+}
+
+fn ws_matches(s: WsSessionRec, worker: const u8[:], binding: const u8[:], entity: const u8[:]) -> bool {
+    return s.open && g_rt.ws_buf[s.worker_off..s.worker_off + s.worker_len] == worker
+        && g_rt.ws_buf[s.binding_off..s.binding_off + s.binding_len] == binding
+        && g_rt.ws_buf[s.entity_off..s.entity_off + s.entity_len] == entity;
+}
+
+fn ws_list(worker: const u8[:], binding: const u8[:], entity: const u8[:], out: u8[>..]&) {
+    out.push('[');
+    var first = true;
+    for s in g_rt.ws_sessions {
+        if !ws_matches(s, worker, binding, entity) { continue; }
+        if !first { out.push(','); }
+        first = false;
+        json::format_string(out, g_rt.ws_buf[s.id_off..s.id_off + s.id_len]);
+    }
+    out.push(']');
+}
+
+// Runs on the event loop, never a SQLite thread. Only operate on handles
+// in the authorized worker, binding and entity. Replay has no socket effects.
+fn scriptw_memory_reply(worker: const u8[:], binding: const u8[:], entity: const u8[:],
+    expected: i64, reply: u8[>..]&, upgrade: bool) {
+    if expected >= 0 {
+        let _ = reply.pop();
+        reply.append(",\"sockets\":");
+        ws_list(worker, binding, entity, reply);
+        if upgrade && g_rt.script_accept < 0 {
+            reply.append(",\"accept\":\"ws-");
+            format_int(reply, g_rt.ws_seq);
+            reply.push('"');
+        }
+        reply.push('}');
+        return;
+    }
+    if reply.len == 0 || reply[0] != '[' { return; }
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let root, err = json::parse(reply[..], doc, dec);
+    if err.len > 0 || !root { return; }
+    var act .= root.first;
+    while act {
+        let kn = json::member(act, "kind");
+        let hn = json::member(act, "handle");
+        let dn = json::member(act, "data");
+        if kn && hn && dn {
+            let kind, _ = json::as_string(kn);
+            let handle, _ = json::as_string(hn);
+            let data, _ = json::as_string(dn);
+            if kind == "accept" && upgrade && g_rt.script_accept < 0 {
+                var sid: u8[>..] = [];
+                g_rt.script_accept = ws_register(worker, binding, entity, false, sid);
+            } else {
+                for i in g_rt.ws_sessions.len {
+                    let s = g_rt.ws_sessions[i];
+                    if !ws_matches(s, worker, binding, entity) || g_rt.ws_buf[s.id_off..s.id_off+s.id_len] != handle { continue; }
+                    var code: i64 = 1000;
+                    let cn = json::member(act, "code");
+                    if cn { let c, ok = json::as_i64(cn); if ok && c >= 1000 && c < 5000 { code = c; } }
+                    let off = g_rt.ws_out_buf.len;
+                    if kind == "binary" { let _ = base64::decode(g_rt.ws_out_buf, data); }
+                    else { g_rt.ws_out_buf.append(data); }
+                    if kind == "close" { g_rt.ws_sessions[i].open = false; }
+                    g_rt.ws_out.push(WsOutAction { conn_handle: s.conn_handle,
+                        kind: if kind == "close" { 3 } else if kind == "binary" { 2 } else { 1 },
+                        code: code, data_off: off, data_len: g_rt.ws_out_buf.len - off });
+                    break;
+                }
+            }
+        }
+        act .= act.next;
+    }
+    reply.clear();
+    reply.append("{}");
 }
 
 // --- Native host bridge called by JS `dd_web_runtime.js` ---
@@ -732,7 +829,7 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         if irn { let s, ok = json::as_string(irn); if ok { idem_res.append(s); } }
 
         var replay: u8[>..] = [];
-        let st = state_mem_commit(g_storage, w[..], b[..], e[..], ops_json[..], idem_key.len > 0, idem_key[..], idem_res[..], "[]", replay);
+        let st = state_mem_commit(g_storage, w[..], b[..], e[..], ops_json[..], idem_key.len > 0, idem_key[..], idem_res[..], "[]", replay, -1);
         var out: u8[>..] = [];
         out.append("{\"status\":");
         format_int(out, st);
@@ -953,21 +1050,7 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
             var b: u8[>..] = []; js_val_to_utf8(es, a3, b);
             var ent: u8[>..] = []; js_val_to_utf8(es, a4, ent);
             var sid: u8[>..] = [];
-            sid.append("ws-");
-            format_int(sid, g_rt.ws_seq);
-            g_rt.ws_seq += 1;
-            let ioff = g_rt.ws_buf.len; g_rt.ws_buf.append(sid[..]);
-            let woff = g_rt.ws_buf.len; g_rt.ws_buf.append(w[..]);
-            let boff = g_rt.ws_buf.len; g_rt.ws_buf.append(b[..]);
-            let eoff = g_rt.ws_buf.len; g_rt.ws_buf.append(ent[..]);
-            g_rt.ws_sessions.push(WsSessionRec {
-                open: true,
-                id_off: ioff, id_len: sid.len,
-                conn_handle: g_rt.ws_pending_conn,
-                worker_off: woff, worker_len: w.len,
-                binding_off: boff, binding_len: b.len,
-                entity_off: eoff, entity_len: ent.len,
-            });
+            let _session = ws_register(w[..], b[..], ent[..], true, sid);
             return v_str(str_new(es, sid[..])), true;
         }
         if sub[..] == "list" {
@@ -975,20 +1058,7 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
             var b: u8[>..] = []; js_val_to_utf8(es, a3, b);
             var ent: u8[>..] = []; js_val_to_utf8(es, a4, ent);
             var out: u8[>..] = [];
-            out.push('[');
-            var first = true;
-            for i in g_rt.ws_sessions.len {
-                let s = g_rt.ws_sessions[i];
-                if !s.open { continue; }
-                if g_rt.ws_buf[s.worker_off..s.worker_off + s.worker_len] == w[..]
-                    && g_rt.ws_buf[s.binding_off..s.binding_off + s.binding_len] == b[..]
-                    && g_rt.ws_buf[s.entity_off..s.entity_off + s.entity_len] == ent[..] {
-                    if !first { out.push(','); }
-                    first = false;
-                    json::format_string(out, g_rt.ws_buf[s.id_off..s.id_off + s.id_len]);
-                }
-            }
-            out.push(']');
+            ws_list(w[..], b[..], ent[..], out);
             return v_str(str_new(es, out[..])), true;
         }
         if sub[..] == "send_text" || sub[..] == "send_bin" || sub[..] == "close" {
@@ -1138,6 +1208,8 @@ fn rt_init(data_dir: const u8[:], in_memory: bool, dev_mode: bool) -> bool {
     host_clock(g_es);
     let _urls, urls_ok = run_script_text(g_es, URL_JS);
     if !urls_ok { write_stderr("dd_worker: URL initialization failed\n"); return false; }
+    let _codec, codec_ok = run_script_text(g_es, STRUCTURED_JS);
+    if !codec_ok { write_stderr("dd_worker: structured codec initialization failed\n"); return false; }
     let _v, ok = run_script_text(g_es, WEB_RUNTIME_JS);
     if !ok {
         let mark = g_es.ibuf.len;
@@ -1224,7 +1296,7 @@ fn rt_prepare_worker(
     }
 
     var scriptw = false;
-    var kv_names: u8[>..] = [];
+    var binding_names: u8[>..] = [];
     var is_public = false;
     var cache_enabled = false;
     if config_json.len > 0 {
@@ -1245,12 +1317,13 @@ fn rt_prepare_worker(
                         let t = json::member(b, "type");
                         guard t else { err_out.append("missing binding type"); return false; }
                         let kind, ok = json::as_string(t);
-                        if !ok || kind != "kv" { err_out.append("Scriptw supports KV bindings only"); return false; }
+                        if !ok || (kind != "kv" && kind != "memory") { err_out.append("Scriptw supports KV and Memory bindings only"); return false; }
                         let bn = json::member(b, "binding");
                         guard bn else { err_out.append("missing binding name"); return false; }
                         let key, valid = json::as_string(bn);
                         if !valid || key.len == 0 { err_out.append("invalid binding name"); return false; }
-                        put_bytes_u32(kv_names, key);
+                        binding_names.push(if kind == "memory" { 1 } else { 0 });
+                        put_bytes_u32(binding_names, key);
                         b .= b.next;
                     }
                 }
@@ -1277,7 +1350,7 @@ fn rt_prepare_worker(
             err_out.append("Scriptw expects a single bundled JavaScript worker");
             return false;
         }
-        if !scriptw_compile(source, kv_names[..], wasm_bytes, err_out) { return false; }
+        if !scriptw_compile(source, binding_names[..], wasm_bytes, err_out) { return false; }
         var unused: u8[>..] = [];
         // Never reuse an ID, even if initialization or persistence fails.
         scriptw_id = g_rt.next_scriptw_id;
@@ -1325,7 +1398,7 @@ fn rt_prepare_worker(
     let aoff, alen = rt_push_str(assets_json);
     let hoff, hlen = rt_push_str(asset_headers);
     let woff, wlen = rt_push_str(if scriptw { source } else { wasm_bytes[..] });
-    let boff, blen = rt_push_str(kv_names[..]);
+    let boff, blen = rt_push_str(binding_names[..]);
 
     candidate = WorkerEntry {
         active: true,
@@ -1603,13 +1676,22 @@ fn rt_invoke_fetch(
 
     if w.scriptw {
         g_rt.ws_pending_conn = -1;
+        g_rt.script_accept = -1;
         var input: u8[>..] = [];
         var output: u8[>..] = [];
         if !scriptw_request(req, method, full_url, input) { err_out.append("invalid request header"); return false; }
-        if !rt_run_wasm(worker_idx, input[..], output, err_out) { return false; }
+        if http_is_websocket_upgrade(req) { g_rt.ws_pending_conn = conn_handle; }
+        let ok = rt_run_wasm(worker_idx, input[..], output, err_out);
+        g_rt.ws_pending_conn = -1;
+        if !ok { return false; }
         if !scriptw_response(output[..], out_status, out_headers, out_body, false) {
             err_out.append("invalid Scriptw response");
             return false;
+        }
+        if out_status == 101 && g_rt.script_accept >= 0 {
+            let session = g_rt.ws_sessions[g_rt.script_accept];
+            g_rt.ws_sessions[g_rt.script_accept].open = true;
+            out_ws_handle.append(g_rt.ws_buf[session.id_off..session.id_off + session.id_len]);
         }
         return true;
     }
@@ -1757,7 +1839,7 @@ fn rt_invoke_ws_wake(conn_handle: i64, ev_type: const u8[:], is_binary: bool, da
     let widx = rt_find_worker(wname);
     if widx < 0 { return; }
     let w = g_rt.workers[widx];
-    if w.is_wasm { return; }
+    if w.is_wasm && !w.scriptw { return; }
     let wkey = g_rt.str_buf[w.key_off..w.key_off + w.key_len];
 
     var ev_json: u8[>..] = [];
@@ -1785,6 +1867,18 @@ fn rt_invoke_ws_wake(conn_handle: i64, ev_type: const u8[:], is_binary: bool, da
     g_rt.active_worker_name.clear();
     g_rt.active_worker_name.append(wname);
 
+    if w.scriptw {
+        var input: u8[>..] = [];
+        input.push(1);
+        put_bytes_u32(input, bname);
+        put_bytes_u32(input, ename);
+        put_bytes_u32(input, ev_json[..]);
+        var output: u8[>..] = [];
+        var err: u8[>..] = [];
+        if !rt_run_wasm(widx, input[..], output, err) { rt_record_console("error", err[..]); }
+        if ev_type == "socketclose" { g_rt.ws_sessions[sess_idx].open = false; }
+        return;
+    }
     let wake_fn, ok_fn = get(g_es, v_obj(g_es.global), atom(g_es, "__dd_invoke_wake"));
     if !ok_fn || wake_fn.k != VK_OBJ { return; }
     let base = g_es.sp;

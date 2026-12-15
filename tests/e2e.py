@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -61,6 +62,49 @@ def http_req(
         return resp.status, hdrs, data
     finally:
         conn.close()
+
+
+def check_websocket(pub_port: int, worker: str) -> None:
+    # Raw RFC 6455 WebSocket handshake + text + binary + close
+    ws_sock = socket.create_connection(("127.0.0.1", pub_port), timeout=5)
+    try:
+        key = base64.b64encode(b"0123456789abcdef").decode()
+        hs = (
+            "GET /ws HTTP/1.1\r\n"
+            f"Host: {worker}.example.com\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        ).encode()
+        ws_sock.sendall(hs)
+        resp_hdr = b""
+        while b"\r\n\r\n" not in resp_hdr:
+            part = ws_sock.recv(4096)
+            assert part, resp_hdr
+            resp_hdr += part
+        assert b"101 Switching Protocols" in resp_hdr, resp_hdr
+        expected_accept = base64.b64encode(
+            hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
+        ).decode()
+        assert expected_accept.encode() in resp_hdr, resp_hdr
+
+        ws_sock.sendall(ws_encode_client_frame(1, b"hello-ws"))
+        op, data = ws_recv_frame(ws_sock)
+        assert op == 1 and data == b"hello-ws", (op, data)
+
+        ws_sock.sendall(ws_encode_client_frame(2, b"\x00\x7f\xff"))
+        op, data = ws_recv_frame(ws_sock)
+        assert op == 2 and data == b"\x00\x7f\xff", (op, data)
+
+        ws_sock.sendall(ws_encode_client_frame(1, b"bye"))
+        op, data = ws_recv_frame(ws_sock)
+        assert op == 8 and struct.unpack("!H", data[:2])[0] == 1000 and data[2:] == b"done", (
+            op,
+            data,
+        )
+    finally:
+        ws_sock.close()
 
 
 def check_outbound(port: int) -> None:
@@ -643,6 +687,91 @@ export default {
                     "old": old, "count": 1, "result": text + "!", "path": "/check", "test": "present"
                 }, body
 
+            # Memory is shared across isolated invocations. Exercise the same
+            # entity on multiple lanes and check that repeated GETs stay live.
+            stateful = tmp_path / "stateful.js"
+            stateful.write_text("""
+export default {
+  async fetch(request, env) {
+    const m = env.EXAMPLE_MEMORY;
+    const memory = m.get(m.idFromName("vite-hono"));
+    const path = new URL(request.url).pathname;
+    if (path === "/ws") return memory.atomic(tx => tx.accept(request).response);
+    if (path === "/abort") {
+      try {
+        await memory.atomic(tx => { tx.put("requests", -1); throw new Error("abort"); });
+      } catch (e) { if (e.message !== "abort") throw e; }
+      return Response.json(await memory.read(tx => tx.get("requests")));
+    }
+    if (path.startsWith("/grow")) {
+      const bytes = new Uint8Array(786432);
+      const old = bytes[786431];
+      bytes[786431] = 123;
+      return Response.json([old, bytes[786431]]);
+    }
+    if (path === "/timer") {
+      let cancelled = false;
+      const timer = setTimeout(() => { cancelled = true; }, 1);
+      clearTimeout(timer);
+      const start = Date.now();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      return Response.json([crypto.randomUUID(), cancelled, Date.now() - start]);
+    }
+    if (path === "/pair") {
+      const update = tx => { const n = (tx.get("pair") ?? 0) + 1; tx.put("pair", n); return n; };
+      return Response.json(await Promise.all([memory.atomic(update), memory.atomic(update)]));
+    }
+    if (path === "/profile") {
+      const profile = { items: ["tea"], bytes: new Uint8Array([0, 255]), prefs: new Map([["color", "blue"]]) };
+      profile.self = profile;
+      await memory.atomic(tx => { tx.put("profile", profile); });
+      return new Response("stored");
+    }
+    if (path === "/read") {
+      const p = await memory.read(tx => tx.list({ prefix: "pro" }).get("profile"));
+      return Response.json([p.items[0], p.bytes[1], p.prefs.get("color"), p.self === p]);
+    }
+    const result = await memory.atomic(tx => {
+      const next = (tx.get("requests") ?? 0) + 1;
+      tx.put("requests", next);
+      return next;
+    }, { idempotencyKey: path === "/once" ? "once" : "" });
+    return Response.json(result);
+  },
+  async wake(event) {
+    if (event.type !== "socketmessage") return;
+    await event.stub.atomic(tx => {
+      if (event.data === "bye") tx.sockets.close(event.handle, 1000, "done");
+      else tx.sockets.send(tx.sockets.list()[0], event.data);
+    });
+  }
+};
+""")
+            run_cli(args.cli, priv_url, admin_token, ["deploy", "stateful", str(stateful),
+                    "--scriptw", "--public", "--memory-binding", "EXAMPLE_MEMORY"])
+
+            def state(path):
+                st, _, body = http_req(pub_port, "GET", path, {"Host": "stateful.example.com"})
+                assert st == 200, (st, body)
+                return body
+
+            with ThreadPoolExecutor(max_workers=4) as clients:
+                assert sorted(map(int, clients.map(state, ["/inc"] * 8))) == list(range(1, 9))
+            # Force memory.grow twice. Each fresh request must see zeroed pages.
+            for path in ("/grow1", "/grow2"):
+                assert json.loads(state(path)) == [0, 123]
+            ids = set()
+            for _ in range(2):
+                uid, cancelled, elapsed = json.loads(state("/timer"))
+                assert len(uid) == 36 and uid[14] == "4" and not cancelled and elapsed >= 9
+                ids.add(uid)
+            assert len(ids) == 2
+            assert state("/abort") == b"8"
+            assert json.loads(state("/pair")) == [1, 2]
+            assert state("/once") == state("/once") == b"9"
+            assert state("/profile") == b"stored"
+            assert json.loads(state("/read")) == ["tea", 255, "blue", True]
+
             # The same compiled module can serve multiple worker names. Reset
             # nested JS state, keep persisted bindings scoped to the caller,
             # and wait for async work even when fetch returns synchronously.
@@ -1065,44 +1194,8 @@ export default {
             assert cv["hkdf"] == hmac.digest(prk, b"info\x01", "sha256").hex(), cv
             check_outbound(pub_port)
 
-            # Raw RFC 6455 WebSocket handshake + text + binary + close
-            ws_sock = socket.create_connection(("127.0.0.1", pub_port), timeout=5)
-            try:
-                key = base64.b64encode(b"0123456789abcdef").decode()
-                hs = (
-                    "GET /ws HTTP/1.1\r\n"
-                    "Host: cws.example.com\r\n"
-                    "Upgrade: websocket\r\n"
-                    "Connection: Upgrade\r\n"
-                    f"Sec-WebSocket-Key: {key}\r\n"
-                    "Sec-WebSocket-Version: 13\r\n\r\n"
-                ).encode()
-                ws_sock.sendall(hs)
-                resp_hdr = b""
-                while b"\r\n\r\n" not in resp_hdr:
-                    resp_hdr += ws_sock.recv(4096)
-                assert b"101 Switching Protocols" in resp_hdr, resp_hdr
-                expected_accept = base64.b64encode(
-                    hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()
-                ).decode()
-                assert expected_accept.encode() in resp_hdr, resp_hdr
-
-                ws_sock.sendall(ws_encode_client_frame(1, b"hello-ws"))
-                op, data = ws_recv_frame(ws_sock)
-                assert op == 1 and data == b"hello-ws", (op, data)
-
-                ws_sock.sendall(ws_encode_client_frame(2, b"\x00\x7f\xff"))
-                op, data = ws_recv_frame(ws_sock)
-                assert op == 2 and data == b"\x00\x7f\xff", (op, data)
-
-                ws_sock.sendall(ws_encode_client_frame(1, b"bye"))
-                op, data = ws_recv_frame(ws_sock)
-                assert op == 8 and struct.unpack("!H", data[:2])[0] == 1000 and data[2:] == b"done", (
-                    op,
-                    data,
-                )
-            finally:
-                ws_sock.close()
+            check_websocket(pub_port, "cws")
+            check_websocket(pub_port, "stateful")
             print("PASS 8/10: WebCrypto, outbound redirects and gzip, RFC 6455 WebSockets")
 
             # 9. Scoped deploy tokens on public /v1/deploy + capability denial + revocation
@@ -1198,6 +1291,8 @@ export default {
                 if proc.poll() is not None:
                     raise RuntimeError(f"dd_server exited during restore with status {proc.returncode}")
                 raise RuntimeError(f"dd_server restore exceeded {restore_timeout}s")
+            assert state("/once") == b"9" and state("/inc") == b"10"
+            assert json.loads(state("/read")) == ["tea", 255, "blue", True]
             st, _, body = http_req(pub_port, "POST", "/after", compiled_host, b"fourth")
             assert st == 201 and json.loads(body)["old"] == "third!", (st, body)
             st, _, body = http_req(pub_port, "GET", "/x", {"Host": "wasm-f.example.com"})
