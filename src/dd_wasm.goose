@@ -8,8 +8,6 @@ import wtime.types.error;
 import wtime.types.features;
 import wtime.types.types;
 import wtime.decode.module;
-import wtime.decode.decoder;
-import wtime.validate.validator;
 import wtime.runtime.engine;
 import wtime.runtime.store;
 import wtime.runtime.exec;
@@ -103,15 +101,9 @@ fn scriptw_compile(source: const u8[:], bindings: const u8[:], bytes: u8[>..]&, 
     model.src.push('\n');
     model.source_start = model.src.len;
     model.src.append(source);
-    if !sw::compile_dd_worker_js(model, bytes, err) { return false; }
-    var cfg = wtype::config_untrusted_worker();
-    cfg.features.stack_switching = true;
-    var m = wdec::Module {};
-    let decoded = wdec::decode_module(bytes[..], cfg.features, cfg.limits, m);
-    if !wtype::err_is_ok(decoded) { wtype::format_error(err, decoded); return false; }
-    let valid = wval::validate_module(m, cfg.features, cfg.limits);
-    if !wtype::err_is_ok(valid) { wtype::format_error(err, valid); return false; }
-    return true;
+    // The executing lane validates these bytes under the untrusted-worker
+    // policy before initialization, including on a rebuild after eviction.
+    return sw::compile_dd_worker_js(model, bytes, err);
 }
 
 const DD_LOG: u32 = 1;

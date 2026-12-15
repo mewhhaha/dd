@@ -726,10 +726,14 @@ export default {
             clock = tmp_path / "clock.js"
             clock.write_text("const t = Date.now(); export default { fetch() { return new Response(String(t)); } };")
             run_cli(args.cli, priv_url, admin_token, ["deploy", "clock", str(clock), "--scriptw", "--public"])
+            # A deployment-time clock read must not become the first public
+            # response, even if later requests use fresh instances.
+            time.sleep(0.03)
+            started = time.time_ns() // 1_000_000
             st, _, first = http_req(pub_port, "GET", "/", {"Host": "clock.example.com"})
             time.sleep(0.03)
             st2, _, second = http_req(pub_port, "GET", "/", {"Host": "clock.example.com"})
-            assert st == st2 == 200 and float(second) > float(first), (st, first, st2, second)
+            assert st == st2 == 200 and float(second) > float(first) >= started, (started, st, first, st2, second)
 
             # Exact requests can reuse deterministic execution. Exercise a
             # read, a single mutation and a read-modify-write on the same key.

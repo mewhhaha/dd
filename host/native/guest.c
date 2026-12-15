@@ -16,6 +16,7 @@ void dd_guest_interrupt(int64_t lane, int64_t expired) {
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -25,11 +26,17 @@ extern const unsigned char dd_guest_begin[], dd_guest_end[];
 static int64_t (*dispatch)(int64_t, int64_t, uint64_t, uint64_t, void *, size_t);
 static void *(*host_error)(const char *);
 static pthread_once_t once = PTHREAD_ONCE_INIT;
-// Protect handle lifetimes when adopting an immutable compiled module
-// from another lane. The stores and their mutable state are always private.
+// The event loop only reserves references. Even a short call into wtime
+// may wait for a running guest, so only worker threads enter the library.
+// Never hold the registry lock across dispatch.
 static pthread_mutex_t registry = PTHREAD_MUTEX_INITIALIZER;
-struct Guest { int64_t key, handle; uint64_t tag; };
-static struct Guest live[9], pending[9];
+struct Guest {
+    int64_t key, handle;
+    uint64_t tag;
+    _Atomic unsigned refs;
+};
+static struct Guest *live[9], *pending[9], *deployed;
+static uint64_t pending_fuel[9], deployed_fuel;
 
 static void load_guest(void) {
     int fd = memfd_create("dd-wtime", MFD_CLOEXEC);
@@ -55,22 +62,71 @@ done:
 static void *unexpected_import(void *ctx, void *p, size_t np, void *r, size_t nr) {
     return host_error("unexpected Scriptw import outside execution");
 }
+
+static struct Guest *new_guest(int64_t key, uint64_t tag, struct Guest *peer, Bytes wasm) {
+    struct Guest *g = malloc(sizeof *g);
+    if (!g) return NULL;
+    int64_t h = dispatch(peer ? peer->handle : 0, 0, tag, (uintptr_t)unexpected_import, wasm.ptr, wasm.len);
+    if (!h) { free(g); return NULL; }
+    *g = (struct Guest){key, h, tag, 1};
+    return g;
+}
+
+static struct Guest *retain_peer(int64_t key) {
+    for (int i = 0; i < 9; ++i) {
+        struct Guest *g = live[i];
+        if (g && g->key == key) {
+            atomic_fetch_add(&g->refs, 1);
+            return g;
+        }
+    }
+    return NULL;
+}
+
+static void release_guest(struct Guest *g) {
+    if (g && atomic_fetch_sub(&g->refs, 1) == 1) {
+        dispatch(g->handle, 1, 0, 0, NULL, 0);
+        free(g);
+    }
+}
 #endif
 
-// Reserve an independent handle before queuing a public or service call.
-// A deployment ID is unique and the peer already passed Wasm validation.
-// Retain the module under the registry lock so a concurrent lane switch
-// cannot invalidate it. Never wait for a compilation on the event loop.
+// At most one initialized deployment is waiting for its first public
+// request. Give the synchronous lane a separate linker for service calls.
+int64_t dd_guest_offer(int64_t lane, uint64_t budget) {
+#ifdef DD_GUEST
+    struct Guest *owner = live[lane];
+    struct Guest *next = new_guest(owner->key, owner->tag, owner, (Bytes){0});
+    if (!next) return owner->handle;
+    pthread_mutex_lock(&registry);
+    struct Guest *old = deployed;
+    deployed = owner;
+    deployed_fuel = budget;
+    live[lane] = next;
+    pthread_mutex_unlock(&registry);
+    release_guest(old);
+    return next->handle;
+#else
+    return 0;
+#endif
+}
+
+// Only the first public lane may take the pristine Store. Other lanes
+// retain a peer purely to clone its immutable module on their own thread.
 int64_t dd_guest_prepare(int64_t lane, int64_t key) {
 #ifdef DD_GUEST
-    if ((uint64_t)lane >= 9 || pthread_mutex_trylock(&registry)) return 0;
-    for (int i = 0; i < 9 && !pending[lane].handle; ++i) {
-        struct Guest peer = live[i];
-        if (peer.key != key || !peer.handle) continue;
-        int64_t h = dispatch(peer.handle, 0, peer.tag, (uintptr_t)unexpected_import, NULL, 0);
-        if (h) pending[lane] = (struct Guest){key, h, peer.tag};
+    if ((uint64_t)lane >= 9) return 0;
+    pthread_mutex_lock(&registry);
+    if (!pending[lane]) {
+        if (lane < 8 && deployed && deployed->key == key) {
+            pending[lane] = deployed;
+            pending_fuel[lane] = deployed_fuel;
+            deployed = NULL;
+        } else {
+            pending[lane] = retain_peer(key);
+        }
     }
-    int64_t ready = pending[lane].key == key && pending[lane].handle;
+    int64_t ready = pending[lane] && pending[lane]->key == key;
     pthread_mutex_unlock(&registry);
     return ready;
 #else
@@ -78,39 +134,53 @@ int64_t dd_guest_prepare(int64_t lane, int64_t key) {
 #endif
 }
 
-int64_t dd_guest_open(int64_t lane, int64_t key, uint64_t tag, Bytes wasm) {
+int64_t dd_guest_open(int64_t lane, int64_t key, uint64_t tag, Bytes wasm, Bytes fuel) {
 #ifdef DD_GUEST
     pthread_once(&once, load_guest);
     if (!dispatch || (uint64_t)lane >= 9) return 0;
     pthread_mutex_lock(&registry);
-    if (!wasm.len) {
-        struct Guest next = pending[lane];
-        if (!next.handle || next.key != key) {
-            pthread_mutex_unlock(&registry);
-            return 0;
-        }
-        live[lane] = next;
-        pending[lane] = (struct Guest){0};
-        pthread_mutex_unlock(&registry);
-        return next.handle;
-    }
-    int64_t peer = 0;
-    for (int i = 0; i < 9; ++i)
-        if (live[i].key == key && live[i].handle) peer = live[i].handle;
-    int64_t h = dispatch(peer, 0, tag, (uintptr_t)unexpected_import, wasm.ptr, wasm.len);
-    live[lane] = (struct Guest){key, h, tag};
+    struct Guest *peer = wasm.len ? retain_peer(key) : pending[lane];
+    uint64_t budget = pending_fuel[lane];
+    pending[lane] = NULL;
+    pending_fuel[lane] = 0;
     pthread_mutex_unlock(&registry);
-    return h;
-#endif
+    if (!wasm.len && (!peer || peer->key != key || fuel.len != 1)) {
+        release_guest(peer);
+        return 0;
+    }
+
+    struct Guest *next;
+    if (budget && !wasm.len && lane < 8) {
+        next = peer;
+        // A failed rebind leaves fuel at zero and forces fresh instantiation.
+        if (dispatch(next->handle, 13, 0, 0, (void *)&interrupts[lane], 0) == 0)
+            *(uint64_t *)fuel.ptr = budget;
+    } else {
+        next = new_guest(key, peer ? peer->tag : tag, peer, wasm);
+        release_guest(peer);
+    }
+    pthread_mutex_lock(&registry);
+    live[lane] = next;
+    pthread_mutex_unlock(&registry);
+    return next ? next->handle : 0;
+#else
     return 0;
+#endif
 }
 
 void dd_guest_close(int64_t lane) {
 #ifdef DD_GUEST
     pthread_mutex_lock(&registry);
-    dispatch(live[lane].handle, 1, 0, 0, NULL, 0);
-    live[lane].handle = 0;
+    struct Guest *g = live[lane];
+    live[lane] = NULL;
+    struct Guest *unused = NULL;
+    if (lane == 8) {
+        unused = deployed;
+        deployed = NULL;
+    }
     pthread_mutex_unlock(&registry);
+    release_guest(g);
+    release_guest(unused);
 #endif
 }
 

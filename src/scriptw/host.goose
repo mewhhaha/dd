@@ -10,6 +10,8 @@ import wtime.types.error;
 import wtime.types.features;
 import wtime.types.types;
 import wtime.decode.module;
+import wtime.decode.decoder;
+import wtime.validate.validator;
 import wtime.runtime.engine;
 import wtime.runtime.store;
 import wtime.runtime.exec;
@@ -89,7 +91,8 @@ extern fn dd_guest_interrupt(lane: i64, expired: i64) = "dd_guest_interrupt";
 extern fn dd_guest_reset(h: i64, lane: i64, fuel: u64, pages: u64) -> i64 = "dd_guest_reset";
 extern fn dd_guest_close(lane: i64) = "dd_guest_close";
 extern fn dd_guest_prepare(lane: i64, key: i64) -> i64 = "dd_guest_prepare";
-extern fn dd_guest_open(lane: i64, key: i64, tag: u64, wasm: const u8[:]) -> i64 = "dd_guest_open";
+extern fn dd_guest_open(lane: i64, key: i64, tag: u64, wasm: const u8[:], fuel: u64[:]) -> i64 = "dd_guest_open";
+extern fn dd_guest_offer(lane: i64, budget: u64) -> i64 = "dd_guest_offer";
 extern fn dd_guest_read(h: i64, op: i64, pos: u64, dst: u8[:]) -> i64 = "dd_guest_bytes";
 extern fn dd_guest_write(h: i64, op: i64, pos: u64, src: const u8[:]) -> i64 = "dd_guest_bytes";
 extern fn dd_guest_step(h: i64, op: i64, a: u64, b: u64, words: u64[:]) -> i64 = "dd_guest_step";
@@ -311,7 +314,7 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
         let init = script_call(eng,s,io,"dd_init",empty);
         if init.kind != wrt::OutcomeKind.Returned { return script_failure(init); }
         initialized = wtype::val_as_i32(s.last_results[init.results_start]) == 0;
-        if initialized && data.len == 0 { return wtype::err_ok(); }
+        if initialized && data.len == 0 && io.native == 0 { return wtype::err_ok(); }
         if initialized && !io.clock && io.logs.len == 0 && io.errors.len == 0 &&
             script_state(eng,s,io,1) {
             if io.native != 0 {
@@ -321,6 +324,7 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
                 budget = s.fuel_remaining;
             }
         }
+        if initialized && data.len == 0 { return wtype::err_ok(); }
     } else {
         s.last_results.clear();
         s.fuel_remaining = budget;
@@ -364,6 +368,25 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
     return wtype::err_new(wtype::ErrorKind.Host, "Scriptw fetch did not settle");
 }
 
+// A native worker needs the bridge tag and the same resource and feature
+// checks as before. Leave interpreter instruction pools and type interning
+// to the fallback path. Release the decoded module before serving requests.
+fn script_native_open(lane: i64, key: i64, wasm: const u8[:], cfg: const wtype::Config&) -> i64, wtype::Error {
+    var m = wdec::Module {};
+    let decoded = wdec::decode_module(wasm,cfg.features,cfg.limits,m);
+    if !wtype::err_is_ok(decoded) { return 0, decoded; }
+    let valid = wval::validate_module(m,cfg.features,cfg.limits);
+    if !wtype::err_is_ok(valid) { return 0, valid; }
+    if !m.has_start && m.memories.len == 1 && m.imported_tags == 0 {
+        for ex in m.exports {
+            if ex.kind == wtype::ExternalKind.Tag && wdec::mod_slice(m,ex.name) == "dd_bridge" {
+                return dd_guest_open(lane,key,ex.index,wasm,[]), valid;
+            }
+        }
+    }
+    return 0, valid;
+}
+
 thread_fn script_thread(lane: i64) {
     var mode: u8[>..] = [];
     let _mode = env("DD_SCRIPTW_NATIVE",mode);
@@ -379,29 +402,30 @@ thread_fn script_thread(lane: i64) {
         var module = wrt::ModuleHandle {};
         var err = wtype::err_ok();
         var native: i64 = 0;
+        var seed: u64[1] = [0];
         if task.code_len == 0 {
-            // Submission retained a validated peer module, with a new store.
-            native = dd_guest_open(lane,key,0,"");
+            // Submission reserved a validated module, possibly with its pristine store.
+            native = dd_guest_open(lane,key,0,"",seed);
             if native == 0 { err = wtype::err_new(wtype::ErrorKind.Host,"missing prepared Scriptw worker"); }
         } else {
-            let decoded, e = wrt::engine_compile_module(eng,task.data[..task.code_len]);
-            module = decoded;
-            err = e;
-            if wtype::err_is_ok(err) && mode[..] != "0" && !eng.modules[0].has_start &&
-                eng.modules[0].memories_len == 1 && eng.modules[0].imported_tags == 0 {
-                for ex in eng.pool.exports {
-                    if ex.kind == wtype::ExternalKind.Tag && wdec::mod_slice(eng.pool,ex.name) == "dd_bridge" {
-                        native = dd_guest_open(lane,key,ex.index,task.data[..task.code_len]);
-                        break;
-                    }
-                }
+            let wasm = task.data[..task.code_len];
+            if mode[..] != "0" {
+                let handle, check = script_native_open(lane,key,wasm,cfg);
+                native = handle;
+                err = check;
+            }
+            if native == 0 && mode[..] != "required" && wtype::err_is_ok(err) {
+                let decoded, e = wrt::engine_compile_module(eng,wasm);
+                module = decoded;
+                err = e;
             }
         }
         while task.key == key {
             // Retire periodically to bound retained exception and continuation arenas.
             var store = wrt::Store {};
             var image: u32[>..] = [];
-            var budget: u64 = 0;
+            var budget = seed[0];
+            seed[0] = 0;
             // Native restoration additionally checks for live fiber handles
             // and exception pages. Avoid rebuilding its large Store frame
             // at the interpreter's much shorter retirement interval.
@@ -418,6 +442,9 @@ thread_fn script_thread(lane: i64) {
                 if !wtype::err_is_ok(e) {
                     op = -1;
                     if out.len == 0 { wtype::format_error(out,e); }
+                } else if lane == SYNC_LANE && native != 0 && task.code_len == task.data.len && budget > 0 {
+                    native = dd_guest_offer(lane,budget);
+                    budget = 0;
                 } else if lane != SYNC_LANE && io.repeatable {
                     op = 5;
                 }

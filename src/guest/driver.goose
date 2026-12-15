@@ -212,6 +212,14 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
     let f = load(slot+FRAME);
     let mem = load(slot+MEMORY);
     let size = load(f+MEM_BYTES);
+    if op == guest::REBIND {
+        // Only a quiescent deployment instance can move to a public lane.
+        if load(h+D_IMAGE) == 0 || load(h+D_RESUME) != 0 || load(f+464) != 0 { return -1; }
+        let fibers = load(slot+FIBERS);
+        if fibers != 0 && load(fibers+FIBER_STATE) != 0 { return -1; }
+        save(f+(wwasi::CTX as u64)+216,data);
+        return 0;
+    }
     if op == guest::READ || op == guest::WRITE {
         if a > size || len > size-a { return -1; }
         if len > 0 {
