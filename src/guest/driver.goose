@@ -208,6 +208,11 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
     if op == guest::OPEN { return dd_open(h,a,b,data,len); }
     if op == guest::CLOSE { dd_close(h); return 0; }
     if op == guest::RESET { return dd_reset(h,a,b,data); }
+    if op == guest::CACHEABLE {
+        let mod = load(h+D_MODULE);
+        let bytes = load(mod+IMAGE_SIZE) + load(mod+RAW_SIZE);
+        return if bytes <= 33554432 { 1 } else { 0 };
+    }
     let slot = load(load(h+D_INSTANCE)+8);
     let f = load(slot+FRAME);
     let mem = load(slot+MEMORY);

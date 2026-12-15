@@ -87,6 +87,8 @@ fn script_publish(lane: i64, op: i64, a: const u8[:], b: const u8[:], c: const u
     }
 }
 
+extern fn dd_guest_cached(lane: i64, key: i64, source: const u8[:], names: const u8[:], deploy: i64) -> i64 = "dd_guest_cached";
+extern fn dd_guest_clear_modules() = "dd_guest_clear_modules";
 extern fn dd_guest_interrupt(lane: i64, expired: i64) = "dd_guest_interrupt";
 extern fn dd_guest_reset(h: i64, lane: i64, fuel: u64, pages: u64) -> i64 = "dd_guest_reset";
 extern fn dd_guest_close(lane: i64) = "dd_guest_close";
@@ -507,4 +509,5 @@ fn script_shutdown() {
         script_threads[lane] = -1;
         script_keys[lane] = 0;
     }
+    dd_guest_clear_modules();
 }

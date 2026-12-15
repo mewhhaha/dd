@@ -140,7 +140,7 @@ fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
     if rc == SCRIPTW_COLD {
         var code: u8[>..] = [];
         var err: u8[>..] = [];
-        if !scriptw_rebuild(g_fetch.jobs[slot].worker, code, err) {
+        if !scriptw_rebuild(slot, g_fetch.jobs[slot].worker, code, err) {
             complete_fetch(slot, -1, err[..], "", "");
             return;
         }

@@ -684,6 +684,20 @@ export default {
                 st, _, body = http_req(pub_port, "GET", "/", {"Host": name + ".example.com"})
                 assert st == 201 and json.loads(body)["old"] == value, (st, body)
 
+            # Reuse code only when both the source bytes and the ordered
+            # binding names match. Alternate equal-length inputs and revisit
+            # an earlier deployment after the current lane has moved on.
+            bindings = tmp_path / "bindings.js"
+            for version, binding in [("a","LEFT"), ("a","NEXT"), ("b","NEXT"), ("a","LEFT")]:
+                bindings.write_text(
+                    'export default { fetch(req, env) { return new Response("' + version +
+                    ':" + (env.LEFT ? "LEFT" : env.NEXT ? "NEXT" : "missing")); } };'
+                )
+                run_cli(args.cli, priv_url, admin_token,
+                        ["deploy", "bindings", str(bindings), "--scriptw", "--public", "--kv-binding", binding])
+                st, _, body = http_req(pub_port, "GET", "/", {"Host": "bindings.example.com"})
+                assert (st, body) == (200, f"{version}:{binding}".encode()), (st, body)
+
             # Vary bodies and keys across requests on the same connection.
             # Parsed keys can equal static names, be escaped or repeated,
             # and outgrow the object's initial property storage.

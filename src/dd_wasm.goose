@@ -207,12 +207,19 @@ fn wasm_copy_out(s: const wrt::Store&, mem: u32, packed: u64, out: u8[>..]&, err
     return true;
 }
 
-// Only the bounded host cache retains generated modules. After eviction,
-// compile from the same source and binding names used at deployment.
-fn scriptw_rebuild(worker: i64, wasm: u8[>..]&, err: u8[>..]&) -> bool {
+fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], wasm: u8[>..]&, err: u8[>..]&) -> bool {
+    if dd_guest_cached(SYNC_LANE,key,source,bindings,1) != 0 { return true; }
+    return scriptw_compile(source, bindings, wasm, err);
+}
+
+// A lane can lose its Store while the immutable compiled code is still
+// available. An empty Wasm slice means the lane has reserved that code.
+fn scriptw_rebuild(lane: i64, worker: i64, wasm: u8[>..]&, err: u8[>..]&) -> bool {
     let w = g_rt.workers[worker];
-    return scriptw_compile(g_rt.str_buf[w.code_off..w.code_off + w.code_len],
-        g_rt.str_buf[w.bindings_off..w.bindings_off + w.bindings_len], wasm, err);
+    let source = g_rt.str_buf[w.code_off..w.code_off + w.code_len];
+    let bindings = g_rt.str_buf[w.bindings_off..w.bindings_off + w.bindings_len];
+    if dd_guest_cached(lane,w.scriptw_id,source,bindings,0) != 0 { return true; }
+    return scriptw_compile(source, bindings, wasm, err);
 }
 
 // The guest suspends for host operations. Keep binding authorization and
@@ -225,7 +232,7 @@ fn scriptw_run(module_key: i64, wasm: const u8[:], worker: i64, request: const u
     var op = dd_scriptw_step(module_key, wasm, request, 0, arg, key, value);
     if op == SCRIPTW_COLD && worker >= 0 {
         var code: u8[>..] = [];
-        if !scriptw_rebuild(worker, code, err) { return false; }
+        if !scriptw_rebuild(SYNC_LANE, worker, code, err) { return false; }
         op = dd_scriptw_step(module_key, code[..], request, 0, arg, key, value);
     }
     while op >= 0 {

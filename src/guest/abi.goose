@@ -17,6 +17,7 @@ const FETCH: i64 = 10;
 const RESULT: i64 = 11;
 const STATE: i64 = 12;
 const REBIND: i64 = 13;
+const CACHEABLE: i64 = 14;
 
 // Positive events 1..4 use the same IDs as script_host.
 const KV: i64 = 5;

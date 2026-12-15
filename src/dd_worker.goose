@@ -1277,11 +1277,13 @@ fn rt_prepare_worker(
             err_out.append("Scriptw expects a single bundled JavaScript worker");
             return false;
         }
-        if !scriptw_compile(source, kv_names[..], wasm_bytes, err_out) { return false; }
         var unused: u8[>..] = [];
         // Never reuse an ID, even if initialization or persistence fails.
         scriptw_id = g_rt.next_scriptw_id;
         g_rt.next_scriptw_id += 1;
+        // A hit reserves only code. Validate initialization in a fresh
+        // instance under the new deployment ID, even on an exact match.
+        if !scriptw_prepare(scriptw_id, source, kv_names[..], wasm_bytes, err_out) { return false; }
         if !scriptw_run(scriptw_id, wasm_bytes[..], -1, "", unused, err_out) { return false; }
         is_wasm = true;
     } else if is_wasm {

@@ -17,6 +17,7 @@ void dd_guest_interrupt(int64_t lane, int64_t expired) {
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -37,6 +38,20 @@ struct Guest {
 };
 static struct Guest *live[9], *pending[9], *deployed;
 static uint64_t pending_fuel[9], deployed_fuel;
+static int64_t pending_key[9];
+
+// The compiler, adapter and wtime profile are fixed for the process. Match
+// every other compiler input byte-for-byte, including ordered binding names.
+// Keep only module-only linkers. No deployed Store, request, KV result or
+// interrupt pointer belongs in this cache.
+enum { MODULE_COUNT = 4, INPUT_LIMIT = 1024 * 1024 };
+struct Compilation {
+    struct Guest *module;
+    int64_t key;
+    size_t source_len, names_len;
+    unsigned char *input;
+};
+static struct Compilation recent[MODULE_COUNT], candidate;
 
 static void load_guest(void) {
     int fd = memfd_create("dd-wtime", MFD_CLOEXEC);
@@ -89,7 +104,72 @@ static void release_guest(struct Guest *g) {
         free(g);
     }
 }
+
+// Called on the synchronous worker before it publishes initialization.
+// Only successful, snapshot-eligible deployments can populate the cache.
+static void remember_compilation(struct Guest *g) {
+    if (candidate.key != g->key) return;
+    // The guest reports the combined native code and image size.
+    if (dispatch(g->handle, 14, 0, 0, NULL, 0) <= 0) return;
+    struct Guest *module = new_guest(g->key, g->tag, g, (Bytes){0});
+    if (!module) return;
+    struct Compilation old = recent[MODULE_COUNT - 1];
+    memmove(recent + 1, recent, sizeof recent - sizeof recent[0]);
+    recent[0] = candidate;
+    recent[0].module = module;
+    candidate = (struct Compilation){0};
+    release_guest(old.module);
+    free(old.input);
+}
 #endif
+
+// Deployment is synchronous. The server owns the input until it submits
+// the task, then waits for the worker before starting another deployment.
+int64_t dd_guest_cached(int64_t lane, int64_t key, Bytes source, Bytes names, int64_t deploy) {
+#ifdef DD_GUEST
+    if ((uint64_t)lane >= 9) return 0;
+    if (deploy) {
+        free(candidate.input);
+        candidate = (struct Compilation){0};
+    }
+    if (!source.len || source.len > INPUT_LIMIT || names.len > INPUT_LIMIT - source.len)
+        return 0;
+    for (size_t i = 0; i < MODULE_COUNT; ++i) {
+        struct Compilation entry = recent[i];
+        if (!entry.module || entry.source_len != source.len || entry.names_len != names.len ||
+            memcmp(entry.input, source.ptr, source.len) ||
+            (names.len && memcmp(entry.input + source.len, names.ptr, names.len))) continue;
+        memmove(recent + 1, recent, i * sizeof entry);
+        recent[0] = entry;
+        pthread_mutex_lock(&registry);
+        atomic_fetch_add(&entry.module->refs, 1);
+        pending[lane] = entry.module;
+        pending_key[lane] = key;
+        pthread_mutex_unlock(&registry);
+        return 1;
+    }
+    if (!deploy) return 0;
+    unsigned char *input = malloc(source.len + names.len);
+    if (input) {
+        memcpy(input, source.ptr, source.len);
+        if (names.len) memcpy(input + source.len, names.ptr, names.len);
+        candidate = (struct Compilation){NULL, key, source.len, names.len, input};
+    }
+#endif
+    return 0;
+}
+
+void dd_guest_clear_modules(void) {
+#ifdef DD_GUEST
+    for (size_t i = 0; i < MODULE_COUNT; ++i) {
+        release_guest(recent[i].module);
+        free(recent[i].input);
+        recent[i] = (struct Compilation){0};
+    }
+    free(candidate.input);
+    candidate = (struct Compilation){0};
+#endif
+}
 
 // At most one initialized deployment is waiting for its first public
 // request. Give the synchronous lane a separate linker for service calls.
@@ -98,6 +178,7 @@ int64_t dd_guest_offer(int64_t lane, uint64_t budget) {
     struct Guest *owner = live[lane];
     struct Guest *next = new_guest(owner->key, owner->tag, owner, (Bytes){0});
     if (!next) return owner->handle;
+    remember_compilation(owner);
     pthread_mutex_lock(&registry);
     struct Guest *old = deployed;
     deployed = owner;
@@ -118,6 +199,7 @@ int64_t dd_guest_prepare(int64_t lane, int64_t key) {
     if ((uint64_t)lane >= 9) return 0;
     pthread_mutex_lock(&registry);
     if (!pending[lane]) {
+        pending_key[lane] = key;
         if (lane < 8 && deployed && deployed->key == key) {
             pending[lane] = deployed;
             pending_fuel[lane] = deployed_fuel;
@@ -126,7 +208,7 @@ int64_t dd_guest_prepare(int64_t lane, int64_t key) {
             pending[lane] = retain_peer(key);
         }
     }
-    int64_t ready = pending[lane] && pending[lane]->key == key;
+    int64_t ready = pending[lane] && pending_key[lane] == key;
     pthread_mutex_unlock(&registry);
     return ready;
 #else
@@ -140,11 +222,13 @@ int64_t dd_guest_open(int64_t lane, int64_t key, uint64_t tag, Bytes wasm, Bytes
     if (!dispatch || (uint64_t)lane >= 9) return 0;
     pthread_mutex_lock(&registry);
     struct Guest *peer = wasm.len ? retain_peer(key) : pending[lane];
+    int64_t reserved = pending_key[lane];
+    pending_key[lane] = 0;
     uint64_t budget = pending_fuel[lane];
     pending[lane] = NULL;
     pending_fuel[lane] = 0;
     pthread_mutex_unlock(&registry);
-    if (!wasm.len && (!peer || peer->key != key || fuel.len != 1)) {
+    if (!wasm.len && (!peer || reserved != key || fuel.len != 1)) {
         release_guest(peer);
         return 0;
     }
