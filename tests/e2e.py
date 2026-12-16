@@ -621,7 +621,67 @@ def check_asset_allowance(cli, private, admin, public):
 def check_writable_order(cli, directory, private, admin, public):
     worker = directory / "writable.js"
     worker.write_text("""
-export default { async fetch() {
+function source(value) {
+  return new ReadableStream({start(c) { c.enqueue(value); c.close(); }});
+}
+export default { async fetch(r) {
+  if (r.url.endsWith("/pipe")) {
+    const calls = [];
+    const sink = new WritableStream({
+      write(v) { calls.push(v); },
+      close() { calls.push("close"); },
+      abort() { calls.push("unexpected abort"); },
+    });
+    const error = new Error("failed");
+    const broken = new ReadableStream({start(c) { c.error(error); }});
+    try { await broken.pipeTo(sink, {preventAbort:true}); } catch (e) { calls.push(e === error); }
+    await source("a").pipeTo(sink, {preventClose:true});
+    await source("b").pipeTo(sink);
+    for (const preventCancel of [true, false]) {
+      const input = new ReadableStream({
+        start(c) { c.enqueue(1); },
+        cancel(reason) { calls.push(reason === error ? "cancel" : "wrong"); },
+      });
+      const bad = new WritableStream({write() { throw error; }});
+      try { await input.pipeTo(bad, {preventCancel}); } catch (e) { calls.push(e === error); }
+    }
+    const controller = new AbortController();
+    const waiting = new ReadableStream();
+    const target = new WritableStream({abort(reason) { calls.push(reason === error ? "abort" : "wrong"); }});
+    const pending = waiting.pipeTo(target, {signal: controller.signal, preventCancel:true});
+    controller.abort(error);
+    try { await pending; } catch (e) { calls.push(e === error); }
+    calls.push(waiting.locked, target.locked);
+    return Response.json(calls);
+  }
+  if (r.url.endsWith("/transform")) {
+    const t = new TransformStream({
+      async start(c) {
+        c.enqueue("prefix");
+        await new Promise(resolve => setTimeout(resolve, 5));
+        this.ready = true;
+      },
+      transform(v, c) { c.enqueue(this.ready ? v : "early"); },
+      flush(c) { c.enqueue("suffix"); },
+    });
+    const reader = source("a").pipeThrough(t, {preventClose:true}).getReader();
+    const events = [(await reader.read()).value, (await reader.read()).value];
+    for (let i = 0; i < 50 && t.writable.locked; ++i) await Promise.resolve();
+    await source("b").pipeTo(t.writable);
+    events.push((await reader.read()).value, (await reader.read()).value, (await reader.read()).done);
+    const error = new Error("startup");
+    const bad = new TransformStream({
+      async start() { await Promise.resolve(); throw error; },
+      transform() { events.push("unexpected transform"); },
+      flush() { events.push("unexpected flush"); },
+    });
+    const w = bad.writable.getWriter();
+    const read = bad.readable.getReader();
+    for (const p of [w.write(1), w.close(), w.closed, read.read(), read.closed]) {
+      try { await p; } catch (e) { events.push(e === error); }
+    }
+    return Response.json(events);
+  }
   const startup = [];
   const sink = {
     async start(controller) {
@@ -682,6 +742,14 @@ export default { async fetch() {
 }};
 """)
     run_cli(cli, private, admin, ["deploy", "writable", str(worker), "--public"])
+    st, _, body = http_req(public, "GET", "/pipe", {"Host": "writable.example.com"})
+    assert st == 200 and json.loads(body) == [
+        True, "a", "b", "close", True, "cancel", True, "abort", True, False, False,
+    ], (st, body)
+    st, _, body = http_req(public, "GET", "/transform", {"Host": "writable.example.com"})
+    assert st == 200 and json.loads(body) == [
+        "prefix", "a", "b", "suffix", True, True, True, True, True, True,
+    ], (st, body)
     st, _, body = http_req(public, "GET", "/", {"Host": "writable.example.com"})
     assert st == 200 and json.loads(body) == [
         ["starta", "enda", "startb", "endb", "flush", "first"],
@@ -1284,6 +1352,24 @@ export default { fetch(r) {
     assert (st, body) == (200, b"home") and "cache-control" not in headers, headers
     assert headers["x-keep"] == "yes" and headers["x-rule"] == "home", headers
 
+    # Missing roots and failed traversal must not publish a partial replacement.
+    assets = site / "dist"
+    config.write_text(json.dumps({"name": "site", "entrypoint": "./app.js", "assets_dir": "dist"}))
+    for failure in ("dist", "broken.txt"):
+        if failure == "broken.txt":
+            (assets / "nested").mkdir(parents=True)
+            (assets / "good.txt").write_text("ok")
+            (assets / "nested" / failure).symlink_to("missing")
+        for cmd in ("deploy", "package-deploy", "deploy-config", "package-deploy-config"):
+            args = [str(config)] if cmd.endswith("config") else [
+                "site", str(site / "app.js"), "--assets-dir", str(assets)]
+            result = run_cli(cli, private, token, [cmd, *args], expect_ok=False)
+            assert result.returncode and not result.stdout and failure in result.stderr, result
+        assert get("site", "/index.html")[2] == b"home"
+    (assets / "nested" / "broken.txt").unlink()
+    package = run_cli(cli, private, token, ["package-deploy-config", str(config)])
+    assert [a["path"] for a in json.loads(package.stdout)["assets"]] == ["/good.txt"]
+
     # No timing benchmark. A real HTTP response is held until the client
     # has seen the first compressed chunk and another request has completed.
     entered, release = threading.Event(), threading.Event()
@@ -1498,12 +1584,14 @@ export default {
                 first.sendall(ws_encode_client_frame(1, b"closed"))
                 assert ws_recv_frame(first) == (1, b"1000:bye")
             wait_for_sessions(0, 0)
-            # A streamed response can finish while waitUntil still owns an
+            # Both response paths can finish while waitUntil still owns an
             # outbound transfer. Drain must continue servicing the event loop.
             deploy("background", """
 export default {async fetch(r, env, ctx) {
-  if (r.url.endsWith("/read")) return new Response(await env.KV.get("key"));
-  ctx.waitUntil(fetch("ORIGIN/wait").then(resp => resp.text()).then(v => env.KV.put("key", v)));
+  const key = r.url.includes("/buffered") ? "buffered" : "streamed";
+  if (r.url.endsWith("/read")) return new Response(await env.KV.get(key));
+  ctx.waitUntil(fetch("ORIGIN/wait").then(resp => resp.text()).then(v => env.KV.put(key, v)));
+  if (r.url.endsWith("/buffered")) return new Response("queued");
   return new Response(new ReadableStream({ start(c) { c.enqueue("sent"); c.close(); } }));
 }};
 """.replace("ORIGIN", url), "--kv-binding", "KV", "--egress-allow-host", "127.0.0.1")
@@ -1512,10 +1600,7 @@ export default {async fetch(r, env, ctx) {
                 return http_req(int(private.rsplit(":", 1)[1]), "POST", "/v1/admin/" + action,
                                 {"Authorization": "Bearer " + token})
 
-            entered.clear()
-            release.clear()
-            with open_websocket(public, "rooms", "/drain") as room, ThreadPoolExecutor(1) as pool:
-                assert get("background")[2] == b"sent" and entered.wait(3)
+            def begin_drain(pool):
                 draining = pool.submit(admin, "drain")
                 for _ in range(100):
                     if http_req(public, "GET", "/readyz")[0] == 503:
@@ -1523,6 +1608,30 @@ export default {async fetch(r, env, ctx) {
                     time.sleep(0.005)
                 assert get("background", "/read")[0] == 503
                 assert not draining.done()
+                return draining
+
+            # The acknowledgement must arrive while the background request
+            # is still blocked. Drain must wait for its subsequent KV write.
+            entered.clear()
+            release.clear()
+            with ThreadPoolExecutor(1) as pool:
+                ack = pool.submit(get, "background", "/buffered")
+                try:
+                    assert entered.wait(3)
+                    assert ack.result(timeout=3)[2] == b"queued"
+                    assert get("background", "/buffered/read")[2] == b""
+                    draining = begin_drain(pool)
+                finally:
+                    release.set()
+                assert draining.result(timeout=4)[0] == 200
+                assert admin("resume")[0] == 200
+                assert get("background", "/buffered/read")[2] == b"last"
+
+            entered.clear()
+            release.clear()
+            with open_websocket(public, "rooms", "/drain") as room, ThreadPoolExecutor(1) as pool:
+                assert get("background")[2] == b"sent" and entered.wait(3)
+                draining = begin_drain(pool)
                 room.sendall(ws_encode_client_frame(1, b"later"))
                 assert admin("checkpoint")[0] == 409
                 release.set()
@@ -1755,10 +1864,16 @@ export default {
                 pub_port, "GET", "/queue", {"Host": "wu.example.com", "x-request-id": "req-42"}
             )
             assert st in (200, 202), st
-            st, _, body = http_req(
-                pub_port, "GET", "/status", {"Host": "wu.example.com", "x-request-id": "req-42"}
-            )
-            assert st == 200 and body == b"done", (st, body)
+            deadline = time.monotonic() + 3
+            while True:
+                st, _, body = http_req(
+                    pub_port, "GET", "/status", {"Host": "wu.example.com", "x-request-id": "req-42"}
+                )
+                assert st == 200 and body in (b"pending", b"done"), (st, body)
+                if body == b"done":
+                    break
+                assert time.monotonic() < deadline, body
+                time.sleep(0.01)
             print("PASS 3/10: Memory structured values (Date/Map/Set/Uint8Array/BigInt) + waitUntil KV")
 
             # 4. Cache API + Cache-Vary

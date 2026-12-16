@@ -154,14 +154,20 @@ fn asset_excluded(filter: const AssetFilter&, path: const u8[:]) -> bool {
     return false;
 }
 
-fn exclude_input(filter: AssetFilter&, path: const u8[:]) {
-    var id: u8[16] = [0; 16];
-    if process::file_id(path, id[..]) { filter.inputs.append(id[..]); }
+fn asset_error(action: const u8[:], path: const u8[:]) -> bool {
+    write_stderr("dd: failed to "); write_stderr(action);
+    write_stderr(": "); write_stderr(path); write_stderr("\n");
+    return false;
 }
 
-fn is_deployment_input(filter: const AssetFilter&, path: const u8[:]) -> bool {
+fn exclude_input(filter: AssetFilter&, path: const u8[:]) -> bool {
     var id: u8[16] = [0; 16];
-    if !process::file_id(path, id[..]) { return true; }
+    if !process::file_id(path, id[..]) { return asset_error("identify deployment input", path); }
+    filter.inputs.append(id[..]);
+    return true;
+}
+
+fn is_deployment_input(filter: const AssetFilter&, id: const u8[:]) -> bool {
     var off: i64 = 0;
     while off < filter.inputs.len {
         if filter.inputs[off..off + id.len] == id[..] { return true; }
@@ -170,7 +176,7 @@ fn is_deployment_input(filter: const AssetFilter&, path: const u8[:]) -> bool {
     return false;
 }
 
-fn collect_assets_dir(root_dir: const u8[:], filter: const AssetFilter&, out_assets: u8[>..]&, count: i64&, asset_headers_out: u8[>..]&) {
+fn collect_assets_dir(root_dir: const u8[:], filter: const AssetFilter&, out_assets: u8[>..]&, count: i64&, asset_headers_out: u8[>..]&) -> bool {
     var rel_buf: u8[>..] = [];
     var stack: Span[>..<] = [];
     stack.push(Span {});
@@ -182,7 +188,7 @@ fn collect_assets_dir(root_dir: const u8[:], filter: const AssetFilter&, out_ass
         cur_dir.append(root_dir);
         if rel.len > 0 { cur_dir.push('/'); cur_dir.append(rel); }
         var listing: u8[>..] = [];
-        if !list_dir(cur_dir[..], listing) { continue; }
+        if !list_dir(cur_dir[..], listing) { return asset_error("list asset directory", cur_dir[..]); }
         var pos: i64 = 0;
         while pos < listing.len {
             var nl = find_byte(listing[..], '\n', pos);
@@ -202,9 +208,14 @@ fn collect_assets_dir(root_dir: const u8[:], filter: const AssetFilter&, out_ass
                 let noff = rel_buf.len;
                 rel_buf.append(next_rel[..]);
                 stack.push(Span { off: noff, len: next_rel.len });
-            } else if file_exists(full[..]) && !is_deployment_input(filter, full[..]) {
+            } else {
+                var id: u8[16] = [0; 16];
+                if !file_exists(full[..]) || !process::file_id(full[..], id[..]) {
+                    return asset_error("inspect asset", full[..]);
+                }
+                if is_deployment_input(filter, id[..]) { continue; }
                 var data: u8[>..] = [];
-                if !read_file(full[..], data) { continue; }
+                if !read_file(full[..], data) { return asset_error("read asset", full[..]); }
                 if next_rel[..] == "_headers" {
                     asset_headers_out.append(data[..]);
                     continue;
@@ -224,6 +235,7 @@ fn collect_assets_dir(root_dir: const u8[:], filter: const AssetFilter&, out_ass
             }
         }
     }
+    return true;
 }
 
 fn dir_of(path: const u8[:], out: u8[>..]&) {
@@ -253,7 +265,7 @@ fn append_server_module(modules: u8[>..]&, filter: AssetFilter&, kind: const u8[
         write_stderr("failed to read server module: "); write_stderr(file); write_stderr("\n");
         return false;
     }
-    exclude_input(filter, file);
+    if !exclude_input(filter, file) { return false; }
     var b64: u8[>..] = [];
     base64::encode(b64, bytes[..]);
     if modules.len > 0 { modules.push(','); }
@@ -433,7 +445,12 @@ fn main() {
             else if fl[..] == "--cache" { cache_on = true; }
             else if fl[..] == "--temporary" { temporary = true; }
             else if fl[..] == "--raw-source" { }
-            else if fl[..] == "--assets-dir" && j + 1 < argc { j += 1; assets_dir.clear(); arg(j, assets_dir); }
+            else if fl[..] == "--assets-dir" {
+                j += 1;
+                assets_dir.clear();
+                if j < argc { arg(j, assets_dir); }
+                if assets_dir.len == 0 { write_stderr("dd deploy: --assets-dir requires a directory\n"); process::exit(2); return; }
+            }
             else if fl[..] == "--egress-allow-host" && j + 1 < argc {
                 j += 1;
                 var host: u8[>..] = []; arg(j, host);
@@ -503,8 +520,11 @@ fn main() {
         var asset_count: i64 = 0;
         var asset_headers: u8[>..] = [];
         if assets_dir.len > 0 {
-            exclude_input(filter, file_path[..]);
-            collect_assets_dir(assets_dir[..], filter, assets_json, asset_count, asset_headers);
+            if !exclude_input(filter, file_path[..]) ||
+                !collect_assets_dir(assets_dir[..], filter, assets_json, asset_count, asset_headers) {
+                process::exit(1);
+                return;
+            }
         }
 
         var body: u8[>..] = [];
@@ -628,22 +648,30 @@ fn main() {
         let adir_n = json::member(root, "assets_dir");
         if adir_n && !json_is_null(adir_n) {
             let adir_rel, oka = json::as_string(adir_n);
-            if oka && adir_rel.len > 0 {
-                var adir_full: u8[>..] = [];
-                join_rel(base_dir[..], adir_rel, adir_full);
-                exclude_input(filter, ep_full[..]);
-                exclude_input(filter, cfg_path[..]);
-                let excludes = json::member(root, "asset_excludes");
-                if excludes {
-                    if !json_is_arr(excludes) { write_stderr("asset_excludes must be an array\n"); process::exit(1); return; }
-                    var cur .= excludes.first;
-                    while cur {
-                        let path, ok = json::as_string(cur);
-                        if !ok || !exclude_asset(filter, path) { write_stderr("invalid asset exclusion\n"); process::exit(1); return; }
-                        cur .= cur.next;
-                    }
+            if !oka || adir_rel.len == 0 {
+                write_stderr("dd deploy-config: assets_dir requires a directory\n");
+                process::exit(2);
+                return;
+            }
+            var adir_full: u8[>..] = [];
+            join_rel(base_dir[..], adir_rel, adir_full);
+            if !exclude_input(filter, ep_full[..]) || !exclude_input(filter, cfg_path[..]) {
+                process::exit(1);
+                return;
+            }
+            let excludes = json::member(root, "asset_excludes");
+            if excludes {
+                if !json_is_arr(excludes) { write_stderr("asset_excludes must be an array\n"); process::exit(1); return; }
+                var cur .= excludes.first;
+                while cur {
+                    let path, ok = json::as_string(cur);
+                    if !ok || !exclude_asset(filter, path) { write_stderr("invalid asset exclusion\n"); process::exit(1); return; }
+                    cur .= cur.next;
                 }
-                collect_assets_dir(adir_full[..], filter, assets_json, acount, ahdrs);
+            }
+            if !collect_assets_dir(adir_full[..], filter, assets_json, acount, ahdrs) {
+                process::exit(1);
+                return;
             }
         }
 

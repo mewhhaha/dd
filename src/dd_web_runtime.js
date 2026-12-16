@@ -873,9 +873,25 @@
 
   class TransformStream {
     constructor(transformer = {}) {
-      let ctrl;
-      this.readable = new ReadableStream({ start(c) { ctrl = c; } });
+      let readable;
+      this.readable = new ReadableStream({ start(c) { readable = c; } });
+      let writable;
+      const ctrl = {
+        get desiredSize() { return readable.desiredSize; },
+        enqueue(chunk) { readable.enqueue(chunk); },
+        close() { readable.close(); },
+        error(reason) { readable.error(reason); writable.error(reason); },
+      };
       this.writable = new WritableStream({
+        start(controller) {
+          writable = controller;
+          if (typeof transformer.start === "function") {
+            return Promise.resolve(transformer.start(ctrl)).catch(error => {
+              ctrl.error(error);
+              throw error;
+            });
+          }
+        },
         async write(chunk) {
           try {
             if (typeof transformer.transform === "function") await transformer.transform(chunk, ctrl);
@@ -885,10 +901,10 @@
         async close() {
           try {
             if (typeof transformer.flush === "function") await transformer.flush(ctrl);
-            ctrl.close();
+            readable.close();
           } catch (error) { ctrl.error(error); throw error; }
         },
-        abort(e) { ctrl.error(e); },
+        abort(e) { readable.error(e); },
       });
     }
   }
@@ -2295,7 +2311,6 @@
           const measureEncoded = acceptEncoding && acceptEncoding !== "identity";
           const respBytes = isNull || head ? (measureEncoded && resp._bodyBytes || new Uint8Array(0))
             : await resp._consumeBytes();
-          if (waitList.length > 0) await Promise.all(waitList);
           if (!st.cancelled) {
             const headers = resp.headers._toPairs();
             if (head && !isNull && resp._bodyBytes && !resp.headers.has("content-length")) {
@@ -2340,13 +2355,17 @@
           st.reader = null;
           try { reader.releaseLock(); } catch {}
         }
-        if (waitList.length > 0) await Promise.all(waitList);
       })
       .catch((e) => {
         if (!st.cancelled) {
           const msg = e && e.stack ? String(e.stack) : String(e);
           bridge(24, streamId, msg, "", "");
         }
+      })
+      .then(async () => {
+        // Publish the HTTP result first. Keep the invocation pinned until
+        // background work, including any tasks it registers, has settled.
+        while (waitList.length) await Promise.all(waitList.splice(0, waitList.length));
       })
       .finally(() => {
         if (activeStreams.delete(streamId)) bridge(23, streamId, workerName, "", "");

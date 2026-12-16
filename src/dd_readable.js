@@ -89,10 +89,11 @@
       this._queue.length = 0;
       this._errored = true;
       this._errorVal = e;
-      while (this._waiters.length > 0) {
-        this._waiters.shift().reject(e);
-      }
+      this._rejectReads(e);
       if (this._reader) this._reader._rejectClosed(e);
+    }
+    _rejectReads(reason) {
+      while (this._waiters.length > 0) this._waiters.shift().reject(reason);
     }
     _maybePull() {
       if (this._starting || this._pulling || this._closed || this._errored) return;
@@ -145,26 +146,57 @@
       }
       return [branch(0), branch(1)];
     }
-    async pipeTo(dest) {
-      const reader = this.getReader();
+    async pipeTo(dest, options = {}) {
+      const { preventClose, preventAbort, preventCancel, signal } = options;
+      if (this.locked || dest.locked) throw new TypeError("Stream is locked");
       const writer = dest.getWriter();
+      const reader = this.getReader();
+      reader.closed.catch(() => {});
+      // Wake a pending read even when the caller wants the source left open.
+      let failure;
+      const stop = (error, aborted) => {
+        // The destination may fail after being handed to another pipe.
+        if (failure || this._reader !== reader) return;
+        failure = { error, aborted };
+        this._rejectReads(error);
+      };
+      const abort = () => stop(signal.reason, true);
+      if (writer.closed) writer.closed.catch(error => stop(error, false));
       try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          await writer.write(value);
+        if (signal) {
+          if (signal.aborted) abort();
+          else signal.addEventListener("abort", abort);
         }
-        await writer.close();
-      } catch (e) {
-        await writer.abort(e);
-        throw e;
+        try {
+          while (!failure) {
+            const { value, done } = await reader.read();
+            if (failure || done) break;
+            try { await writer.write(value); }
+            catch (error) { stop(error, false); }
+          }
+        } catch (error) {
+          if (!failure) {
+            if (!preventAbort) await writer.abort(error);
+            throw error;
+          }
+        }
+        if (failure) {
+          const cleanup = [];
+          if (failure.aborted && !preventAbort) cleanup.push(writer.abort(failure.error));
+          if (!preventCancel) cleanup.push(reader.cancel(failure.error));
+          await Promise.all(cleanup);
+          throw failure.error;
+        }
+        if (!preventClose) await writer.close();
       } finally {
+        if (signal) signal.removeEventListener("abort", abort);
         reader.releaseLock();
         writer.releaseLock();
       }
     }
-    pipeThrough(transform) {
-      this.pipeTo(transform.writable).catch(() => {});
+    pipeThrough(transform, options) {
+      if (this.locked || transform.writable.locked) throw new TypeError("Stream is locked");
+      this.pipeTo(transform.writable, options).catch(() => {});
       return transform.readable;
     }
   }
