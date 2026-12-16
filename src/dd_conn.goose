@@ -9,6 +9,7 @@ import dd_common;
 import dd_crypto;
 import dd_http;
 import dd_worker;
+import dd_isolates;
 import platform.tcp;
 
 const CONN_HTTP: i64 = 0;
@@ -172,8 +173,10 @@ fn pool_discard_upgrade(p: ConnPool&, idx: i64) {
     pool_free_slot(p, c.upgrade);
     p.conns[idx].upgrade = -1;
     p.conns[idx].upgrade_close = false;
-    for s, i in g_rt.ws_sessions {
-        if s.conn_handle == c.handle { g_rt.ws_sessions[i].open = false; }
+    ws_detach(c.handle);
+    // The isolate can still send an accept after the client disconnects.
+    for stream, i in js_live {
+        if stream.id == c.stream_id { js_live[i].upgrade = -1; }
     }
 }
 
@@ -217,6 +220,7 @@ fn pool_close_conn(p: ConnPool&, idx: i64) {
     }
     if was_ws {
         rt_invoke_ws_wake(h, "socketclose", false, "", 1006, "");
+        ws_detach(h);
     }
 }
 

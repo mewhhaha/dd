@@ -254,6 +254,10 @@ fn write_metrics_text(out: u8[>..]&) {
     format_int(out, js_evictions);
     out.append("\n# TYPE dd_ws_pending gauge\ndd_ws_pending ");
     format_int(out, wakes.len);
+    out.append("\n# TYPE dd_ws_sessions gauge\ndd_ws_sessions ");
+    format_int(out, g_rt.ws_sessions.len);
+    out.append("\n# TYPE dd_ws_session_bytes gauge\ndd_ws_session_bytes ");
+    format_int(out, g_rt.ws_buf.len);
     out.append("\n# TYPE dd_js_heap_bytes gauge\n# TYPE dd_js_gc_nanoseconds gauge");
     for w in g_rt.workers {
         if !w.active || w.realm < 1 { continue; }
@@ -812,6 +816,7 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
     if st == 101 && is_ws && ws_handle.len > 0 {
         var hs: u8[>..] = [];
         if !ws_write_handshake_response(req, hs) {
+            ws_detach(conn_h);
             send_error(cidx, ERR_BAD_REQUEST, "invalid websocket upgrade request", is_head, false);
             return;
         }

@@ -414,6 +414,56 @@ def build_wasm_sum_worker() -> bytes:
     )
 
 
+def build_wasm_request_echo() -> bytes:
+    """Reserve 12 bytes before the dd_fetch input for a response returning the entire request frame."""
+    alloc = bytes.fromhex("00 41 0c 0b")
+    fetch = bytes.fromhex(
+        "00 41 00 41 c8 01 36 02 00 "    # status 200, zero headers in fresh memory
+        "41 08 20 01 36 02 00 "           # response body length = request frame length
+        "20 01 41 0c 6a ad 42 20 86 0b"   # return (length + 12) << 32
+    )
+    return (
+        b"\x00asm\x01\x00\x00\x00"
+        + wasm_section(1, wasm_vec([b"\x60\x01\x7f\x01\x7f", b"\x60\x02\x7f\x7f\x01\x7e"]))
+        + wasm_section(3, wasm_vec([b"\x00", b"\x01"]))
+        + wasm_section(5, wasm_vec([b"\x00\x01"]))
+        + wasm_section(7, wasm_vec([wasm_str("memory") + b"\x02\x00",
+                                    wasm_str("dd_alloc") + b"\x00\x00", wasm_str("dd_fetch") + b"\x00\x01"]))
+        + wasm_section(10, wasm_vec([leb_u32(len(code)) + code for code in (alloc, fetch)]))
+    )
+
+
+def check_wasm_request_headers(cli, directory, private, token, public):
+    wasm = directory / "echo.wasm"
+    wasm.write_bytes(build_wasm_request_echo())
+    run_cli(cli, private, token, ["deploy", "echo-frame", str(wasm), "--public"])
+    proxy = directory / "proxy.js"
+    proxy.write_text("""
+export default {fetch(r, env) {
+  return env.ECHO.fetch("http://internal/input", {
+    method: "POST", headers: {"X-Source": "service", "Content-Type": "text/plain"}, body: "payload"
+  });
+}};
+""")
+    run_cli(cli, private, token, ["deploy", "echo-proxy", str(proxy), "--public", "--service-binding", "ECHO=echo-frame"])
+    for worker, source in [("echo-frame", "direct"), ("echo-proxy", "service")]:
+        st, _, frame = http_req(public, "POST", "/input", {
+            "Host": worker + ".example.com", "X-Source": "direct", "Content-Type": "text/plain"
+        }, b"payload")
+        assert st == 200, (worker, st, frame)
+        method, url, count, size = struct.unpack_from("<IIII", frame)
+        assert frame[16:16 + method] == b"POST"
+        offset = 16 + method + url
+        headers = []
+        for _ in range(count):
+            k, v = struct.unpack_from("<II", frame, offset)
+            offset += 8
+            headers.append((frame[offset:offset + k].lower(), frame[offset + k:offset + k + v]))
+            offset += k + v
+        assert (b"x-source", source.encode()) in headers and (b"content-type", b"text/plain") in headers, headers
+        assert size == 7 and frame[offset:] == b"payload", frame
+
+
 def build_wasm_clock_worker() -> bytes:
     """Call the imported clock via a table, then increment a byte in guest memory."""
     addr = b"\x41\xc0\x00"  # i32.const 64
@@ -1187,7 +1237,22 @@ export default {
   }
 };
 """.replace("ORIGIN", url), "--memory-binding", "ROOM", "--egress-allow-host", "127.0.0.1")
-            with open_websocket(public, "rooms", "/a") as first, \
+            def wait_for_sessions(count, pending):
+                deadline = time.monotonic() + 3
+                while True:
+                    st, _, metrics = http_req(int(private.rsplit(":", 1)[1]), "GET", "/metrics",
+                                              {"Authorization": f"Bearer {token}"})
+                    assert st == 200
+                    ws = {k: int(v) for line in metrics.splitlines() if line.startswith(b"dd_ws_")
+                          for k, v in [line.split()]}
+                    if (ws[b"dd_ws_sessions"], ws[b"dd_ws_pending"]) == (count, pending):
+                        assert (ws[b"dd_ws_session_bytes"] == 0) == (count == 0), ws
+                        return
+                    assert time.monotonic() < deadline, ws
+                    time.sleep(0.01)
+
+            with open_websocket(public, "rooms", "/earlier") as earlier, \
+                    open_websocket(public, "rooms", "/a") as first, \
                     open_websocket(public, "rooms", "/a") as second, \
                     open_websocket(public, "rooms", "/b") as other:
                 first.sendall(ws_encode_client_frame(1, b"broadcast"))
@@ -1196,6 +1261,13 @@ export default {
                 first.sendall(ws_encode_client_frame(1, b"hold"))
                 assert entered.wait(3)
                 second.sendall(ws_encode_client_frame(1, b"next"))
+                # The close callback must wait for "hold". Reclaim an earlier
+                # session in another room while these three wakes are pending.
+                with open_websocket(public, "rooms", "/a") as leaving:
+                    leaving.sendall(ws_encode_client_frame(8, struct.pack("!H", 1000) + b"bye"))
+                    assert ws_recv_frame(leaving)[0] == 8
+                earlier.close()
+                wait_for_sessions(4, 3)
                 other.sendall(ws_encode_client_frame(1, b"free"))
                 assert ws_recv_frame(other) == (1, b"free:1")
                 assert get("outbound", "/tee")[2] == b"donedone"
@@ -1207,11 +1279,9 @@ export default {
                 assert op == 8 and struct.unpack("!H", data[:2])[0] == 1011
                 first.sendall(ws_encode_client_frame(1, b"again"))
                 assert ws_recv_frame(first) == (1, b"again:3")
-                with open_websocket(public, "rooms", "/a") as leaving:
-                    leaving.sendall(ws_encode_client_frame(8, struct.pack("!H", 1000) + b"bye"))
-                    assert ws_recv_frame(leaving)[0] == 8
                 first.sendall(ws_encode_client_frame(1, b"closed"))
                 assert ws_recv_frame(first) == (1, b"1000:bye")
+            wait_for_sessions(0, 0)
             # A streamed response can finish while waitUntil still owns an
             # outbound transfer. Drain must continue servicing the event loop.
             deploy("background", """
@@ -1560,6 +1630,7 @@ export default {
                 hdrs,
                 body,
             )
+            check_wasm_request_headers(args.cli, tmp_path, priv_url, admin_token, pub_port)
             # Fill the 16-module pool and reuse both original slots with a
             # different worker. A stale handle must reload the original worker.
             clock_path = tmp_path / "clock.wasm"
@@ -2307,13 +2378,16 @@ export default {
     const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, akey, enc.encode("secret-msg"));
     const pt = dec.decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, akey, ct));
 
+    const emptyAlg = {name: "AES-GCM", iv: crypto.getRandomValues(new Uint8Array(12))};
+    const tag = await crypto.subtle.encrypt(emptyAlg, akey, new Uint8Array(0));
+    const empty = await crypto.subtle.decrypt(emptyAlg, akey, tag);
     const tampered = new Uint8Array(ct);
     tampered[0] ^= 1;
     let rejected = false;
     try {
       await crypto.subtle.decrypt({ name: "AES-GCM", iv }, akey, tampered);
     } catch (e) { rejected = e.name === "OperationError"; }
-    return Response.json({ digestHex, verified, pt, pbkdf, hkdf, rejected, uuidLen: crypto.randomUUID().length });
+    return Response.json({ digestHex, verified, pt, pbkdf, hkdf, rejected, emptyLength: empty.byteLength, uuidLen: crypto.randomUUID().length });
   },
   async wake(event) {
     if (event.type !== "socketmessage") return;
@@ -2343,7 +2417,7 @@ export default {
             assert cv["digestHex"] == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", cv
             assert cv["verified"] is True and cv["pt"] == "secret-msg" and cv["uuidLen"] == 36, cv
 
-            assert cv["rejected"] is True, cv
+            assert cv["emptyLength"] == 0 and cv["rejected"] is True, cv
             assert cv["pbkdf"] == hashlib.pbkdf2_hmac("sha256", b"secret", b"salt", 2).hex(), cv
             prk = hmac.digest(b"salt", b"secret", "sha256")
             assert cv["hkdf"] == hmac.digest(prk, b"info\x01", "sha256").hex(), cv

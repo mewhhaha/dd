@@ -106,6 +106,7 @@ root struct DdRuntime {
     // WebSocket state
     ws_buf: u8[>..] = [],
     ws_sessions: WsSessionRec[>..] = [],
+    ws_reclaim: bool = false,
     ws_pending_conn: i64 = -1,
     script_accept: i64 = -1,
     ws_out_buf: u8[>..] = [],
@@ -436,10 +437,33 @@ fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> 
     if fetch {
         put_u32_le(payload, method.len as! u32);
         put_u32_le(payload, url.len as! u32);
-        put_u32_le(payload, 0);
+        let headers = json::member(root, "headers");
+        if !headers { err.append("missing Wasm request headers"); return false; }
+        match headers.val {
+            json::Arr list => { put_u32_le(payload, list.count as! u32); },
+            _ => { err.append("invalid Wasm request headers"); return false; },
+        }
         put_u32_le(payload, body.len as! u32);
         payload.append(method);
         payload.append(url);
+        var pair .= headers.first;
+        while pair {
+            let name .= pair.first;
+            if !json_is_arr(pair) || !name { err.append("invalid Wasm header pair"); return false; }
+            let value .= name.next;
+            if !value || value.next { err.append("invalid Wasm header pair"); return false; }
+            let k, key_ok = json::as_string(name);
+            let v, value_ok = json::as_string(value);
+            if !key_ok || !value_ok || !worker_header_valid(k, v) {
+                err.append("invalid Wasm request header");
+                return false;
+            }
+            put_u32_le(payload, k.len as! u32);
+            put_u32_le(payload, v.len as! u32);
+            payload.append(k);
+            payload.append(v);
+            pair .= pair.next;
+        }
     }
     payload.append(body[..]);
     let ptr = wasm_copy_in(s, inst, mem.addr, payload[..], err);
@@ -501,6 +525,17 @@ fn ws_register(conn: i64, w: const u8[:], b: const u8[:], ent: const u8[:], open
         entity_off: eoff, entity_len: ent.len,
     });
     return g_rt.ws_sessions.len - 1;
+}
+
+// A close action can precede the HTTP upgrade response. Keep its handle
+// until the transport actually closes or abandons the handshake.
+fn ws_detach(conn: i64) {
+    for s, i in g_rt.ws_sessions {
+        if s.conn_handle != conn { continue; }
+        g_rt.ws_sessions[i].open = false;
+        g_rt.ws_sessions[i].conn_handle = -1;
+        g_rt.ws_reclaim = true;
+    }
 }
 
 fn ws_list(worker: const u8[:], binding: const u8[:], entity: const u8[:], out: u8[>..]&) {
@@ -1633,17 +1668,20 @@ fn rt_invoke_fetch(
         if http_is_websocket_upgrade(req) { g_rt.ws_pending_conn = conn_handle; }
         let ok = rt_run_wasm(worker_idx, input[..], output, err_out);
         g_rt.ws_pending_conn = -1;
-        if !ok { return false; }
-        if !scriptw_response(output[..], out_status, out_headers, out_body, false) {
-            err_out.append("invalid Scriptw response");
-            return false;
+        let accepted = g_rt.script_accept;
+        g_rt.script_accept = -1;
+        let valid = ok && scriptw_response(output[..], out_status, out_headers, out_body, false);
+        if accepted >= 0 {
+            if valid && out_status == 101 {
+                let session = g_rt.ws_sessions[accepted];
+                g_rt.ws_sessions[accepted].open = true;
+                out_ws_handle.append(g_rt.ws_buf[session.id_off..session.id_off + session.id_len]);
+            } else {
+                ws_detach(conn_handle);
+            }
         }
-        if out_status == 101 && g_rt.script_accept >= 0 {
-            let session = g_rt.ws_sessions[g_rt.script_accept];
-            g_rt.ws_sessions[g_rt.script_accept].open = true;
-            out_ws_handle.append(g_rt.ws_buf[session.id_off..session.id_off + session.id_len]);
-        }
-        return true;
+        if ok && !valid { err_out.append("invalid Scriptw response"); }
+        return valid;
     }
 
     // Build request JSON payload for JS runtime.

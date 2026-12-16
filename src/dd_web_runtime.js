@@ -1242,7 +1242,7 @@
       const aad = algorithm.additionalData ? toUint8Array(algorithm.additionalData) : new Uint8Array(0);
       const payload = concatBytes([packSlice(key._raw), packSlice(iv), packSlice(aad), toUint8Array(data)]);
       const resB64 = bridge(13, 7, bytesToBase64(payload), "", "");
-      if (!resB64) throw new DOMException("AES-GCM decrypt failed", "OperationError");
+      if (resB64 === null) throw new DOMException("AES-GCM decrypt failed", "OperationError");
       return base64ToBytes(resB64).buffer;
     },
     async deriveBits(algorithm, baseKey, length) {

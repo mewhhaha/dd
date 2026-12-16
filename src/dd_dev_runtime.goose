@@ -216,6 +216,7 @@ fn dev_handle_worker_http(cidx: i64, worker_idx: i64, req: const HttpRequest&) {
             pool_flush_ws_actions(g_dev_pool);
             return;
         }
+        ws_detach(conn_h);
     }
     var resp: u8[>..] = [];
     http_write_response(st, "", hdrs[..], body[..], is_head, req.keep_alive, resp);

@@ -1,10 +1,10 @@
 // A socket belongs to the Memory scope that accepted it. The session
-// strings live in the event loop's append-only WebSocket buffer.
+// strings are contiguous in registration order (ID, worker, binding, entity).
 struct WsSessionRec {
     open: bool = false,
     id_off: i64 = 0,
     id_len: i64 = 0,
-    conn_handle: i64 = -1,
+    conn_handle: i64 = -1, // Detached sessions live only while a wake references them.
     worker_off: i64 = 0,
     worker_len: i64 = 0,
     binding_off: i64 = 0,

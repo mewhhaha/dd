@@ -4,6 +4,7 @@ import std;
 import os;
 import dd_common;
 import dd_worker;
+import dd_sessions;
 import dd_isolates;
 
 struct Wake {
@@ -60,6 +61,7 @@ fn wake_done(id: i64, error: const u8[:]) {
             record_worker_console(g_rt.ws_buf[s.worker_off..s.worker_off+s.worker_len], "error", error);
             wake_close(job.session, 1011);
         }
+        if g_rt.ws_sessions[job.session].conn_handle < 0 { g_rt.ws_reclaim = true; }
         wakes[i].id = 0;
         return;
     }
@@ -78,6 +80,38 @@ fn wake_compact() {
     }
     wakes.resize(n, Wake { 0, 0, 0, 0, 0, false, -1, -1 });
     wake_data.resize(at, 0);
+}
+
+// Run after completed wakes have been removed. Only the remaining jobs
+// hold session indices across event loop ticks. Keep registration order for
+// sockets.list() and update those indices as the strings move with each record.
+fn reclaim_sessions() {
+    if !g_rt.ws_reclaim { return; }
+    g_rt.ws_reclaim = false;
+    var remap: i64[>..] = [];
+    remap.resize(g_rt.ws_sessions.len, -1);
+    for job in wakes { remap[job.session] = 0; }
+    var n: i64 = 0;
+    var at: i64 = 0;
+    for s, i in g_rt.ws_sessions {
+        if s.conn_handle < 0 && remap[i] < 0 { continue; }
+        remap[i] = n;
+        let size = s.entity_off + s.entity_len - s.id_off;
+        let shift = s.id_off - at;
+        if shift > 0 {
+            for j in size { g_rt.ws_buf[at+j] = g_rt.ws_buf[s.id_off+j]; }
+            g_rt.ws_sessions[n] = s;
+            g_rt.ws_sessions[n].id_off -= shift;
+            g_rt.ws_sessions[n].worker_off -= shift;
+            g_rt.ws_sessions[n].binding_off -= shift;
+            g_rt.ws_sessions[n].entity_off -= shift;
+        }
+        at += size;
+        n += 1;
+    }
+    for job, i in wakes { wakes[i].session = remap[job.session]; }
+    g_rt.ws_sessions.resize(n, WsSessionRec {});
+    g_rt.ws_buf.resize(at, 0);
 }
 
 fn pump_wakes() {
@@ -126,6 +160,7 @@ fn pump_wakes() {
         js_post(slot, msg);
     }
     wake_compact();
+    reclaim_sessions();
 }
 
 fn script_wake_payload(job: Wake, input: u8[>..]&) {
