@@ -201,7 +201,10 @@ recursive fn run_event_loop(es: Es&, budget_ms: i64) {
         if tm.args >= 0 {
             for i in es.objs[tm.args].el_len { push(es, el_get(es, tm.args, i)); n += 1; }
         }
+        let previous = es.async_context;
+        es.async_context = tm.async_context;
         let r, ok = call_at(es, base + 2, n);
+        es.async_context = previous;
         if !ok { let e = es.exc; host_report(es, e); }
         es.sp = base;
     }

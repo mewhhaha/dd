@@ -13,6 +13,33 @@
   delete G.__dd_compile_module;
   delete G.__dd_typed;
 
+  // The Vite async_hooks shim uses one opaque key per AsyncLocalStorage.
+  // Never mutate maps retained by pending promise handlers or timers.
+  const context = G.__dd_context;
+  delete G.__dd_context;
+  G.__dd_async_context = {
+    runWithAsyncLocalStore(key, value, callback, ...args) {
+      const previous = context();
+      context(new Map(previous).set(key, value));
+      try {
+        return callback(...args);
+      } finally {
+        context(previous);
+      }
+    },
+    getAsyncLocalStore(key) {
+      return context()?.get(key);
+    },
+    enterWithAsyncLocalStore(key, value) {
+      context(new Map(context()).set(key, value));
+    },
+    disableAsyncLocalStore(key) {
+      const next = new Map(context());
+      next.delete(key);
+      context(next);
+    },
+  };
+
   // --- ArrayBuffer, SharedArrayBuffer, TypedArray & DataView (backed by es_typed.goose) ---
   if ($ && typeof G.ArrayBuffer !== "function") {
     const hide = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
@@ -1304,7 +1331,7 @@
       let redirect = "follow";
 
       if (input instanceof Request) {
-        if ((!init || init.body === undefined) && (input.bodyUsed || (input._bodyStream && input._bodyStream.locked))) {
+        if ((!init || init.body == null) && (input.bodyUsed || (input._bodyStream && input._bodyStream.locked))) {
           throw new TypeError("Request body is already used or locked");
         }
         url = input.url;
@@ -1322,11 +1349,13 @@
       else if (!headers) headers = new Headers();
       if (init && init.signal !== undefined) signal = init.signal;
       if (init && init.redirect !== undefined) redirect = String(init.redirect);
-      if (init && init.body !== undefined) {
-        if (method === "GET" || method === "HEAD") throw new TypeError("Request with GET/HEAD method cannot have body.");
+      if (init && init.body != null) {
         const b = initBody(init.body, headers);
         bodyBytes = b.bytes;
         bodyStream = b.stream;
+      }
+      if ((method === "GET" || method === "HEAD") && (bodyBytes !== null || bodyStream !== null)) {
+        throw new TypeError("Request with GET/HEAD method cannot have body.");
       }
       super(bodyBytes, bodyStream);
       this.url = url;

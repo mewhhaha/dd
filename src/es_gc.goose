@@ -375,15 +375,18 @@ fn gc_roots(es: Es&) {
         }
     }
     for i in es.vtmp.len { gc_val(es, es.vtmp[i]); }
+    gc_mark(es, es.async_context);
     for i in es.timers.len {
         let t = es.timers[i];
         if !t.live { continue; }
+        gc_mark(es, t.async_context);
         gc_val(es, t.fn_v);
         gc_mark(es, t.args);
     }
     for p in es.rejects { gc_mark(es, p); }
     for i in es.jobs.len {
         let j = es.jobs[i];
+        gc_mark(es, j.async_context);
         gc_val(es, j.a); gc_val(es, j.b); gc_val(es, j.c);
         if j.kind == JOB_AWAIT { gc_suspended(es, j.d); }
     }
@@ -627,6 +630,7 @@ fn gc_drain(es: Es&) {
                 let item = es.reactions[r];
                 if item.kind == RK_AWAIT { gc_suspended(es, item.cap); }
                 else { gc_mark(es, item.cap); }
+                gc_mark(es, item.async_context);
                 gc_val(es, item.handler);
                 r = item.next;
             }
