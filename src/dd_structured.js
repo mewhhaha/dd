@@ -92,7 +92,11 @@ globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
       } else if (o.$t === "arr") {
         for (const av of o.e) made[i].push(rev(av));
       } else if (o.$t === "obj") {
-        for (const [ok, ov] of o.e) made[i][ok] = rev(ov);
+        for (const [key, value] of o.e) {
+          Object.defineProperty(made[i], key, {
+            value: rev(value), enumerable: true, writable: true, configurable: true
+          });
+        }
       }
     }
     return rev(parsed.r);

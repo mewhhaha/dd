@@ -671,6 +671,21 @@ def check_storage_values(cli, directory, private, token, public):
     worker = directory / "storage-values.js"
     worker.write_text("""
 export default {async fetch(r, env) {
+  if (r.url.endsWith("/keys")) {
+    const obj = {label: "hello"};
+    Object.defineProperty(obj, "__proto__", {value: {n: 7}, enumerable: true});
+    const room = env.M.get("keys");
+    await room.atomic(tx => tx.put("obj", obj));
+    let calls = 0;
+    Object.defineProperty(Object.prototype, "label", {set() { calls++; }, configurable: true});
+    try {
+      const clone = structuredClone(obj);
+      const stored = await room.read(tx => tx.get("obj"));
+      const props = Object.getOwnPropertyDescriptor(clone, "__proto__");
+      return Response.json([clone, stored, calls, Object.getPrototypeOf(stored) === Object.prototype,
+        props && props.writable && props.configurable]);
+    } finally { delete Object.prototype.label; }
+  }
   const room = env.M.get("rows");
   if (r.method === "POST") {
     const bytes = new Uint8Array([7, 255, 0, 128, 9]);
@@ -704,6 +719,9 @@ export default {async fetch(r, env) {
     assert st == 200 and json.loads(body) == [
         True, [255, 0, 128], True, [7, 255, 0, 128, 9], 0, [255, 0, 128], [[first], []]
     ], (st, body)
+    st, _, body = http_req(public, "GET", "/keys", headers)
+    obj = {"label": "hello", "__proto__": {"n": 7}}
+    assert st == 200 and json.loads(body) == [obj, obj, 0, True, True], (st, body)
 
 
 def check_config_modules(cli, directory, private, token, public):
@@ -819,12 +837,24 @@ export default { fetch(r) {
     # No timing benchmark. A real HTTP response is held until the client
     # has seen the first compressed chunk and another request has completed.
     entered, release = threading.Event(), threading.Event()
+    held_open, disconnected = threading.Event(), threading.Event()
 
     class Origin(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_GET(self):
+            if self.path == "/hold":
+                held_open.set()
+                self.connection.settimeout(6)
+                try:
+                    if not self.connection.recv(1):
+                        disconnected.set()
+                except ConnectionResetError:
+                    disconnected.set()
+                except TimeoutError:
+                    pass
+                return
             if self.path == "/redirect":
                 self.send_response(302)
                 self.send_header("Location", f"http://localhost:{self.server.server_port}/final")
@@ -844,7 +874,31 @@ export default { fetch(r) {
             url = f"http://127.0.0.1:{origin.server_port}"
             source = """
 const base = "ORIGIN";
+let controller;
+const reason = {message: "cancelled"};
 export default { async fetch(req) {
+  if (req.url.endsWith("/encode")) {
+    const enc = new TextEncoder();
+    const out = [];
+    for (const [s, n] of [["€", 0], ["€", 2], ["€", 3], ["a😀b", 4], ["😀b", 4]]) {
+      const bytes = new Uint8Array(n + 2).fill(42);
+      const {read, written} = enc.encodeInto(s, bytes.subarray(1, n + 1));
+      out.push([read, written, Array.from(bytes), s.slice(read)]);
+    }
+    return Response.json(out);
+  }
+  if (req.url.endsWith("/cancel")) {
+    controller.abort(reason);
+    return new Response("cancelled");
+  }
+  if (req.url.endsWith("/hold") || req.url.endsWith("/timeout")) {
+    controller = new AbortController();
+    const signal = req.url.endsWith("/timeout") ? AbortSignal.timeout(50) : controller.signal;
+    try {
+      await fetch(new Request(base + "/hold", {signal}).clone());
+      return new Response("unexpected success");
+    } catch (e) { return new Response(e === reason ? "same reason" : e.name); }
+  }
   if (req.url.endsWith("/stream")) {
     const enc = new TextEncoder();
     return new Response(new ReadableStream({async start(c) {
@@ -870,6 +924,23 @@ export default { async fetch(req) {
 """.replace("ORIGIN", url)
             deploy("offline", source)
             deploy("outbound", source, "--egress-allow-host", "127.0.0.1")
+            st, _, body = get("outbound", "/encode")
+            assert st == 200 and json.loads(body) == [
+                [0, 0, [42, 42], "€"], [0, 0, [42] * 4, "€"],
+                [1, 3, [42, 226, 130, 172, 42], ""],
+                [1, 1, [42, 97, 42, 42, 42, 42], "😀b"],
+                [2, 4, [42, 240, 159, 152, 128, 42], "b"],
+            ], (st, body)
+            # Abort after the origin has received the request, while it is
+            # withholding the response. Both the promise and socket must settle.
+            with ThreadPoolExecutor(1) as pool:
+                held = pool.submit(get, "outbound", "/hold")
+                assert held_open.wait(3)
+                assert get("outbound", "/cancel")[2] == b"cancelled"
+                assert held.result(timeout=3)[2] == b"same reason"
+                assert disconnected.wait(4)
+            assert get("outbound", "/timeout")[2] == b"TimeoutError"
+            assert get("outbound", "/final")[2] == b"last"
             assert b"egress_allow_hosts" in get("offline", "/final")[2]
             assert b"egress_allow_hosts" in get("outbound", "/redirect")[2]
             assert get("outbound", "/tee")[2] == b"donedone"

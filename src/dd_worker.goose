@@ -947,6 +947,10 @@ fn js_bridge(msg: const JsPacket&, reply: JsPacket&) {
         let k = field2;
         reply.kind = VK_BOOL; reply.id = if cache_delete(g_storage, ns[..], k[..]) { 1 } else { 0 }; return;
     }
+    if op == 29 {
+        cancel_transfer(js_slots[msg.slot].instance, msg.id);
+        return;
+    }
     if op == 11 {
         let lane = js_slots[msg.slot];
         let ticket = submit_transfer(lane.instance, g_rt.str_buf[lane.rules_off..lane.rules_off+lane.rules_len], field1);

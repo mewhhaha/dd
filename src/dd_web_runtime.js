@@ -560,10 +560,23 @@
     get encoding() { return "utf-8"; }
     encode(input = "") { return utf8Encode(input); }
     encodeInto(src, dest) {
-      const bytes = utf8Encode(src);
-      const n = Math.min(bytes.length, dest.byteLength);
-      dest.set(bytes.subarray(0, n));
-      return { read: n, written: n };
+      const text = String(src);
+      const capacity = dest.byteLength;
+      // At most capacity code units fit. Include one more for a trailing surrogate pair.
+      const bytes = utf8Encode(text.length > capacity ? text.slice(0, capacity + 1) : text);
+      if (bytes.length <= capacity) {
+        dest.set(bytes);
+        return { read: text.length, written: bytes.length };
+      }
+      let written = capacity;
+      while (written && (bytes[written] & 0xc0) === 0x80) written--;
+      let read = 0;
+      for (let i = 0; i < written; i++) {
+        const b = bytes[i];
+        if ((b & 0xc0) !== 0x80) read += b >= 0xf0 ? 2 : 1;
+      }
+      dest.set(bytes.subarray(0, written));
+      return { read, written };
     }
   }
 
@@ -1035,7 +1048,7 @@
       if (this._bodyStream) {
         const [s1, s2] = this._bodyStream.tee();
         this._bodyStream = s1;
-        const r = new Request(this.url, { method: this.method, headers: this.headers, redirect: this.redirect });
+        const r = new Request(this.url, { method: this.method, headers: this.headers, redirect: this.redirect, signal: this.signal });
         r._bodyStream = s2;
         return r;
       }
@@ -1044,6 +1057,7 @@
         headers: this.headers,
         body: this._bodyBytes && this.method !== "GET" && this.method !== "HEAD" ? this._bodyBytes.slice() : undefined,
         redirect: this.redirect,
+        signal: this.signal,
       });
     }
   }
@@ -1365,6 +1379,22 @@
     transfers.delete(id);
     if (resolve) resolve(result);
   };
+  function waitForFetch(id, signal) {
+    return new Promise((resolve, reject) => {
+      const abort = () => {
+        if (!signal.aborted || !transfers.delete(id)) return;
+        signal.removeEventListener("abort", abort);
+        reject(signal.reason);
+        bridge(29, id, "", "", "");
+      };
+      transfers.set(id, result => {
+        signal.removeEventListener("abort", abort);
+        resolve(result);
+      });
+      signal.addEventListener("abort", abort);
+      if (signal.aborted) abort();
+    });
+  }
   G.fetch = async function fetch(input, init) {
     const req = input instanceof Request ? (init ? new Request(input, init) : input) : new Request(input, init);
     let method = req.method;
@@ -1378,7 +1408,7 @@
         method, url: url.href, headers: headers._toPairs(), body_b64: body,
       }), "", "", "");
       if (!id) throw new TypeError("fetch unavailable");
-      const raw = await new Promise(resolve => transfers.set(id, resolve));
+      const raw = await waitForFetch(id, req.signal);
       const res = JSON.parse(raw);
       if (res.error) throw new TypeError(res.error);
       const redirect = [301, 302, 303, 307, 308].includes(res.status);

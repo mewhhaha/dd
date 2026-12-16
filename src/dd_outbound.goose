@@ -9,18 +9,23 @@ import platform.http;
 import runtime.notify;
 
 extern fn http_authority(url: const u8[:], dst: u8[:]) -> i64 = "http_authority";
+extern fn http_cancel_set(slot: i64, value: i64) = "http_cancel_set";
 extern fn http_close() = "http_close";
 
 const OUTBOUND_LIMIT: i64 = 16;
-struct Transfer {
+struct TransferSlot {
     realm: i64 = 0,
     id: i64 = 0,
+}
+var transfer_slots: TransferSlot[OUTBOUND_LIMIT] = [TransferSlot {}; OUTBOUND_LIMIT];
+
+struct Transfer {
+    slot: i64 = -1,
     split: i64 = 0,
     bytes: u8[>..] = [],
 }
 struct TransferResult {
-    realm: i64 = 0,
-    id: i64 = 0,
+    slot: i64 = -1,
     bytes: u8[>..] = [],
 }
 var transfer_threads: i64[>..] = [];
@@ -46,7 +51,7 @@ fn allowed_destination(url: const u8[:], rules: const u8[:]) -> bool {
     return false;
 }
 
-fn transfer_one(pay: const u8[:], rules: const u8[:], out: u8[>..]&) {
+fn transfer_one(slot: i64, pay: const u8[:], rules: const u8[:], out: u8[>..]&) {
     var doc: json::Node[>..] = [];
     var dec: u8[>..] = [];
     let root, err = json::parse(pay[..], doc, dec);
@@ -66,7 +71,7 @@ fn transfer_one(pay: const u8[:], rules: const u8[:], out: u8[>..]&) {
     let bn = json::member(root, "body_b64");
     if bn { let s, ok = json::as_string(bn); if ok { let _d = base64::decode(body, s); } }
 
-    var req = client::Request { follow: false };
+    var req = client::Request { follow: false, cancel_slot: slot };
     let hn = json::member(root, "headers");
     if hn {
         var cur .= hn.first;
@@ -119,9 +124,9 @@ fn transfer_one(pay: const u8[:], rules: const u8[:], out: u8[>..]&) {
 thread_fn transfer_worker() {
     loop {
         let task = qget<Transfer>();
-        if task.id == 0 { http_close(); return; }
-        var done = TransferResult { realm: task.realm, id: task.id, .. };
-        transfer_one(task.bytes[task.split..], task.bytes[..task.split], done.bytes);
+        if task.slot < 0 { http_close(); return; }
+        var done = TransferResult { slot: task.slot, .. };
+        transfer_one(task.slot, task.bytes[task.split..], task.bytes[..task.split], done.bytes);
         assert(qput(done));
         dd_notify();
     }
@@ -134,21 +139,41 @@ fn submit_transfer(realm: i64, rules: const u8[:], pay: const u8[:]) -> i64 {
         qlimit<TransferResult>(OUTBOUND_LIMIT);
         for _ in 4 { transfer_threads.push(thread_spawn(transfer_worker)); }
     }
-    transfer_seq += 1;
-    var task = Transfer { id: transfer_seq, realm: realm, split: rules.len, .. };
+    var slot = 0;
+    while transfer_slots[slot].id != 0 { slot += 1; }
+    http_cancel_set(slot, 0);
+    var task = Transfer { slot: slot, split: rules.len, .. };
     task.bytes.append(rules);
     task.bytes.append(pay);
     if !qput(task) { return 0; }
+    transfer_seq += 1;
+    transfer_slots[slot] = TransferSlot { realm, transfer_seq };
     transfer_count += 1;
     return transfer_seq;
+}
+
+fn cancel_transfer(realm: i64, id: i64) {
+    for active, slot in transfer_slots {
+        if active.realm == realm && active.id == id {
+            http_cancel_set(slot, 1);
+            return;
+        }
+    }
+}
+
+fn finish_transfer(slot: i64) -> TransferSlot {
+    let active = transfer_slots[slot];
+    transfer_slots[slot] = TransferSlot {};
+    transfer_count -= 1;
+    return active;
 }
 
 fn stop_transfers() {
     // All outstanding results fit in the return queue. Drain those first
     // so even a fully occupied submission queue has room for stop messages.
     while transfer_count > 0 {
-        let _done = qget<TransferResult>();
-        transfer_count -= 1;
+        let done = qget<TransferResult>();
+        let _active = finish_transfer(done.slot);
     }
     for _ in transfer_threads.len {
         var stop = Transfer {};

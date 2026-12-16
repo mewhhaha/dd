@@ -2,6 +2,7 @@
 #include "bytes.h"
 #include <curl/curl.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <pthread.h>
 #include <string.h>
 
@@ -80,9 +81,24 @@ int64_t http_authority(Bytes src, Bytes dst) {
     return n;
 }
 
+// One flag per OUTBOUND_LIMIT slot. The event loop retains the slot
+// until the worker has returned from curl_easy_perform.
+static atomic_int cancelled[16];
+
+void http_cancel_set(int64_t slot, int64_t value) {
+    if ((uint64_t)slot >= sizeof cancelled / sizeof *cancelled) abort();
+    atomic_store(&cancelled[slot], value != 0);
+}
+
+static int progress(void *flag, curl_off_t total, curl_off_t now,
+                    curl_off_t upload, curl_off_t sent) {
+    (void)total; (void)now; (void)upload; (void)sent;
+    return atomic_load((atomic_int *)flag);
+}
+
 // Keep the connection pool between transfers, never the request options.
 int64_t http_perform(Bytes method, Bytes url, Bytes headers, Bytes body,
-                     int64_t timeout, int64_t redirects) {
+                     int64_t timeout, int64_t redirects, int64_t slot) {
     if (!easy) {
         if (pthread_once(&once, init) || initialized != CURLE_OK) return -1;
         easy = curl_easy_init();
@@ -104,6 +120,12 @@ int64_t http_perform(Bytes method, Bytes url, Bytes headers, Bytes body,
 
 #define SET(opt, val) do { rc = curl_easy_setopt(easy, CURLOPT_##opt, val); if (rc) goto done; } while (0)
     SET(NOSIGNAL, 1L);
+    if (slot >= 0) {
+        if ((uint64_t)slot >= sizeof cancelled / sizeof *cancelled) abort();
+        SET(XFERINFODATA, &cancelled[slot]);
+        SET(XFERINFOFUNCTION, progress);
+        SET(NOPROGRESS, 0L);
+    }
     SET(PROTOCOLS_STR, "http,https");
     SET(REDIR_PROTOCOLS_STR, "http,https");
     SET(URL, target);

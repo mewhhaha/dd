@@ -505,11 +505,11 @@ fn js_pump() {
     while transfer_count > 0 {
         let result, ok = qpoll<TransferResult>();
         if !ok { break; }
-        transfer_count -= 1;
+        let active = finish_transfer(result.slot);
         for lane, slot in js_slots {
-            if lane.instance == result.realm {
+            if lane.instance == active.realm {
                 js_slots[slot].transfers -= 1;
-                js_deliver(slot, result.id, result.bytes[..]);
+                js_deliver(slot, active.id, result.bytes[..]);
                 break;
             }
         }
