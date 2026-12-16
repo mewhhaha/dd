@@ -1186,6 +1186,7 @@ fn rt_init(data_dir: const u8[:], in_memory: bool, dev_mode: bool) -> bool {
     if !storage_init(g_storage, data_dir, in_memory) {
         return false;
     }
+    if !in_memory { scriptw_artifact_dir(data_dir); }
     let _events = tcp::completion_fd();
     js_pool_init();
     g_rt.initialized = true;
@@ -1383,7 +1384,7 @@ fn rt_prepare_worker(
         // Never reuse an ID, even if initialization or persistence fails.
         scriptw_id = g_rt.next_scriptw_id;
         g_rt.next_scriptw_id += 1;
-        if !scriptw_compile(scriptw_id, source, binding_names[..], err_out) { return false; }
+        if !scriptw_prepare(scriptw_id, source, binding_names[..], err_out) { return false; }
         if !scriptw_run(scriptw_id, -1, "", unused, err_out) {
             script_forget(scriptw_id);
             return false;

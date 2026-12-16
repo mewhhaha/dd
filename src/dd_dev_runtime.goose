@@ -449,6 +449,7 @@ fn drain_stdin_lines() {
 }
 
 fn main() {
+    if scriptw_compiler_main() { return; }
     process::install_signals();
     let argc = arg_count();
     for i in 1..argc {

@@ -2,7 +2,7 @@
 
 ## Paired runs with workerd
 
-These results compare [dd at `96ab215`](https://github.com/mewhhaha/dd/commit/96ab21507c9b000376fd4045c656e1a6766406dd) with the native Linux x86-64 binary from [workerd 1.20261214.1](https://www.npmjs.com/package/workerd/v/1.20261214.1). Both run the same worker source on the same host. The comparison covers local HTTP responses and local disk storage. It excludes Cloudflare’s network, distributed Workers KV, browser hydration and asset downloads.
+The original paired runs below predate [persistent Scriptw artifacts](#hono-with-persistent-artifacts). They compare [dd at `96ab215`](https://github.com/mewhhaha/dd/commit/96ab21507c9b000376fd4045c656e1a6766406dd) with the native Linux x86-64 binary from [workerd 1.20261214.1](https://www.npmjs.com/package/workerd/v/1.20261214.1). Both run the same worker source on the same host. The comparison covers local HTTP responses and local disk storage. It excludes Cloudflare’s network, distributed Workers KV, browser hydration and asset downloads.
 
 ### How to read the comparison
 
@@ -55,6 +55,27 @@ On all four routes, workerd had lower warm p50 latency and dd used less resident
 | RSC Flight payload | dd | 376 | 188.4 | 34.6 | 77.7 | 10625 | 39.1 |
 | RSC Flight payload | workerd | 183 | 120.0 | 6.53 | 24.9 | 2553 | 94.0 |
 
+### Hono with persistent artifacts
+
+The top-level README uses [six new paired Hono rounds](hono-artifact-results.json) with the same bundle, workerd version, CPU set and measurement protocol. The dd server now starts with the compiled artifact saved by the deployment process. Both runtimes still create the shopping session and seed the catalog during the first request.
+
+| Runtime | Cold (ms) | First (ms) | Warm p50 (ms) | Warm p95 (ms) | CPU (µs/req) | RAM (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| dd Scriptw | 293 | 242.7 | 4.39 | 9.71 | 1590 | 64.6 |
+| workerd | 81 | 61.4 | 2.52 | 13.11 | 640 | 76.3 |
+
+To isolate the change from host contention, we also alternated [the previous server](https://github.com/mewhhaha/dd/commit/d75a1a811b5e4e650b41cad950f91c8a6e73cb14) and the new server for six rounds each. Every round used a fresh data directory, one deployment, a restart, a checked cart request and 30 more requests with the same cookie. We sampled the Linux process CPU clock and PSS at TCP readiness. The table shows medians. Wall times include scheduling delays on the shared machine.
+
+| Hono measurement | Previous server | With saved artifacts |
+| --- | ---: | ---: |
+| First deployment, elapsed | 398 ms | 571 ms |
+| Restart to TCP readiness, elapsed | 444 ms | 44 ms |
+| Restart to TCP readiness, server CPU | 371 ms | 41 ms |
+| PSS before first request | 165.5 MiB | 54.1 MiB |
+| PSS 250 ms after requests | 175.1 MiB | 62.8 MiB |
+
+The initial deployment includes starting the compiler process, transferring the result, loading it into the server and persisting an 8.74 MiB artifact. A restart skips compilation. The first HTTP request after readiness still took about 135 ms on both dd builds in this comparison. The two sets of runs saw different host loads, so compare timings within each table.
+
 ### Reproduce the paired runs
 
 Build the [Hono bundle](#stateful-hono-cart) and [three framework workers](#run-the-framework-benchmark) first. Use the same CPU list and filesystem for both servers. The commands below run the packaged ELF directly, avoiding the Node.js launcher.
@@ -87,7 +108,7 @@ taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py --workerd "$workerd" \
 
 The [router](../../examples/router.js) parses the URL and returns the path. [JSON](worker.js) parses 128 rows, sums the selected IDs, and serializes the result. [KV](kv.js) reads one hot 32-byte value. [Memory](memory.js) atomically increments a counter in an entity with 96 other keys. [Hono](../../examples/vite-hono/src/worker.ts) renders an empty cart for one shopper, reads KV and Memory, and overlaps a 1 ms timer with a durable counter increment. The client checks every response and verifies each increment.
 
-- **Cold start** includes launching `dd_server`, restoring the existing deployment, polling `/readyz` at 1 ms intervals, and receiving the first full response. Deployment and seeding happen in a separate process before timing. The OS file cache stays warm. Scriptw recompiles the deployment on restart.
+- **Cold start** includes launching `dd_server`, restoring the existing deployment, polling `/readyz` at 1 ms intervals, and receiving the first full response. Deployment and seeding happen in a separate process before timing. The OS file cache stays warm. The version used in this run recompiled Scriptw deployments on restart. Current builds reuse [saved artifacts](#hono-with-persistent-artifacts).
 - **First request** is the part of the cold start after readiness, including the new TCP connection. The first Hono request creates the session. Later requests reuse the cookie.
 - **Warm p50 and p95** are the median and 95th percentile of 200 sequential requests after the first request and 10 warmups. Each request carries a distinct ID. The client waits 3 ms between requests, outside the timer. Times include Python client overhead and loopback HTTP/1.1 on one persistent connection. The front cache is off.
 - **RAM** is Linux proportional set size (PSS) from `smaps_rollup` for the server and its children 250 ms after the client disconnects. It includes the runtime and storage. It measures neither peak usage nor the additional cost of another worker.
