@@ -227,6 +227,11 @@ def check_outbound(port: int) -> None:
             pass
 
         def do_GET(self):
+            if self.path == "/files/report%202026.pdf?q=two%20words":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"report")
+                return
             if self.path == "/start":
                 self.send_response(302)
                 self.send_header("Location", "/final")
@@ -256,7 +261,7 @@ def check_outbound(port: int) -> None:
                 "status": 200, "body": "decoded", "first": None, "final": "yes",
                 "encoding": None, "length": None, "manual": 302, "location": "/final",
                 "url": url.replace("/start", "/final"), "followed": True, "cloned": True,
-                "manualRedirect": False, "directRedirect": False,
+                "manualRedirect": False, "directRedirect": False, "report": "report",
             }, body
         finally:
             origin.shutdown()
@@ -944,6 +949,36 @@ def check_web_apis(cli, directory, private, token, public):
     urls = directory / "url-params.js"
     urls.write_text("""
 export default { async fetch(r) {
+  if (r.url.endsWith("/url-encoding")) {
+    const u = new URL("https://a b:p@ss@example.test/files/report 2026.pdf?q=café &x=%20#hi there");
+    const first = u.href;
+    u.pathname = "a ?#%20😀";
+    u.search = "?q=two words#'";
+    u.hash = "#a b#c";
+    u.username = "user/name";
+    u.password = "a:b";
+    return Response.json([first, u.href, u.searchParams.get("q")]);
+  }
+  if (r.url.endsWith("/pull")) {
+    let calls = 0;
+    const delayed = new ReadableStream({pull(c) {
+      calls++;
+      // Bound the old microtask loop so it fails without exhausting the worker.
+      if (calls === 1) setTimeout(() => {
+        if (calls < 10) { c.enqueue("timer"); c.close(); }
+      }, 5);
+      if (calls === 10) { c.enqueue("spin"); c.close(); }
+    }});
+    const result = await delayed.getReader().read();
+    let next = 0;
+    const reader = new ReadableStream({async pull(c) {
+      await Promise.resolve();
+      c.enqueue(++next);
+      if (next === 2) c.close();
+    }}).getReader();
+    const pair = await Promise.all([reader.read(), reader.read()]);
+    return Response.json([calls, result.value, pair[0].value, pair[1].value]);
+  }
   if (r.url.endsWith("/stream-read")) {
     const message = new Response(new ReadableStream({start(c) {
       c.enqueue("first"); c.enqueue("second"); c.close();
@@ -983,6 +1018,14 @@ export default { async fetch(r) {
         assert st == 200 and json.loads(body) == [
             ["?a=2", "https://example.test/next?a=2#hash", "2"], True, "https://example.test/next?b=3&c=4#hash"
         ], (name, st, body)
+        st, _, body = http_req(public, "GET", "/url-encoding", {"Host": name + ".example.com"})
+        assert st == 200 and json.loads(body) == [
+            "https://a%20b:p%40ss@example.test/files/report%202026.pdf?q=caf%C3%A9%20&x=%20#hi%20there",
+            "https://user%2Fname:a%3Ab@example.test/a%20%3F%23%20%F0%9F%98%80?q=two%20words%23%27#a%20b#c",
+            "two words#'",
+        ], (name, st, body)
+        st, _, body = http_req(public, "GET", "/pull", {"Host": name + ".example.com"})
+        assert st == 200 and json.loads(body) == [1, "timer", 1, 2], (name, st, body)
         st, _, body = http_req(public, "GET", "/stream-error", {"Host": name + ".example.com"})
         assert (st, body) == (200, b"rejected"), (name, st, body)
         st, _, body = http_req(public, "GET", "/stream-read", {"Host": name + ".example.com"})
@@ -991,6 +1034,23 @@ export default { async fetch(r) {
     worker = directory / "web-values.js"
     worker.write_text("""
 export default { async fetch(r) {
+  if (r.url.endsWith("/decoders")) {
+    const bytes = a => new Uint8Array(a);
+    const le = new TextDecoder(" UTF-16 ");
+    const be = new TextDecoder("utf-16be", {ignoreBOM: true});
+    const win = new TextDecoder("latin1");
+    const parts = [le.encoding, be.encoding, win.encoding,
+      le.decode(bytes([65, 0, 66, 0])), win.decode(bytes([128, 233])),
+      be.decode(bytes([254, 255, 0, 65])),
+      le.decode(bytes([255]), {stream:true}),
+      le.decode(bytes([254, 61, 216, 0]), {stream:true}),
+      le.decode(bytes([222])), le.decode(bytes([0, 216, 65, 0])),
+      le.decode(bytes([65]))];
+    try { new TextDecoder("utf-16be", {fatal:true}).decode(bytes([220, 0])); }
+    catch (e) { parts.push(e.name); }
+    try { new TextDecoder("not-an-encoding"); } catch (e) { parts.push(e.name); }
+    return Response.json(parts);
+  }
   if (r.url.endsWith("/body-used")) {
     const request = new Request(r.url, {method: "POST", body: "hello"});
     const response = new Response("world");
@@ -1034,6 +1094,11 @@ export default { async fetch(r) {
 }};
 """)
     run_cli(cli, private, token, ["deploy", "web-values", str(worker), "--public", "--cache"])
+    st, _, body = http_req(public, "GET", "/decoders", {"Host": "web-values.example.com"})
+    assert st == 200 and json.loads(body) == [
+        "utf-16le", "utf-16be", "windows-1252", "AB", "€é", "\ufeffA",
+        "", "", "😀", "�A", "�", "TypeError", "RangeError",
+    ], (st, body)
     st, _, body = http_req(public, "GET", "/body-used", {"Host": "web-values.example.com"})
     assert st == 200 and json.loads(body) == [True, "TypeError", "TypeError"] * 2, (st, body)
     st, _, body = http_req(public, "GET", "/", {"Host": "web-values.example.com"})
@@ -1239,6 +1304,12 @@ export default {async fetch(req) {
     ]).stdout)
     assert packaged["source"] == (site / "app.js").read_text()
     assert packaged["temporary"] and packaged["config"]["public"]
+    for case in json.loads((ROOT / "fixtures/config/deploy-config.json").read_text()):
+        if "deployment" not in case:
+            continue
+        config.write_text(json.dumps({"name": "modules", "entrypoint": "app.js", **case["deployment"]}))
+        packaged = json.loads(run_cli(cli, offline, "", ["package-deploy-config", str(config)]).stdout)
+        assert packaged["config"] == case["expected"], (case["name"], packaged["config"])
     for assets in (False, True):
         if assets:
             spec["assets_dir"] = "."
@@ -2012,8 +2083,8 @@ export default {
             compiled_config = tmp_path / "compiled.json"
             compiled_config.write_text(json.dumps({
                 "schema_version": 1, "name": "compiled", "entrypoint": compiled.name,
-                "config": {"public": True, "runtime": "scriptw",
-                           "bindings": [{"type": "kv", "binding": "STORE"}]},
+                "public": True, "bindings": [{"type": "kv", "binding": "STORE"}],
+                "config": {"public": False, "runtime": "scriptw", "bindings": []},
             }))
             run_cli(args.cli, priv_url, admin_token, ["deploy-config", str(compiled_config)])
             compiled_host = {"Host": "compiled.example.com", "x-test": "present"}
@@ -2695,9 +2766,10 @@ export default {
       const result = await fetch(endpoint);
       const manual = await fetch(endpoint, { redirect: "manual" });
       const direct = await fetch(result.url);
+      const report = await fetch(endpoint.replace("/start", "/files/report 2026.pdf?q=two words"));
       return Response.json({
         url: result.url, followed: result.redirected, cloned: result.clone().redirected,
-        manualRedirect: manual.redirected, directRedirect: direct.redirected,
+        manualRedirect: manual.redirected, directRedirect: direct.redirected, report: await report.text(),
         status: result.status, body: await result.text(),
         first: result.headers.get("x-first"), final: result.headers.get("x-final"),
         encoding: result.headers.get("content-encoding"), length: result.headers.get("content-length"),

@@ -91,6 +91,53 @@
     [Symbol.iterator]() { return this.entries(); }
   }
 
+  // URL component sets differ from form encoding. Leave existing percent
+  // escapes and allowed delimiters intact, including slashes in paths.
+  const QUERY = " \"#<>";
+  const PATH = QUERY + "?^\x60{}";
+  const USERINFO = PATH + "/:;=@[\\]|";
+  const FRAGMENT = " \"<>\x60";
+  const HEX = "0123456789ABCDEF";
+
+  function encodeComponent(value, set) {
+    let out = "", start = 0;
+    for (let i = 0; i < value.length; i++) {
+      const code = value.charCodeAt(i);
+      if (code > 32 && code < 127 && !set.includes(value[i])) continue;
+      out += value.slice(start, i);
+      if (code < 128) {
+        out += "%" + HEX[code >> 4] + HEX[code & 15];
+      } else {
+        // Keep UTF-8 bytes (Scriptw) and UTF-16 pairs (JS) together.
+        let end = i + 1;
+        while (end < value.length && value.charCodeAt(end) >= 128) end++;
+        const run = value.slice(i, end);
+        out += encodeURIComponent(typeof run.toWellFormed === "function" ? run.toWellFormed() : run);
+        i = end - 1;
+      }
+      start = i + 1;
+    }
+    return start ? out + value.slice(start) : value;
+  }
+
+  function stripTabsAndNewlines(value) {
+    return value.replace(/[\t\n\r]/g, "");
+  }
+
+  function isSpecial(protocol) {
+    return protocol === "https:" || protocol === "http:" || protocol === "ws:" ||
+      protocol === "wss:" || protocol === "ftp:" || protocol === "file:";
+  }
+
+  function encodePath(path, protocol) {
+    if (isSpecial(protocol) && path.includes("\\")) path = path.split("\\").join("/");
+    return encodeComponent(path, PATH);
+  }
+
+  function encodeQuery(search, protocol) {
+    return encodeComponent(search, isSpecial(protocol) ? QUERY + "'" : QUERY);
+  }
+
   function normalizeDotSegments(path) {
     const trailing = path.endsWith("/") || path.endsWith("/.") || path.endsWith("/..");
     const parts = path.split("/");
@@ -126,7 +173,7 @@
 
   class URL {
     constructor(input, base) {
-      let s = String(input).trim();
+      let s = stripTabsAndNewlines(String(input).trim());
       let b = base !== undefined ? (base instanceof URL ? base : new URL(base)) : null;
       if (schemeEnd(s) < 0) {
         if (!b) throw new TypeError("Invalid URL: " + s);
@@ -173,8 +220,8 @@
           const userInfo = auth.slice(0, atIdx);
           auth = auth.slice(atIdx + 1);
           const col = userInfo.indexOf(":");
-          if (col >= 0) { this._username = userInfo.slice(0, col); this._password = userInfo.slice(col + 1); }
-          else this._username = userInfo;
+          if (col >= 0) { this.username = userInfo.slice(0, col); this.password = userInfo.slice(col + 1); }
+          else this.username = userInfo;
         }
         if (auth.startsWith("[")) {
           const endB = auth.indexOf("]");
@@ -191,18 +238,18 @@
           }
         }
         if (this._port === defaultPortFor(this._protocol)) this._port = "";
-        this._pathname = pathPart.startsWith("/") ? pathPart : "/" + pathPart;
+        this._pathname = encodePath(pathPart, this._protocol);
         // Preserve leading double slashes if explicitly provided (as dev transport tests expect),
         // only resolve dot segments when `.` or `..` is present.
         if (this._pathname.includes("/.") || this._pathname.endsWith("/.")) {
           this._pathname = normalizeDotSegments(this._pathname);
         }
       } else {
-        this._pathname = rest;
+        this._pathname = rest.startsWith("/") ? encodePath(rest, this._protocol) : rest;
       }
-      this._hash = hash;
-      this._search = search;
-      this._params = new URLSearchParams(search);
+      this._hash = encodeComponent(hash, FRAGMENT);
+      this._search = encodeQuery(search, this._protocol);
+      this._params = new URLSearchParams(this._search);
       this._params._onChange = () => {
         const q = this._params.toString();
         this._search = q ? "?" + q : "";
@@ -211,9 +258,9 @@
     get protocol() { return this._protocol; }
     set protocol(v) { this._protocol = String(v).replace(/:$/, "").toLowerCase() + ":"; }
     get username() { return this._username; }
-    set username(v) { this._username = String(v); }
+    set username(v) { this._username = encodeComponent(String(v), USERINFO); }
     get password() { return this._password; }
-    set password(v) { this._password = String(v); }
+    set password(v) { this._password = encodeComponent(String(v), USERINFO); }
     get hostname() { return this._hostname; }
     set hostname(v) { this._hostname = String(v).toLowerCase(); }
     get port() { return this._port; }
@@ -232,16 +279,22 @@
       return "null";
     }
     get pathname() { return this._pathname; }
-    set pathname(v) { const s = String(v); this._pathname = s.startsWith("/") ? s : "/" + s; }
+    set pathname(v) {
+      const s = encodePath(stripTabsAndNewlines(String(v)), this._protocol);
+      this._pathname = s.startsWith("/") ? s : "/" + s;
+    }
     get search() { return this._search; }
     set search(v) {
-      const s = String(v);
+      const s = encodeQuery(stripTabsAndNewlines(String(v)), this._protocol);
       this._search = s ? (s.startsWith("?") ? s : "?" + s) : "";
       this._params._list = new URLSearchParams(this._search)._list;
     }
     get searchParams() { return this._params; }
     get hash() { return this._hash; }
-    set hash(v) { const s = String(v); this._hash = s ? (s.startsWith("#") ? s : "#" + s) : ""; }
+    set hash(v) {
+      const s = encodeComponent(stripTabsAndNewlines(String(v)), FRAGMENT);
+      this._hash = s ? (s.startsWith("#") ? s : "#" + s) : "";
+    }
     get href() {
       let auth = "";
       if (this._username || this._password) {

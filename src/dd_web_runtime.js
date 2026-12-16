@@ -591,14 +591,76 @@
     }
   }
 
+  function decoderEncoding(label) {
+    const name = String(label).trim().toLowerCase();
+    if (name === "utf-8" || name === "utf8" || name === "unicode-1-1-utf-8" ||
+        name === "unicode11utf8" || name === "unicode20utf8" || name === "x-unicode20utf8") return "utf-8";
+    if (["utf-16le", "utf-16", "unicode", "unicodefeff", "ucs-2", "csunicode", "iso-10646-ucs-2"].includes(name)) return "utf-16le";
+    if (name === "utf-16be" || name === "unicodefffe") return "utf-16be";
+    if (["windows-1252", "cp1252", "x-cp1252", "latin1", "l1", "ascii", "us-ascii", "cp819", "ibm819",
+         "ansi_x3.4-1968", "csisolatin1", "iso-8859-1", "iso-ir-100", "iso8859-1",
+         "iso88591", "iso_8859-1", "iso_8859-1:1987"].includes(name)) return "windows-1252";
+    throw new RangeError("Unsupported encoding: " + name);
+  }
+
+  // Only 0x80..0x9f differ from the byte's Unicode value in Windows-1252.
+  const windows1252 = [
+    0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021,
+    0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f,
+    0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014,
+    0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178,
+  ];
+
+  function decodeCodeUnits(bytes, decoder, stream) {
+    const single = decoder.encoding === "windows-1252";
+    const le = decoder.encoding === "utf-16le";
+    const unit = i => le ? bytes[i] | (bytes[i + 1] << 8) : (bytes[i] << 8) | bytes[i + 1];
+    const parts = [], chunk = [];
+    let i = 0;
+    while (i < bytes.length) {
+      if (chunk.length >= 4096) {
+        parts.push(String.fromCharCode.apply(null, chunk));
+        chunk.length = 0;
+      }
+      if (single) {
+        const b = bytes[i++];
+        chunk.push(b >= 0x80 && b < 0xa0 ? windows1252[b - 0x80] : b);
+        continue;
+      }
+      const code = i + 1 < bytes.length ? unit(i) : -1;
+      const high = code >= 0xd800 && code <= 0xdbff;
+      if (code < 0 || (high && i + 3 >= bytes.length)) {
+        // A split code unit or surrogate pair needs up to three saved bytes.
+        if (stream) { decoder._pending = bytes.slice(i); break; }
+        if (decoder.fatal) throw new TypeError("Incomplete UTF-16 sequence");
+        chunk.push(0xfffd);
+        break;
+      }
+      i += 2;
+      const low = high ? unit(i) : 0;
+      if (low >= 0xdc00 && low <= 0xdfff) {
+        chunk.push(code, low);
+        i += 2;
+      } else if (code >= 0xd800 && code <= 0xdfff) {
+        if (decoder.fatal) throw new TypeError("Invalid UTF-16 sequence");
+        chunk.push(0xfffd);
+      } else {
+        chunk.push(code);
+      }
+    }
+    if (chunk.length) parts.push(String.fromCharCode.apply(null, chunk));
+    return parts.join("");
+  }
+
   class TextDecoder {
     constructor(label = "utf-8", options = {}) {
-      this.encoding = String(label || "utf-8").trim().toLowerCase();
+      this._encoding = decoderEncoding(label);
       this.fatal = !!options.fatal;
       this.ignoreBOM = !!options.ignoreBOM;
       this._pending = null;
       this._started = false;
     }
+    get encoding() { return this._encoding; }
     decode(input = new Uint8Array(0), options = {}) {
       const stream = !!options.stream;
       let bytes = toUint8Array(input);
@@ -607,13 +669,15 @@
       const started = this._started;
       this._pending = null;
       this._started = false;
-      const end = stream ? utf8CompleteLength(bytes) : bytes.length;
-      const text = utf8Decode(end === bytes.length ? bytes : bytes.subarray(0, end), this);
-      if (stream) {
-        this._started = started || text.length > 0;
-        // Copy at most three bytes so callers can reuse the input buffer.
+      let text;
+      if (this.encoding === "utf-8") {
+        const end = stream ? utf8CompleteLength(bytes) : bytes.length;
+        text = utf8Decode(end === bytes.length ? bytes : bytes.subarray(0, end), this);
         if (end < bytes.length) this._pending = bytes.slice(end);
+      } else {
+        text = decodeCodeUnits(bytes, this, stream);
       }
+      if (stream) this._started = started || text.length > 0;
       return !started && !this.ignoreBOM && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
     }
   }

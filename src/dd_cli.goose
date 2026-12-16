@@ -314,6 +314,53 @@ fn package_config_modules(cfg: const json::Node&, base_dir: const u8[:], allow_o
     return true;
 }
 
+// As in dd-vite, presence at the top level replaces the entire nested
+// field, even when the replacement is false, [] or {}.
+fn deployment_field(root: json::Node?, key: const u8[:]) -> json::Node? {
+    let field = json::member(root, key);
+    if field { return field; }
+    return json::member(json::member(root, "config"), key);
+}
+
+fn package_runtime_config(root: json::Node?, out: u8[>..]&) -> bool {
+    let nested = json::member(root, "config");
+    if nested && !json_is_obj(nested) {
+        write_stderr("dd deploy-config: config must be an object\n");
+        return false;
+    }
+    let runtime = json::member(nested, "runtime");
+    let public_field = deployment_field(root, "public");
+    let cache = deployment_field(root, "cache");
+    let bindings = deployment_field(root, "bindings");
+    let hosts = deployment_field(root, "egress_allow_hosts");
+    let internal = deployment_field(root, "internal");
+
+    out.append("{\"public\":");
+    if public_field { json_serialize_node(public_field, out); } else { out.append("false"); }
+    if runtime { out.append(",\"runtime\":"); json_serialize_node(runtime, out); }
+    out.append(",\"cache\":");
+    if cache && (!json_is_obj(cache) || cache.first) { json_serialize_node(cache, out); }
+    else { out.append("{\"enabled\":false}"); }
+    out.append(",\"bindings\":");
+    if bindings { json_serialize_node(bindings, out); } else { out.append("[]"); }
+    out.append(",\"egress_allow_hosts\":");
+    if hosts { json_serialize_node(hosts, out); } else { out.append("[]"); }
+    out.append(",\"internal\":");
+    if internal && (!json_is_obj(internal) || internal.first) { json_serialize_node(internal, out); }
+    else { out.append("{\"trace\":null}"); }
+    out.push('}');
+
+    var doc: json::Node[>..] = [];
+    var decoded: u8[>..] = [];
+    let config, err = json::parse(out[..], doc, decoded);
+    var message: u8[>..] = [];
+    if err.len > 0 || !validate_deploy_config_json(config, message) {
+        write_stderr("dd deploy-config: "); write_stderr(message[..]); write_stderr("\n");
+        return false;
+    }
+    return true;
+}
+
 fn finish_deploy(cmd: const u8[:], server: const u8[:], body: const u8[:]) {
     if cmd == "package-deploy" || cmd == "package-deploy-config" {
         write_stdout(body);
@@ -614,24 +661,8 @@ fn main() {
         var ep_bytes: u8[>..] = [];
         if !read_file(ep_full[..], ep_bytes) { write_stderr("failed to read entrypoint\n"); process::exit(1); return; }
 
-        var scriptw = false;
-        var is_pub = false;
-        var cache_on = false;
-        let pub_n = json::member(root, "public");
-        if pub_n { let b, ok = json::as_bool(pub_n); if ok { is_pub = b; } }
-        let cfg_sub = json::member(root, "config");
-        if cfg_sub && json_is_obj(cfg_sub) {
-            let runtime = json::member(cfg_sub, "runtime");
-            if runtime {
-                let value, ok = json::as_string(runtime);
-                if !ok || value != "scriptw" { write_stderr("unsupported config.runtime\n"); process::exit(1); return; }
-                scriptw = true;
-            }
-            let p2 = json::member(cfg_sub, "public");
-            if p2 { let b, ok = json::as_bool(p2); if ok { is_pub = b; } }
-            let c2 = json::member(cfg_sub, "cache");
-            if c2 { let e2 = json::member(c2, "enabled"); if e2 { let b, ok = json::as_bool(e2); if ok { cache_on = b; } } }
-        }
+        var runtime_config: u8[>..] = [];
+        if !package_runtime_config(root, runtime_config) { process::exit(1); return; }
         let temp_n = json::member(root, "temporary");
         if temp_n { let b, ok = json::as_bool(temp_n); if ok && b { temporary = true; } }
 
@@ -680,30 +711,9 @@ fn main() {
         json::format_string(body, wname);
         body.append(",\"source\":");
         json::format_string(body, ep_bytes[..]);
-        body.append(",\"config\":{\"public\":");
-        json::format_bool(body, is_pub);
-        if scriptw { body.append(",\"runtime\":\"scriptw\""); }
-        var egress .= json::member(root, "egress_allow_hosts");
-        if cfg_sub && json_is_obj(cfg_sub) {
-            let nested = json::member(cfg_sub, "egress_allow_hosts");
-            if nested { egress .= nested; }
-        }
-        if egress {
-            body.append(",\"egress_allow_hosts\":");
-            json_serialize_node(egress, body);
-        }
-        var bindings .= json::member(root, "bindings");
-        if cfg_sub && json_is_obj(cfg_sub) {
-            let nested = json::member(cfg_sub, "bindings");
-            if nested { bindings .= nested; }
-        }
-        if bindings {
-            body.append(",\"bindings\":");
-            json_serialize_node(bindings, body);
-        }
-        body.append(",\"cache\":{\"enabled\":");
-        json::format_bool(body, cache_on);
-        body.append("}},\"assets\":[");
+        body.append(",\"config\":");
+        body.append(runtime_config[..]);
+        body.append(",\"assets\":[");
         body.append(assets_json[..]);
         body.append("],\"server_modules\":[");
         body.append(smods_json[..]);

@@ -52,6 +52,7 @@
       this._errorVal = undefined;
       this._reader = null;
       this._pulling = false;
+      this._pullAgain = false;
       this._starting = false;
       this._controller = new ReadableStreamDefaultController(this);
       if (typeof this._source.start === "function") {
@@ -72,6 +73,7 @@
       if (this._waiters.length > 0) {
         const w = this._waiters.shift();
         w.resolve({ value: chunk, done: false });
+        if (this._waiters.length) this._maybePull();
       } else {
         this._queue.push(chunk);
       }
@@ -96,12 +98,19 @@
       while (this._waiters.length > 0) this._waiters.shift().reject(reason);
     }
     _maybePull() {
-      if (this._starting || this._pulling || this._closed || this._errored) return;
+      if (this._starting || this._closed || this._errored || !this._waiters.length) return;
+      // Coalesce demand during pull. An outstanding read alone is not a
+      // reason to pull again when the producer will enqueue asynchronously.
+      if (this._pulling) { this._pullAgain = true; return; }
       if (typeof this._source.pull !== "function") return;
       this._pulling = true;
+      this._pullAgain = false;
       Promise.resolve()
         .then(() => this._source.pull(this._controller))
-        .then(() => { this._pulling = false; if (this._waiters.length > 0 && this._queue.length === 0 && !this._closed && !this._errored) this._maybePull(); })
+        .then(() => {
+          this._pulling = false;
+          if (this._pullAgain) this._maybePull();
+        })
         .catch((e) => { this._pulling = false; this._error(e); });
     }
     _cancel(reason) {
