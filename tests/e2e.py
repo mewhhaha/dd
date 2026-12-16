@@ -706,6 +706,54 @@ export default { async fetch(r) {
     return Response.json([before, first.value, after, steps, rejected,
       target.writable.locked, input.locked, downstream.writable.locked]);
   }
+  if (r.url.endsWith("/terminate")) {
+    const calls = [];
+    const t = new TransformStream({
+      async transform(v, c) {
+        calls.push(v);
+        c.enqueue(v);
+        c.enqueue("tail");
+        c.terminate();
+        c.terminate();
+        await Promise.resolve();
+        calls.push("finished");
+      },
+      flush() { calls.push("unexpected flush"); },
+    });
+    const reader = t.readable.getReader();
+    const writer = t.writable.getWriter();
+    const first = writer.write("first");
+    const queued = writer.write("queued");
+    const closed = writer.closed.catch(e => { calls.push("closed"); return e; });
+    const chunks = [(await reader.read()).value, (await reader.read()).value, (await reader.read()).done];
+    await reader.closed;
+    await first;
+    const reason = await closed;
+    const errors = [reason instanceof TypeError];
+    for (const p of [queued, writer.write("late"), writer.ready, writer.close()]) {
+      try { await p; } catch (e) { errors.push(e === reason); }
+    }
+
+    // Termination must also wake a write that has no downstream reader.
+    let controller;
+    const blocked = new TransformStream({start(c) { controller = c; }});
+    const w = blocked.writable.getWriter();
+    const pending = w.write("blocked");
+    await new Promise(resolve => setTimeout(resolve, 1));
+    controller.terminate();
+    const stopped = await w.closed.catch(e => e);
+    try { await pending; } catch (e) { errors.push(e === stopped && e instanceof TypeError); }
+    const done = (await blocked.readable.getReader().read()).done;
+
+    // A close already running flush finishes normally.
+    const flushing = new TransformStream({flush(c) { c.enqueue("last"); c.terminate(); }});
+    const finalWriter = flushing.writable.getWriter();
+    const finalReader = flushing.readable.getReader();
+    await finalWriter.close();
+    await finalWriter.closed;
+    return Response.json([calls, chunks, errors, done,
+      (await finalReader.read()).value, (await finalReader.read()).done]);
+  }
   if (r.url.endsWith("/transform")) {
     const t = new TransformStream({
       async start(c) {
@@ -802,6 +850,10 @@ export default { async fetch(r) {
     st, _, body = http_req(public, "GET", "/pressure", {"Host": "writable.example.com"})
     assert st == 200 and json.loads(body) == [
         [], 1, [0, 1], [0, 1], [True] * 7, False, False, False,
+    ], (st, body)
+    st, _, body = http_req(public, "GET", "/terminate", {"Host": "writable.example.com"})
+    assert st == 200 and json.loads(body) == [
+        ["first", "finished", "closed"], ["first", "tail", True], [True] * 6, True, "last", True,
     ], (st, body)
     st, _, body = http_req(public, "GET", "/transform", {"Host": "writable.example.com"})
     assert st == 200 and json.loads(body) == [

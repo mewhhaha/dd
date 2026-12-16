@@ -894,6 +894,7 @@
       });
       // A caller can observe an operation failure without reading writer.closed.
       this._closed.catch(() => {});
+      this._ready = Promise.resolve();
       this._abortController = new AbortController();
       this._controller = {
         signal: this._abortController.signal,
@@ -901,7 +902,14 @@
           if (this._errored) return;
           this._errored = true;
           this._error = reason;
-          this._fail(reason);
+          this._ready = Promise.reject(reason);
+          this._ready.catch(() => {});
+          // A transform may terminate in the middle of a successful write.
+          // Let that write settle before reporting the stream's final state.
+          if (this._writing) {
+            const finish = () => this._fail(reason);
+            this._writing.then(finish, finish);
+          } else this._fail(reason);
         },
       };
       // Call start synchronously. Its result precedes every queued operation.
@@ -911,6 +919,7 @@
     }
     get locked() { return this._locked; }
     _queue(method, value) {
+      if (this._errored && method === "write") return Promise.reject(this._error);
       if (this._closing) return Promise.reject(new TypeError("Stream is closing or closed"));
       if (method !== "write") this._closing = true;
       // Notify a blocked sink now. Its abort cleanup still follows the
@@ -922,8 +931,11 @@
         if (this._errored && !aborting) throw this._error;
         const fn = this._sink[method];
         if (typeof fn === "function") {
-          if (method === "write") await fn.call(this._sink, value, this._controller);
-          else await fn.call(this._sink, value);
+          if (method === "write") {
+            this._writing = op;
+            try { await fn.call(this._sink, value, this._controller); }
+            finally { this._writing = undefined; }
+          } else await fn.call(this._sink, value);
         }
         if (method === "close") this._finish();
         if (method === "abort") this._fail(value);
@@ -939,8 +951,9 @@
       const queue = (method, value) => released
         ? Promise.reject(new TypeError("Writer lock released"))
         : this._queue(method, value);
+      const stream = this;
       return {
-        ready: Promise.resolve(undefined),
+        get ready() { return stream._ready; },
         closed: this._closed,
         write(chunk) { return queue("write", chunk); },
         close() { return queue("close"); },
@@ -956,17 +969,21 @@
   class TransformStream {
     constructor(transformer = {}) {
       let readable, writable, resume, failure;
+      let flushing = false;
       // Writes are serialized, so at most one transform waits for a read.
       function wake() {
         if (resume) resume();
         resume = undefined;
       }
-      function fail(reason) {
-        if (failure) return;
+      function stopWriting(reason) {
         failure = { reason };
-        readable.error(reason);
         writable.error(reason);
         wake();
+      }
+      function fail(reason) {
+        if (failure) return;
+        readable.error(reason);
+        stopWriting(reason);
       }
       const output = new ReadableStream({
         start(c) { readable = c; },
@@ -981,6 +998,12 @@
         },
         enqueue(chunk) { readable.enqueue(chunk); },
         close() { readable.close(); wake(); },
+        terminate() {
+          if (failure) return;
+          // Drain queued output. During flush the final close is already in flight.
+          readable.close();
+          if (!flushing) stopWriting(new TypeError("TransformStream terminated"));
+        },
         error: fail,
       };
       this.writable = new WritableStream({
@@ -1008,6 +1031,7 @@
           } catch (error) { ctrl.error(error); throw error; }
         },
         async close() {
+          flushing = true;
           try {
             if (typeof transformer.flush === "function") await transformer.flush(ctrl);
             readable.close();
