@@ -8,12 +8,12 @@ This repository includes adapted components from the following projects:
   License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
 
 - Scriptw compiler and JavaScript runtime (assembled by scripts/prepare-scriptw.py)
-  https://github.com/mewhhaha/scriptw/commit/5895cf51bc3702cea79c6d7868befbd71c2b9433
+  https://github.com/mewhhaha/scriptw/commit/cb962733e4f40def15579b6a2e6d3d95ac45300f
   MIT license in src/scriptw/LICENSE
   Additional notices in src/scriptw/THIRD-PARTY-NOTICES.md
 
 - wtime decoder, validator and interpreter (src/wtime/), native compiler
   and embedding library (Linux x86-64 builds)
   https://github.com/mewhhaha/wtime/pull/7
-  c502bdec94e6673904a69f30d1d2d106f5089175
+  b7bbde582cb0343fb404662cf60cf46708744858
   MIT license in src/wtime/LICENSE-MIT

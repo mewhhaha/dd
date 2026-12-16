@@ -135,7 +135,7 @@ Use the default JavaScript runtime for module graphs, outbound fetch, service cl
 
 ### Run a Scriptw worker
 
-The server and dev runtime use [Scriptw at `5895cf5`](https://github.com/mewhhaha/scriptw/commit/5895cf51bc3702cea79c6d7868befbd71c2b9433) for `--scriptw` deployments. The default JavaScript runtime remains the Goose ES VM. The example below uses private fields, generators, Unicode normalization and `Intl.NumberFormat`.
+The server and dev runtime use [Scriptw at `cb96273`](https://github.com/mewhhaha/scriptw/commit/cb962733e4f40def15579b6a2e6d3d95ac45300f) for `--scriptw` deployments. The default JavaScript runtime remains the Goose ES VM. The example below uses private fields, generators, Unicode normalization and `Intl.NumberFormat`.
 
 ```sh
 ./build.sh server cli
@@ -172,7 +172,7 @@ python3 scripts/verify-durable-state.py --server out/dd_server # 5-gen SIGKILL c
 node scripts/check-dd-dev-transport.mjs                      # dd-vite dev runtime + streaming + WS + chat
 ```
 
-The server embeds the decoder, validator and interpreter from [Goose wtime](https://github.com/mewhhaha/wtime/commit/c502bdec94e6673904a69f30d1d2d106f5089175) at `c502bde`. Linux x86-64 builds also include its native guest library. Use `DD_BUILD_NATIVE_GUEST=0 ./build.sh server` to omit the library.
+The server embeds the decoder, validator and interpreter from [Goose wtime](https://github.com/mewhhaha/wtime/commit/b7bbde582cb0343fb404662cf60cf46708744858) at `b7bbde5`. Linux x86-64 builds also include its native guest library. Use `DD_BUILD_NATIVE_GUEST=0 ./build.sh server` to omit the library.
 
 On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, which builds `out/dd_test`. Other hosts use the release compiler directly. Run `./build.sh test-bootstrap && ./out/dd_test_bootstrap` to check the release compiler separately.
 
