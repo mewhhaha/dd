@@ -28,9 +28,26 @@ int64_t posix_pin_cpu(int64_t index) {
 #include <poll.h>
 #include <signal.h>
 #include <string.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+// Compare resolved paths so a config-relative file may use ./ and ../
+// within the project, even when the project directory is a symlink.
+uint8_t posix_file_within(Bytes root, Bytes file) {
+    char name[PATH_MAX], base[PATH_MAX], target[PATH_MAX];
+    if (root.len >= sizeof name || file.len >= sizeof name ||
+        memchr(root.ptr, 0, root.len) || memchr(file.ptr, 0, file.len)) return 0;
+    memcpy(name, root.ptr, root.len);
+    name[root.len] = 0;
+    if (!realpath(name, base)) return 0;
+    memcpy(name, file.ptr, file.len);
+    name[file.len] = 0;
+    if (!realpath(name, target)) return 0;
+    size_t n = strlen(base);
+    return strncmp(base, target, n) == 0 && (n == 1 || target[n] == '/');
+}
 
 // Compare deployment inputs by file identity even when CLI paths mix
 // relative names, absolute names and symbolic links.

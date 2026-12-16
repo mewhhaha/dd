@@ -14,6 +14,7 @@ import platform.tcp;
 const CONN_HTTP: i64 = 0;
 const CONN_WS: i64 = 1;
 const CONN_STREAM: i64 = 2;
+const WS_MESSAGE_LIMIT: i64 = 1048576;
 
 struct ConnEntry {
     active: bool = false,
@@ -28,6 +29,8 @@ struct ConnEntry {
     stream_id: i64 = 0,
     upgrade: i64 = -1,
     upgrade_close: bool = false,
+    ws_fragments: i64 = -1,
+    ws_opcode: i64 = 0,
     stream_req_chunked: bool = false,
     stream_req_done: bool = false,
     stream_chunk_state: i64 = 0, // 0 = size line, 1 = chunk data, 2 = trailing CRLF, 3 = final CRLF/trailers
@@ -200,6 +203,7 @@ fn pool_close_conn(p: ConnPool&, idx: i64) {
     let was_ws = p.conns[idx].mode == CONN_WS;
     let old_sid = p.conns[idx].stream_id;
     tcp::close(h);
+    pool_free_slot(p, p.conns[idx].ws_fragments);
     pool_free_slot(p, p.conns[idx].in_slot);
     pool_free_slot(p, p.conns[idx].out_slot);
     p.conns[idx].active = false;
@@ -402,26 +406,34 @@ fn pool_flush_stream_actions(p: ConnPool&) {
     g_rt.stream_out_buf.clear();
 }
 
+fn pool_ws_error(p: ConnPool&, idx: i64, code: i64, reason: const u8[:]) {
+    var reply: u8[>..] = [];
+    ws_encode_close(code, reason, reply);
+    pool_queue_write(p, idx, reply[..]);
+    p.conns[idx].close_after_write = true;
+    pool_flush_write(p, idx);
+}
+
 fn pool_pump_ws_frames(p: ConnPool&, idx: i64) {
     if idx < 0 || idx >= p.conns.len || !p.conns[idx].active { return; }
     let ins = p.conns[idx].in_slot;
     let h = p.conns[idx].handle;
     var frame = WsFrame {};
     loop {
-        if !p.conns[idx].active { break; }
+        if !p.conns[idx].active || p.conns[idx].close_after_write { break; }
         let raw = pool_slot_slice(p, ins);
         if raw.len == 0 { break; }
-        let rc = ws_decode_frame(raw, 1048576, frame);
+        let rc = ws_decode_frame(raw, WS_MESSAGE_LIMIT, frame);
         if rc == 0 { break; }
         if rc < 0 {
-            var close_f: u8[>..] = [];
-            ws_encode_close(1009, "frame too large or invalid", close_f);
-            pool_queue_write(p, idx, close_f[..]);
-            p.conns[idx].close_after_write = true;
-            pool_flush_write(p, idx);
+            pool_ws_error(p, idx, 1009, "frame too large");
             break;
         }
         pool_slot_consume(p, ins, frame.consumed);
+        if frame.opcode >= 8 && (!frame.fin || frame.payload.len > 125) {
+            pool_ws_error(p, idx, 1002, "invalid control frame");
+            break;
+        }
         if frame.opcode == WS_OP_PING {
             var pong: u8[>..] = [];
             ws_encode_frame(WS_OP_PONG, frame.payload[..], pong);
@@ -448,12 +460,41 @@ fn pool_pump_ws_frames(p: ConnPool&, idx: i64) {
             pool_flush_write(p, idx);
             pool_flush_ws_actions(p);
             break;
-        } else if frame.opcode == WS_OP_TEXT {
-            rt_invoke_ws_wake(h, "socketmessage", false, frame.payload[..], 0, "");
+        } else if frame.opcode == WS_OP_CONT {
+            let slot = p.conns[idx].ws_fragments;
+            if slot < 0 {
+                pool_ws_error(p, idx, 1002, "unexpected continuation");
+                break;
+            }
+            if p.slots[slot].len + frame.payload.len > WS_MESSAGE_LIMIT {
+                pool_ws_error(p, idx, 1009, "message too large");
+                break;
+            }
+            pool_slot_append(p, slot, frame.payload[..]);
+            if !frame.fin { continue; }
+            let binary = p.conns[idx].ws_opcode == WS_OP_BINARY;
+            rt_invoke_ws_wake(h, "socketmessage", binary, pool_slot_slice(p, slot), 0, "");
+            pool_free_slot(p, slot);
+            p.conns[idx].ws_fragments = -1;
             pool_flush_ws_actions(p);
-        } else if frame.opcode == WS_OP_BINARY {
-            rt_invoke_ws_wake(h, "socketmessage", true, frame.payload[..], 0, "");
+        } else if frame.opcode == WS_OP_TEXT || frame.opcode == WS_OP_BINARY {
+            if p.conns[idx].ws_fragments >= 0 {
+                pool_ws_error(p, idx, 1002, "expected continuation");
+                break;
+            }
+            if !frame.fin {
+                // Buffer raw bytes because a UTF-8 character may span frames.
+                let slot = pool_alloc_slot(p, 4096);
+                pool_slot_append(p, slot, frame.payload[..]);
+                p.conns[idx].ws_fragments = slot;
+                p.conns[idx].ws_opcode = frame.opcode;
+                continue;
+            }
+            rt_invoke_ws_wake(h, "socketmessage", frame.opcode == WS_OP_BINARY, frame.payload[..], 0, "");
             pool_flush_ws_actions(p);
+        } else {
+            pool_ws_error(p, idx, 1002, "unknown opcode");
+            break;
         }
     }
 }

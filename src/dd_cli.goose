@@ -245,6 +245,63 @@ fn join_rel(base_dir: const u8[:], rel: const u8[:], out: u8[>..]&) {
     out.append(rel);
 }
 
+fn append_server_module(modules: u8[>..]&, filter: AssetFilter&, kind: const u8[:], path: const u8[:], file: const u8[:]) -> bool {
+    var normalized: u8[>..] = [];
+    if !normalize_module_path(path, normalized) { write_stderr("invalid server module path\n"); return false; }
+    var bytes: u8[>..] = [];
+    if !file_exists(file) || !read_file(file, bytes) {
+        write_stderr("failed to read server module: "); write_stderr(file); write_stderr("\n");
+        return false;
+    }
+    exclude_input(filter, file);
+    var b64: u8[>..] = [];
+    base64::encode(b64, bytes[..]);
+    if modules.len > 0 { modules.push(','); }
+    modules.append("{\"path\":");
+    json::format_string(modules, normalized[..]);
+    modules.append(",\"type\":");
+    json::format_string(modules, kind);
+    modules.append(",\"content_base64\":");
+    json::format_string(modules, b64[..]);
+    modules.push('}');
+    return true;
+}
+
+fn package_config_modules(cfg: const json::Node&, base_dir: const u8[:], allow_outside: bool,
+                          filter: AssetFilter&, modules: u8[>..]&) -> bool {
+    let list = json::member(cfg, "server_modules");
+    if !list { return true; }
+    if !json_is_arr(list) { return false; }
+    var item .= list.first;
+    while item {
+        let path_node = json::member(item, "path");
+        var type_node .= json::member(item, "type");
+        let alias = json::member(item, "kind");
+        if type_node && alias { return false; }
+        if !type_node { type_node .= alias; }
+        guard path_node else { return false; }
+        guard type_node else { return false; }
+        let path, ok = json::as_string(path_node);
+        let kind, valid = json::as_string(type_node);
+        if !ok || !valid || (kind != "ESModule" && kind != "Json" && kind != "Text" && kind != "Data" && kind != "CompiledWasm") {
+            return false;
+        }
+        var file_node .= json::member(item, "file");
+        if !file_node || json_is_null(file_node) { file_node .= path_node; }
+        let file, present = json::as_string(file_node);
+        if !present || file.len == 0 { return false; }
+        var full: u8[>..] = [];
+        join_rel(base_dir, file, full);
+        if !allow_outside && !process::file_within(base_dir, full[..]) {
+            write_stderr("server module missing or outside config directory: "); write_stderr(file); write_stderr("\n");
+            return false;
+        }
+        if !append_server_module(modules, filter, kind, path, full[..]) { return false; }
+        item .= item.next;
+    }
+    return true;
+}
+
 fn main() {
     process::install_signals();
     let argc = arg_count();
@@ -344,7 +401,6 @@ fn main() {
         var bindings_json: u8[>..] = [];
         var binding_count: i64 = 0;
         var smods_json: u8[>..] = [];
-        var smod_count: i64 = 0;
         var filter = AssetFilter {};
         var trace_worker: u8[>..] = [];
         var trace_path: u8[>..] = [];
@@ -400,20 +456,7 @@ fn main() {
                 var mpath = rest;
                 var mfile = rest;
                 if eq >= 0 { mpath = rest[..eq]; mfile = rest[eq + 1..]; }
-                var mbytes: u8[>..] = [];
-                if !read_file(mfile, mbytes) { write_stderr("failed to read server module file\n"); process::exit(1); return; }
-                exclude_input(filter, mfile);
-                var mb64: u8[>..] = [];
-                base64::encode(mb64, mbytes[..]);
-                if smod_count > 0 { smods_json.push(','); }
-                smod_count += 1;
-                smods_json.append("{\"path\":");
-                json::format_string(smods_json, mpath);
-                smods_json.append(",\"type\":");
-                json::format_string(smods_json, mkind);
-                smods_json.append(",\"content_base64\":");
-                json::format_string(smods_json, mb64[..]);
-                smods_json.push('}');
+                if !append_server_module(smods_json, filter, mkind, mpath, mfile) { process::exit(1); return; }
             } else if fl[..] == "--trace-worker" && j + 1 < argc {
                 j += 1; trace_worker.clear(); arg(j, trace_worker);
             } else if fl[..] == "--trace-path" && j + 1 < argc {
@@ -453,7 +496,7 @@ fn main() {
             body.append("\"\"");
             var wb64: u8[>..] = [];
             base64::encode(wb64, file_bytes[..]);
-            if smod_count > 0 { smods_json.push(','); }
+            if smods_json.len > 0 { smods_json.push(','); }
             smods_json.append("{\"path\":\"worker.wasm\",\"type\":\"CompiledWasm\",\"content_base64\":");
             json::format_string(smods_json, wb64[..]);
             smods_json.push('}');
@@ -510,10 +553,12 @@ fn main() {
         if cmd_idx + 1 >= argc { write_stderr("usage: dd deploy-config <config.json>\n"); process::exit(2); return; }
         var cfg_path: u8[>..] = []; arg(cmd_idx + 1, cfg_path);
         var temporary = false;
+        var allow_outside = false;
         var j = cmd_idx + 2;
         while j < argc {
             var fl: u8[>..] = []; arg(j, fl);
             if fl[..] == "--temporary" { temporary = true; }
+            else if fl[..] == "--allow-outside-config-root" { allow_outside = true; }
             else if fl[..] == "--server" && j + 1 < argc {
                 j += 1; explicit_server.clear(); arg(j, explicit_server);
                 server.clear(); resolve_server_url(explicit_server[..], server);
@@ -561,6 +606,13 @@ fn main() {
         let temp_n = json::member(root, "temporary");
         if temp_n { let b, ok = json::as_bool(temp_n); if ok && b { temporary = true; } }
 
+        var filter = AssetFilter {};
+        var smods_json: u8[>..] = [];
+        if !package_config_modules(root, base_dir[..], allow_outside, filter, smods_json) {
+            write_stderr("dd deploy-config: invalid server_modules\n");
+            process::exit(1);
+            return;
+        }
         var assets_json: u8[>..] = [];
         var acount: i64 = 0;
         var ahdrs: u8[>..] = [];
@@ -570,7 +622,6 @@ fn main() {
             if oka && adir_rel.len > 0 {
                 var adir_full: u8[>..] = [];
                 join_rel(base_dir[..], adir_rel, adir_full);
-                var filter = AssetFilter {};
                 exclude_input(filter, ep_full[..]);
                 exclude_input(filter, cfg_path[..]);
                 let excludes = json::member(root, "asset_excludes");
@@ -581,23 +632,6 @@ fn main() {
                         let path, ok = json::as_string(cur);
                         if !ok || !exclude_asset(filter, path) { write_stderr("invalid asset exclusion\n"); process::exit(1); return; }
                         cur .= cur.next;
-                    }
-                }
-                let modules = json::member(root, "server_modules");
-                if modules {
-                    var module .= modules.first;
-                    while module {
-                        var file .= json::member(module, "file");
-                        if !file || json_is_null(file) { file .= json::member(module, "path"); }
-                        if file {
-                            let path, ok = json::as_string(file);
-                            if ok {
-                                var full: u8[>..] = [];
-                                join_rel(base_dir[..], path, full);
-                                exclude_input(filter, full[..]);
-                            }
-                        }
-                        module .= module.next;
                     }
                 }
                 collect_assets_dir(adir_full[..], filter, assets_json, acount, ahdrs);
@@ -634,6 +668,8 @@ fn main() {
         json::format_bool(body, cache_on);
         body.append("}},\"assets\":[");
         body.append(assets_json[..]);
+        body.append("],\"server_modules\":[");
+        body.append(smods_json[..]);
         body.append("]");
         if ahdrs.len > 0 { body.append(",\"asset_headers\":"); json::format_string(body, ahdrs[..]); }
         body.append(",\"temporary\":");

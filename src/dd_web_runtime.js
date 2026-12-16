@@ -1518,7 +1518,8 @@
         if (!raw) return null;
         const rec = JSON.parse(raw);
         const bytes = base64ToBytes(rec.val_b64 || "");
-        if (type === "arrayBuffer") return bytes.slice().buffer;
+        if (type === "auto" && rec.enc === "bytes") return bytes;
+        if (type === "arrayBuffer" || (type === "auto" && rec.enc === "arrayBuffer")) return bytes.buffer;
         if (type === "stream") {
           return new ReadableStream({ start(c) { if (bytes.length > 0) c.enqueue(bytes); c.close(); } });
         }
@@ -1533,7 +1534,7 @@
         let enc = "text";
         let bytes;
         if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
-          enc = "bytes";
+          enc = value instanceof ArrayBuffer ? "arrayBuffer" : "bytes";
           bytes = toUint8Array(value);
         } else if (typeof value === "string") {
           enc = "text";
@@ -1562,6 +1563,19 @@
   }
 
   let activeMemoryTxDepth = 0;
+
+  function memoryEntries(values, opts) {
+    const prefix = opts && opts.prefix ? String(opts.prefix) : "";
+    const limit = opts && opts.limit != null ? Number(opts.limit) : Infinity;
+    const keys = [...values.keys()].filter(k => k.startsWith(prefix)).sort();
+    if (opts && opts.reverse) keys.reverse();
+    const entries = [];
+    for (const key of keys) {
+      if (entries.length >= limit) break;
+      entries.push({ key, value: decodeStructured(values.get(key)) });
+    }
+    return entries;
+  }
 
   function makeMemoryBinding(worker, binding) {
     function loadSnapshot(entityKey) {
@@ -1593,15 +1607,7 @@
             },
             list(opts = {}) {
               if (!alive) throw new Error("memory snapshot handle has expired");
-              const prefix = opts && opts.prefix ? String(opts.prefix) : "";
-              const limit = opts && opts.limit ? Number(opts.limit) : Infinity;
-              const reverse = !!(opts && opts.reverse);
-              let keys = [...map.keys()].filter((k) => !prefix || k.startsWith(prefix)).sort();
-              if (reverse) keys.reverse();
-              if (keys.length > limit) keys = keys.slice(0, limit);
-              const out = new Map();
-              for (const k of keys) out.set(k, decodeStructured(map.get(k)));
-              return out;
+              return memoryEntries(map, opts);
             },
           };
           activeMemoryTxDepth++;
@@ -1658,20 +1664,12 @@
             },
             list(opts = {}) {
               if (!alive) throw new Error("memory transaction handle has expired");
-              const prefix = opts && opts.prefix ? String(opts.prefix) : "";
-              const limit = opts && opts.limit ? Number(opts.limit) : Infinity;
-              const reverse = !!(opts && opts.reverse);
               const merged = new Map(map);
               for (const [k, s] of staged.entries()) {
                 if (s.op === "del") merged.delete(k);
                 else merged.set(k, s.v);
               }
-              let keys = [...merged.keys()].filter((k) => !prefix || k.startsWith(prefix)).sort();
-              if (reverse) keys.reverse();
-              if (keys.length > limit) keys = keys.slice(0, limit);
-              const out = new Map();
-              for (const k of keys) out.set(k, decodeStructured(merged.get(k)));
-              return out;
+              return memoryEntries(merged, opts);
             },
             accept(request) {
               if (!alive) throw new Error("memory transaction handle has expired");
@@ -1897,9 +1895,9 @@
         exports: [],
         make: null,
         body: null,
-        ran: false,
+        evaluation: null,
       };
-      cache.set(path, m);
+      let imports = [];
       const kind = entry.kind;
       if (kind === "Json" || kind === "json" || kind === "JSON") {
         const val = JSON.parse(entry.source);
@@ -1921,23 +1919,31 @@
         const [makeFn, reqs, _imps, exps, _isAsync] = compileModule(entry.source, path);
         m.make = makeFn;
         m.exports = exps;
-        for (const [spec] of reqs) {
-          m.deps.push(loadMod(resolveModPath(path, spec)));
-        }
+        imports = reqs;
+      }
+      // Cache before descending so cyclic imports share the namespace.
+      cache.set(path, m);
+      try {
+        for (const [spec] of imports) m.deps.push(loadMod(resolveModPath(path, spec)));
+      } catch (error) {
+        cache.delete(path);
+        throw error;
       }
       return m;
     }
 
-    const root = loadMod("worker.js");
-    const order = [];
-    const visited = new Set();
-    function link(m) {
+    function link(m, visited, order) {
       if (visited.has(m)) return;
       visited.add(m);
-      for (const d of m.deps) link(d);
+      if (!m.evaluation) {
+        for (const d of m.deps) link(d, visited, order);
+      }
+      order.push(m);
+      if (m.body) return;
       const meta = Object.create(null);
       meta.url = "file:///" + m.path;
-      const [body, ...getters] = m.make(meta, async (s) => loadMod(resolveModPath(m.path, s)).ns, ...m.deps.map((d) => d.ns));
+      const dynamicImport = async spec => importModule(resolveModPath(m.path, spec));
+      const [body, ...getters] = m.make(meta, dynamicImport, ...m.deps.map((d) => d.ns));
       m.body = body;
       let g = 0;
       const names = new Map();
@@ -1954,16 +1960,21 @@
       for (const [name, getter] of names.entries()) {
         Object.defineProperty(m.ns, name, { get: getter, enumerable: true });
       }
-      order.push(m);
     }
-    link(root);
-    for (const m of order) {
-      if (!m.ran) {
-        m.ran = true;
-        await m.body();
+
+    async function importModule(path) {
+      const m = loadMod(path);
+      const order = [];
+      link(m, new Set(), order);
+      // Keep depth-first evaluation order. Concurrent imports share each
+      // module's promise, including a failed evaluation or top-level await.
+      for (const dep of order) {
+        if (!dep.evaluation) dep.evaluation = Promise.resolve().then(() => dep.body());
+        await dep.evaluation;
       }
+      return m.ns;
     }
-    return root.ns;
+    return importModule("worker.js");
   }
 
   // --- Host invocation hooks ---

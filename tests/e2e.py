@@ -179,6 +179,18 @@ def check_websocket(pub_port: int, worker: str, origin: int | None = None) -> No
         op, data = ws_recv_frame(ws_sock)
         assert op == 2 and data == b"\x00\x7f\xff", (op, data)
 
+        # A ping can interrupt a multi-frame character without dispatching
+        # an incomplete message. A following binary message has its own opcode.
+        ws_sock.sendall(ws_encode_client_frame(1, b"hello-\xe2", fin=False)
+                        + ws_encode_client_frame(9, b"ping"))
+        assert ws_recv_frame(ws_sock) == (10, b"ping")
+        ws_sock.sendall(ws_encode_client_frame(0, b"\x82", fin=False)
+                        + ws_encode_client_frame(0, b"\xac"))
+        assert ws_recv_frame(ws_sock) == (1, "hello-€".encode())
+        ws_sock.sendall(ws_encode_client_frame(2, b"", fin=False)
+                        + ws_encode_client_frame(0, b"\x00\xff"))
+        assert ws_recv_frame(ws_sock) == (2, b"\x00\xff")
+
         if origin is not None:
             for host, expected in [("127.0.0.1", b"decoded"), ("localhost", b"denied")]:
                 endpoint = f"http://{host}:{origin}/final"
@@ -193,6 +205,19 @@ def check_websocket(pub_port: int, worker: str, origin: int | None = None) -> No
         )
     finally:
         ws_sock.close()
+
+
+def check_fragment_errors(port: int):
+    for frames, code in [
+        (ws_encode_client_frame(0, b"orphan"), 1002),
+        (ws_encode_client_frame(1, b"a", fin=False) + ws_encode_client_frame(2, b"b"), 1002),
+        (ws_encode_client_frame(2, b"a" * 524288, fin=False)
+         + ws_encode_client_frame(0, b"b" * 524289), 1009),
+    ]:
+        with open_websocket(port, "cws") as sock:
+            sock.sendall(frames)
+            op, data = ws_recv_frame(sock)
+            assert op == 8 and struct.unpack("!H", data[:2])[0] == code, (op, data[:40])
 
 
 def check_outbound(port: int) -> None:
@@ -473,10 +498,10 @@ def build_add_wasm_module() -> bytes:
     return b"\x00asm\x01\x00\x00\x00" + type_sec + func_sec + exp_sec + code_sec
 
 
-def ws_encode_client_frame(opcode: int, payload: bytes) -> bytes:
+def ws_encode_client_frame(opcode: int, payload: bytes, *, fin=True) -> bytes:
     mask = b"\x12\x34\x56\x78"
     out = bytearray()
-    out.append(0x80 | (opcode & 0x0F))
+    out.append((0x80 if fin else 0) | (opcode & 0x0F))
     n = len(payload)
     if n < 126:
         out.append(0x80 | n)
@@ -511,6 +536,89 @@ def ws_recv_frame(sock: socket.socket) -> tuple[int, bytes]:
         length = struct.unpack("!Q", recv_exact(8))[0]
     payload = recv_exact(length)
     return opcode, payload
+
+
+def check_storage_values(cli, directory, private, token, public):
+    worker = directory / "storage-values.js"
+    worker.write_text("""
+export default {async fetch(r, env) {
+  const room = env.M.get("rows");
+  if (r.method === "POST") {
+    const bytes = new Uint8Array([7, 255, 0, 128, 9]);
+    await env.KV.put("view", bytes.subarray(1, 4));
+    await env.KV.put("buffer", bytes.buffer);
+    await env.KV.put("empty", new Uint8Array(0));
+    return Response.json(await room.atomic(tx => {
+      tx.put("b", 2);
+      tx.put("a", {n: 1});
+      tx.put("gone", 0);
+      tx.delete("gone");
+      return tx.list();
+    }));
+  }
+  const view = await env.KV.get("view");
+  const buffer = await env.KV.get("buffer");
+  const empty = await env.KV.get("empty");
+  const raw = await env.KV.get("view", "arrayBuffer");
+  const rows = await room.read(tx => [tx.list({prefix: "a"}), tx.list({limit: 0})]);
+  return Response.json([view instanceof Uint8Array, Array.from(view), buffer instanceof ArrayBuffer,
+    Array.from(new Uint8Array(buffer)), empty.byteLength, Array.from(new Uint8Array(raw)), rows]);
+}};
+""")
+    run_cli(cli, private, token, ["deploy", "storage-values", str(worker), "--public",
+                                 "--kv-binding", "KV", "--memory-binding", "M"])
+    headers = {"Host": "storage-values.example.com"}
+    first = {"key": "a", "value": {"n": 1}}
+    st, _, body = http_req(public, "POST", "/", headers)
+    assert st == 200 and json.loads(body) == [first, {"key": "b", "value": 2}], (st, body)
+    st, _, body = http_req(public, "GET", "/", headers)
+    assert st == 200 and json.loads(body) == [
+        True, [255, 0, 128], True, [7, 255, 0, 128, 9], 0, [255, 0, 128], [[first], []]
+    ], (st, body)
+
+
+def check_config_modules(cli, directory, private, token, public):
+    site = directory / "modules"
+    site.mkdir()
+    (site / "settings.json").write_text('{"value":40}')
+    (site / "first.js").write_text('globalThis.order = "first";')
+    (site / "extra.js").write_text('import "./first.js"; globalThis.order += "-extra"; export const add = 2;')
+    (site / "last.js").write_text('globalThis.order += "-last";')
+    (site / "lazy.js").write_text("""
+import {add} from "./extra.js";
+import "./last.js";
+globalThis.runs = (globalThis.runs || 0) + 1;
+export const answer = await Promise.resolve(add);
+""")
+    (site / "app.js").write_text("""
+import cfg from "./settings.json" with {type:"json"};
+export default {async fetch() {
+  const before = globalThis.runs || 0;
+  const [a,b] = await Promise.all([import("./lib/lazy.js"), import("./lib/lazy.js")]);
+  return Response.json([before, globalThis.runs, a === b, cfg.value + a.answer, globalThis.order]);
+}};
+""")
+    config = site / "dd.json"
+    modules = [
+        {"type": "Json", "path": "./settings.json"},
+        {"kind": "ESModule", "path": "lib/lazy.js", "file": "lazy.js"},
+        {"type": "ESModule", "path": "lib/extra.js", "file": "./extra.js"},
+        {"type": "ESModule", "path": "lib/first.js", "file": "./first.js"},
+        {"type": "ESModule", "path": "lib/last.js", "file": "./last.js"},
+    ]
+    spec = {"name": "modules", "entrypoint": "app.js", "public": True, "server_modules": modules}
+    for assets in (False, True):
+        if assets:
+            spec["assets_dir"] = "."
+        config.write_text(json.dumps(spec))
+        run_cli(cli, private, token, ["deploy-config", str(config)])
+        for path, before in [("/", 0), ("/lazy.js", 1), ("/settings.json", 1)]:
+            st, _, body = http_req(public, "GET", path, {"Host": "modules.example.com"})
+            assert st == 200 and json.loads(body) == [before, 1, True, 42, "first-extra-last"], (path, st, body)
+    modules[1]["file"] = "missing.js"
+    config.write_text(json.dumps(spec))
+    result = run_cli(cli, private, token, ["deploy-config", str(config)], expect_ok=False)
+    assert result.returncode != 0 and "missing.js" in result.stderr, result
 
 
 def check_worker_runtime(cli, directory, private, token, public):
@@ -821,6 +929,7 @@ def main() -> None:
             assert st == 404, st
             print("PASS 2/10: CLI deploy/invoke + public Host routing (hello, router)")
 
+            check_storage_values(args.cli, tmp_path, priv_url, admin_token, pub_port)
             # 3. Memory + structured values (Date, Map, Set, Uint8Array, BigInt) + waitUntil KV
             run_cli(
                 args.cli,
@@ -1096,7 +1205,7 @@ export default {
     if (path === "/follow") {
       const pages = m.get("pages");
       const pair = await pages.read(tx => [tx.get("row-7"), tx.get("row-5")]);
-      const list = await pages.read(tx => [tx.get("row-7"), tx.list({ prefix: "row-" }).size]);
+      const list = await pages.read(tx => [tx.get("row-7"), tx.list({ prefix: "row-" }).length]);
       try {
         await pages.read(tx => { tx.get("row-7"); throw new Error("cancel"); });
       } catch (e) { if (e.message !== "cancel") throw e; }
@@ -1122,9 +1231,9 @@ export default {
         tx.put("row-7", 70);
         tx.put("row-9", 90);
         const page = tx.list({ prefix: "row-", reverse: true, limit: 3 });
-        return [deleted, tx.get("row-6"), page.get("row-9"), page.get("row-7"), page.get("row-5"), page.size];
+        return [deleted, tx.get("row-6"), page];
       });
-      const after = await large.read(tx => [tx.get("row-6"), tx.get("row-7"), tx.list().size]);
+      const after = await large.read(tx => [tx.get("row-6"), tx.get("row-7"), tx.list().length]);
       return Response.json([before, merged, after]);
     }
     if (path === "/profile") {
@@ -1134,7 +1243,7 @@ export default {
       return new Response("stored");
     }
     if (path === "/read") {
-      const p = await memory.read(tx => tx.list({ prefix: "pro" }).get("profile"));
+      const p = await memory.read(tx => tx.list({ prefix: "pro" })[0].value);
       return Response.json([p.items[0], p.bytes[1], p.prefs.get("color"), p.self === p]);
     }
     const result = await memory.atomic(tx => {
@@ -1184,7 +1293,10 @@ export default {
             assert state("/once") == state("/once") == b"9"
             assert json.loads(state("/observe")) == [9, 8]
             assert json.loads(state("/pages")) == [
-                [5000, 7, None], [True, None, 90, 70, 5, 3], [None, 70, 9]
+                [5000, 7, None],
+                [True, None, [{"key": "row-9", "value": 90}, {"key": "row-7", "value": 70},
+                              {"key": "row-5", "value": 5}]],
+                [None, 70, 9]
             ]
             assert state("/point") == b"70"
             points = scriptw_metric(b"dd_scriptw_memory_point_hits")
@@ -1603,6 +1715,7 @@ export default {
 
             print("PASS 6/10: wtime Wasm ABI, Scriptw async fetch, KV, and deployment validation")
 
+            check_config_modules(args.cli, tmp_path, priv_url, admin_token, pub_port)
             # 7. ES multi-module graph (ESModule + Json + Text + Data + CompiledWasm) + Service bindings (JS->JS & JS->Wasm)
             helper_js = tmp_path / "helper.js"
             helper_js.write_text("export function greet(x) { return 'hi:' + x; }\n")
@@ -1769,6 +1882,7 @@ export default {
             prk = hmac.digest(b"salt", b"secret", "sha256")
             assert cv["hkdf"] == hmac.digest(prk, b"info\x01", "sha256").hex(), cv
             check_outbound(pub_port)
+            check_fragment_errors(pub_port)
 
             check_websocket(pub_port, "stateful")
             print("PASS 8/10: WebCrypto, outbound redirects and gzip, RFC 6455 WebSockets")

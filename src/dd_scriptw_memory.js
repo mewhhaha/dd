@@ -109,7 +109,7 @@
             list(options) {
               check();
               const prefix = options && options.prefix ? String(options.prefix) : "";
-              const limit = options && options.limit ? Number(options.limit) : Infinity;
+              const limit = options && options.limit != null ? Number(options.limit) : Infinity;
               if (snapshot.partial) {
                 const rows = JSON.parse(binding.call(entity, "l" + prefix)).items;
                 for (let i = 0; i < rows.length; i++) {
@@ -122,8 +122,11 @@
               values.forEach((v, k) => { if (!prefix || k.startsWith(prefix)) keys.push(k); });
               keys.sort();
               if (options && options.reverse) keys.reverse();
-              const result = new Map();
-              for (let i = 0; i < keys.length && i < limit; i++) result.set(keys[i], decode(values.get(keys[i])));
+              const result = [];
+              for (let i = 0; i < keys.length && i < limit; i++) {
+                const key = keys[i];
+                result.push({ key, value: decode(values.get(key)) });
+              }
               return result;
             },
           };
