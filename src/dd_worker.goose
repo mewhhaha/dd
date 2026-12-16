@@ -213,6 +213,7 @@ fn rt_clear_console() {
 
 fn host_init(es: Es&) {
     let _b = def_fn(es, es.global, "__dd_bridge", 2000, 5);
+    let _ctx = def_fn(es, es.global, "__dd_context", 2003, 1);
     let _m = def_fn(es, es.global, "__dd_compile_module", 2001, 2);
     // Expose Goose WebAssembly engine intrinsics (1540..1564)
     let _w0 = def_fn(es, es.global, "__dd_wasm_module", 1540, 3);
@@ -745,6 +746,14 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         for i in raw.len { es.bytes[dst + i] = raw[i]; }
         return v_obj(o), true;
     }
+    if id == 2003 {
+        if argc > 0 {
+            let context = arg(es, ab, argc, 0);
+            es.async_context = if context.k == VK_OBJ { context.r } else { -1 };
+        }
+        if es.async_context < 0 { return v_undef(), true; }
+        return v_obj(es.async_context), true;
+    }
     if id == 2002 {
         return v_undef(), true;
     }
@@ -1213,6 +1222,7 @@ fn realm_hook(es: Es&, realm: i64, name: const u8[:]) -> Val, bool {
 }
 
 fn begin_turn(vm: Es&, realm: i64) {
+    vm.async_context = -1;
     vm.realm = realm;
     vm.fuel = 10000000;
     host_clock(vm);

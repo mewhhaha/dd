@@ -1,23 +1,39 @@
 # dd
 
-`dd` runs JavaScript and WebAssembly workers on a single machine. It is written in [Goose](https://github.com/mewhhaha/goose-to-wasm). The server, development runtime and CLI use the native backend of `goosew`. The standalone test suite uses `goosew` and [wtime-aot](https://github.com/mewhhaha/wtime).
+**Run JavaScript and WebAssembly workers on a single server you control.** Deploy a `fetch` handler, give it a hostname, and keep its data on the same machine. One `dd_server` process handles HTTP, WebSockets, and durable storage in SQLite.
 
-Public requests reach workers by hostname (`<worker>.<base-domain>`), and workers call each other through service bindings. KV, the Cache API, and keyed memory transactions keep durable state in local SQLite databases across 32 fixed state shards.
+Use [KV](examples/wait-until-kv.js) for lookups, [Memory](examples/memory.js) for atomic updates to a cart or counter, and [WebSockets](examples/chat-worker/) for live rooms. Workers can call each other through service bindings.
 
-## Architecture
+[Quickstart](#quickstart) · [Examples](examples/) · [Architecture](docs/architecture.md) · [Deploy on Fly](deploy/fly/README.md)
 
-- **Goose application & runtime (`src/`)**:
-  - `src/dd_server.goose` — Dual-port public/private HTTP/1.1 + RFC 6455 WebSocket server, control plane (`/v1/deploy`, `/v1/admin/*`, `/v1/invoke/*`, `/healthz`, `/readyz`, `/metrics`), scoped deploy tokens, hostname routing, static assets + `_headers`, and front cache.
-  - `src/dd_dev_runtime.goose` — `dd-vite` development runtime (`--stdio` NDJSON control protocol + per-worker loopback HTTP/1.1 full-duplex streaming & WebSocket servers).
-  - `src/dd_cli.goose` — Control-plane CLI (`deploy`, `deploy-config`, `invoke`, `list-deployments`, `inspect-deployment`, `rollback`, `undeploy`, `mint-token`, `list-tokens`, `get-token`, `delete-token`, `auth`).
-  - `src/dd_storage.goose` — `control.db`, `cache.db`, and 32 SQLite state shards (`state/shard-00.db` through `state/shard-31.db`) with write-last monotonic version ordering, persisted `state_floor` across restarts, and contention-safe transactional memory + idempotency replay.
-  - `src/dd_wasm.goose` runs Wasm workers using the Goose [wtime rewrite](https://github.com/mewhhaha/wtime/pull/7). The Goose [Scriptw compiler](https://github.com/mewhhaha/scriptw/pull/57) can also compile a JavaScript worker to Wasm at deployment.
-  - `src/dd_worker.goose` + `src/dd_web_runtime.js` + `src/es_*.goose` — Pure-Goose ES202x + WebAssembly VM hosting ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`), service bindings, and Web Platform APIs (`fetch`, `Request`, `Response`, `Headers`, `URL`, `ReadableStream`/`WritableStream`/`TransformStream`, `caches.default`, `crypto.subtle`, `WebAssembly`, `structuredClone`).
-  - `src/dd_http.goose`, `src/dd_conn.goose`, `src/dd_crypto.goose`, `src/dd_common.goose` — Pure-Goose HTTP/1.1 parser/serializer, incremental chunked streaming, RFC 6455 WebSocket framing, SHA-256/HMAC-SHA256/SHA-1, and DeployConfig validation.
-  - `src/dd_test.goose` — Standalone Goose unit test suite compiled directly via `goosew` + `wtime-aot --backend x64` into a statically linked zero-libc native ELF (`out/dd_test`).
-- **Platform and host** — [Runtime boundaries](docs/architecture.md#4-platform-and-host-boundaries) separate Goose application code from each native dependency.
-  - `src/platform/` handles socket readiness, process control, outbound HTTP requests and WebCrypto argument handling. Small C adapters in `host/native/` call POSIX, libcurl, OpenSSL and the compression libraries.
-  - Goose owns the event loop, execution permits, deadlines, typed queues, Scriptw execution and SQLite transactions. The SQLite adapter in `host/native/sqlite.c` owns the connection and prepared statement handles.
+## Edge workloads
+
+We ran the same worker bundles on `dd` and [Cloudflare’s workerd](https://github.com/cloudflare/workerd) on a shared Ryzen 7 7800X3D Linux host. Both served one local HTTP client. The Hono cart uses [Scriptw](#run-a-javascript-worker-with-scriptw) on `dd`. All other rows use the default JavaScript runtime on `dd`.
+
+| Workload | dd cold | workerd cold | dd warm | workerd warm | dd RAM | workerd RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Route a URL | 25 ms | 32 ms | 0.36 ms | 0.28 ms | 14.7 MiB | 61.5 MiB |
+| Filter 128 JSON rows | 22 ms | 34 ms | 0.43 ms | 0.31 ms | 15.2 MiB | 67.3 MiB |
+| Read a hot KV key | 22 ms | 33 ms | 0.35 ms | 0.39 ms | 16.0 MiB | 70.1 MiB |
+| Increment a durable counter | 27 ms | 39 ms | 2.13 ms | 1.79 ms | 25.7 MiB | 68.9 MiB |
+| Render a Hono cart | 445 ms | 52 ms | 2.81 ms | 2.43 ms | 176.6 MiB | 76.2 MiB |
+
+**Cold** measures process launch through the first complete response. **Warm** is median latency on a persistent connection. **RAM** is proportional set size (PSS) for the whole server, sampled 250 ms after traffic stopped.
+
+### Framework workloads
+
+Across the four product page workloads below, **dd used 58–73% less resident memory**. Its median warm requests took **3.8–5.3 times as long** as workerd’s. Each request loads a product and cart, increments a durable counter, and waits on a 1 ms timer.
+
+| Workload | dd cold | workerd cold | dd warm | workerd warm | dd RAM | workerd RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Solid 2.0 SSR | 235 ms | 86 ms | 14.9 ms | 3.88 ms | 21.4 MiB | 79.9 MiB |
+| React Router framework mode | 426 ms | 225 ms | 57.0 ms | 10.8 ms | 33.2 MiB | 99.9 MiB |
+| RSC document | 495 ms | 162 ms | 63.7 ms | 13.9 ms | 42.7 MiB | 137.8 MiB |
+| RSC Flight payload | 376 ms | 183 ms | 34.6 ms | 6.53 ms | 39.1 MiB | 94.0 MiB |
+
+Solid renders a smaller page than the React storefront. The React Server Components (RSC) document includes HTML and Flight data. The Flight row measures a separate navigation request. The first request also seeds the KV catalog.
+
+These are medians of six paired rounds with 100 warm requests per round. Both servers use local SQLite for state. The workerd benchmark uses a Durable Object adapter. The measurements include host contention and exclude TLS, internet latency and browser rendering. [See first-request latency, warm p95, CPU time, storage differences and reproduction steps](benchmarks/worker-http/README.md#paired-runs-with-workerd).
 
 ## Quickstart
 
@@ -33,20 +49,27 @@ Build all targets. The first run downloads pinned tools and compiler sources int
 ./build.sh
 ```
 
-Start the server in one terminal:
+Start the server in one terminal.
 
 ```sh
 export DD_PRIVATE_TOKEN=local-dev
 ./out/dd_server --bind-public-addr 127.0.0.1:8080 --bind-private-addr 127.0.0.1:8081
 ```
 
-In a second terminal, deploy an example worker and make a request:
+Deploy an example worker and make a request from a second terminal.
 
 ```sh
 export DD_PRIVATE_TOKEN=local-dev
 ./out/dd deploy hello examples/hello.js --public
 curl -H 'Host: hello.example.com' http://127.0.0.1:8080/
 # hello from worker
+```
+
+To try a durable counter, deploy [the Memory example](examples/memory.js) and run the same request twice. On a fresh database, the value advances from 1 to 2. Restart the server with the same data directory and the next request returns 3.
+
+```sh
+./out/dd deploy counter examples/memory.js --public --memory-binding USER_MEMORY
+curl -X POST -H 'Host: counter.example.com' 'http://127.0.0.1:8080/inc?user=ada'
 ```
 
 For a pure Wasm worker, pass its `.wasm` file to the same command (`./out/dd deploy hello worker.wasm --public`).
@@ -154,6 +177,14 @@ curl -H 'Host: report.example.com' --data '[["café",12000],["cafe\u0301",345]]'
 ```
 
 Run `just test-e2e` to exercise this example with the regular worker suite.
+
+## Architecture
+
+`dd` is written in [Goose](https://github.com/mewhhaha/goose-to-wasm). The [server](src/dd_server.goose) routes requests by hostname and exposes a private control API for the [CLI](src/dd_cli.goose). The [development runtime](src/dd_dev_runtime.goose) runs workers locally for Vite and Vitest.
+
+- The [default JavaScript runtime](src/dd_worker.goose) runs ES modules and provides [Web APIs](src/dd_web_runtime.js). [Goose wtime](src/dd_wasm.goose) runs WebAssembly workers. The optional [Scriptw compiler](https://github.com/mewhhaha/scriptw) compiles bundled JavaScript to WebAssembly.
+- The [storage layer](src/dd_storage.goose) keeps deployments in `control.db`, the Cache API in `cache.db`, and KV and Memory in 32 SQLite shards. KV versions remain monotonic across restarts.
+- The [architecture guide](docs/architecture.md) covers HTTP and WebSocket handling, worker scheduling, durability, and the native libraries used by the Goose runtime.
 
 ## Fast-turnaround compilation & tests
 

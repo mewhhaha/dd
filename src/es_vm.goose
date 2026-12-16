@@ -1306,7 +1306,11 @@ fn promise_new(es: Es&) -> i64 {
 }
 fn promise_state(es: const Es&, p: i64) -> i64 { return es.promises[es.objs[p].a].state; }
 
-fn enqueue(es: Es&, j: Job) { es.jobs.push(j); }
+fn enqueue(es: Es&, j: Job) {
+    var job = j;
+    job.async_context = es.async_context;
+    es.jobs.push(job);
+}
 
 // Enqueued jobs own their arguments. The old reaction list is no
 // longer reachable once the jobs have been copied to the queue.
@@ -1330,11 +1334,11 @@ fn trigger_reactions(es: Es&, p: i64) {
         let re = es.reactions[r];
         if re.kind == RK_AWAIT {
             var okv = v_bool(st == PS_FULFILLED);
-            enqueue(es, Job { kind: JOB_AWAIT, a: v, b: okv, c: v_undef(), d: re.cap });
+            es.jobs.push(Job { async_context: re.async_context, kind: JOB_AWAIT, a: v, b: okv, c: v_undef(), d: re.cap });
         } else if (re.kind == RK_FULFILL && st == PS_FULFILLED) || (re.kind == RK_REJECT && st == PS_REJECTED) {
             var kind: i64 = 0;
             if st == PS_REJECTED { kind = 1; }
-            enqueue(es, Job { kind: JOB_REACTION, a: re.handler, b: v, c: v_obj(re.cap), d: kind });
+            es.jobs.push(Job { async_context: re.async_context, kind: JOB_REACTION, a: re.handler, b: v, c: v_obj(re.cap), d: kind });
         }
         r = re.next;
     }
@@ -1367,7 +1371,7 @@ recursive fn promise_resolve_val(es: Es&, p: i64, v: Val) {
 
 fn add_reaction(es: Es&, p: i64, kind: i64, cap: i64, handler: Val) {
     let rec = es.objs[p].a;
-    let reaction = Reaction { kind: kind, cap: cap, handler: handler };
+    let reaction = Reaction { async_context: es.async_context, kind: kind, cap: cap, handler: handler };
     var id = es.free_reaction;
     if id >= 0 {
         es.free_reaction = es.reactions[id].next;
@@ -1484,7 +1488,10 @@ recursive fn run_microtasks(es: Es&) {
         if es.fuel > 0 { es.fuel -= 1; }
         let j = es.jobs[es.job_head];
         es.job_head += 1;
+        let previous = es.async_context;
+        es.async_context = j.async_context;
         run_job(es, j);
+        es.async_context = previous;
         if es.job_head == es.jobs.len { es.jobs.clear(); es.job_head = 0; }
     }
     es.in_jobs = false;

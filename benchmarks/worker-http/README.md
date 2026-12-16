@@ -1,8 +1,154 @@
 # Worker HTTP benchmark
 
-Each runtime serves [the same worker](worker.js). `/text` returns a constant string. `/json` parses a fixed 128-row document, sums the selected IDs and returns two integers. The Python client checks the HTTP status and exact body on every request.
+## Paired runs with workerd
+
+These results compare [dd at `96ab215`](https://github.com/mewhhaha/dd/commit/96ab21507c9b000376fd4045c656e1a6766406dd) with the native Linux x86-64 binary from [workerd 1.20261214.1](https://www.npmjs.com/package/workerd/v/1.20261214.1). Both run the same worker source on the same host. The comparison covers local HTTP responses and local disk storage. It excludes Cloudflare’s network, distributed Workers KV, browser hydration and asset downloads.
+
+### How to read the comparison
+
+- **Cold** starts just before process launch and ends after the first complete response. Both servers start with a configured worker and a warm OS file cache. The client polls the public TCP port every millisecond. **First** is the HTTP portion of cold time, including a new connection after the port opens. The [standalone dd runs](#edge-workloads) below use an HTTP readiness check instead.
+- **Warm** p50 and p95 cover 100 distinct request IDs after the first response and 10 warmups on one persistent HTTP/1.1 connection. The client pauses 3 ms after each response, outside the timer. **CPU** is the server process CPU time across all threads over the warm interval divided by 100. It excludes the Python client.
+- **RAM** is proportional set size (PSS) for the whole server process tree 250 ms after disconnect. Each case runs alone. The shared Ryzen 7 7800X3D host was also running other jobs. Scheduling delays varied between rounds, particularly for tail latency.
+- Each value is the median across six rounds. The [runner](edge.py) rotates workload order and runs the two servers back to back for each case. Each server goes first three times. The [edge results](workerd-edge-results.json) and [framework results](workerd-framework-results.json) include all rounds. A label such as `workerd scriptw /json` identifies the workerd measurement paired with dd’s Scriptw run. Workerd always runs JavaScript in V8.
+
+### Local storage and request handling
+
+Routing and JSON processing use a plain worker on both servers. For the other cases, dd supplies KV and Memory backed by local SQLite. The [workerd adapter](workerd-store.js) routes the request by hostname to a [SQLite-backed Durable Object](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/). It runs the worker inside the object so Memory callbacks can use synchronous reads and writes in `transactionSync`. KV and Memory have separate key prefixes in the same object. The benchmark uses one tenant and one shopper. It measures the cost of each storage path without assuming equivalent commit or replication guarantees.
+
+The KV and counter workers start from data written by a previous process on the same disk. The product pages and cart initialize their own catalogs during the first request. The [RSC shim](workerd-context.js) connects the bundled Vite adapter to workerd’s `AsyncLocalStorage`. The client checks every response, including the rendered counter and header on the product routes. See [framework workloads](#framework-workloads) for what each page renders.
+
+### Edge results
+
+| Workload | Runtime | Cold (ms) | First (ms) | Warm p50 (ms) | Warm p95 (ms) | CPU (µs/req) | RAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Route a URL | dd | 25 | 1.24 | 0.36 | 1.12 | 247 | 14.7 |
+| Route a URL | workerd | 32 | 8.95 | 0.28 | 0.76 | 140 | 61.5 |
+| Filter 128 JSON rows | dd | 22 | 1.23 | 0.43 | 1.55 | 326 | 15.2 |
+| Filter 128 JSON rows | workerd | 34 | 9.47 | 0.31 | 0.72 | 182 | 67.3 |
+| Read a hot KV key | dd | 22 | 1.73 | 0.35 | 1.10 | 250 | 16.0 |
+| Read a hot KV key | workerd | 33 | 11.0 | 0.39 | 0.79 | 272 | 70.1 |
+| Increment a durable counter | dd | 27 | 5.90 | 2.13 | 3.62 | 978 | 25.7 |
+| Increment a durable counter | workerd | 39 | 12.9 | 1.79 | 4.13 | 490 | 68.9 |
+| Route a URL | dd Scriptw | 258 | 8.78 | 0.27 | 1.05 | 148 | 130.7 |
+| Route a URL | workerd | 30 | 8.76 | 0.23 | 0.63 | 124 | 60.7 |
+| Filter 128 JSON rows | dd Scriptw | 225 | 7.18 | 0.24 | 0.98 | 146 | 131.9 |
+| Filter 128 JSON rows | workerd | 28 | 8.40 | 0.23 | 0.67 | 151 | 67.8 |
+| Read a hot KV key | dd Scriptw | 259 | 10.9 | 0.24 | 1.34 | 98 | 131.5 |
+| Read a hot KV key | workerd | 32 | 10.1 | 0.39 | 0.76 | 275 | 69.6 |
+| Increment a durable counter | dd Scriptw | 275 | 17.8 | 1.53 | 2.84 | 390 | 139.2 |
+| Increment a durable counter | workerd | 32 | 11.7 | 1.41 | 2.45 | 393 | 70.1 |
+| Render a Hono cart | dd Scriptw | 445 | 111.5 | 2.81 | 5.10 | 1343 | 176.6 |
+| Render a Hono cart | workerd | 52 | 28.9 | 2.43 | 3.48 | 595 | 76.2 |
+
+### Framework results
+
+On all four routes, workerd had lower warm p50 latency and dd used less resident memory in every paired round. The percentages in the README compare the six-round medians for each route. Per-request CPU time also differed substantially. For the RSC document, dd used 45.5 ms of CPU per warm request and workerd used 6.2 ms.
+
+| Workload | Runtime | Cold (ms) | First (ms) | Warm p50 (ms) | Warm p95 (ms) | CPU (µs/req) | RAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Solid 2.0 SSR | dd | 235 | 155.9 | 14.9 | 28.9 | 2116 | 21.4 |
+| Solid 2.0 SSR | workerd | 86 | 49.8 | 3.88 | 12.8 | 1095 | 79.9 |
+| React Router framework mode | dd | 426 | 232.6 | 57.0 | 107.8 | 25239 | 33.2 |
+| React Router framework mode | workerd | 225 | 128.5 | 10.8 | 36.0 | 3562 | 99.9 |
+| RSC document | dd | 495 | 240.6 | 63.7 | 170.4 | 45480 | 42.7 |
+| RSC document | workerd | 162 | 119.5 | 13.9 | 31.3 | 6249 | 137.8 |
+| RSC Flight payload | dd | 376 | 188.4 | 34.6 | 77.7 | 10625 | 39.1 |
+| RSC Flight payload | workerd | 183 | 120.0 | 6.53 | 24.9 | 2553 | 94.0 |
+
+### Reproduce the paired runs
+
+Build the [Hono bundle](#stateful-hono-cart) and [three framework workers](#run-the-framework-benchmark) first. Use the same CPU list and filesystem for both servers. The commands below run the packaged ELF directly, avoiding the Node.js launcher.
+
+```sh
+./build.sh server cli
+npm install --prefix out/workerd --ignore-scripts --no-audit --no-fund workerd@1.20261214.1
+workerd=out/workerd/node_modules/@cloudflare/workerd-linux-64/bin/workerd
+taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py --workerd "$workerd" \
+  --hono-worker out/bench/store.js --rounds 6 --requests 100 > out/workerd-edge.json
+taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py --workerd "$workerd" \
+  --frameworks --rounds 6 --requests 100 > out/workerd-frameworks.json
+```
+
+## Edge workloads
+
+[The edge benchmark](edge.py) measures a server restart, the first request after readiness, warm latency, and resident memory. Each case runs alone with one deployed worker. The [December 16 run](edge-results.json) used [dd at `ca6dff2`](https://github.com/mewhhaha/dd/commit/ca6dff2f2a5a09cafd2ce8e27f53ab5fccdcbeae) on Linux x86-64, a Ryzen 7 7800X3D, and an ext4 filesystem on local NVMe. Other CPU-intensive jobs shared the host, so scheduling delays are part of these results.
+
+| Workload | Cold start | First request | Warm p50 | Warm p95 | RAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Route a URL | 40 ms | 0.85 ms | 0.34 ms | 1.73 ms | 12.3 MiB |
+| Filter 128 JSON rows | 46 ms | 0.98 ms | 0.43 ms | 2.17 ms | 12.3 MiB |
+| Read a hot KV key | 54 ms | 2.24 ms | 0.34 ms | 2.00 ms | 12.9 MiB |
+| Increment a durable counter | 46 ms | 7.56 ms | 3.04 ms | 7.02 ms | 29.9 MiB |
+| Route a URL (Scriptw) | 421 ms | 19.73 ms | 0.28 ms | 1.96 ms | 130.0 MiB |
+| Filter 128 JSON rows (Scriptw) | 503 ms | 18.27 ms | 0.30 ms | 1.92 ms | 129.6 MiB |
+| Read a hot KV key (Scriptw) | 435 ms | 11.87 ms | 0.23 ms | 1.74 ms | 129.4 MiB |
+| Increment a durable counter (Scriptw) | 514 ms | 34.48 ms | 2.72 ms | 6.34 ms | 136.0 MiB |
+| Render a Hono cart (Scriptw) | 842 ms | 175.10 ms | 4.90 ms | 10.57 ms | 174.0 MiB |
+
+The [router](../../examples/router.js) parses the URL and returns the path. [JSON](worker.js) parses 128 rows, sums the selected IDs, and serializes the result. [KV](kv.js) reads one hot 32-byte value. [Memory](memory.js) atomically increments a counter in an entity with 96 other keys. [Hono](../../examples/vite-hono/src/worker.ts) renders an empty cart for one shopper, reads KV and Memory, and overlaps a 1 ms timer with a durable counter increment. The client checks every response and verifies each increment.
+
+- **Cold start** includes launching `dd_server`, restoring the existing deployment, polling `/readyz` at 1 ms intervals, and receiving the first full response. Deployment and seeding happen in a separate process before timing. The OS file cache stays warm. Scriptw recompiles the deployment on restart.
+- **First request** is the part of the cold start after readiness, including the new TCP connection. The first Hono request creates the session. Later requests reuse the cookie.
+- **Warm p50 and p95** are the median and 95th percentile of 200 sequential requests after the first request and 10 warmups. Each request carries a distinct ID. The client waits 3 ms between requests, outside the timer. Times include Python client overhead and loopback HTTP/1.1 on one persistent connection. The front cache is off.
+- **RAM** is Linux proportional set size (PSS) from `smaps_rollup` for the server and its children 250 ms after the client disconnects. It includes the runtime and storage. It measures neither peak usage nor the additional cost of another worker.
+
+The table reports the median of each metric across seven rounds. Each round rotates the order of cases and starts with fresh databases under `out/`. The server uses its default settings except that Scriptw deployments require native execution.
+
+### Reproduce the run
+
+Run from the repository root on Linux x86-64. Choose CPUs available on your machine. The recorded run used Python 3.14.10, Bun 1.4.5 and Hono 4.13.23. To include the Hono row, install the workspace dependencies with `pnpm install --frozen-lockfile` and follow the [cart bundling steps](#stateful-hono-cart) through the creation of `out/bench/store.js`. Otherwise omit `--hono-worker out/bench/store.js`.
+
+```sh
+./build.sh server cli
+taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py \
+  --rounds 7 --requests 200 --hono-worker out/bench/store.js > out/edge.json
+```
+
+## Framework workloads
+
+[The framework run](framework-results.json) uses the [default JavaScript VM at `b0e1612`](https://github.com/mewhhaha/dd/commit/b0e161262700bf6944916c0f7e942a90b3c648bd), which carries the Vite `AsyncLocalStorage` context across promises and timers and accepts a null GET body. Both changes are required by the production RSC build. The [edge benchmark protocol](#edge-workloads) applies here too. Each row has its own server, seven fresh deployments, and 200 measured warm requests per round. The shared machine was also running builds and tests. The individual rounds show the variation under load.
+
+| Product page | Body | Cold start | First request | Warm p50 | Warm p95 | RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Solid 2.0 SSR | 766 B | 231 ms | 163 ms | 13.0 ms | 23.0 ms | 22.1 MiB |
+| React Router framework mode | 14.4 kB | 282 ms | 205 ms | 60.7 ms | 101.3 ms | 33.2 MiB |
+| RSC document | 28.9 kB | 402 ms | 220 ms | 88.5 ms | 170.8 ms | 44.8 MiB |
+| RSC Flight payload | 17.2 kB | 298 ms | 157 ms | 30.0 ms | 48.8 ms | 39.1 MiB |
+
+All four cases load the same product from [the storefront](../../examples/vite-react-router/app/storefront.ts). Each request reads the catalog and recent orders from KV, loads the shopper’s cart, increments a durable Memory counter and waits on a 1 ms timer. The first request also populates the catalog in SQLite and creates the session. Subsequent requests reuse the cookie. The client checks the product name, timer label, content type, rendered count and `x-memory-count` on every response.
+
+- [Solid 2.0.5](solid/worker.jsx) renders a small product page with JSX and `renderToString`. It includes related products and cart state.
+- [React Router 8.5.3 framework mode](../../examples/vite-react-router/) renders the full storefront with React 19.3.0, route data and hydration scripts.
+- [React Server Components](../../examples/vite-react-router-rsc/) serves two distinct responses. `GET /projects/runtime` returns the complete document with embedded Flight data. `GET /projects/runtime.rsc` returns only the `text/x-component` payload for navigation. Each timing covers the entire response.
+
+Response size is the median uncompressed body size for warm requests. The client does not download assets, run browser JavaScript or hydrate the page. These workers produce different pages and payloads, so the timings describe the applications as deployed.
+
+Warm medians varied across the seven rounds.
+
+| Workload | Lowest warm p50 | Highest warm p50 |
+| --- | ---: | ---: |
+| Solid 2.0 SSR | 8.5 ms | 14.5 ms |
+| React Router framework mode | 30.5 ms | 76.1 ms |
+| RSC document | 54.4 ms | 130.4 ms |
+| RSC Flight payload | 16.4 ms | 47.1 ms |
+
+### Run the framework benchmark
+
+Use Node.js 24, pnpm 12 and npm. The React examples use the workspace lockfile. The benchmark keeps Solid and its Vite plugin in a separate package. Run from the repository root and adjust the CPU list for your machine.
+
+```sh
+./build.sh server cli
+pnpm --filter dd-vite-react-router-example --filter dd-vite-react-router-rsc-example install --frozen-lockfile
+pnpm --filter dd-vite-react-router-example --filter dd-vite-react-router-rsc-example build
+npm ci --prefix benchmarks/worker-http/solid --ignore-scripts
+npm run --prefix benchmarks/worker-http/solid build
+taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py \
+  --frameworks --rounds 7 --requests 200 > out/frameworks.json
+```
 
 ## Goose and released dd
+
+Each runtime serves [the same worker](worker.js). `/text` returns a constant string. `/json` parses a fixed 128-row document, sums the selected IDs and returns two integers. The Python client checks the HTTP status and exact body on every request.
 
 On Linux, build the Goose server and CLI and supply matching server and CLI binaries from the [dd v0.1.18 release](https://github.com/mewhhaha/dd/releases/tag/v0.1.18). Choose a directory on the filesystem you want to measure. The default temporary directory may be on tmpfs.
 

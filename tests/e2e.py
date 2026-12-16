@@ -1183,7 +1183,9 @@ export default { async fetch(r) {
         assert st == 200 and json.loads(body) == [False, True, "TypeError"], (name, st, body)
 
     worker = directory / "web-values.js"
-    worker.write_text("""
+    shim = ROOT / "packages/dd-vite/src/shims/node_async_hooks.js"
+    worker.write_text(shim.read_text() + """
+const storage = new AsyncLocalStorage();
 const weak = new WeakMap();
 function resolveWeak(resolve, key) { resolve(weak.get(weak.get(key))); }
 function discardBuffer() {
@@ -1225,6 +1227,35 @@ export default { async fetch(r) {
       weak.set(first, second);
       setTimeout(resolveWeak, 1, resolve, first);
     }));
+  }
+  if (r.url.endsWith("/async-context")) {
+    // Both branches await the same promise. Its resolver runs in a third context.
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const read = () => storage.getStore()?.name;
+    const branch = name => storage.run({name}, async () => {
+      const then = gate.then(read);
+      await gate;
+      const timer = await new Promise(resolve => setTimeout(() => resolve(read()), 1));
+      const micro = await new Promise(resolve => queueMicrotask(() => resolve(read())));
+      try { storage.run({name: "nested"}, () => { throw new Error("stop"); }); } catch {}
+      return [await then, timer, micro, read()];
+    });
+    const left = branch("left"), right = branch("right");
+    storage.run({name: "resolver"}, release);
+    discardBuffer();
+    return Response.json([read(), await left, await right, read()]);
+  }
+  if (r.url.endsWith("/null-body")) {
+    const rows = [];
+    for (const method of ["GET", "HEAD"]) {
+      // React Router forwards request.body when constructing the RSC request.
+      rows.push(new Request(r.url, {method, body: r.body}).body);
+      try { new Request(r.url, {method, body: ""}); } catch (e) { rows.push(e.name); }
+      const post = new Request(r.url, {method: "POST", body: "payload"});
+      try { new Request(post, {method, body: null}); } catch (e) { rows.push(e.name); }
+    }
+    return Response.json(rows);
   }
   if (r.url.endsWith("/timers")) {
     const calls = [];
@@ -1308,6 +1339,10 @@ export default { async fetch(r) {
     for _ in range(8):
         st, _, body = http_req(public, "GET", "/weak", {"Host": "web-values.example.com"})
         assert (st, body) == (200, b"alive"), (st, body)
+    st, _, body = http_req(public, "GET", "/async-context", {"Host": "web-values.example.com"})
+    assert st == 200 and json.loads(body) == [None, ["left"] * 4, ["right"] * 4, None], (st, body)
+    st, _, body = http_req(public, "GET", "/null-body", {"Host": "web-values.example.com"})
+    assert st == 200 and json.loads(body) == [None, "TypeError", "TypeError"] * 2, (st, body)
     st, _, body = http_req(public, "GET", "/timers", {"Host": "web-values.example.com"})
     assert st == 200 and json.loads(body) == ["oneshot", "repeat", "repeat"], (st, body)
     st, _, body = http_req(public, "GET", "/decoders", {"Host": "web-values.example.com"})

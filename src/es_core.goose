@@ -180,9 +180,9 @@ struct MapTab { first: i64 = -1, last: i64 = -1, size: i64 = 0 }
 
 // Promise records.
 struct PromiseRec { state: i64 = 0, value: Val = Val {}, first: i64 = -1, last: i64 = -1, handled: bool = false }
-struct Reaction { kind: i64, cap: i64, handler: Val, next: i64 = -1 }
+struct Reaction { async_context: i64 = -1, kind: i64, cap: i64, handler: Val, next: i64 = -1 }
 // Microtasks / jobs.
-struct Job { kind: i64, a: Val, b: Val, c: Val, d: i64 = 0 }
+struct Job { async_context: i64 = -1, kind: i64, a: Val, b: Val, c: Val, d: i64 = 0 }
 
 // Call frames.
 // A script's text, from start to end in Es.src. Its first line is `line` of the
@@ -537,7 +537,7 @@ struct OpenI { box: i64, x: f64, shift: f64, cont: bool = false }
 // Where a line is: its box's content edges, its baseline and extent.
 struct LineAt { x0: f64, y0: f64, y: f64, base: f64, a: f64, d: f64, xh: f64, asc: f64, desc: f64 }
 
-struct HostTimer { id: i64, due: i64, fn_v: Val, interval: i64, live: bool, realm: i64 = 0, args: i64 = -1 }
+struct HostTimer { async_context: i64 = -1, id: i64, due: i64, fn_v: Val, interval: i64, live: bool, realm: i64 = 0, args: i64 = -1 }
 
 root struct Es {
     fuel: i64 = -1,
@@ -605,6 +605,8 @@ root struct Es {
     maptabs: MapTab[>..] = [],
     mapents: MapEnt[>..] = [],
     mapidx: dictionary<u64, i64> = dictionary<u64, i64> {},
+    // Each pending callback captures the context map at registration time.
+    async_context: i64 = -1,
     // Promises & jobs
     promises: PromiseRec[>..] = [],
     free_promise: i64 = -1, free_reaction: i64 = -1,
