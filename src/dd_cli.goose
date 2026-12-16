@@ -10,7 +10,7 @@ import platform.process;
 import platform.http;
 
 fn print_usage() {
-    write_stdout("Usage: dd [--server URL] <command> [options]\n\nCommands:\n  deploy <name> <file> [--public] [--scriptw] [--cache] [--egress-allow-host HOST] [--assets-dir DIR] [--kv-binding NAME] [--memory-binding NAME] [--service-binding NAME=TARGET] [--server-module TYPE:PATH[=FILE]] [--temporary] [--raw-source]\n  deploy-config <config.json> [--temporary] [--raw-source]\n  invoke <name> [--method M] [--path P] [--header K:V] [--body-file F]\n  list-deployments [--worker NAME]\n  inspect-deployment <id>\n  undeploy <worker>\n  rollback <worker> <deployment_id>\n  mint-token [--id ID] [--name NAME] [--worker W] [--any-worker] [--public] [--private] [--any-binding] [--max-uses N] [--expires-in-seconds S]\n  list-tokens\n  get-token <id>\n  delete-token <id>\n  auth login --token <TOKEN> | auth logout | auth status\n");
+    write_stdout("Usage: dd [--server URL] <command> [options]\n\nCommands:\n  deploy <name> <file> [--public] [--scriptw] [--cache] [--egress-allow-host HOST] [--assets-dir DIR] [--kv-binding NAME] [--memory-binding NAME] [--service-binding NAME=TARGET] [--server-module TYPE:PATH[=FILE]] [--temporary] [--raw-source]\n  deploy-config <config.json> [--temporary] [--raw-source]\n  invoke <name> [--method M] [--path P] [--header K:V] [--body-file F]\n  list-deployments [--worker NAME]\n  inspect-deployment <id>\n  undeploy <worker>\n  rollback <worker> <deployment_id>\n  mint-token [--id ID] [--name NAME] [--worker W] [--any-worker] [--public] [--private] [--any-binding] [--max-asset-bytes N] [--max-uses N] [--expires-in-seconds S]\n  list-tokens\n  get-token <id>\n  delete-token <id>\n  auth login --token <TOKEN> | auth logout | auth status\n");
 }
 
 // Keep each server in its own atomic file so independent logins cannot
@@ -806,6 +806,7 @@ fn main() {
         var allow_pub = false;
         var allow_priv = false;
         var any_bind = false;
+        var max_asset_bytes: i64 = -1;
         var max_uses: i64 = -1;
         var exp_in: i64 = -1;
         var j = cmd_idx + 1;
@@ -822,6 +823,14 @@ fn main() {
             else if fl[..] == "--public" { allow_pub = true; }
             else if fl[..] == "--private" { allow_priv = true; }
             else if fl[..] == "--any-binding" { any_bind = true; }
+            else if fl[..] == "--max-asset-bytes" {
+                j += 1;
+                var v: u8[>..] = [];
+                if j < argc { arg(j, v); }
+                let n, ok = parse_i64_decimal(v[..]);
+                if !ok || n < 0 { write_stderr("expected nonnegative --max-asset-bytes\n"); process::exit(2); return; }
+                max_asset_bytes = n;
+            }
             else if fl[..] == "--max-uses" && j + 1 < argc { j += 1; var v: u8[>..] = []; arg(j, v); let n, ok = parse_i64_decimal(v[..]); if ok { max_uses = n; } }
             else if fl[..] == "--expires-in-seconds" && j + 1 < argc { j += 1; var v: u8[>..] = []; arg(j, v); let n, ok = parse_i64_decimal(v[..]); if ok { exp_in = n; } }
             j += 1;
@@ -837,6 +846,7 @@ fn main() {
         body.append(",\"allow_public\":"); json::format_bool(body, allow_pub);
         body.append(",\"allow_private\":"); json::format_bool(body, allow_priv);
         body.append(",\"allow_any_bindings\":"); json::format_bool(body, any_bind);
+        if max_asset_bytes >= 0 { body.append(",\"max_asset_bytes\":"); format_int(body, max_asset_bytes); }
         body.append("}}");
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
         if !http_call("POST", server[..], "/v1/admin/tokens", "application/json", "", body[..], st, rbody, rerr) {

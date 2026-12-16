@@ -775,28 +775,47 @@
     constructor(sink = {}) {
       this._sink = sink || {};
       this._locked = false;
-      this._closed = false;
+      this._closing = false;
+      this._tail = Promise.resolve();
+      this._closed = new Promise((resolve, reject) => {
+        this._finish = resolve;
+        this._fail = reject;
+      });
+      // A caller can observe an operation failure without reading writer.closed.
+      this._closed.catch(() => {});
     }
     get locked() { return this._locked; }
+    _queue(method, value) {
+      if (this._closing) return Promise.reject(new TypeError("Stream is closing or closed"));
+      if (method !== "write") this._closing = true;
+      // The queue belongs to the stream, even across a writer handoff.
+      const op = this._tail.then(async () => {
+        const fn = this._sink[method];
+        if (typeof fn === "function") await fn.call(this._sink, value);
+        if (method === "close") this._finish();
+        if (method === "abort") this._fail(value);
+      });
+      this._tail = op;
+      op.catch(this._fail);
+      return op;
+    }
     getWriter() {
       if (this._locked) throw new TypeError("WritableStream is locked");
       this._locked = true;
-      const self = this;
+      let released = false;
+      const queue = (method, value) => released
+        ? Promise.reject(new TypeError("Writer lock released"))
+        : this._queue(method, value);
       return {
         ready: Promise.resolve(undefined),
-        closed: Promise.resolve(undefined),
-        async write(chunk) {
-          if (typeof self._sink.write === "function") await self._sink.write(chunk);
+        closed: this._closed,
+        write(chunk) { return queue("write", chunk); },
+        close() { return queue("close"); },
+        abort(reason) { return queue("abort", reason); },
+        releaseLock: () => {
+          if (!released) this._locked = false;
+          released = true;
         },
-        async close() {
-          self._closed = true;
-          if (typeof self._sink.close === "function") await self._sink.close();
-        },
-        async abort(reason) {
-          self._closed = true;
-          if (typeof self._sink.abort === "function") await self._sink.abort(reason);
-        },
-        releaseLock() { self._locked = false; },
       };
     }
   }
@@ -807,12 +826,16 @@
       this.readable = new ReadableStream({ start(c) { ctrl = c; } });
       this.writable = new WritableStream({
         async write(chunk) {
-          if (typeof transformer.transform === "function") await transformer.transform(chunk, ctrl);
-          else ctrl.enqueue(chunk);
+          try {
+            if (typeof transformer.transform === "function") await transformer.transform(chunk, ctrl);
+            else ctrl.enqueue(chunk);
+          } catch (error) { ctrl.error(error); throw error; }
         },
         async close() {
-          if (typeof transformer.flush === "function") await transformer.flush(ctrl);
-          ctrl.close();
+          try {
+            if (typeof transformer.flush === "function") await transformer.flush(ctrl);
+            ctrl.close();
+          } catch (error) { ctrl.error(error); throw error; }
         },
         abort(e) { ctrl.error(e); },
       });
@@ -1650,6 +1673,11 @@
               }
               const raw = map.get(ks);
               return raw === undefined ? null : decodeStructured(raw);
+            },
+            emit(kind, payload) {
+              if (!alive) throw new Error("memory transaction handle has expired");
+              if (typeof kind !== "string" || !kind.trim()) throw new TypeError("Expected a Memory effect kind");
+              outbox.push({ kind, payload: encodeStructured(payload) });
             },
             put(k, val) {
               if (!alive) throw new Error("memory transaction handle has expired");

@@ -854,7 +854,7 @@ fn js_bridge(msg: const JsPacket&, reply: JsPacket&) {
         if irn { let s, ok = json::as_string(irn); if ok { idem_res.append(s); } }
 
         var replay: u8[>..] = [];
-        let st = state_mem_commit_nodes(g_storage, w[..], b[..], e[..], ops, idem_key.len > 0, idem_key[..], idem_res[..], "[]", replay, expected);
+        let st = state_mem_commit_nodes(g_storage, w[..], b[..], e[..], ops, idem_key.len > 0, idem_key[..], idem_res[..], json::member(root, "outbox"), replay, expected);
         var out: u8[>..] = [];
         out.append("{\"status\":");
         format_int(out, st);

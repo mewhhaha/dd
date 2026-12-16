@@ -50,6 +50,7 @@ The [HTTP policy](../src/http_encoding.goose) selects a representation for each 
   - Persisted `state_floor` table enforces a monotonic version floor across crashes and restarts.
   - KV implements write-last semantics with monotonic versions and TTL expiration.
   - Keyed Memory implements atomic transactions (`atomic` / `read`), structured value persistence (`Date`, `Map`, `Set`, `RegExp`, `BigInt`, `Uint8Array`, `ArrayBuffer`, cyclic graphs), idempotency key replay, and outbox/socket effect persistence.
+  - In both runtimes, `tx.emit(kind, payload)` stages a structured payload in the same SQLite transaction as the state changes. The outbox records the entity revision and the effect's position within the transaction. Replaying a command returns the saved result without adding effects. The outbox persists pending records. Delivery to external consumers is outside this implementation.
   - The default JavaScript VM reads the entity version and values in one SQLite statement. A failed snapshot read rejects before invoking the callback. A concurrent change before commit rejects `atomic` with `error.name === "MemoryConflictError"`. DD never reruns a callback automatically. Applications can retry the operation if their callback is safe to repeat.
 - `cache.db`: persists Cache API entries with Vary header metadata and expiration timestamps.
 

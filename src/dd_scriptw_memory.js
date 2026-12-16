@@ -131,7 +131,13 @@
             },
           };
           const actions = [];
+          const outbox = [];
           if (write) {
+            tx.emit = function (kind, payload) {
+              check();
+              if (typeof kind !== "string" || !kind.trim()) throw new TypeError("Expected a Memory effect kind");
+              outbox.push({ kind, payload: encode(payload) });
+            };
             tx.accept = function () {
               check();
               if (!snapshot.accept) throw new Error("Expected a WebSocket upgrade");
@@ -180,8 +186,8 @@
             staged.forEach(op => ops.push(op));
             // An observation with no effects is complete at the snapshot.
             // Release the entity in finally without a durable write.
-            if (!ops.length && !actions.length && !idem) return result;
-            const payload = JSON.stringify({ ops, actions, idem_key: idem, idem_result: idem ? encode(result) : "" });
+            if (!ops.length && !actions.length && !outbox.length && !idem) return result;
+            const payload = JSON.stringify({ ops, actions, outbox, idem_key: idem, idem_result: idem ? encode(result) : "" });
             release = false;
             const committed = JSON.parse(binding.call(entity, "c" + payload));
             if (committed.replay !== undefined) return decode(committed.replay);

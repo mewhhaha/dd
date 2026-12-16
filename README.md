@@ -56,6 +56,7 @@ For a pure Wasm worker, pass its `.wasm` file to the same command (`./out/dd dep
 - Production JavaScript workers start with outbound HTTP disabled. Add `--egress-allow-host api.example.com` to `dd deploy` for each permitted host, or set `"egress_allow_hosts": ["api.example.com:443"]` in the deployment config. A host without a port matches any port. Redirects and WebSocket wake handlers use the same rules. The local development runtime allows outbound HTTP by default.
 - When a proxy terminates TLS, set `DD_PUBLIC_SCHEME=https` so workers see the public URL. The Fly configuration sets it. Local servers default to `http`.
 - Use `asset_excludes` in `deploy-config` for files or directories relative to `assets_dir`. The CLI also skips the entrypoint, deployment config and declared module files.
+- `mint-token --max-asset-bytes N` limits the combined decoded bytes of public assets and private server modules. A rejected upload leaves the token's remaining uses unchanged.
 - Scoped deployment tokens require permission for each binding, including the target of a service binding. Use `mint-token --any-binding` only when the token should allow all bindings. The token-free development option `--allow-insecure-private-loopback` applies only to private listeners on `127.0.0.1` or `[::1]`.
 
 ### JavaScript workers and WebSockets
@@ -69,6 +70,12 @@ The default runtime keeps up to eight warm JavaScript workers. Each has a separa
 | `DD_WS_WAKE_TIMEOUT_MS` | `30000` | Set the WebSocket callback deadline, including time queued, from 1 to 86400000 ms. |
 
 The server delivers WebSocket events in order for each Memory entity. Different rooms can make progress while a handler awaits I/O. If a callback times out, DD closes the affected socket and discards the affected JavaScript isolate. Other requests sharing that isolate can fail. The next request can reload it. See [scheduling and memory accounting](docs/architecture.md#default-javascript-runtime) for limits and metrics.
+
+### Maintenance drain
+
+`POST /v1/admin/drain` stops new requests to workers and pauses WebSocket input. The server continues running admitted requests, timers, service calls, and callbacks. It returns HTTP 200 after they settle. If the deadline expires, it returns HTTP 503 with drain status and keeps admission paused. The default is 20 seconds. Set `DD_DRAIN_TIMEOUT_MS` to override it.
+
+Only checkpoint and snapshot after a successful drain. During drain, checkpoint returns HTTP 409 while work remains. Retry drain or call `POST /v1/admin/resume` to reopen admission. Long-lived timers can prevent a successful drain.
 
 ### HTTP response compression
 

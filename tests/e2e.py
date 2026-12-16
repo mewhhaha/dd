@@ -538,6 +538,135 @@ def ws_recv_frame(sock: socket.socket) -> tuple[int, bytes]:
     return opcode, payload
 
 
+def check_asset_allowance(cli, private, admin, public):
+    minted = run_cli(cli, private, admin, [
+        "mint-token", "--id", "small", "--worker", "small", "--public",
+        "--max-asset-bytes", "3", "--max-uses", "1",
+    ])
+    record = json.loads(minted.stdout)
+    assert record["capabilities"]["max_asset_bytes"] == 3
+    headers = {"Authorization": "Bearer " + record["token"], "Content-Type": "application/json"}
+
+    def deploy(asset, module):
+        payload = {
+            "name": "small", "config": {"public": True},
+            "source": 'export default {fetch(){return new Response("ok")}}',
+            "assets": [{"path": "/a", "content_base64": base64.b64encode(asset).decode()}],
+            "server_modules": [{"path": "b.txt", "type": "Text",
+                                "content_base64": base64.b64encode(module).decode()}],
+        }
+        return http_req(public, "POST", "/v1/deploy", headers, json.dumps(payload).encode())
+
+    for a, b in [(b"abcd", b""), (b"", b"abcd"), (b"ab", b"cd")]:
+        st, _, body = deploy(a, b)
+        assert st == 403 and b"max_asset_bytes" in body, (st, body)
+    # Padding is not charged and refusals did not consume the single use.
+    assert deploy(b"ab", b"c")[0] == 200
+    assert deploy(b"ab", b"c")[0] == 401
+
+
+def check_writable_order(cli, directory, private, admin, public):
+    worker = directory / "writable.js"
+    worker.write_text("""
+export default { async fetch() {
+  const events = [];
+  const stream = new TransformStream({
+    async transform(v, controller) {
+      events.push("start" + v);
+      await new Promise(resolve => setTimeout(resolve, 5));
+      controller.enqueue(v);
+      events.push("end" + v);
+    },
+    flush(controller) { events.push("flush"); controller.enqueue("end"); }
+  });
+  const reader = stream.readable.getReader();
+  const writer = stream.writable.getWriter();
+  const a = writer.write("a");
+  const b = writer.write("b");
+  await writer.close();
+  await Promise.all([a, b, writer.closed]);
+  const chunks = [];
+  for (;;) {
+    const row = await reader.read();
+    if (row.done) break;
+    chunks.push(row.value);
+  }
+  const bad = new WritableStream({
+    write(v) { events.push(v); throw new Error("failed"); },
+    close() { events.push("unexpected close"); }
+  }).getWriter();
+  const errors = [];
+  const pending = [bad.write("first"), bad.write("second"), bad.close(), bad.closed];
+  for (const p of pending) {
+    try { await p; } catch (e) { errors.push(e.message); }
+  }
+  return Response.json([events, chunks, errors]);
+}};
+""")
+    run_cli(cli, private, admin, ["deploy", "writable", str(worker), "--public"])
+    st, _, body = http_req(public, "GET", "/", {"Host": "writable.example.com"})
+    assert st == 200 and json.loads(body) == [
+        ["starta", "enda", "startb", "endb", "flush", "first"],
+        ["a", "b", "end"], ["failed"] * 4,
+    ], (st, body)
+
+
+def check_memory_effects(cli, directory, private, admin, public, data_dir):
+    worker = directory / "effects.js"
+    worker.write_text("""
+export default {async fetch(r, env) {
+  const room = env.M.get("box");
+  if (r.url.endsWith("/read")) return Response.json(await room.read(tx => tx.get("count")));
+  if (r.url.endsWith("/only")) {
+    await room.atomic(tx => tx.emit("only", 7));
+    return new Response("ok");
+  }
+  const fail = r.url.endsWith("/fail");
+  const result = await room.atomic(tx => {
+    const n = (tx.get("count") ?? 0) + 1;
+    tx.put("count", n);
+    tx.emit("changed", n);
+    tx.emit(fail ? "reject" : "audit", {n});
+    return n;
+  }, {idempotencyKey: fail ? "failure" : "once"});
+  return Response.json(result);
+}};
+""")
+    for name, flags in [("effectjs", []), ("effectsw", ["--scriptw"])]:
+        run_cli(cli, private, admin, ["deploy", name, str(worker), "--public", "--memory-binding", "M", *flags])
+
+        def get(path):
+            return http_req(public, "GET", path, {"Host": name + ".example.com"})[::2]
+
+        assert get("/") == get("/") == (200, b"1")
+        assert get("/only") == (200, b"ok")
+        for shard in (data_dir / "state").glob("shard-*.db"):
+            with closing(sqlite3.connect(shard)) as db:
+                rows = db.execute("SELECT kind,ordinal,revision,payload_blob,status FROM memory_outbox "
+                                  "WHERE worker=? ORDER BY revision,ordinal", (name,)).fetchall()
+                if not rows:
+                    continue
+                assert [(r[0], r[1], r[4]) for r in rows] == [
+                    ("changed", 0, "pending"), ("audit", 1, "pending"), ("only", 0, "pending")]
+                assert rows[0][2] == rows[1][2] < rows[2][2]
+                assert json.loads(rows[0][3])["r"] == 1 and json.loads(rows[2][3])["r"] == 7
+                assert json.loads(rows[1][3])["o"][0]["e"] == [["n", 1]]
+                # Force failure after the first insert. State, command replay
+                # and both effects must roll back together.
+                db.execute("CREATE TRIGGER reject_test_effect BEFORE INSERT ON memory_outbox "
+                           "WHEN NEW.kind='reject' BEGIN SELECT RAISE(ABORT,'test rollback'); END")
+                try:
+                    assert get("/fail")[0] == 500
+                    assert get("/read") == (200, b"1")
+                    for table, count in [("memory_outbox", 3), ("memory_commands", 1)]:
+                        assert db.execute(f"SELECT count(*) FROM {table} WHERE worker=?", (name,)).fetchone() == (count,)
+                finally:
+                    db.execute("DROP TRIGGER reject_test_effect")
+                break
+        else:
+            raise AssertionError(f"no outbox entries for {name}")
+
+
 def check_storage_values(cli, directory, private, token, public):
     worker = directory / "storage-values.js"
     worker.write_text("""
@@ -804,6 +933,60 @@ export default {
                     assert ws_recv_frame(leaving)[0] == 8
                 first.sendall(ws_encode_client_frame(1, b"closed"))
                 assert ws_recv_frame(first) == (1, b"1000:bye")
+            # A streamed response can finish while waitUntil still owns an
+            # outbound transfer. Drain must continue servicing the event loop.
+            deploy("background", """
+export default {async fetch(r, env, ctx) {
+  if (r.url.endsWith("/read")) return new Response(await env.KV.get("key"));
+  ctx.waitUntil(fetch("ORIGIN/wait").then(resp => resp.text()).then(v => env.KV.put("key", v)));
+  return new Response(new ReadableStream({ start(c) { c.enqueue("sent"); c.close(); } }));
+}};
+""".replace("ORIGIN", url), "--kv-binding", "KV", "--egress-allow-host", "127.0.0.1")
+
+            def admin(action):
+                return http_req(int(private.rsplit(":", 1)[1]), "POST", "/v1/admin/" + action,
+                                {"Authorization": "Bearer " + token})
+
+            entered.clear()
+            release.clear()
+            with open_websocket(public, "rooms", "/drain") as room, ThreadPoolExecutor(1) as pool:
+                assert get("background")[2] == b"sent" and entered.wait(3)
+                draining = pool.submit(admin, "drain")
+                for _ in range(100):
+                    if http_req(public, "GET", "/readyz")[0] == 503:
+                        break
+                    time.sleep(0.005)
+                assert get("background", "/read")[0] == 503
+                assert not draining.done()
+                room.sendall(ws_encode_client_frame(1, b"later"))
+                assert admin("checkpoint")[0] == 409
+                release.set()
+                st, _, body = draining.result(timeout=4)
+                assert st == 200 and json.loads(body)["drained"], (st, body)
+                assert admin("checkpoint")[0] == 200
+                assert admin("resume")[0] == 200
+                assert get("background", "/read")[2] == b"last"
+                assert ws_recv_frame(room) == (1, b"later:1")
+
+            # A deadline must fail the snapshot client and leave admission
+            # closed. The already accepted request can still complete.
+            entered.clear()
+            release.clear()
+            with ThreadPoolExecutor(1) as pool:
+                held = pool.submit(get, "outbound", "/wait")
+                try:
+                    assert entered.wait(3)
+                    st, _, body = admin("drain")
+                    report = json.loads(body)
+                    assert st == 503 and not report["ok"] and not report["drained"], report
+                    assert report["active_requests"] == 1 and not report["requests_drained"] and not report["runtime_drained"]
+                    assert admin("checkpoint")[0] == 409
+                    assert get("background", "/read")[0] == 503
+                finally:
+                    release.set()
+                assert held.result(timeout=4)[2] == b"last"
+                assert admin("drain")[0] == 200
+                assert admin("resume")[0] == 200
         finally:
             release.set()
             origin.shutdown()
@@ -930,6 +1113,8 @@ def main() -> None:
             print("PASS 2/10: CLI deploy/invoke + public Host routing (hello, router)")
 
             check_storage_values(args.cli, tmp_path, priv_url, admin_token, pub_port)
+            check_memory_effects(args.cli, tmp_path, priv_url, admin_token, pub_port, data_dir)
+            check_writable_order(args.cli, tmp_path, priv_url, admin_token, pub_port)
             # 3. Memory + structured values (Date, Map, Set, Uint8Array, BigInt) + waitUntil KV
             run_cli(
                 args.cli,
@@ -1896,6 +2081,7 @@ export default {
                     ["mint-token", "--id", "tok-e2e", "--worker", "scoped-w", "--public"],
                 ).stdout
             )
+            check_asset_allowance(args.cli, priv_url, admin_token, pub_port)
             scoped_tok = mint["token"]
             run_cli(
                 args.cli, pub_url, scoped_tok, ["deploy", "scoped-w", "examples/hello.js", "--public"]
@@ -2044,7 +2230,7 @@ export default {
             proc.terminate()
             proc.wait(timeout=5)
             proc = start_server(tmp_path / "expiry", DD_SCRIPTW_IDLE_MS="250", DD_PUBLIC_SCHEME="https",
-                                DD_JS_ISOLATES="3", DD_JS_HEAP_MB="16", DD_WS_WAKE_TIMEOUT_MS="2000")
+                                DD_JS_ISOLATES="3", DD_JS_HEAP_MB="16", DD_WS_WAKE_TIMEOUT_MS="2000", DD_DRAIN_TIMEOUT_MS="1200")
             wait_ready(proc)
             changing.write_text("""
 let n = 0;

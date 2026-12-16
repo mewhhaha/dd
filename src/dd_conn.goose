@@ -54,6 +54,7 @@ struct ByteSlot {
 }
 
 root struct ConnPool {
+    pause_ws: bool = false,
     conns: ConnEntry[>..] = [],
     slots: ByteSlot[>..] = [],
     slab: u8[>..] = [],
@@ -415,6 +416,7 @@ fn pool_ws_error(p: ConnPool&, idx: i64, code: i64, reason: const u8[:]) {
 }
 
 fn pool_pump_ws_frames(p: ConnPool&, idx: i64) {
+    if p.pause_ws { return; }
     if idx < 0 || idx >= p.conns.len || !p.conns[idx].active { return; }
     let ins = p.conns[idx].in_slot;
     let h = p.conns[idx].handle;
@@ -509,6 +511,7 @@ fn pool_active_count(p: const ConnPool&) -> i64 {
 
 fn pool_watch(p: const ConnPool&, poll: tcp::PollSet&) {
     for conn in p.conns {
+        if p.pause_ws && conn.mode == CONN_WS { continue; }
         if conn.active && !conn.fetch_pending && !conn.fetch_deferred { tcp::watch(poll, conn.handle, p.slots[conn.out_slot].len > 0); }
     }
 }

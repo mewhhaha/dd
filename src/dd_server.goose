@@ -36,6 +36,10 @@ root struct ServerState {
     script_timeout_ms: i64 = 0,
     script_idle_ms: i64 = 60000,
     draining: bool = false,
+    drain_conn: i64 = -1,
+    drain_keep: bool = false,
+    drain_timeout_ms: i64 = 20000,
+    drain_deadline: i64 = 0,
     shutting_down: bool = false,
     public_listener: i64 = -1,
     private_listener: i64 = -1,
@@ -90,6 +94,12 @@ fn parse_server_args() -> bool {
     if env("DD_SCRIPTW_TIMEOUT_MS", timeout) {
         let n, valid = parse_i64_decimal(timeout[..]);
         if valid && n > 0 && n <= 86400000 { g_srv.script_timeout_ms = n; }
+    }
+
+    timeout.clear();
+    if env("DD_DRAIN_TIMEOUT_MS", timeout) {
+        let n, valid = parse_i64_decimal(timeout[..]);
+        if valid && n > 0 && n <= 86400000 { g_srv.drain_timeout_ms = n; }
     }
 
     var tok: u8[>..] = [];
@@ -355,12 +365,32 @@ fn binding_permitted(caps: const json::Node&, binding: const json::Node&) -> boo
     return false;
 }
 
+// The upload allowance is shared across public files and private modules.
+// Count decoded content, excluding the JSON envelope and base64 padding.
+fn account_upload(files: const json::Node?, remaining: i64&) -> bool {
+    if !files { return true; }
+    var raw: u8[>..] = [];
+    var item .= files.first;
+    while item {
+        let content = json::member(item, "content_base64");
+        guard content else { return false; }
+        let text, ok = json::as_string(content);
+        raw.clear();
+        if !ok || !base64::decode(raw, text) || raw.len > remaining { return false; }
+        remaining -= raw.len;
+        item .= item.next;
+    }
+    return true;
+}
+
 fn check_deploy_token_caps(
     caps_json: const u8[:],
     worker: const u8[:],
     is_public: bool,
     source_len: i64,
     asset_count: i64,
+    assets: const json::Node?,
+    modules: const json::Node?,
     config: const json::Node?,
     err_out: u8[>..]&,
 ) -> bool {
@@ -421,6 +451,15 @@ fn check_deploy_token_caps(
     if ma {
         let lim, ok = json::as_i64(ma);
         if ok && asset_count > lim { err_out.append("assets exceed token max_assets"); return false; }
+    }
+    let bytes = json::member(root, "max_asset_bytes");
+    if bytes && !json_is_null(bytes) {
+        let limit, ok = json::as_i64(bytes);
+        var remaining = limit;
+        if !ok || limit < 0 || !account_upload(assets, remaining) || !account_upload(modules, remaining) {
+            err_out.append("invalid upload or assets exceed token max_asset_bytes");
+            return false;
+        }
     }
     return true;
 }
@@ -541,7 +580,7 @@ fn handle_deploy_request(cidx: i64, req: const HttpRequest&, is_public_endpoint:
 
     if is_public_endpoint {
         var cap_err: u8[>..] = [];
-        if !check_deploy_token_caps(tok_caps[..], norm_name[..], is_pub, source.len, asset_count, cfg_n, cap_err) {
+        if !check_deploy_token_caps(tok_caps[..], norm_name[..], is_pub, source.len, asset_count, assets_n, smods_n, cfg_n, cap_err) {
             send_error(cidx, ERR_FORBIDDEN, cap_err[..], is_head, req.keep_alive);
             return;
         }
@@ -849,6 +888,46 @@ fn store_front(req: const HttpRequest&, front_ns: const u8[:], full_url: const u
     }
 }
 
+// No pending control mutation spans event-loop turns. Guest work does:
+// response completion can precede waitUntil, service and timer callbacks.
+fn runtime_idle() -> bool {
+    if g_fetch.active > 0 || g_encoding.pending > 0 || js_replies.len > 0 ||
+        g_rt.active_streams > 0 || g_rt.stream_out.len > 0 || g_rt.cancelled_streams.len > 0 ||
+        g_rt.ws_out.len > 0 || js_pending() { return false; }
+    for slot in js_slots {
+        if slot.loading_until > 0 || slot.pins > 0 { return false; }
+    }
+    return true;
+}
+
+fn pump_drain() {
+    let cidx = g_srv.drain_conn;
+    if cidx < 0 { return; }
+    let idle = runtime_idle();
+    if !idle && clock_ns() < g_srv.drain_deadline { return; }
+    // Count HTTP invocations, excluding the drain itself, idle keep-alives
+    // and Scriptw wake jobs that use the same scheduler as requests.
+    var active: i64 = 0;
+    for conn, idx in g_pool.conns {
+        if conn.active && idx != cidx && (conn.fetch_pending || conn.mode == CONN_STREAM) { active += 1; }
+    }
+    var body: u8[>..] = [];
+    body.append("{\"ok\":"); json::format_bool(body, idle);
+    body.append(",\"draining\":true,\"drained\":"); json::format_bool(body, idle);
+    body.append(",\"requests_drained\":"); json::format_bool(body, active == 0);
+    body.append(",\"runtime_drained\":"); json::format_bool(body, idle);
+    body.append(",\"active_requests\":"); format_int(body, active);
+    body.append(",\"active_control_operations\":0}");
+    g_srv.drain_conn = -1;
+    g_pool.conns[cidx].fetch_pending = false;
+    let conn = g_pool.conns[cidx];
+    let more = g_pool.slots[conn.in_slot].len > 0;
+    let keep = g_srv.drain_keep && (!conn.eof || more);
+    // The snapshot client checks HTTP success before starting a checkpoint.
+    send_json(cidx, if idle { 200 } else { 503 }, body[..], false, keep);
+    if keep && more && g_pool.conns[cidx].active { defer_fetch(cidx); }
+}
+
 // --- Route private control-plane request ---
 fn route_private(cidx: i64, req: const HttpRequest&) {
     let m = req.method[..];
@@ -881,7 +960,6 @@ fn route_private(cidx: i64, req: const HttpRequest&) {
         pool_flush_write(g_pool, cidx);
         return;
     }
-    if !ascii_starts_with(path, "/v1/invoke/") { drain_fetches(); }
     if m == "GET" && path == "/v1/admin/status" {
         var body: u8[>..] = [];
         write_admin_status_json(body);
@@ -889,8 +967,18 @@ fn route_private(cidx: i64, req: const HttpRequest&) {
         return;
     }
     if m == "POST" && path == "/v1/admin/drain" {
+        if g_srv.drain_conn >= 0 {
+            send_error(cidx, ERR_CONFLICT, "drain already in progress", is_head, req.keep_alive);
+            return;
+        }
+        // Stop admission before waiting. The main loop must keep pumping
+        // stream writes, timers, storage completions and admitted wakes.
         g_srv.draining = true;
-        send_json(cidx, 200, "{\"ok\":true,\"draining\":true,\"drained\":true,\"requests_drained\":true,\"runtime_drained\":true,\"active_requests\":0,\"active_control_operations\":0}", is_head, req.keep_alive);
+        g_pool.pause_ws = true;
+        g_srv.drain_deadline = clock_ns() + g_srv.drain_timeout_ms * 1000000;
+        g_srv.drain_conn = cidx;
+        g_srv.drain_keep = req.keep_alive;
+        g_pool.conns[cidx].fetch_pending = true;
         return;
     }
     if m == "POST" && path == "/v1/admin/resume" {
@@ -898,11 +986,27 @@ fn route_private(cidx: i64, req: const HttpRequest&) {
             send_error(cidx, ERR_CONFLICT, "service shutdown is in progress and cannot be resumed", is_head, req.keep_alive);
             return;
         }
+        if g_srv.drain_conn >= 0 {
+            send_error(cidx, ERR_CONFLICT, "drain still in progress", is_head, req.keep_alive);
+            return;
+        }
         g_srv.draining = false;
+        g_pool.pause_ws = false;
+        // An upgrade admitted just before drain may have buffered frames.
+        for conn, idx in g_pool.conns {
+            if conn.active && conn.mode == CONN_WS && g_pool.slots[conn.in_slot].len > 0 {
+                pool_pump_ws_frames(g_pool, idx);
+            }
+        }
         send_json(cidx, 200, "{\"ok\":true,\"draining\":false}", is_head, req.keep_alive);
         return;
     }
     if m == "POST" && path == "/v1/admin/checkpoint" {
+        if g_srv.draining && !runtime_idle() {
+            send_error(cidx, ERR_CONFLICT, "drain incomplete", is_head, req.keep_alive);
+            return;
+        }
+        drain_fetches();
         var body: u8[>..] = [];
         let ok = storage_checkpoint_json(g_storage, body);
         if !ok { send_error(cidx, ERR_STORAGE_UNAVAILABLE, "checkpoint failed", is_head, req.keep_alive); return; }
@@ -913,6 +1017,7 @@ fn route_private(cidx: i64, req: const HttpRequest&) {
         send_error(cidx, ERR_OVERLOADED, "service is draining", is_head, req.keep_alive);
         return;
     }
+    if !ascii_starts_with(path, "/v1/invoke/") { drain_fetches(); }
     if m == "POST" && path == "/v1/deploy" {
         handle_deploy_request(cidx, req, false, is_head);
         return;
@@ -1252,7 +1357,11 @@ fn main() {
         pool_watch(g_pool, poll);
         watch_fetch_writes(poll);
         let poll_ms: i64 = if g_fetch.buffered.len > 0 && !fetch_full() { 0 } else { js_wait_ms() };
-        let n = tcp::wait(poll, fetch_wait_ms(poll_ms));
+        var wait_ms = fetch_wait_ms(poll_ms);
+        if g_srv.drain_conn >= 0 {
+            wait_ms = min(wait_ms, max(0, (g_srv.drain_deadline - clock_ns()) / 1000000));
+        }
+        let n = tcp::wait(poll, wait_ms);
         if process::interrupted() { break; }
         if n < 0 { write_stderr("poll failed\n"); break; }
         for i in poll.handles.len {
@@ -1275,6 +1384,7 @@ fn main() {
             if cidx < 0 { continue; }
             // pump_fetches handles writable Scriptw streams on the next turn.
             if g_pool.conns[cidx].fetch_pending { continue; }
+            if g_pool.pause_ws && g_pool.conns[cidx].mode == CONN_WS { continue; }
             if (flags & tcp::WRITE) != 0 {
                 pool_flush_write(g_pool, cidx);
             }
@@ -1298,6 +1408,7 @@ fn main() {
         }
         pump_js_http();
         pump_fetches();
+        pump_drain();
         if g_srv.shutting_down { break; }
     }
 

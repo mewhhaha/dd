@@ -837,7 +837,7 @@ fn state_mem_get_command(st: DdStorage&, worker: const u8[:], binding: const u8[
 
 // Commit a staged memory batch atomically inside a single `BEGIN IMMEDIATE ... COMMIT` transaction.
 // `ops_json`: JSON array of `{"op":"put","k":"...","v":"...","e":"..."}` or `{"op":"del","k":"..."}`.
-// `outbox_json`: JSON array of `{"id":"...","kind":"...","payload":"..."}`.
+// `outbox_json`: JSON array of `{"kind":"...","payload":"..."}`.
 // Returns: 1 = committed, 2 = replayed idempotency result, 0 = error, -1 = stale snapshot.
 fn state_mem_commit(
     st: DdStorage&,
@@ -856,8 +856,12 @@ fn state_mem_commit(
     var dec: u8[>..] = [];
     let ops, err = json::parse(ops_json, doc, dec);
     if err.len > 0 || !ops { return 0; }
+    var odoc: json::Node[>..] = [];
+    var odec: u8[>..] = [];
+    let outbox, oerr = json::parse(outbox_json, odoc, odec);
+    if oerr.len > 0 || !outbox { return 0; }
     return state_mem_commit_nodes(st, worker, binding, entity_key, ops, has_idem,
-        idem_key, idem_result_blob, outbox_json, replay_out, expected);
+        idem_key, idem_result_blob, outbox, replay_out, expected);
 }
 
 fn state_mem_commit_nodes(
@@ -869,7 +873,7 @@ fn state_mem_commit_nodes(
     has_idem: bool,
     idem_key: const u8[:],
     idem_result_blob: const u8[:],
-    outbox_json: const u8[:],
+    outbox: const json::Node?,
     replay_out: u8[>..]&,
     expected: i64,
 ) -> i64 {
@@ -880,7 +884,7 @@ fn state_mem_commit_nodes(
     if !st.grouping_memory && dd_db_exec(db, "BEGIN IMMEDIATE", "") < 0 { return 0; }
     let floor = st.shard_versions[idx];
     let rc = apply_memory_nodes(st, worker, binding, entity_key, ops, has_idem, idem_key,
-        idem_result_blob, outbox_json, replay_out, expected, idx, db);
+        idem_result_blob, outbox, replay_out, expected, idx, db);
     if !st.grouping_memory && (rc != 1 || dd_db_exec(db, "COMMIT", "") < 0) {
         let _ = dd_db_exec(db, "ROLLBACK", "");
         st.shard_versions[idx] = floor;
@@ -900,7 +904,7 @@ fn apply_memory_nodes(
     has_idem: bool,
     idem_key: const u8[:],
     idem_result_blob: const u8[:],
-    outbox_json: const u8[:],
+    outbox: const json::Node?,
     replay_out: u8[>..]&,
     expected: i64,
     idx: i64,
@@ -1004,42 +1008,38 @@ fn apply_memory_nodes(
         }
     }
 
-    // Persist durable outbox effects in the same transaction.
-    if outbox_json.len > 2 {
-        var odoc: json::Node[>..] = [];
-        var odec: u8[>..] = [];
-        let oroot, oerr = json::parse(outbox_json, odoc, odec);
-        if oerr.len == 0 && oroot {
-            var ord: i64 = 0;
-            let now_ms = now_unix_ms();
-            var cur .= oroot.first;
-            while cur {
-                let id_n = json::member(cur, "id");
-                let kind_n = json::member(cur, "kind");
-                let pay_n = json::member(cur, "payload");
-                if id_n && kind_n && pay_n {
-                    let id_s, ok1 = json::as_string(id_n);
-                    let kind_s, ok2 = json::as_string(kind_n);
-                    let pay_s, ok3 = json::as_string(pay_n);
-                    if ok1 && ok2 && ok3 {
-                        sqlp_reset(p);
-                        sqlp_text(p, worker);
-                        sqlp_text(p, binding);
-                        sqlp_text(p, entity_key);
-                        sqlp_text(p, id_s);
-                        sqlp_i64(p, ver);
-                        sqlp_i64(p, ord);
-                        sqlp_text(p, kind_s);
-                        sqlp_blob(p, pay_s);
-                        sqlp_text(p, "pending");
-                        sqlp_i64(p, 0);
-                        sqlp_i64(p, now_ms);
-                        let _ins = dd_db_exec(db, "INSERT INTO memory_outbox (worker, binding, entity_key, effect_id, revision, ordinal, kind, payload_blob, status, attempt_count, next_attempt_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", sqlp_finish(p));
-                        ord += 1;
-                    }
-                }
-                cur .= cur.next;
+    // The entity revision and ordinal uniquely identify an effect. A replay
+    // returns above before allocating a revision or publishing any effects.
+    if outbox {
+        if !json_is_arr(outbox) { return 0; }
+        var effect .= outbox.first;
+        var ordinal: i64 = 0;
+        while effect {
+            let kind = json::member(effect, "kind");
+            let payload = json::member(effect, "payload");
+            if !kind || !payload { return 0; }
+            let name, named = json::as_string(kind);
+            let blob, encoded = json::as_string(payload);
+            if !named || ascii_trim(name).len == 0 || !encoded { return 0; }
+            var id: u8[>..] = [];
+            format_int(id, ver);
+            id.push(':');
+            format_int(id, ordinal);
+            sqlp_reset(p);
+            sqlp_text(p, worker);
+            sqlp_text(p, binding);
+            sqlp_text(p, entity_key);
+            sqlp_text(p, id[..]);
+            sqlp_i64(p, ver);
+            sqlp_i64(p, ordinal);
+            sqlp_text(p, name);
+            sqlp_blob(p, blob);
+            sqlp_i64(p, now_unix_ms());
+            if dd_db_exec(db, "INSERT INTO memory_outbox (worker, binding, entity_key, effect_id, revision, ordinal, kind, payload_blob, status, attempt_count, next_attempt_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?)", sqlp_finish(p)) < 0 {
+                return 0;
             }
+            ordinal += 1;
+            effect .= effect.next;
         }
     }
 
@@ -1257,7 +1257,7 @@ fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity
         let v, valid = json::as_string(result);
         if !ok || !valid { return false; }
         var replay: u8[>..] = [];
-        let rc = state_mem_commit_nodes(st, worker, binding, entity, ops, k.len > 0, k, v, "[]", replay, version);
+        let rc = state_mem_commit_nodes(st, worker, binding, entity, ops, k.len > 0, k, v, json::member(root, "outbox"), replay, version);
         if rc <= 0 { return false; }
         if rc == 2 { memory_replay(reply, replay[..]); return true; }
         // Only a freshly committed transaction can publish socket actions.
