@@ -484,7 +484,7 @@ fn ctrl_get_deployment_json(st: DdStorage&, deployment_id: const u8[:], out: u8[
 fn ctrl_load_active_deployments(st: DdStorage&, res: SqlResult&) -> bool {
     var p = SqlParams {};
     sqlp_reset(p);
-    return sql_query(st.control_db, "SELECT d.worker_name, d.deployment_id, d.source, d.config_json, d.assets_json, d.server_modules_json, d.asset_headers, d.temporary, d.expires_at_ms FROM active_deployments a INNER JOIN deployments d ON a.deployment_id = d.deployment_id", p, res);
+    return sql_query(st.control_db, "SELECT a.worker_name, d.deployment_id, d.source, d.config_json, d.assets_json, d.server_modules_json, d.asset_headers, d.temporary, d.expires_at_ms FROM active_deployments a LEFT JOIN deployments d ON a.deployment_id = d.deployment_id AND a.worker_name = d.worker_name", p, res);
 }
 
 // --- Deploy Token operations ---
@@ -791,16 +791,19 @@ fn state_mem_load_snapshot_json(st: DdStorage&, worker: const u8[:], binding: co
     if db < 0 { return false; }
     var p = SqlParams {};
     var res = SqlResult {};
-    sqlp_reset(p);
-    sqlp_text(p, worker);
-    sqlp_text(p, binding);
-    sqlp_text(p, entity_key);
-    if !sql_query(db, "SELECT item_key, value, encoding FROM memory_state WHERE worker = ? AND binding = ? AND entity_key = ? AND deleted = 0 ORDER BY item_key ASC", p, res) {
-        return false;
-    }
-    out.push('[');
-    for r in res.row_count {
-        if r > 0 { out.push(','); }
+    kv_params(p, worker, binding, entity_key);
+    // The NULL key sorts first, even for an empty entity. Read both the
+    // revision and values in one SQLite snapshot, as in memory_items.
+    let query = "SELECT NULL AS item_key,COALESCE((SELECT max_version FROM memory_meta WHERE worker=?1 AND binding=?2 AND entity_key=?3),0),NULL UNION ALL SELECT item_key,value,encoding FROM memory_state WHERE worker=?1 AND binding=?2 AND entity_key=?3 AND deleted=0 ORDER BY item_key";
+    if !sql_query(db, query, p, res) || res.row_count == 0 { return false; }
+    let version = sql_cell_i64(res, 0, 1);
+    if version < 0 { return false; }
+    // Preserve all 64 bits when the JavaScript bridge echoes the revision.
+    out.append("{\"version\":\"");
+    format_int(out, version);
+    out.append("\",\"items\":[");
+    for r in 1..res.row_count {
+        if r > 1 { out.push(','); }
         out.append("{\"k\":");
         json::format_string(out, sql_cell_bytes(res, r, 0));
         out.append(",\"v\":");
@@ -809,7 +812,7 @@ fn state_mem_load_snapshot_json(st: DdStorage&, worker: const u8[:], binding: co
         json::format_string(out, sql_cell_bytes(res, r, 2));
         out.push('}');
     }
-    out.push(']');
+    out.append("]}");
     return true;
 }
 
@@ -835,7 +838,7 @@ fn state_mem_get_command(st: DdStorage&, worker: const u8[:], binding: const u8[
 // Commit a staged memory batch atomically inside a single `BEGIN IMMEDIATE ... COMMIT` transaction.
 // `ops_json`: JSON array of `{"op":"put","k":"...","v":"...","e":"..."}` or `{"op":"del","k":"..."}`.
 // `outbox_json`: JSON array of `{"id":"...","kind":"...","payload":"..."}`.
-// Returns: 1 = committed, 2 = replayed existing idempotency result into `replay_out`, 0 = error.
+// Returns: 1 = committed, 2 = replayed idempotency result, 0 = error, -1 = stale snapshot.
 fn state_mem_commit(
     st: DdStorage&,
     worker: const u8[:],
@@ -881,7 +884,7 @@ fn state_mem_commit_nodes(
     if !st.grouping_memory && (rc != 1 || dd_db_exec(db, "COMMIT", "") < 0) {
         let _ = dd_db_exec(db, "ROLLBACK", "");
         st.shard_versions[idx] = floor;
-        return if rc == 2 { 2 } else { 0 };
+        return if rc == 1 { 0 } else { rc };
     }
     if rc == 1 { st.committed_commands += 1; }
     return rc;
@@ -921,10 +924,12 @@ fn apply_memory_nodes(
         }
     }
 
-    // A Scriptw callback runs outside SQLite. Another process can write
+    // The worker callback runs outside SQLite. Another process can write
     // during that interval even though dd serializes this entity locally.
-    if expected >= 0 && memory_version(db, worker, binding, entity_key) != expected {
-        return 0;
+    if expected >= 0 {
+        let actual = memory_version(db, worker, binding, entity_key);
+        if actual < 0 { return 0; }
+        if actual != expected { return -1; }
     }
 
     let ver = shard_bump_floor(st, idx, db);
@@ -1135,7 +1140,7 @@ fn storage_close(st: DdStorage&) {
 }
 
 
-// The snapshot version is kept by Goose and never round-trips through JS.
+// Scriptw keeps the snapshot version in Goose between calls.
 fn memory_version(db: i64, worker: const u8[:], binding: const u8[:], entity: const u8[:]) -> i64 {
     var p = SqlParams {};
     kv_params(p, worker, binding, entity);
@@ -1253,7 +1258,7 @@ fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity
         if !ok || !valid { return false; }
         var replay: u8[>..] = [];
         let rc = state_mem_commit_nodes(st, worker, binding, entity, ops, k.len > 0, k, v, "[]", replay, version);
-        if rc == 0 { return false; }
+        if rc <= 0 { return false; }
         if rc == 2 { memory_replay(reply, replay[..]); return true; }
         // Only a freshly committed transaction can publish socket actions.
         let actions = json::member(root, "actions");

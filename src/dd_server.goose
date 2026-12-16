@@ -189,8 +189,13 @@ fn send_error(cidx: i64, kind: i64, msg: const u8[:], is_head: bool, keep_alive:
     pool_flush_write(g_pool, cidx);
 }
 
+fn server_ready() -> bool {
+    return g_storage.ready && g_rt.initialized && g_rt.restore_failures.len == 0 &&
+        !g_srv.draining && !g_srv.shutting_down;
+}
+
 fn write_readiness_json(out: u8[>..]&) -> bool {
-    let ready = g_storage.ready && g_rt.initialized && !g_srv.draining && !g_srv.shutting_down;
+    let ready = server_ready();
     out.append("{\"ok\":"); json::format_bool(out, ready);
     out.append(",\"ready\":"); json::format_bool(out, ready);
     out.append(",\"draining\":"); json::format_bool(out, g_srv.draining);
@@ -199,14 +204,17 @@ fn write_readiness_json(out: u8[>..]&) -> bool {
     out.append(",\"runtime_ready\":"); json::format_bool(out, g_rt.initialized);
     out.append(",\"migrations_ready\":"); json::format_bool(out, g_storage.ready);
     out.append(",\"storage_ready\":"); json::format_bool(out, g_storage.ready);
-    out.append(",\"worker_restoration_ready\":true,\"restore_failure_count\":");
-    format_int(out, g_rt.restore_failures);
-    out.append(",\"failed_components\":[]}");
+    let restored = g_rt.restore_failures.len == 0;
+    out.append(",\"worker_restoration_ready\":"); json::format_bool(out, restored);
+    out.append(",\"restore_failure_count\":"); format_int(out, g_rt.restore_failures.len);
+    out.append(",\"failed_components\":[");
+    if !restored { out.append("\"worker_restoration\""); }
+    out.append("]}");
     return ready;
 }
 
 fn write_metrics_text(out: u8[>..]&) {
-    let ready = if g_storage.ready && g_rt.initialized && !g_srv.draining { 1 } else { 0 };
+    let ready = if server_ready() { 1 } else { 0 };
     let drain = if g_srv.draining { 1 } else { 0 };
     out.append("# HELP dd_ready Whether the server accepts worker requests.\n# TYPE dd_ready gauge\ndd_ready ");
     format_int(out, ready);
@@ -217,7 +225,7 @@ fn write_metrics_text(out: u8[>..]&) {
     out.append("\n# HELP dd_runtime_active_deployments Active worker deployments.\n# TYPE dd_runtime_active_deployments gauge\ndd_runtime_active_deployments ");
     format_int(out, rt_active_worker_count());
     out.append("\n# HELP dd_runtime_restore_failures Persisted workers that failed restoration.\n# TYPE dd_runtime_restore_failures gauge\ndd_runtime_restore_failures ");
-    format_int(out, g_rt.restore_failures);
+    format_int(out, g_rt.restore_failures.len);
     out.append("\n# HELP dd_state_committed_commands Committed SQLite state commands.\n# TYPE dd_state_committed_commands counter\ndd_state_committed_commands ");
     format_int(out, g_storage.committed_commands);
     var pending: i64 = 0;
@@ -256,14 +264,20 @@ fn write_metrics_text(out: u8[>..]&) {
 }
 
 fn write_admin_status_json(out: u8[>..]&) {
-    let ready = g_storage.ready && g_rt.initialized && !g_srv.draining && !g_srv.shutting_down;
+    let ready = server_ready();
     out.append("{\"ok\":true,\"ready\":"); json::format_bool(out, ready);
     out.append(",\"draining\":"); json::format_bool(out, g_srv.draining);
     out.append(",\"shutting_down\":"); json::format_bool(out, g_srv.shutting_down);
     out.append(",\"active_requests\":"); format_int(out, pool_active_count(g_pool));
     out.append(",\"active_control_operations\":0,\"active_deployments\":");
     format_int(out, rt_active_worker_count());
-    out.append(",\"restoration_failures\":[],\"runtime\":{\"worker_schedulers\":");
+    out.append(",\"restoration_failures\":[");
+    for i in g_rt.restore_failures.len {
+        if i > 0 { out.push(','); }
+        let span = g_rt.restore_failures[i];
+        json::format_string(out, g_rt.str_buf[span.off..span.off + span.len]);
+    }
+    out.append("],\"runtime\":{\"worker_schedulers\":");
     format_int(out, rt_active_worker_count());
     out.append(",\"active_deployments\":"); format_int(out, rt_active_worker_count());
     out.append(",\"workers\":[");
@@ -807,7 +821,10 @@ fn route_private(cidx: i64, req: const HttpRequest&) {
             send_error(cidx, ERR_BAD_REQUEST, "invalid worker name", is_head, req.keep_alive);
             return;
         }
-        let _u = rt_undeploy(norm[..]);
+        if !rt_undeploy(norm[..]) {
+            send_error(cidx, ERR_STORAGE_UNAVAILABLE, "failed to persist undeployment", is_head, req.keep_alive);
+            return;
+        }
         var out: u8[>..] = [];
         out.append("{\"ok\":true,\"worker\":");
         json::format_string(out, norm[..]);

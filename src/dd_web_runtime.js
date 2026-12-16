@@ -1535,6 +1535,12 @@
   let activeMemoryTxDepth = 0;
 
   function makeMemoryBinding(worker, binding) {
+    function loadSnapshot(entityKey) {
+      const raw = bridge(5, worker, binding, entityKey, "");
+      if (!raw) throw new Error("memory snapshot load failed");
+      return JSON.parse(raw);
+    }
+
     function makeStub(entityKey) {
       const idObj = {
         name: entityKey,
@@ -1546,8 +1552,7 @@
         async read(cb) {
           if (typeof cb !== "function") throw new TypeError("memory.read callback must be a function");
           if (activeMemoryTxDepth > 0) throw new Error("nested memory transactions are not allowed");
-          const snapRaw = bridge(5, worker, binding, entityKey, "");
-          const items = snapRaw ? JSON.parse(snapRaw) : [];
+          const items = loadSnapshot(entityKey).items;
           const map = new Map();
           for (const it of items) map.set(it.k, it.v);
           let alive = true;
@@ -1592,8 +1597,8 @@
               return decodeStructured(hit);
             }
           }
-          const snapRaw = bridge(5, worker, binding, entityKey, "");
-          const items = snapRaw ? JSON.parse(snapRaw) : [];
+          const snapshot = loadSnapshot(entityKey);
+          const items = snapshot.items;
           const map = new Map();
           for (const it of items) map.set(it.k, it.v);
           const staged = new Map(); // key -> {op:"put", v} | {op:"del"}
@@ -1692,6 +1697,7 @@
           }
           const resultBlob = idemKey ? encodeStructured(result) : "";
           const commitPayload = JSON.stringify({
+            version: snapshot.version,
             ops,
             idem_key: idemKey,
             idem_result: resultBlob,
@@ -1701,6 +1707,11 @@
           const commitRes = commitRaw ? JSON.parse(commitRaw) : { status: 0 };
           if (commitRes.status === 2) {
             return decodeStructured(commitRes.replay);
+          }
+          if (commitRes.status === -1) {
+            const conflict = new Error("memory.atomic snapshot changed before commit");
+            conflict.name = "MemoryConflictError";
+            throw conflict;
           }
           if (commitRes.status !== 1) {
             throw new Error("memory.atomic commit failed");

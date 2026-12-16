@@ -479,20 +479,20 @@ def main() -> None:
         log_path = tmp_path / "server.log"
         log_f = open(log_path, "w+")
 
-        def start_server(directory, **env):
+        def start_server(directory, public=pub_port, private=priv_port, **env):
             return subprocess.Popen(
-                [args.server, "--bind-public-addr", f"127.0.0.1:{pub_port}",
-                 "--bind-private-addr", f"127.0.0.1:{priv_port}",
+                [args.server, "--bind-public-addr", f"127.0.0.1:{public}",
+                 "--bind-private-addr", f"127.0.0.1:{private}",
                  "--private-token", admin_token, "--public-base-domain", "example.com",
                  "--data-dir", str(directory)],
                 env=dict(os.environ, **env), stdout=log_f, stderr=log_f,
             )
 
-        def wait_ready(proc, timeout=15):
+        def wait_ready(proc, timeout=15, port=priv_port, expected=200):
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline and proc.poll() is None:
                 try:
-                    if http_req(priv_port, "GET", "/readyz")[0] == 200:
+                    if http_req(port, "GET", "/readyz")[0] == expected:
                         return
                 except OSError:
                     pass
@@ -1656,6 +1656,99 @@ export default {
             assert http_req(pub_port, "GET", "/", idle_host)[2] == b"3"
             time.sleep(0.4)
             assert http_req(pub_port, "GET", "/", idle_host)[2] == b"1"
+
+            # Exercise the default JavaScript bridge with independent SQLite
+            # connections. The second server must also report a failed restore
+            # until a replacement has actually been published.
+            counter = tmp_path / "counter.js"
+            counter.write_text("""
+export default { async fetch(req, env) {
+  const memory = env.ROOMS.get("lobby");
+  if (req.url.endsWith("/offline")) {
+    let calls = 0, failures = 0;
+    for (const op of ["read", "atomic"]) {
+      try { await memory[op](() => ++calls); }
+      catch (e) { if (e.message === "memory snapshot load failed") ++failures; }
+    }
+    return new Response(calls + "/" + failures);
+  }
+  if (req.url.endsWith("/read")) {
+    return new Response(String(await memory.read(tx => tx.get("n") ?? 0)));
+  }
+  try {
+    const n = await memory.atomic(tx => {
+      const next = (tx.get("n") ?? 0) + 1;
+      // Widen the window for both processes to read the same revision.
+      for (let i = 0; i < 50000; ++i) {}
+      tx.put("n", next);
+      return next;
+    });
+    return new Response(String(n));
+  } catch (e) {
+    if (e.name !== "MemoryConflictError") throw e;
+    return new Response("conflict", { status: 409 });
+  }
+}};
+""")
+            run_cli(args.cli, priv_url, admin_token, [
+                "deploy", "counter", str(counter), "--public", "--memory-binding", "ROOMS"])
+            # Make the unopened shard unavailable. A failed read must never
+            # call application code with a fabricated empty snapshot.
+            host = {"Host": "counter.example.com"}
+            blocked = tmp_path / "expiry" / "state"
+            blocked.touch(exist_ok=False)
+            try:
+                assert http_req(pub_port, "GET", "/offline", host)[2] == b"0/2"
+            finally:
+                blocked.unlink()
+            assert http_req(pub_port, "GET", "/read", host)[2] == b"0"
+
+            # This module loads now, then fails initialization on the next boot.
+            cutoff = int(time.time() * 1000) + 1500
+            startup = tmp_path / "startup.js"
+            startup.write_text(f'if (Date.now() >= {cutoff}) throw new Error("offline");\n'
+                               'export default { fetch() { return new Response("ok"); } }')
+            run_cli(args.cli, priv_url, admin_token, ["deploy", "startup", str(startup), "--public"])
+            time.sleep(max(0, cutoff / 1000 - time.time() + 0.05))
+            public2, private2 = free_port(), free_port()
+            peer = start_server(tmp_path / "expiry", public2, private2)
+            try:
+                wait_ready(peer, port=private2, expected=503)
+                auth = {"Authorization": f"Bearer {admin_token}"}
+                for port in (public2, private2):
+                    st, _, body = http_req(port, "GET", "/readyz")
+                    report = json.loads(body)
+                    assert st == 503 and not report["ready"] and not report["worker_restoration_ready"], report
+                    assert report["restore_failure_count"] == 1, report
+                assert http_req(public2, "GET", "/healthz")[0] == 200
+                status = json.loads(http_req(private2, "GET", "/v1/admin/status", auth)[2])
+                assert not status["ready"] and status["restoration_failures"] == ["startup"], status
+                assert b"\ndd_ready 0\n" in http_req(private2, "GET", "/metrics", auth)[2]
+                startup.write_text('export default { fetch() { return new Response("fixed"); } }')
+                run_cli(args.cli, f"http://127.0.0.1:{private2}", admin_token,
+                        ["deploy", "startup", str(startup), "--public"])
+                assert http_req(public2, "GET", "/", {"Host": "startup.example.com"})[2] == b"fixed"
+                st, _, body = http_req(private2, "GET", "/readyz")
+                assert st == 200 and json.loads(body)["restore_failure_count"] == 0, body
+
+                assert http_req(public2, "GET", "/read", host)[2] == b"0"
+                start = threading.Barrier(2)
+
+                def increment(port):
+                    start.wait(timeout=5)
+                    st, _, body = http_req(port, "POST", "/", host)
+                    if st == 409 and body == b"conflict":
+                        st, _, body = http_req(port, "POST", "/", host)
+                    assert st == 200, (st, body)
+                    return int(body)
+
+                with ThreadPoolExecutor(2) as pool:
+                    assert sorted(pool.map(increment, [pub_port, public2])) == [1, 2]
+                for port in (pub_port, public2):
+                    assert http_req(port, "GET", "/read", host)[2] == b"2"
+            finally:
+                peer.terminate()
+                peer.wait(timeout=5)
             print("PASS 10/10: deployment lifecycle, admin controls, restart and module cache eviction")
             print("\nALL 10 E2E SUITES PASSED!")
         except Exception:

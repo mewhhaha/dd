@@ -45,11 +45,14 @@ The [HTTP policy](../src/http_encoding.goose) selects a representation for each 
   - Persisted `state_floor` table enforces a monotonic version floor across crashes and restarts.
   - KV implements write-last semantics with monotonic versions and TTL expiration.
   - Keyed Memory implements atomic transactions (`atomic` / `read`), structured value persistence (`Date`, `Map`, `Set`, `RegExp`, `BigInt`, `Uint8Array`, `ArrayBuffer`, cyclic graphs), idempotency key replay, and outbox/socket effect persistence.
+  - The default JavaScript VM reads the entity version and values in one SQLite statement. A failed snapshot read rejects before invoking the callback. A concurrent change before commit rejects `atomic` with `error.name === "MemoryConflictError"`. DD never reruns a callback automatically. Applications can retry the operation if their callback is safe to repeat.
 - `cache.db`: persists Cache API entries with Vary header metadata and expiration timestamps.
 
 ### 3. Worker execution
 
 `src/dd_worker.goose` prepares a candidate before updating the active deployment in SQLite. Deployment, restore and rollback all validate the source and build the executable worker. The server publishes the new in-memory entry after the database operation succeeds.
+
+Both `/readyz` endpoints return 503 when restoration fails. The private admin status lists failed workers, and `dd_ready` stays at zero until all failures clear. Redeploying, rolling back or removing a failed worker clears its entry on success. If DD could not read the active deployment list, restart after restoring access to the control database. The liveness probe remains available during recovery.
 
 #### Wasm and Scriptw
 

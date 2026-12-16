@@ -119,7 +119,7 @@ root struct DdRuntime {
     console_buf: u8[>..] = [],
     console_recs: ConsoleRec[>..] = [],
     // Stats
-    restore_failures: i64 = 0,
+    restore_failures: Span[>..] = [],
     ws_seq: i64 = 1,
     // Full-duplex streaming state (used by dd_dev_runtime)
     next_stream_id: i64 = 1,
@@ -787,39 +787,13 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         var dec: u8[>..] = [];
         let root, err = json::parse(pay[..], doc, dec);
         if err.len > 0 || !root { return v_str(str_new(es, "{\"status\":0}")), true; }
-        // Extract ops array slice directly from JSON text or re-serialize ops.
-        var ops_json: u8[>..] = [];
-        ops_json.push('[');
-        let ops_n = json::member(root, "ops");
-        if ops_n {
-            var cur .= ops_n.first;
-            var first = true;
-            while cur {
-                if !first { ops_json.push(','); }
-                first = false;
-                ops_json.append("{\"op\":");
-                let on = json::member(cur, "op");
-                if on { let s, _ok = json::as_string(on); json::format_string(ops_json, s); } else { ops_json.append("\"\""); }
-                ops_json.append(",\"k\":");
-                let kn = json::member(cur, "k");
-                if kn { let s, _ok = json::as_string(kn); json::format_string(ops_json, s); } else { ops_json.append("\"\""); }
-                let vn = json::member(cur, "v");
-                if vn {
-                    ops_json.append(",\"v\":");
-                    let s, _ok = json::as_string(vn);
-                    json::format_string(ops_json, s);
-                }
-                let en = json::member(cur, "e");
-                if en {
-                    ops_json.append(",\"e\":");
-                    let s, _ok = json::as_string(en);
-                    json::format_string(ops_json, s);
-                }
-                ops_json.push('}');
-                cur .= cur.next;
-            }
-        }
-        ops_json.push(']');
+        let ops = json::member(root, "ops");
+        let version = json::member(root, "version");
+        if !ops || !json_is_arr(ops) || !version { return v_null(), true; }
+        let raw, valid = json::as_string(version);
+        if !valid { return v_null(), true; }
+        let expected, ok = parse_i64_decimal(raw);
+        if !ok || expected < 0 { return v_null(), true; }
 
         var idem_key: u8[>..] = [];
         var idem_res: u8[>..] = [];
@@ -829,7 +803,7 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         if irn { let s, ok = json::as_string(irn); if ok { idem_res.append(s); } }
 
         var replay: u8[>..] = [];
-        let st = state_mem_commit(g_storage, w[..], b[..], e[..], ops_json[..], idem_key.len > 0, idem_key[..], idem_res[..], "[]", replay, -1);
+        let st = state_mem_commit_nodes(g_storage, w[..], b[..], e[..], ops, idem_key.len > 0, idem_key[..], idem_res[..], "[]", replay, expected);
         var out: u8[>..] = [];
         out.append("{\"status\":");
         format_int(out, st);
@@ -1428,7 +1402,24 @@ fn rt_prepare_worker(
     return true;
 }
 
+fn rt_record_restore_failure(name: const u8[:]) {
+    let off, len = rt_push_str(name);
+    g_rt.restore_failures.push(Span { off: off, len: len });
+}
+
+fn rt_clear_restore_failure(name: const u8[:]) {
+    for i in g_rt.restore_failures.len {
+        let span = g_rt.restore_failures[i];
+        if g_rt.str_buf[span.off..span.off + span.len] == name {
+            let last = g_rt.restore_failures.pop();
+            if i < g_rt.restore_failures.len { g_rt.restore_failures[i] = last; }
+            return;
+        }
+    }
+}
+
 fn rt_publish_worker(name: const u8[:], candidate: WorkerEntry) {
+    rt_clear_restore_failure(name);
     let existing = rt_find_worker(name);
     if existing < 0 {
         g_rt.workers.push(candidate);
@@ -1447,9 +1438,17 @@ fn rt_publish_worker(name: const u8[:], candidate: WorkerEntry) {
 
 fn rt_restore_from_storage() {
     var res = SqlResult {};
-    if !ctrl_load_active_deployments(g_storage, res) { return; }
+    if !ctrl_load_active_deployments(g_storage, res) {
+        // No individual redeployment can establish what else was missing.
+        rt_record_restore_failure("active deployment lookup failed");
+        return;
+    }
     for r in res.row_count {
         let wname = sql_cell_bytes(res, r, 0);
+        if sql_cell_is_null(res, r, 1) {
+            rt_record_restore_failure(wname);
+            continue;
+        }
         let dep_id = sql_cell_bytes(res, r, 1);
         let source = sql_cell_bytes(res, r, 2);
         let cfg = sql_cell_bytes(res, r, 3);
@@ -1463,7 +1462,7 @@ fn rt_restore_from_storage() {
         var err: u8[>..] = [];
         var candidate = WorkerEntry {};
         if !rt_prepare_worker(candidate, wname, dep_id, source, cfg, assets, smods, ahdrs[..], temp, exp, err) {
-            g_rt.restore_failures += 1;
+            rt_record_restore_failure(wname);
         } else {
             rt_publish_worker(wname, candidate);
         }
@@ -1501,13 +1500,14 @@ fn rt_deploy(
 }
 
 fn rt_undeploy(name: const u8[:]) -> bool {
+    if ctrl_undeploy(g_storage, name) < 0 { return false; }
+    rt_clear_restore_failure(name);
     let idx = rt_find_worker(name);
     if idx >= 0 {
         if g_rt.workers[idx].scriptw { script_forget(g_rt.workers[idx].scriptw_id); }
         g_rt.workers[idx].active = false;
     }
-    let _n = ctrl_undeploy(g_storage, name);
-    return idx >= 0;
+    return true;
 }
 
 fn rt_rollback(name: const u8[:], dep_id: const u8[:], err_out: u8[>..]&) -> i64 {
