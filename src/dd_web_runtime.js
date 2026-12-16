@@ -812,13 +812,24 @@
       this._sink = sink || {};
       this._locked = false;
       this._closing = false;
-      this._tail = Promise.resolve();
       this._closed = new Promise((resolve, reject) => {
         this._finish = resolve;
         this._fail = reject;
       });
       // A caller can observe an operation failure without reading writer.closed.
       this._closed.catch(() => {});
+      this._controller = {
+        error: reason => {
+          if (this._errored) return;
+          this._errored = true;
+          this._error = reason;
+          this._fail(reason);
+        },
+      };
+      // Call start synchronously. Its result precedes every queued operation.
+      const start = this._sink.start;
+      this._tail = Promise.resolve(typeof start === "function" ? start.call(this._sink, this._controller) : undefined);
+      this._tail.catch(this._controller.error);
     }
     get locked() { return this._locked; }
     _queue(method, value) {
@@ -826,13 +837,17 @@
       if (method !== "write") this._closing = true;
       // The queue belongs to the stream, even across a writer handoff.
       const op = this._tail.then(async () => {
+        if (this._errored) throw this._error;
         const fn = this._sink[method];
-        if (typeof fn === "function") await fn.call(this._sink, value);
+        if (typeof fn === "function") {
+          if (method === "write") await fn.call(this._sink, value, this._controller);
+          else await fn.call(this._sink, value);
+        }
         if (method === "close") this._finish();
         if (method === "abort") this._fail(value);
       });
       this._tail = op;
-      op.catch(this._fail);
+      op.catch(this._controller.error);
       return op;
     }
     getWriter() {
@@ -1079,15 +1094,18 @@
     constructor(bytes, stream) {
       this._bodyBytes = bytes;
       this._bodyStream = stream;
-      this.bodyUsed = false;
+      this._bytesUsed = false;
+    }
+    get bodyUsed() {
+      return this._bytesUsed || !!(this._bodyStream && this._bodyStream._disturbed);
     }
     get body() {
       if (this._bodyStream) return this._bodyStream;
       if (this._bodyBytes === null) return null;
-      const data = this._bodyBytes;
+      const data = this._bytesUsed ? null : this._bodyBytes;
       this._bodyStream = new ReadableStream({
         start(c) {
-          if (data.byteLength > 0) c.enqueue(data);
+          if (data && data.byteLength > 0) c.enqueue(data);
           c.close();
         },
       });
@@ -1095,8 +1113,8 @@
     }
     async _consumeBytes() {
       if (this.bodyUsed) throw new TypeError("Body has already been consumed");
-      this.bodyUsed = true;
       if (this._bodyStream) return readStreamToBytes(this._bodyStream);
+      this._bytesUsed = this._bodyBytes !== null;
       return this._bodyBytes ? this._bodyBytes : new Uint8Array(0);
     }
     async arrayBuffer() { return (await this._consumeBytes()).slice().buffer; }
@@ -1126,6 +1144,9 @@
       let redirect = "follow";
 
       if (input instanceof Request) {
+        if ((!init || init.body === undefined) && (input.bodyUsed || (input._bodyStream && input._bodyStream.locked))) {
+          throw new TypeError("Request body is already used or locked");
+        }
         url = input.url;
         method = input.method;
         headers = new Headers(input.headers);

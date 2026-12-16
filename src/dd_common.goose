@@ -472,8 +472,24 @@ fn match_glob_path(pattern: const u8[:], path: const u8[:]) -> bool {
     return false;
 }
 
-fn apply_asset_headers(rules: const u8[:], path: const u8[:], out_headers_json: u8[>..]&) {
-    // Emits pairs separated by \n as "name: value\n" for all matching sections.
+// Compact the existing "name: value\n" lines, dropping every matching field.
+fn remove_asset_header(headers: u8[>..]&, name: const u8[:]) {
+    var pos: i64 = 0;
+    var kept: i64 = 0;
+    while pos < headers.len {
+        let nl = find_byte(headers[..], '\n', pos);
+        let end = if nl < 0 { headers.len } else { nl + 1 };
+        let colon = find_byte(headers[pos..end], ':', 0);
+        if colon < 0 || !ascii_eq_ignore_case(headers[pos..pos + colon], name) {
+            for i in pos..end { headers[kept] = headers[i]; kept += 1; }
+        }
+        pos = end;
+    }
+    headers.resize(kept, 0);
+}
+
+fn apply_asset_headers(rules: const u8[:], path: const u8[:], headers: u8[>..]&) {
+    // Apply matching actions in file order, including re-additions after a removal.
     var active = false;
     var i: i64 = 0;
     while i < rules.len {
@@ -485,16 +501,18 @@ fn apply_asset_headers(rules: const u8[:], path: const u8[:], out_headers_json: 
             let is_indented = line[0] == ' ' || line[0] == '\t';
             if !is_indented {
                 active = match_glob_path(trimmed, path);
+            } else if active && trimmed[0] == '!' {
+                remove_asset_header(headers, ascii_trim(trimmed[1..]));
             } else if active {
                 let colon = find_byte(trimmed, ':', 0);
                 if colon > 0 {
                     let hname = ascii_trim(trimmed[..colon]);
                     let hval = ascii_trim(trimmed[colon + 1..]);
                     if hname.len > 0 {
-                        out_headers_json.append(hname);
-                        out_headers_json.append(": ");
-                        out_headers_json.append(hval);
-                        out_headers_json.push('\n');
+                        headers.append(hname);
+                        headers.append(": ");
+                        headers.append(hval);
+                        headers.push('\n');
                     }
                 }
             }

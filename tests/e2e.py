@@ -622,6 +622,31 @@ def check_writable_order(cli, directory, private, admin, public):
     worker = directory / "writable.js"
     worker.write_text("""
 export default { async fetch() {
+  const startup = [];
+  const sink = {
+    async start(controller) {
+      startup.push("start");
+      await new Promise(resolve => setTimeout(resolve, 5));
+      this.controller = controller;
+      startup.push("ready");
+    },
+    write(v, controller) { startup.push(this.controller === controller ? v : "wrong controller"); },
+    close() { startup.push("close"); },
+  };
+  const out = new WritableStream(sink).getWriter();
+  startup.push("queued");
+  await Promise.all([out.write("write"), out.close(), out.closed]);
+  const failure = new Error("init failed");
+  const failed = new WritableStream({
+    async start() { await Promise.resolve(); throw failure; },
+    write() { startup.push("unexpected write"); },
+    close() { startup.push("unexpected close"); },
+  }).getWriter();
+  for (const op of [failed.write("x"), failed.close(), failed.closed]) {
+    try { await op; } catch (e) { startup.push(e === failure); }
+  }
+  try { new WritableStream({start() { throw failure; }}); }
+  catch (e) { startup.push(e === failure); }
   const events = [];
   const stream = new TransformStream({
     async transform(v, controller) {
@@ -653,7 +678,7 @@ export default { async fetch() {
   for (const p of pending) {
     try { await p; } catch (e) { errors.push(e.message); }
   }
-  return Response.json([events, chunks, errors]);
+  return Response.json([events, chunks, errors, startup]);
 }};
 """)
     run_cli(cli, private, admin, ["deploy", "writable", str(worker), "--public"])
@@ -661,6 +686,7 @@ export default { async fetch() {
     assert st == 200 and json.loads(body) == [
         ["starta", "enda", "startb", "endb", "flush", "first"],
         ["a", "b", "end"], ["failed"] * 4,
+        ["start", "queued", "ready", "write", "close", True, True, True, True],
     ], (st, body)
 
 
@@ -850,6 +876,19 @@ def check_web_apis(cli, directory, private, token, public):
     urls = directory / "url-params.js"
     urls.write_text("""
 export default { async fetch(r) {
+  if (r.url.endsWith("/stream-read")) {
+    const message = new Response(new ReadableStream({start(c) {
+      c.enqueue("first"); c.enqueue("second"); c.close();
+    }}));
+    const reader = message.body.getReader();
+    const before = message.bodyUsed;
+    const pending = reader.read();
+    const after = message.bodyUsed;
+    await pending;
+    reader.releaseLock();
+    try { return new Response(await message.text()); }
+    catch (e) { return Response.json([before, after, e.name]); }
+  }
   if (r.url.endsWith("/stream-error")) {
     const failure = new Error("producer failed");
     const reader = new ReadableStream({start(c) {
@@ -878,10 +917,27 @@ export default { async fetch(r) {
         ], (name, st, body)
         st, _, body = http_req(public, "GET", "/stream-error", {"Host": name + ".example.com"})
         assert (st, body) == (200, b"rejected"), (name, st, body)
+        st, _, body = http_req(public, "GET", "/stream-read", {"Host": name + ".example.com"})
+        assert st == 200 and json.loads(body) == [False, True, "TypeError"], (name, st, body)
 
     worker = directory / "web-values.js"
     worker.write_text("""
 export default { async fetch(r) {
+  if (r.url.endsWith("/body-used")) {
+    const request = new Request(r.url, {method: "POST", body: "hello"});
+    const response = new Response("world");
+    const reader = request.body.getReader();
+    await reader.read();
+    reader.releaseLock();
+    for await (const chunk of response.body) {}
+    const result = [];
+    for (const msg of [request, response]) {
+      result.push(msg.bodyUsed);
+      try { msg.clone(); } catch (e) { result.push(e.name); }
+      try { await msg.text(); } catch (e) { result.push(e.name); }
+    }
+    return Response.json(result);
+  }
   const base = new URL("https://example.test/account/callback?code=123#old");
   const urls = [new URL("", base).href, new URL("  ", base.href).href, new URL("next", base).href];
   const cached = [];
@@ -910,6 +966,8 @@ export default { async fetch(r) {
 }};
 """)
     run_cli(cli, private, token, ["deploy", "web-values", str(worker), "--public", "--cache"])
+    st, _, body = http_req(public, "GET", "/body-used", {"Host": "web-values.example.com"})
+    assert st == 200 and json.loads(body) == [True, "TypeError", "TypeError"] * 2, (st, body)
     st, _, body = http_req(public, "GET", "/", {"Host": "web-values.example.com"})
     assert st == 200, (st, body)
     urls, cached, chunks = json.loads(body)
@@ -1184,6 +1242,10 @@ export default { fetch(r) {
     return new Response(String(rejected));
   }
   const headers = new Headers({"Cache-Control":"public, max-age=60", "Vary":"Accept-Language"});
+  if (r.url.endsWith("/zero")) headers.set("Cache-Control", "public, max-age=3600, s-maxage=0");
+  if (r.url.endsWith("/shared")) headers.set("Cache-Control", 'S-MaxAge="60", max-age=0');
+  if (r.url.endsWith("/private")) headers.set("Cache-Control", "s-maxage=60, private");
+  if (r.url.endsWith("/conflict")) headers.set("Cache-Control", "s-maxage=0, s-maxage=60");
   if (r.url.endsWith("/session")) headers.set("Set-Cookie", "theme=day");
   return new Response(String(++n), {headers});
 }};
@@ -1196,18 +1258,31 @@ export default { fetch(r) {
     assert get("variants", **{"Accept-Language": "fr"})[2] == b"4"
     assert get("variants", "/session")[2] != get("variants", "/session")[2]
 
+    for path, cached in [("/zero", False), ("/shared", True), ("/private", False), ("/conflict", False)]:
+        first, second = get("variants", path), get("variants", path)
+        assert first[0] == second[0] == 200 and (first[2] == second[2]) == cached, (path, first, second)
+
     site = directory / "site"
     site.mkdir()
     (site / "app.js").write_text('export default {fetch() {return new Response("fallback")}}')
     (site / "notes.txt").write_text("local")
     (site / "public.txt").write_text("published")
+    (site / "index.html").write_text("home")
+    (site / "_headers").write_text(
+        "/*\n  Cache-Control: max-age=3600\n  X-Keep: yes\n  X-Rule: broad\n"
+        "/index.html\n  ! cache-CONTROL\n  ! X-Rule\n  X-Rule: home\n"
+    )
     config = site / "dd.json"
     config.write_text(json.dumps({"name": "site", "entrypoint": "./app.js", "public": True,
                                   "assets_dir": ".", "asset_excludes": ["/notes.txt"]}))
     run_cli(cli, private, token, ["deploy-config", str(config)])
     for path in ("/app.js", "/dd.json", "/notes.txt"):
         assert get("site", path)[2] == b"fallback", path
-    assert get("site", "/public.txt")[2] == b"published"
+    st, headers, body = get("site", "/public.txt")
+    assert (st, body) == (200, b"published") and headers["cache-control"] == "max-age=3600"
+    st, headers, body = get("site", "/index.html")
+    assert (st, body) == (200, b"home") and "cache-control" not in headers, headers
+    assert headers["x-keep"] == "yes" and headers["x-rule"] == "home", headers
 
     # No timing benchmark. A real HTTP response is held until the client
     # has seen the first compressed chunk and another request has completed.

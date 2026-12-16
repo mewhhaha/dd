@@ -748,7 +748,8 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
     var credentials: u8[>..] = [];
     if !is_ws && w.cache_enabled && (is_get || is_head) &&
         !http_req_header(req, "cookie", credentials) && !http_req_header(req, "authorization", credentials) {
-        front_ns.append("front:v2:");
+        // Entries stored before v3 may outlive their shared-cache TTL.
+        front_ns.append("front:v3:");
         front_ns.append(g_rt.str_buf[w.dep_off..w.dep_off + w.dep_len]);
         var cached_json: u8[>..] = [];
         if cache_get_json(g_storage, front_ns[..], full_url, cached_json) > 0 {
@@ -825,14 +826,60 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
     pool_flush_ws_actions(g_pool);
 }
 
+// Keep the two lifetimes separate across Cache-Control fields. Zero is
+// an explicit lifetime, so only -1 means the directive was absent.
+fn front_cache_control(value: const u8[:], max_age: i64&, shared_age: i64&) -> bool {
+    var pos: i64 = 0;
+    while pos < value.len {
+        var end = pos;
+        var quoted = false;
+        while end < value.len {
+            let c = value[end];
+            if c == ',' && !quoted { break; }
+            if c == '"' { quoted = !quoted; }
+            else if quoted && c == '\\' && end + 1 < value.len { end += 1; }
+            end += 1;
+        }
+        if quoted { return false; }
+        let directive = ascii_trim(value[pos..end]);
+        pos = end + 1;
+        let eq = find_byte(directive, '=', 0);
+        let name = ascii_trim(directive[..if eq < 0 { directive.len } else { eq }]);
+        if ascii_eq_ignore_case(name, "private") || ascii_eq_ignore_case(name, "no-cache") ||
+            ascii_eq_ignore_case(name, "no-store") { return false; }
+        let shared = ascii_eq_ignore_case(name, "s-maxage");
+        if !shared && !ascii_eq_ignore_case(name, "max-age") { continue; }
+        if eq < 0 { return false; }
+        let raw = ascii_trim(directive[eq + 1..]);
+        let digits = if raw.len >= 2 && raw[0] == '"' && raw[raw.len - 1] == '"' {
+            raw[1..raw.len - 1]
+        } else { raw };
+        if digits.len == 0 { return false; }
+        // Saturate large delta-seconds before converting to milliseconds.
+        let limit: i64 = 2147483648;
+        var seconds: i64 = 0;
+        for c in digits {
+            if c < '0' || c > '9' { return false; }
+            if seconds < limit { seconds = seconds * 10 + (c - '0'); }
+        }
+        if seconds > limit { seconds = limit; }
+        // Conflicting lifetimes are not safe to reuse.
+        if shared && shared_age >= 0 && shared_age != seconds { return false; }
+        if !shared && max_age >= 0 && max_age != seconds { return false; }
+        if shared { shared_age = seconds; }
+        else { max_age = seconds; }
+    }
+    return true;
+}
+
 fn store_front(req: const HttpRequest&, front_ns: const u8[:], full_url: const u8[:],
     st: i64, hdrs: const u8[:], body: const u8[:]) {
     // 5. Store in front cache if enabled and cacheable.
     if st == 200 && front_ns.len > 0 {
-        // Check if cache-control allows caching with max-age.
         var shareable = true;
         var vary: u8[>..] = [];
         var max_age: i64 = -1;
+        var shared_age: i64 = -1;
         var pos: i64 = 0;
         var hjson: u8[>..] = [];
         hjson.push('[');
@@ -857,30 +904,19 @@ fn store_front(req: const HttpRequest&, front_ns: const u8[:], full_url: const u
                     if vary.len > 0 { vary.push(','); }
                     vary.append(hv);
                 }
-                if ascii_eq_ignore_case(hn, "cache-control") {
-                    var lower: u8[>..] = [];
-                    for c in hv { lower.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }); }
-                    if find_sub(lower[..], "no-store", 0) >= 0 || find_sub(lower[..], "private", 0) >= 0 ||
-                        find_sub(lower[..], "no-cache", 0) >= 0 { shareable = false; }
-                    if shareable {
-                        let ma = find_sub(lower[..], "max-age=", 0);
-                        if ma >= 0 {
-                            var d_end = ma + 8;
-                            while d_end < hv.len && hv[d_end] >= '0' && hv[d_end] <= '9' { d_end += 1; }
-                            let sec, ok = parse_i64_decimal(hv[ma + 8..d_end]);
-                            if ok && sec > 0 { max_age = sec; }
-                        }
-                    }
+                if ascii_eq_ignore_case(hn, "cache-control") && !front_cache_control(hv, max_age, shared_age) {
+                    return;
                 }
             }
             pos = nl + 1;
         }
         hjson.push(']');
         var signature: u8[>..] = [];
-        if shareable && max_age > 0 && front_variant(req, vary[..], signature) {
+        let ttl = if shared_age >= 0 { shared_age } else { max_age };
+        if shareable && ttl > 0 && front_variant(req, vary[..], signature) {
             vary.push('\n');
             vary.append(signature[..]);
-            let exp_ms = now_unix_ms() + max_age * 1000;
+            let exp_ms = now_unix_ms() + ttl * 1000;
             let _ok = cache_put(g_storage, front_ns, full_url, st, hjson[..], body, vary[..], exp_ms);
         }
     }

@@ -21,6 +21,7 @@
     }
     read() {
       const s = this._stream;
+      s._disturbed = true;
       if (s._queue.length > 0) {
         const val = s._queue.shift();
         return Promise.resolve({ value: val, done: false });
@@ -45,6 +46,7 @@
       this._source = underlyingSource || {};
       this._queue = [];
       this._waiters = [];
+      this._disturbed = false;
       this._closed = false;
       this._errored = false;
       this._errorVal = undefined;
@@ -102,6 +104,7 @@
         .catch((e) => { this._pulling = false; this._error(e); });
     }
     _cancel(reason) {
+      this._disturbed = true;
       this._queue.length = 0;
       this._close();
       if (typeof this._source.cancel === "function") {

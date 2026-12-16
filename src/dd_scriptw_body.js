@@ -115,8 +115,8 @@
 
   async function consume(message) {
     if (message.bodyUsed) throw new TypeError("Body has already been consumed");
-    message.bodyUsed = true;
     const body = message.body;
+    if (!(body instanceof ReadableStream)) message._bytesUsed = true;
     if (typeof body === "string") return body;
     if (!(body instanceof ReadableStream)) return withBytes(body, G.__dd_raw);
     const reader = body.getReader();
@@ -129,7 +129,12 @@
   }
 
   function install(proto) {
-    proto.bodyUsed = false;
+    Object.defineProperty(proto, "bodyUsed", {
+      configurable: true,
+      get() {
+        return !!this._bytesUsed || (this.body instanceof ReadableStream && this.body._disturbed);
+      },
+    });
     proto.text = async function () { return consume(this); };
     proto.json = async function () { return JSON.parse(await consume(this)); };
     proto.arrayBuffer = async function () { return bufferOf(await consume(this)); };
