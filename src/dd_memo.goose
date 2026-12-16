@@ -2,6 +2,7 @@
 // Check the local committed version and SQLite's connection-specific
 // change counter. Only consult the connection while its shard is idle.
 import dd_storage;
+import sqlite.host;
 import std;
 import os;
 import dd_common;
@@ -60,10 +61,8 @@ fn memo_version(shard: i64) -> i64 {
     let db = g_storage.shard_dbs[shard];
     if db < 0 { return -1; }
     if g_storage.memory_mode { return 0; }
-    var params = SqlParams {};
-    var res = SqlResult {};
-    if !sql_query(db, "PRAGMA data_version", params, res) || res.row_count != 1 { return -1; }
-    return sql_cell_i64(res, 0, 0);
+    let observer = sql_observer(db);
+    return if observer < 0 { -1 } else { sql_version(observer) };
 }
 
 // A different HTTP input still executes JavaScript. If the worker asks

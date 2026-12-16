@@ -404,7 +404,7 @@ fn rt_scriptw_kv(idx: i64, op: i32, binding: const u8[:], key: const u8[:], valu
 fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
     var w = g_rt.workers[idx];
     if w.scriptw {
-        return scriptw_run(w.scriptw_id, "", idx, request, out, err);
+        return scriptw_run(w.scriptw_id, idx, request, out, err);
     }
     let wasm = g_rt.str_buf[w.code_off..w.code_off + w.code_len];
     if !wrt::module_handle_valid(g_wtime, w.wasm_module) {
@@ -1352,12 +1352,15 @@ fn rt_prepare_worker(
             err_out.append("Scriptw expects a single bundled JavaScript worker");
             return false;
         }
-        if !scriptw_compile(source, binding_names[..], wasm_bytes, err_out) { return false; }
         var unused: u8[>..] = [];
         // Never reuse an ID, even if initialization or persistence fails.
         scriptw_id = g_rt.next_scriptw_id;
         g_rt.next_scriptw_id += 1;
-        if !scriptw_run(scriptw_id, wasm_bytes[..], -1, "", unused, err_out) { return false; }
+        if !scriptw_compile(scriptw_id, source, binding_names[..], err_out) { return false; }
+        if !scriptw_run(scriptw_id, -1, "", unused, err_out) {
+            script_forget(scriptw_id);
+            return false;
+        }
         is_wasm = true;
     } else if is_wasm {
         wasm_module = wasm_compile(wasm_bytes[..], err_out);
@@ -1432,6 +1435,7 @@ fn rt_publish_worker(name: const u8[:], candidate: WorkerEntry) {
         return;
     }
     let prev = g_rt.workers[existing];
+    if prev.scriptw { script_forget(prev.scriptw_id); }
     var next = candidate;
     next.generation = prev.generation + 1;
     next.listener_handle = prev.listener_handle;
@@ -1487,6 +1491,7 @@ fn rt_deploy(
         return ERR_BAD_REQUEST;
     }
     if !ctrl_save_deployment(g_storage, name, source, config_json, assets_json, server_modules_json, has_asset_headers, asset_headers, temporary, exp_ms, dep_id[..]) {
+        if candidate.scriptw { script_forget(candidate.scriptw_id); }
         err_out.append("failed to persist deployment");
         return ERR_STORAGE_UNAVAILABLE;
     }
@@ -1498,6 +1503,7 @@ fn rt_deploy(
 fn rt_undeploy(name: const u8[:]) -> bool {
     let idx = rt_find_worker(name);
     if idx >= 0 {
+        if g_rt.workers[idx].scriptw { script_forget(g_rt.workers[idx].scriptw_id); }
         g_rt.workers[idx].active = false;
     }
     let _n = ctrl_undeploy(g_storage, name);
@@ -1540,6 +1546,7 @@ fn rt_rollback(name: const u8[:], dep_id: const u8[:], err_out: u8[>..]&) -> i64
         return ERR_RUNTIME;
     }
     let rc = ctrl_rollback(g_storage, name, dep_id);
+    if rc <= 0 && candidate.scriptw { script_forget(candidate.scriptw_id); }
     if rc < 0 { err_out.append("storage rollback failed"); return ERR_STORAGE_UNAVAILABLE; }
     if rc == 0 { err_out.append("deployment not found"); return ERR_NOT_FOUND; }
     rt_publish_worker(name, candidate);
@@ -1625,23 +1632,30 @@ fn scriptw_header_valid(name: const u8[:], value: const u8[:]) -> bool {
 }
 
 fn scriptw_response(data: const u8[:], status: i64&, headers: u8[>..]&, body: u8[>..]&, service: bool) -> bool {
-    if data.len < 8 { return false; }
+    let pos = scriptw_response_headers(data, status, headers, service);
+    if pos < 0 { return false; }
+    body.append(data[pos..]);
+    return true;
+}
+
+fn scriptw_response_headers(data: const u8[:], status: i64&, headers: u8[>..]&, service: bool) -> i64 {
+    if data.len < 8 { return -1; }
     status = get_u32_le(data, 0);
-    if status < 100 || status > 599 { return false; }
+    if status < 100 || status > 599 { return -1; }
     let count: i64 = get_u32_le(data, 4);
     var pos: i64 = 8;
     for _ in count {
-        if pos + 4 > data.len { return false; }
+        if pos + 4 > data.len { return -1; }
         let n: i64 = get_u32_le(data, pos);
         pos += 4;
-        if pos + n + 4 > data.len { return false; }
+        if pos + n + 4 > data.len { return -1; }
         let name = data[pos..pos + n];
         pos += n;
         let m: i64 = get_u32_le(data, pos);
         pos += 4;
-        if pos + m > data.len { return false; }
+        if pos + m > data.len { return -1; }
         let value = data[pos..pos + m];
-        if !scriptw_header_valid(name, value) { return false; }
+        if !scriptw_header_valid(name, value) { return -1; }
         if service {
             if headers.len > 0 { headers.push(','); }
             headers.push('['); json::format_string(headers, name); headers.push(',');
@@ -1651,8 +1665,7 @@ fn scriptw_response(data: const u8[:], status: i64&, headers: u8[>..]&, body: u8
         }
         pos += m;
     }
-    body.append(data[pos..]);
-    return true;
+    return pos;
 }
 
 // --- Invoke a worker's fetch(request, env, ctx) ---
@@ -1749,12 +1762,11 @@ fn rt_invoke_fetch(
             return false;
         }
 
-        let wkey = g_rt.str_buf[w.key_off..w.key_off + w.key_len];
         let base = g_es.sp;
         push(g_es, inv_fn);
         push(g_es, v_undef());
-        push(g_es, v_str(str_new(g_es, wkey)));
-        push(g_es, v_str(str_new(g_es, wname)));
+        push(g_es, v_str(str_new(g_es, g_rt.str_buf[w.key_off..w.key_off + w.key_len])));
+        push(g_es, v_str(str_new(g_es, g_rt.str_buf[w.name_off..w.name_off + w.name_len])));
         push(g_es, v_str(str_new(g_es, req_json[..])));
         push(g_es, v_bool(g_rt.dev_mode));
         let _r, call_ok = call_at(g_es, base + 2, 4);
@@ -1842,7 +1854,6 @@ fn rt_invoke_ws_wake(conn_handle: i64, ev_type: const u8[:], is_binary: bool, da
     if widx < 0 { return; }
     let w = g_rt.workers[widx];
     if w.is_wasm && !w.scriptw { return; }
-    let wkey = g_rt.str_buf[w.key_off..w.key_off + w.key_len];
 
     var ev_json: u8[>..] = [];
     ev_json.append("{\"type\":");
@@ -1886,10 +1897,10 @@ fn rt_invoke_ws_wake(conn_handle: i64, ev_type: const u8[:], is_binary: bool, da
     let base = g_es.sp;
     push(g_es, wake_fn);
     push(g_es, v_undef());
-    push(g_es, v_str(str_new(g_es, wkey)));
-    push(g_es, v_str(str_new(g_es, wname)));
-    push(g_es, v_str(str_new(g_es, bname)));
-    push(g_es, v_str(str_new(g_es, ename)));
+    push(g_es, v_str(str_new(g_es, g_rt.str_buf[w.key_off..w.key_off + w.key_len])));
+    push(g_es, v_str(str_new(g_es, g_rt.ws_buf[s.worker_off..s.worker_off + s.worker_len])));
+    push(g_es, v_str(str_new(g_es, g_rt.ws_buf[s.binding_off..s.binding_off + s.binding_len])));
+    push(g_es, v_str(str_new(g_es, g_rt.ws_buf[s.entity_off..s.entity_off + s.entity_len])));
     push(g_es, v_str(str_new(g_es, ev_json[..])));
     let _r, _ok = call_at(g_es, base + 2, 5);
     g_es.sp = base;
@@ -1948,7 +1959,6 @@ fn rt_start_stream_fetch(
 ) -> i64 {
     let w = g_rt.workers[worker_idx];
     let wname = g_rt.str_buf[w.name_off..w.name_off + w.name_len];
-    let wkey = g_rt.str_buf[w.key_off..w.key_off + w.key_len];
     g_rt.workers[worker_idx].reuse_count += 1;
     g_rt.workers[worker_idx].inflight_total += 1;
     g_rt.active_streams += 1;
@@ -2001,8 +2011,8 @@ fn rt_start_stream_fetch(
         push(g_es, start_fn);
         push(g_es, v_undef());
         push(g_es, v_int(sid));
-        push(g_es, v_str(str_new(g_es, wkey)));
-        push(g_es, v_str(str_new(g_es, wname)));
+        push(g_es, v_str(str_new(g_es, g_rt.str_buf[w.key_off..w.key_off + w.key_len])));
+        push(g_es, v_str(str_new(g_es, g_rt.str_buf[w.name_off..w.name_off + w.name_len])));
         push(g_es, v_str(str_new(g_es, req_json[..])));
         push(g_es, v_bool(has_req_stream));
         push(g_es, v_bool(g_rt.dev_mode));

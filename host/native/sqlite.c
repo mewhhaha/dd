@@ -2,6 +2,7 @@
 #include "bytes.h"
 #include <sqlite3.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <errno.h>
 #include <sys/stat.h>
@@ -17,11 +18,16 @@ enum { CACHE = 64 };
 typedef struct {
     sqlite3 *conn;
     sqlite3_stmt *stmt[CACHE];
+    sqlite3 *observer;
+    sqlite3_stmt *version;
+    atomic_int pending_writes;
 } Database;
 
 void dd_db_close(int64_t id) {
     Database *db = (Database *)(intptr_t)id;
     for (int i = 0; i < CACHE; ++i) sqlite3_finalize(db->stmt[i]);
+    sqlite3_finalize(db->version);
+    sqlite3_close(db->observer);
     sqlite3_close(db->conn);
     free(db);
 }
@@ -38,6 +44,7 @@ int64_t sql_open(Bytes path) {
     }
     Database *db = calloc(1, sizeof *db);
     if (!db) { free(file); return -1; }
+    atomic_init(&db->pending_writes, 0);
     int rc = sqlite3_open_v2(file, &db->conn,
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL);
     free(file);
@@ -46,6 +53,44 @@ int64_t sql_open(Bytes path) {
         return -1;
     }
     return (intptr_t)db;
+}
+
+// Open once on the event loop. This read-only connection sees commits
+// from the local writer as well as other processes. Its sole statement
+// lives until shutdown, after all script lanes have joined.
+int64_t sql_observer(int64_t id) {
+    Database *db = (Database *)(intptr_t)id;
+    if (!db->observer) {
+        const char *path = sqlite3_db_filename(db->conn, "main");
+        if (!path || !*path || sqlite3_open_v2(path, &db->observer,
+                SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, NULL) != SQLITE_OK)
+            return -1;
+        if (sqlite3_prepare_v3(db->observer, "PRAGMA data_version", -1,
+                SQLITE_PREPARE_PERSISTENT, &db->version, NULL) != SQLITE_OK)
+            return -1;
+    }
+    return db->version ? id : -1;
+}
+
+// The scheduler publishes queued writes before sending any new work to
+// this shard. A lane must fall back to the ordered queue until they drain.
+void sql_pending_write(int64_t id, int64_t delta) {
+    Database *db = (Database *)(intptr_t)id;
+    atomic_fetch_add(&db->pending_writes, (int)delta);
+}
+
+// A busy observer is a cache miss. Never wait for another lane or touch
+// the shard writer's connection here.
+int64_t sql_version(int64_t id) {
+    Database *db = (Database *)(intptr_t)id;
+    if (atomic_load(&db->pending_writes)) return -1;
+    sqlite3_stmt *stmt = db->version;
+    sqlite3_mutex *lock = sqlite3_db_mutex(sqlite3_db_handle(stmt));
+    if (!lock || sqlite3_mutex_try(lock) != SQLITE_OK) return -1;
+    int64_t version = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int64(stmt, 0) : -1;
+    if (sqlite3_reset(stmt) != SQLITE_OK) version = -1;
+    sqlite3_mutex_leave(lock);
+    return version;
 }
 
 static int64_t result(int rc) {

@@ -45,6 +45,8 @@ struct FetchJob {
     order: i64 = 0,
     position: i64 = 0,
     same_read: bool = false,
+    write_db: i64 = -1,
+    read_only: bool = false,
     expected: i64 = -1, // Memory snapshot version while the callback owns this entity
     binding_len: i64 = 0,
     key_end: i64 = 0,
@@ -60,6 +62,7 @@ root struct FetchQueue {
     buffered: i64[>..] = [],
     input_bytes: i64 = 0,
     parallel_requests: i64 = 0,
+    local_reads: i64 = 0,
 }
 
 var g_fetch = FetchQueue {};
@@ -105,13 +108,13 @@ fn finish_fetch(slot: i64, job: FetchJob, op: i64, result: const u8[:], logs: co
     }
     var status: i64 = 0;
     var headers: u8[>..] = [];
-    var body: u8[>..] = [];
-    if !scriptw_response(result, status, headers, body, false) {
+    let offset = scriptw_response_headers(result, status, headers, false);
+    if offset < 0 {
         send_error(job.conn, ERR_RUNTIME, "invalid Scriptw response", job.head, job.keep);
         return;
     }
     var response: u8[>..] = [];
-    http_write_response(status, "", headers[..], body[..], job.head, job.keep, response);
+    http_write_response(status, "", headers[..], result[offset..], job.head, job.keep, response);
     if op == 5 && job.can_memoize && status == 200 {
         memo_save(job, pool_slot_slice(g_pending, SCRIPTW_SLOTS + slot), headers[..], response[..]);
     }
@@ -164,15 +167,28 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
 
 fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
     g_fetch.jobs[slot].state = FETCH_JS;
-    var rc = dd_scriptw_submit(slot, module_key, "", input, status, g_fetch.jobs[slot].deadline, g_srv.script_idle_ms > 0);
+    let job = g_fetch.jobs[slot];
+    // A queued write releases its place on completion or cancellation,
+    // before its continuation can issue another operation.
+    if job.write_db >= 0 {
+        sql_pending_write(job.write_db, -1);
+        g_fetch.jobs[slot].write_db = -1;
+    }
+    // Warm workers never memoize a full HTTP response. Only give them a
+    // version token after an authorized, successful, disk-backed read.
+    var observer: i64 = -1;
+    if module_key == 0 && status == 0 && job.op == 1 && job.external_version >= 0 &&
+        g_srv.script_idle_ms > 0 && !g_storage.memory_mode {
+        observer = sql_observer(g_storage.shard_dbs[job.shard]);
+    }
+    var rc = dd_scriptw_submit(slot, module_key, input, status, job.deadline, g_srv.script_idle_ms > 0, observer, job.external_version);
     if rc == SCRIPTW_COLD {
-        var code: u8[>..] = [];
         var err: u8[>..] = [];
-        if !scriptw_rebuild(g_fetch.jobs[slot].worker, code, err) {
+        if !scriptw_rebuild(g_fetch.jobs[slot].worker, err) {
             complete_fetch(slot, -1, err[..], "", "");
             return;
         }
-        rc = dd_scriptw_submit(slot, module_key, code[..], input, status, g_fetch.jobs[slot].deadline, g_srv.script_idle_ms > 0);
+        rc = dd_scriptw_submit(slot, module_key, input, status, job.deadline, g_srv.script_idle_ms > 0, observer, job.external_version);
     }
     if rc != 0 {
         complete_fetch(slot, -1, "Scriptw worker unavailable", "", "");
@@ -253,8 +269,7 @@ fn stream_write(slot: i64, op: i64, data: const u8[:]) {
     if op == SCRIPTW_STREAM_START {
         var status: i64 = 0;
         var headers: u8[>..] = [];
-        var body: u8[>..] = [];
-        if !scriptw_response(data, status, headers, body, false) || body.len > 0 ||
+        if scriptw_response_headers(data, status, headers, false) != data.len ||
             status < 200 || status == 204 || status == 205 || status == 304 {
             submit_fetch(slot, 0, "", -3);
             return;
@@ -312,7 +327,8 @@ fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8
     var job = g_fetch.jobs[slot];
     if job.expected >= 0 {
         let held = pool_slot_slice(g_pending, slot);
-        if op != 4 || c.len == 0 || (c[0] != 'c' && c[0] != 'a') ||
+        if op != 4 || c.len == 0 || (c[0] != 'c' && c[0] != 'a' && c[0] != 'g' && c[0] != 'l') ||
+            (job.read_only && c[0] == 'c') ||
             held[..job.binding_len] != a || held[job.binding_len..] != b {
             submit_fetch(slot, 0, "", -3);
             return;
@@ -324,6 +340,7 @@ fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8
             return;
         }
     }
+    if op == 4 && job.expected < 0 { job.read_only = c.len > 0 && c[0] == 'r'; }
     if !rt_scriptw_bound(job.worker, a, op == 4) {
         g_fetch.jobs[slot].can_memoize = false;
         submit_fetch(slot, 0, "", -2);
@@ -343,6 +360,11 @@ fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8
         let row = pool_slot_slice(g_results, MEMO_COUNT + job.shard);
         submit_fetch(slot, 0, row[job.key_end..], 0);
         return;
+    }
+    if (op == 2 || op == 3) && g_srv.script_idle_ms > 0 && g_memo.enabled && !g_storage.memory_mode {
+        job.write_db = ensure_state_shard(g_storage, job.shard);
+        if job.write_db < 0 { submit_fetch(slot, 0, "", -3); return; }
+        sql_pending_write(job.write_db, 1);
     }
     job.state = FETCH_WAIT;
     pool_slot_append(g_pending, slot, a);
@@ -491,8 +513,11 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
             let job = g_fetch.jobs[first];
             let w = g_rt.workers[job.worker];
             let args = pool_slot_slice(g_pending, first);
-            scriptw_memory_reply(g_rt.str_buf[w.name_off..w.name_off + w.name_len], args[..job.binding_len],
-                args[job.binding_len..job.key_end], version, reply, false);
+            let kind = args[job.key_end];
+            if kind == 'b' || kind == 'c' {
+                scriptw_memory_reply(g_rt.str_buf[w.name_off..w.name_off + w.name_len], args[..job.binding_len],
+                    args[job.binding_len..job.key_end], version, reply, false);
+            }
             if g_rt.ws_out.len > 0 { pool_flush_ws_actions(g_pool); }
         }
         let size = g_pending.slots[first].len;
@@ -613,15 +638,16 @@ fn expire_idle_fetches() {
 fn pump_fetches() {
     expire_idle_fetches();
     var a: u8[>..] = [];
-    var b: u8[>..] = [];
-    var c: u8[>..] = [];
     while g_fetch.active > 0 {
-        a.clear(); b.clear(); c.clear();
-        let lane, op = dd_scriptw_poll(a, b, c);
-        if lane >= 0 {
-            handle_bridge(lane, op, a[..], b[..], c[..]);
+        let reply, ok = qpoll<ScriptResult>();
+        if ok {
+            g_fetch.local_reads += reply.local_reads;
+            let end = reply.first + reply.second;
+            handle_bridge(reply.lane, reply.op, reply.data[..reply.first],
+                reply.data[reply.first..end], reply.data[end..]);
             continue;
         }
+        a.clear();
         var memory = MemoryResult {};
         let done = dd_db_poll(a, memory);
         if done != -1 {

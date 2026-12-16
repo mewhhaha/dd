@@ -90,7 +90,8 @@ fn wasm_compile(bytes: const u8[:], err: u8[>..]&) -> wrt::ModuleHandle {
     return id;
 }
 
-fn scriptw_compile(source: const u8[:], bindings: const u8[:], bytes: u8[>..]&, err: u8[>..]&) -> bool {
+fn scriptw_compile(key: i64, source: const u8[:], bindings: const u8[:], err: u8[>..]&) -> bool {
+    var bytes: u8[>..] = [];
     var model = sw::Model {};
     sw::model_init(model);
     // Binding names are compiler data. They never enter the JS source.
@@ -118,14 +119,7 @@ fn scriptw_compile(source: const u8[:], bindings: const u8[:], bytes: u8[>..]&, 
     model.source_start = model.src.len;
     model.src.append(source);
     if !sw::compile_dd_worker_js(model, bytes, err) { return false; }
-    var cfg = wtype::config_untrusted_worker();
-    cfg.features.stack_switching = true;
-    var m = wdec::Module {};
-    let decoded = wdec::decode_module(bytes[..], cfg.features, cfg.limits, m);
-    if !wtype::err_is_ok(decoded) { wtype::format_error(err, decoded); return false; }
-    let valid = wval::validate_module(m, cfg.features, cfg.limits);
-    if !wtype::err_is_ok(valid) { wtype::format_error(err, valid); return false; }
-    return true;
+    return script_prepare(key,bytes[..],err);
 }
 
 const DD_LOG: u32 = 1;
@@ -231,26 +225,26 @@ fn wasm_copy_out(s: const wrt::Store&, mem: u32, packed: u64, out: u8[>..]&, err
 
 // Only the bounded host cache retains generated modules. After eviction,
 // compile from the same source and binding names used at deployment.
-fn scriptw_rebuild(worker: i64, wasm: u8[>..]&, err: u8[>..]&) -> bool {
+fn scriptw_rebuild(worker: i64, err: u8[>..]&) -> bool {
     let w = g_rt.workers[worker];
-    return scriptw_compile(g_rt.str_buf[w.code_off..w.code_off + w.code_len],
-        g_rt.str_buf[w.bindings_off..w.bindings_off + w.bindings_len], wasm, err);
+    return scriptw_compile(w.scriptw_id, g_rt.str_buf[w.code_off..w.code_off + w.code_len],
+        g_rt.str_buf[w.bindings_off..w.bindings_off + w.bindings_len], err);
 }
 
 // The guest suspends for host operations. Keep binding authorization and
 // storage in Goose, and never retry a request after it may have written KV.
-fn scriptw_run(module_key: i64, wasm: const u8[:], worker: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
+fn scriptw_run(module_key: i64, worker: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
     var arg: u8[>..] = [];
     var key: u8[>..] = [];
     var value: u8[>..] = [];
     var reply: u8[>..] = [];
-    var op = dd_scriptw_step(module_key, wasm, request, 0, arg, key, value);
+    var op = dd_scriptw_step(module_key, request, 0, arg, key, value);
     if op == SCRIPTW_COLD && worker >= 0 {
-        var code: u8[>..] = [];
-        if !scriptw_rebuild(worker, code, err) { return false; }
-        op = dd_scriptw_step(module_key, code[..], request, 0, arg, key, value);
+        if !scriptw_rebuild(worker, err) { return false; }
+        op = dd_scriptw_step(module_key, request, 0, arg, key, value);
     }
     var expected: i64 = -1;
+    var read_only = false;
     var lease: u8[>..] = [];
     while op >= 0 {
         reply.clear();
@@ -260,10 +254,14 @@ fn scriptw_run(module_key: i64, wasm: const u8[:], worker: i64, request: const u
             var id: u8[>..] = [];
             put_bytes_u32(id, arg[..]);
             id.append(key[..]);
-            if (expected < 0 || id[..] == lease[..]) && memory_step(g_storage,
+            if expected < 0 { read_only = value.len > 0 && value[0] == 'r'; }
+            if value.len > 0 && !(read_only && value[0] == 'c') &&
+                (expected < 0 || id[..] == lease[..]) && memory_step(g_storage,
                 g_rt.str_buf[w.name_off..w.name_off + w.name_len], arg[..], key[..], value[..], expected, reply) {
-                scriptw_memory_reply(g_rt.str_buf[w.name_off..w.name_off + w.name_len], arg[..], key[..],
-                    expected, reply, g_rt.ws_pending_conn >= 0);
+                if value[0] == 'b' || value[0] == 'c' {
+                    scriptw_memory_reply(g_rt.str_buf[w.name_off..w.name_off + w.name_len], arg[..], key[..],
+                        expected, reply, g_rt.ws_pending_conn >= 0);
+                }
                 rc = 0;
                 lease.clear();
                 if expected >= 0 { lease.append(id[..]); }
@@ -274,7 +272,7 @@ fn scriptw_run(module_key: i64, wasm: const u8[:], worker: i64, request: const u
         arg.clear();
         key.clear();
         value.clear();
-        op = dd_scriptw_step(0, "", reply[..], rc, arg, key, value);
+        op = dd_scriptw_step(0, reply[..], rc, arg, key, value);
     }
     if worker >= 0 {
         if key.len > 0 { rt_record_console("log", key[..]); }

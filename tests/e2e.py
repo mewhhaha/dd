@@ -718,6 +718,23 @@ export default {
       const update = tx => { const n = (tx.get("pair") ?? 0) + 1; tx.put("pair", n); return n; };
       return Response.json(await Promise.all([memory.atomic(update), memory.atomic(update)]));
     }
+    if (path === "/pages") {
+      const large = m.get("pages");
+      await large.atomic(tx => {
+        tx.put("a", "x".repeat(5000));
+        for (let i = 0; i < 8; i++) tx.put("row-" + i, i);
+      });
+      const before = await large.read(tx => [tx.get("a").length, tx.get("row-7"), tx.get("absent")]);
+      const merged = await large.atomic(tx => {
+        const deleted = tx.delete("row-6");
+        tx.put("row-7", 70);
+        tx.put("row-9", 90);
+        const page = tx.list({ prefix: "row-", reverse: true, limit: 3 });
+        return [deleted, tx.get("row-6"), page.get("row-9"), page.get("row-7"), page.get("row-5"), page.size];
+      });
+      const after = await large.read(tx => [tx.get("row-6"), tx.get("row-7"), tx.list().size]);
+      return Response.json([before, merged, after]);
+    }
     if (path === "/profile") {
       const profile = { items: ["tea"], bytes: new Uint8Array([0, 255]), prefs: new Map([["color", "blue"]]) };
       profile.self = profile;
@@ -768,6 +785,9 @@ export default {
             assert json.loads(state("/observe")) == [8, 8]
             assert state("/once") == state("/once") == b"9"
             assert json.loads(state("/observe")) == [9, 8]
+            assert json.loads(state("/pages")) == [
+                [5000, 7, None], [True, None, 90, 70, 5, 3], [None, 70, 9]
+            ]
             assert state("/profile") == b"stored"
             assert json.loads(state("/read")) == ["tea", 255, "blue", True]
 
@@ -906,11 +926,11 @@ export default {
                 assert st == 200, (st, result)
                 return result
 
-            def reused():
+            def scriptw_metric(metric=b"dd_scriptw_reused_results"):
                 st, _, rows = http_req(priv_port, "GET", "/metrics", {"Authorization": f"Bearer {admin_token}"})
                 assert st == 200
                 return int(next(line.split()[1] for line in rows.splitlines()
-                                if line.startswith(b"dd_scriptw_reused_results ")))
+                                if line.startswith(metric + b" ")))
 
             for i in range(1, 5):
                 assert int(fetch_replay("/visits")) == (i if warm_workers else 1)
@@ -923,19 +943,23 @@ export default {
             # to store the plan and exercise the hit on the third call.
             for _ in range(2):
                 assert fetch_replay("/set", "one") == b"one"
-            hits = reused()
+            hits = scriptw_metric()
             assert fetch_replay("/set", "one") == b"one"
             for _ in range(3):
                 assert fetch_replay("/") == b"one"
             if warm_workers:
-                assert reused() == hits
+                assert scriptw_metric() == hits
             elif os.environ.get("DD_SCRIPTW_MEMO") != "0":
-                assert reused() == hits + 2
+                assert scriptw_metric() == hits + 2
 
-            # Vary the input to force a real suspension across the old
-            # 64-request retirement interval. Each fetch mutates JS globals.
+            # Every unique input must run the handler. Warm workers can
+            # resume the same authorized KV read without a scheduler hop.
+            local_reads = scriptw_metric(b"dd_scriptw_local_kv_reads")
             for index in range(70):
                 assert fetch_replay(f"/fresh/{index}") == b"one"
+
+            if warm_workers and os.environ.get("DD_SCRIPTW_MEMO") != "0":
+                assert scriptw_metric(b"dd_scriptw_local_kv_reads") > local_reads
 
             # Another SQLite writer can commit while both the row and
             # complete response are cached. Both must observe its commit.
@@ -964,7 +988,7 @@ export default {
             assert fetch_replay("/") == b"one!!!"
             assert fetch_replay("/delete") == b"gone"
             assert fetch_replay("/") == b"missing"
-            hits = reused()
+            hits = scriptw_metric()
             fetch_replay("/clock")
             first = fetch_replay("/clock")
             time.sleep(0.03)
@@ -972,7 +996,7 @@ export default {
             for path in ("/log", "/private", "/random"):
                 for _ in range(3):
                     fetch_replay(path)
-            assert reused() == hits
+            assert scriptw_metric() == hits
             replay.write_text('export default { fetch() { return new Response("new"); } };')
             run_cli(args.cli, priv_url, admin_token, deploy_replay)
             assert fetch_replay("/set", "one") == b"new"
@@ -1393,6 +1417,9 @@ export default {
                 if version == 8:
                     visit("lane-0", 0, 3)
                     visit("lane-1", 1, 1)
+            assert 0 < scriptw_metric(b"dd_scriptw_cached_modules") <= 8
+            if os.environ.get("DD_SCRIPTW_NATIVE") == "required":
+                assert scriptw_metric(b"dd_scriptw_native_module_loads") > 0
             st, _, body = http_req(pub_port, "POST", "/evicted", compiled_host, b"fifth")
             assert st == 201 and json.loads(body)["old"] == "fourth!", (st, body)
             if args.scriptw_preview:

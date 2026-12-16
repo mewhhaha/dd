@@ -1,5 +1,5 @@
-// Memory callbacks are synchronous. Only opening a snapshot and committing
-// the staged changes cross the Wasm boundary.
+// Memory callbacks stay synchronous. A partial snapshot can suspend for
+// additional point and prefix reads before committing staged changes.
 (function () {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   function encodeBytes(bytes) {
@@ -62,12 +62,24 @@
         const idem = opts && opts.idempotencyKey ? String(opts.idempotencyKey) : "";
         const snapshot = JSON.parse(binding.call(entity, write ? "b" + idem : "r"));
         if (snapshot.replay !== undefined) return decode(snapshot.replay);
-        let release = write;
+        let release = write || snapshot.partial;
         try {
           const values = new Map();
           const staged = new Map();
           const items = snapshot.items;
           for (let i = 0; i < items.length; i++) values.set(items[i].k, items[i].v);
+          // Reads beyond the initial page use the same host-held revision.
+          // Overlay staged mutations so a list cannot resurrect deleted keys.
+          const load = query => {
+            const rows = JSON.parse(binding.call(entity, query)).items;
+            for (let i = 0; i < rows.length; i++) {
+              const row = rows[i];
+              if (!staged.has(row.k)) values.set(row.k, row.v);
+            }
+          };
+          const ensure = k => {
+            if (snapshot.partial && !values.has(k) && !staged.has(k)) load("g" + k);
+          };
           let alive = true;
           const check = () => {
             if (!alive) throw new Error("Memory transaction handle has expired");
@@ -75,13 +87,19 @@
           const tx = {
             get(key) {
               check();
-              const raw = values.get(String(key));
+              const k = String(key);
+              ensure(k);
+              const raw = values.get(k);
               return raw === undefined ? null : decode(raw);
             },
             list(options) {
               check();
               const prefix = options && options.prefix ? String(options.prefix) : "";
               const limit = options && options.limit ? Number(options.limit) : Infinity;
+              if (snapshot.partial) {
+                load("l" + prefix);
+                if (!prefix) snapshot.partial = false;
+              }
               const keys = [];
               values.forEach((v, k) => { if (!prefix || k.startsWith(prefix)) keys.push(k); });
               keys.sort();
@@ -124,6 +142,7 @@
             tx.delete = function (key) {
               check();
               const k = String(key);
+              ensure(k);
               staged.set(k, { op: "del", k });
               return values.delete(k);
             };

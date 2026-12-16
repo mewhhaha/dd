@@ -847,6 +847,27 @@ fn state_mem_commit(
     replay_out: u8[>..]&,
     expected: i64,
 ) -> i64 {
+    var doc: json::Node[>..] = [];
+    var dec: u8[>..] = [];
+    let ops, err = json::parse(ops_json, doc, dec);
+    if err.len > 0 || !ops { return 0; }
+    return state_mem_commit_nodes(st, worker, binding, entity_key, ops, has_idem,
+        idem_key, idem_result_blob, outbox_json, replay_out, expected);
+}
+
+fn state_mem_commit_nodes(
+    st: DdStorage&,
+    worker: const u8[:],
+    binding: const u8[:],
+    entity_key: const u8[:],
+    ops: const json::Node&,
+    has_idem: bool,
+    idem_key: const u8[:],
+    idem_result_blob: const u8[:],
+    outbox_json: const u8[:],
+    replay_out: u8[>..]&,
+    expected: i64,
+) -> i64 {
     let idx = state_shard_index(worker, binding, entity_key);
     let db = ensure_state_shard(st, idx);
     if db < 0 { return 0; }
@@ -890,58 +911,51 @@ fn state_mem_commit(
         return 0;
     }
 
-    // Apply staged mutations from ops_json.
-    if ops_json.len > 2 {
-        var doc: json::Node[>..] = [];
-        var dec: u8[>..] = [];
-        let root, err = json::parse(ops_json, doc, dec);
-        if err.len == 0 && root {
-            var cur .= root.first;
-            while cur {
-                let op_n = json::member(cur, "op");
-                let k_n = json::member(cur, "k");
-                if op_n && k_n {
-                    let op_s, ok_op = json::as_string(op_n);
-                    let k_s, ok_k = json::as_string(k_n);
-                    if ok_op && ok_k {
-                        if op_s == "put" {
-                            let v_n = json::member(cur, "v");
-                            let e_n = json::member(cur, "e");
-                            var v_s: u8[>..] = [];
-                            var e_s: u8[>..] = [];
-                            if v_n { let vs, okv = json::as_string(v_n); if okv { v_s.append(vs); } }
-                            if e_n { let es, oke = json::as_string(e_n); if oke { e_s.append(es); } }
-                            if e_s.len == 0 { e_s.append("v1"); }
-                            sqlp_reset(p);
-                            sqlp_text(p, worker);
-                            sqlp_text(p, binding);
-                            sqlp_text(p, entity_key);
-                            sqlp_text(p, k_s);
-                            sqlp_blob(p, v_s[..]);
-                            sqlp_text(p, e_s[..]);
-                            sqlp_i64(p, ver);
-                            if dd_db_exec(db, "INSERT INTO memory_state (worker, binding, entity_key, item_key, value, encoding, deleted, version) VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(worker, binding, entity_key, item_key) DO UPDATE SET value = excluded.value, encoding = excluded.encoding, deleted = 0, version = excluded.version", sqlp_finish(p)) < 0 {
-                                sqlp_reset(p);
-                                let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
-                                return 0;
-                            }
-                        } else if op_s == "del" {
-                            sqlp_reset(p);
-                            sqlp_text(p, worker);
-                            sqlp_text(p, binding);
-                            sqlp_text(p, entity_key);
-                            sqlp_text(p, k_s);
-                            if dd_db_exec(db, "DELETE FROM memory_state WHERE worker = ? AND binding = ? AND entity_key = ? AND item_key = ?", sqlp_finish(p)) < 0 {
-                                sqlp_reset(p);
-                                let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
-                                return 0;
-                            }
-                        }
+    // Scriptw already parsed the mutations in the commit envelope.
+    var cur .= ops.first;
+    while cur {
+        let op_n = json::member(cur, "op");
+        let k_n = json::member(cur, "k");
+        if op_n && k_n {
+            let op_s, ok_op = json::as_string(op_n);
+            let k_s, ok_k = json::as_string(k_n);
+            if ok_op && ok_k {
+                if op_s == "put" {
+                    let v_n = json::member(cur, "v");
+                    let e_n = json::member(cur, "e");
+                    var v_s: u8[>..] = [];
+                    var e_s: u8[>..] = [];
+                    if v_n { let vs, okv = json::as_string(v_n); if okv { v_s.append(vs); } }
+                    if e_n { let es, oke = json::as_string(e_n); if oke { e_s.append(es); } }
+                    if e_s.len == 0 { e_s.append("v1"); }
+                    sqlp_reset(p);
+                    sqlp_text(p, worker);
+                    sqlp_text(p, binding);
+                    sqlp_text(p, entity_key);
+                    sqlp_text(p, k_s);
+                    sqlp_blob(p, v_s[..]);
+                    sqlp_text(p, e_s[..]);
+                    sqlp_i64(p, ver);
+                    if dd_db_exec(db, "INSERT INTO memory_state (worker, binding, entity_key, item_key, value, encoding, deleted, version) VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(worker, binding, entity_key, item_key) DO UPDATE SET value = excluded.value, encoding = excluded.encoding, deleted = 0, version = excluded.version", sqlp_finish(p)) < 0 {
+                        sqlp_reset(p);
+                        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+                        return 0;
+                    }
+                } else if op_s == "del" {
+                    sqlp_reset(p);
+                    sqlp_text(p, worker);
+                    sqlp_text(p, binding);
+                    sqlp_text(p, entity_key);
+                    sqlp_text(p, k_s);
+                    if dd_db_exec(db, "DELETE FROM memory_state WHERE worker = ? AND binding = ? AND entity_key = ? AND item_key = ?", sqlp_finish(p)) < 0 {
+                        sqlp_reset(p);
+                        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
+                        return 0;
                     }
                 }
-                cur .= cur.next;
             }
         }
+        cur .= cur.next;
     }
 
     // Update memory_meta version floor.
@@ -1124,8 +1138,58 @@ fn memory_version(db: i64, worker: const u8[:], binding: const u8[:], entity: co
     return if rows.row_count == 0 { 0 } else { sql_cell_i64(rows, 0, 0) };
 }
 
+// Keep small entities on the one-query path. Bound the initial values
+// before copying out of SQLite. The fifth row only signals more keys.
+fn memory_items(db: i64, worker: const u8[:], binding: const u8[:], entity: const u8[:],
+    kind: u8, key: const u8[:], expected: i64&, reply: u8[>..]&) -> bool {
+    var p = SqlParams {};
+    kv_params(p, worker, binding, entity);
+    var rows = SqlResult {};
+    let lookup = kind == 'g' || kind == 'l';
+    if lookup {
+        if expected < 0 { return false; }
+        sqlp_text(p, key);
+        // SQLite BINARY order. No UTF-8 suffix starts with FF.
+        let query = if kind == 'g' {
+            "SELECT item_key,value FROM memory_state WHERE worker=? AND binding=? AND entity_key=? AND deleted=0 AND item_key=?"
+        } else {
+            "SELECT item_key,value FROM memory_state WHERE worker=? AND binding=? AND entity_key=? AND deleted=0 AND item_key>=?4 AND item_key<(?4||x'ff') ORDER BY item_key"
+        };
+        if !sql_query(db, query, p, rows) { return false; }
+        // Reject a mixed revision, including changes by another process.
+        if memory_version(db, worker, binding, entity) != expected { return false; }
+    } else {
+        // The NULL key sorts first, even for an empty entity. Observe its
+        // revision and the page in one SQLite statement and one snapshot.
+        let query = "SELECT NULL AS item_key,COALESCE((SELECT max_version FROM memory_meta WHERE worker=?1 AND binding=?2 AND entity_key=?3),0) UNION ALL SELECT item_key,CASE WHEN length(value)<=4096 THEN value END FROM memory_state WHERE worker=?1 AND binding=?2 AND entity_key=?3 AND deleted=0 ORDER BY item_key LIMIT 6";
+        if !sql_query(db, query, p, rows) || rows.row_count == 0 { return false; }
+        expected = sql_cell_i64(rows, 0, 1);
+        if expected < 0 { return false; }
+    }
+    reply.append("{\"items\":[");
+    var partial = false;
+    var first = true;
+    for r in rows.row_count {
+        if !lookup && r == 0 { continue; }
+        if !lookup && (r == 5 || sql_cell_is_null(rows, r, 1)) { partial = true; continue; }
+        if !first { reply.push(','); }
+        first = false;
+        reply.append("{\"k\":");
+        json::format_string(reply, sql_cell_bytes(rows, r, 0));
+        reply.append(",\"v\":");
+        json::format_string(reply, sql_cell_bytes(rows, r, 1));
+        reply.push('}');
+    }
+    reply.push(']');
+    if partial { reply.append(",\"partial\":true"); }
+    reply.push('}');
+    if kind == 'r' && !partial { expected = -1; }
+    return true;
+}
+
 // The synchronous service lane and scheduled fetches use the same protocol.
 // r = read, b = begin with an optional idempotency key, c = commit, a = abort.
+// A partial snapshot may request g + key or l + prefix under its lease.
 fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity: const u8[:],
     request: const u8[:], expected: i64&, reply: u8[>..]&) -> bool {
     if request.len == 0 { return false; }
@@ -1150,10 +1214,8 @@ fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity
         let k, ok = json::as_string(key);
         let v, valid = json::as_string(result);
         if !ok || !valid { return false; }
-        var mutations: u8[>..] = [];
-        json_serialize_node(ops, mutations);
         var replay: u8[>..] = [];
-        let rc = state_mem_commit(st, worker, binding, entity, mutations[..], k.len > 0, k, v, "[]", replay, version);
+        let rc = state_mem_commit_nodes(st, worker, binding, entity, ops, k.len > 0, k, v, "[]", replay, version);
         if rc == 0 { return false; }
         if rc == 2 { memory_replay(reply, replay[..]); return true; }
         // Only a freshly committed transaction can publish socket actions.
@@ -1162,24 +1224,22 @@ fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity
         else { reply.append("{}"); }
         return true;
     }
-    if expected >= 0 || (kind != 'r' && kind != 'b') { return false; }
     let db = ensure_state_shard(st, state_shard_index(worker, binding, entity));
     if db < 0 { return false; }
+    if kind == 'g' || kind == 'l' {
+        return memory_items(db, worker, binding, entity, kind, payload, expected, reply);
+    }
+    if expected >= 0 || (kind != 'r' && kind != 'b') { return false; }
     if kind == 'b' && payload.len > 0 {
         var replay: u8[>..] = [];
         let rc = state_mem_get_command(st, worker, binding, entity, payload, replay);
         if rc < 0 { return false; }
         if rc > 0 { memory_replay(reply, replay[..]); return true; }
     }
-    // Read the version first. A racing writer can cause rejection at commit,
-    // but no earlier snapshot can overwrite a later version.
-    if kind == 'b' {
-        expected = memory_version(db, worker, binding, entity);
-        if expected < 0 { return false; }
+    if !memory_items(db, worker, binding, entity, kind, "", expected, reply) {
+        expected = -1;
+        return false;
     }
-    reply.append("{\"items\":");
-    if !state_mem_load_snapshot_json(st, worker, binding, entity, reply) { expected = -1; return false; }
-    reply.push('}');
     return true;
 }
 

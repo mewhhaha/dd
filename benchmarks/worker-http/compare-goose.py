@@ -18,7 +18,7 @@ from run import EXPECTED, WORKER, port
 
 
 @contextmanager
-def serve(server, cli, scriptw, directory, connections, distinct=False, hono=None):
+def serve(server, cli, scriptw, directory, connections, distinct=False, stateful=None):
     public, private = port(), port()
     while private == public:
         private = port()
@@ -42,7 +42,7 @@ def serve(server, cli, scriptw, directory, connections, distinct=False, hono=Non
                         raise
                     time.sleep(0.05)
             store = WORKER.with_name("kv-shards.js" if distinct else "kv.js")
-            workers = [("cart", hono)] if hono else [("hello", WORKER), ("store", store)]
+            workers = [("cart", stateful)] if stateful else [("hello", WORKER), ("store", store)]
             for name, file in workers:
                 shutil.copy(file, work)
                 cmd = [cli.resolve(), "--server", f"http://127.0.0.1:{private}",
@@ -102,6 +102,25 @@ def request(clients, path, expected, count=1, *, distinct=False, sequence=None):
             send(i % width)
 
 
+class Memory:
+    """Check a point read or increment with 96 other entries in the same entity."""
+
+    def __init__(self):
+        self.counter = 0
+        self.sequence = 0
+
+    def fetch(self, client, path):
+        self.sequence += 1
+        client.request("GET", path, headers={"Host": "cart.example.com", "X-Request-ID": str(self.sequence)})
+        response = client.getresponse()
+        body = response.read()
+        if path == "/increment":
+            self.counter += 1
+        expected = b"ok" if path.startswith("/seed/") else str(self.counter).encode()
+        if response.status != 200 or body != expected:
+            raise ValueError(f"{path} expected {expected!r}, got {response.status}, {body[:160]!r}")
+
+
 class Cart:
     """One shopper per server. Verify that every request committed exactly once."""
 
@@ -146,10 +165,13 @@ def main():
                         help="send a unique header on every request to measure result reuse misses")
     parser.add_argument("--distinct-keys", action="store_true",
                         help="run KV routes with one key on a separate Goose shard per connection")
-    parser.add_argument("--hono-worker", type=Path, help="bundled examples/vite-hono worker for a paced cart comparison")
+    stateful = parser.add_mutually_exclusive_group()
+    stateful.add_argument("--memory", action="store_true", help="paced single-key reads and increments in a 97-key entity")
+    stateful.add_argument("--hono-worker", type=Path, help="bundled examples/vite-hono worker for a paced cart comparison")
     args = parser.parse_args()
-    if args.hono_worker and (args.pause_ms <= 0 or args.distinct_keys):
-        parser.error("the Hono cart requires --pause-ms and its own fixed bindings")
+    worker = WORKER.with_name("memory.js") if args.memory else args.hono_worker
+    if worker and (args.pause_ms <= 0 or args.distinct_keys):
+        parser.error("stateful comparisons require --pause-ms and its own fixed bindings")
     if args.pause_ms < 0 or (args.pause_ms and args.connections != 1):
         parser.error("paced measurements require one connection and a positive pause")
     if args.distinct_keys and (args.connections > len(KEYS) or args.writes < args.connections):
@@ -161,9 +183,14 @@ def main():
     if args.previous_goose:
         builds.append(("previous", args.previous_goose, args.cli, not args.default_runtime))
 
+    memories = {name: Memory() for name, *_ in builds} if args.memory else {}
     carts = {name: Cart() for name, *_ in builds} if args.hono_worker else {}
 
     def run(name, clients, path, expected, count):
+        if memories:
+            for _ in range(count):
+                memories[name].fetch(clients[0], path)
+            return
         if carts:
             for _ in range(count):
                 carts[name].fetch(clients[0])
@@ -172,7 +199,7 @@ def main():
                 sequence=sequences[name])
 
     with ExitStack() as stack:
-        servers = [(name, *stack.enter_context(serve(server, cli, scriptw, args.directory, args.connections, args.distinct_keys, args.hono_worker)))
+        servers = [(name, *stack.enter_context(serve(server, cli, scriptw, args.directory, args.connections, args.distinct_keys, worker)))
                    for name, server, cli, scriptw in builds]
         sequences = {name: itertools.count() if args.unique_requests else None
                      for name, _, _ in servers}
@@ -180,12 +207,17 @@ def main():
         routes = ["/read", "/write"] if args.distinct_keys else [*EXPECTED, "/read", "/write"]
         if carts:
             routes = ["/api/cart"]
+        if memories:
+            routes = ["/point", "/increment"]
+            for name, conn, _ in servers:
+                for batch in range(12):
+                    memories[name].fetch(conn[0], f"/seed/{batch}")
         for route in routes:
-            n = args.writes if route == "/write" else args.requests
+            n = args.writes if route in ("/write", "/increment") else args.requests
             samples = {name: [] for name, *_ in servers}
             durations = {name: [] for name, *_ in servers}
             for name, conn, _ in servers:
-                if carts:
+                if carts or memories:
                     run(name, conn, route, None, 5)
                     continue
                 run(name, conn, "/a", b"a" * 32, keys)
@@ -211,6 +243,9 @@ def main():
                     if route == "/write":
                         run(name, conn, "/read", body, keys)
                     samples[name].append((n * 1e9 / elapsed, used / n / 1000))
+            if route == "/increment":
+                for name, conn, _ in servers:
+                    memories[name].fetch(conn[0], "/point")
             for name, values in samples.items():
                 rates, costs = zip(*values)
                 if args.pause_ms:

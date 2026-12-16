@@ -25,10 +25,9 @@ extern const unsigned char dd_guest_begin[], dd_guest_end[];
 static int64_t (*dispatch)(int64_t, int64_t, uint64_t, uint64_t, void *, size_t);
 static void *(*host_error)(const char *);
 static pthread_once_t once = PTHREAD_ONCE_INIT;
-// Protect handle lifetimes when adopting an immutable compiled module
-// from another lane. The stores and their mutable state are always private.
-static pthread_mutex_t registry = PTHREAD_MUTEX_INITIALIZER;
-static struct { int64_t key, handle; } live[9];
+// Module references are acquired on the event loop and can be dropped
+// by any lane. Serialize retain/release independently of guest execution.
+static pthread_mutex_t lifetime = PTHREAD_MUTEX_INITIALIZER;
 
 static void load_guest(void) {
     int fd = memfd_create("dd-wtime", MFD_CLOEXEC);
@@ -56,29 +55,24 @@ static void *unexpected_import(void *ctx, void *p, size_t np, void *r, size_t nr
 }
 #endif
 
-int64_t dd_guest_open(int64_t lane, int64_t key, uint64_t tag, Bytes wasm) {
+int64_t dd_guest_open(int64_t peer, uint64_t tag, Bytes wasm) {
 #ifdef DD_GUEST
     pthread_once(&once, load_guest);
-    if (!dispatch || (uint64_t)lane >= 9) return 0;
-    pthread_mutex_lock(&registry);
-    int64_t peer = 0;
-    for (int i = 0; i < 9; ++i)
-        if (live[i].key == key && live[i].handle) peer = live[i].handle;
+    if (!dispatch) return 0;
+    pthread_mutex_lock(&lifetime);
     int64_t h = dispatch(peer, 0, tag, (uintptr_t)unexpected_import, wasm.ptr, wasm.len);
-    live[lane].key = key;
-    live[lane].handle = h;
-    pthread_mutex_unlock(&registry);
+    pthread_mutex_unlock(&lifetime);
     return h;
 #endif
     return 0;
 }
 
-void dd_guest_close(int64_t lane) {
+void dd_guest_close(int64_t handle) {
 #ifdef DD_GUEST
-    pthread_mutex_lock(&registry);
-    dispatch(live[lane].handle, 1, 0, 0, NULL, 0);
-    live[lane].handle = 0;
-    pthread_mutex_unlock(&registry);
+    if (!handle) return;
+    pthread_mutex_lock(&lifetime);
+    dispatch(handle, 1, 0, 0, NULL, 0);
+    pthread_mutex_unlock(&lifetime);
 #endif
 }
 

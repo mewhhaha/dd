@@ -44,6 +44,22 @@ fn check_batch(db: i64, shard: i64, floor: i64) -> bool {
     return state_kv_get(store, "worker", "STORE", "key", out, enc) == 1 && out[..] == VALUE;
 }
 
+// Model another writer between the initial page and a lazy read. Neither
+// a point lookup nor a prefix scan may observe the new revision.
+fn check_memory_revision() -> bool {
+    var reply: u8[>..] = [];
+    var version: i64 = -1;
+    let seed = "[{\"op\":\"put\",\"k\":\"a\"},{\"op\":\"put\",\"k\":\"b\"},{\"op\":\"put\",\"k\":\"c\"},{\"op\":\"put\",\"k\":\"d\"},{\"op\":\"put\",\"k\":\"z\",\"v\":\"old\"}]";
+    if state_mem_commit(store, "worker", "M", "id", seed, false, "", "", "[]", reply, -1) != 1 { return false; }
+    if !memory_step(store, "worker", "M", "id", "r", version, reply) || version < 0 { return false; }
+    let change = "[{\"op\":\"put\",\"k\":\"z\",\"v\":\"new\"}]";
+    if state_mem_commit(store, "worker", "M", "id", change, false, "", "", "[]", reply, -1) != 1 { return false; }
+    reply.clear();
+    if memory_step(store, "worker", "M", "id", "gz", version, reply) { return false; }
+    if memory_step(store, "worker", "M", "id", "lz", version, reply) { return false; }
+    return reply.len == 0;
+}
+
 fn benchmark() -> bool {
     if !storage_init(store, "", true) { return false; }
     if !state_kv_put(store, "worker", "STORE", "key", VALUE, "text") { return false; }
@@ -110,10 +126,10 @@ fn benchmark() -> bool {
 }
 
 fn main() {
-    let ok = benchmark();
+    let ok = benchmark() && check_memory_revision();
     storage_close(store);
     if !ok {
-        write_stderr("KV value or version check failed\n");
+        write_stderr("Storage value or version check failed\n");
         process::exit(1);
     }
 }
