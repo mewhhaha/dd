@@ -379,8 +379,7 @@ fn gc_roots(es: Es&) {
         let t = es.timers[i];
         if !t.live { continue; }
         gc_val(es, t.fn_v);
-        let extra = es.host_obj_cache.get(t.id + 6000000000000);
-        if extra { gc_mark(es, extra); }
+        gc_mark(es, t.args);
     }
     for p in es.rejects { gc_mark(es, p); }
     for i in es.jobs.len {
@@ -390,14 +389,26 @@ fn gc_roots(es: Es&) {
     }
 }
 // Collection iterators can outlive the wrapper, so trace each table once
-// from either owner. Keep weak keys conservative while their table lives.
-fn gc_collection(es: Es&, tab: i64) {
+// from either owner. Weak entries only keep values alive for reachable keys.
+fn gc_collection(es: Es&, tab: i64, weak: bool) {
     if tab < 0 || es.gc_tables[tab] >= 0 { return; }
     es.gc_tables[tab] = 0;
     var e = es.maptabs[tab].first;
     while e >= 0 {
         let item = es.mapents[e];
-        if item.live { gc_val(es, item.key); gc_val(es, item.v); }
+        if item.live {
+            if weak && item.key.k == VK_OBJ && !es.gc_live[item.key.r] {
+                // Defer this entry until its key is traced. Reuse hash links
+                // until gc_compact_maps rebuilds the index and drops dead entries.
+                if es.gc_index.len == 0 { es.gc_index.resize(es.objs.len, -1); }
+                es.mapents[e].live = false;
+                es.mapents[e].chain = es.gc_index[item.key.r];
+                es.gc_index[item.key.r] = e;
+            } else {
+                gc_val(es, item.key);
+                gc_val(es, item.v);
+            }
+        }
         e = item.next;
     }
 }
@@ -455,6 +466,7 @@ fn gc_compact_maps(es: Es&) {
     }
 }
 fn gc_trace(es: Es&) {
+    es.gc_index.clear();
     es.gc_susp.clear();
     es.gc_susp.resize(es.susp.len, -1);
     es.gc_await.clear();
@@ -574,6 +586,14 @@ fn gc_drain(es: Es&) {
         }
         let id = es.gc_work[es.gc_work.len - 1];
         es.gc_work.pop();
+        if es.gc_index.len > 0 {
+            var entry = es.gc_index[id];
+            while entry >= 0 {
+                es.mapents[entry].live = true;
+                gc_val(es, es.mapents[entry].v);
+                entry = es.mapents[entry].chain;
+            }
+        }
         let o = es.objs[id];
         if o.cls == OC_FUNC {
             if es.w_fns.len > 0 {
@@ -633,10 +653,12 @@ fn gc_drain(es: Es&) {
         else if o.cls == OC_NODE { gc_node(es, o.a); }
         else if o.cls == OC_HOST { gc_mark(es, o.b); }
         else if o.cls == OC_BUFFER || o.cls == OC_REGEXP { } // offsets, flags and program indices
-        else if gc_is_collection(o.cls) { gc_collection(es, o.a); }
-        else if gc_collection_iterator(o) { gc_collection(es, o.b); }
+        else if gc_is_collection(o.cls) { gc_collection(es, o.a, o.cls == OC_WEAKMAP || o.cls == OC_WEAKSET); }
+        else if gc_collection_iterator(o) { gc_collection(es, o.b, false); }
         else {
-            if o.cls != OC_FUNC { gc_mark(es, o.a); gc_mark(es, o.b); }
+            // Native dispatch IDs can coincide with otherwise dead weak keys.
+            if o.cls != OC_FUNC && o.cls != OC_NATIVE { gc_mark(es, o.a); }
+            if o.cls != OC_FUNC { gc_mark(es, o.b); }
             gc_mark(es, o.c); gc_mark(es, o.d);
         }
         for i in min(o.el_len, o.el_cap) { gc_val(es, es.els[o.el_start + i]); }

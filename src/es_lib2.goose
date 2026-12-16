@@ -1564,13 +1564,14 @@ recursive fn native_global(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i
             if id == 713 { interval = max(delay, 1); }
             var fv = a0;
             if !is_callable(es, fv) { fv = v_undef(); }
-            es.timers.push(HostTimer { id: tid, due: es.now_ms + delay, fn_v: fv, interval: interval, live: !es.no_timers, realm: realm_now(es) });
-            // extra args bound through an array
+            if es.no_timers { return v_int(tid), true; }
+            var extra: i64 = -1;
             if argc > 2 && id != 719 {
-                let extra = array_new(es);
+                extra = array_new(es);
                 for i in 2..argc { el_push(es, extra, es.stack[ab + i]); }
-                es.host_obj_cache.insert(tid + 6000000000000, extra);
             }
+            es.timers.push(HostTimer { id: tid, due: es.now_ms + delay, fn_v: fv,
+                interval: interval, live: true, realm: realm_now(es), args: extra });
             return v_int(tid), true;
         },
         712, 714 => {

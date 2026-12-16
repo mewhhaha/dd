@@ -537,7 +537,7 @@ struct OpenI { box: i64, x: f64, shift: f64, cont: bool = false }
 // Where a line is: its box's content edges, its baseline and extent.
 struct LineAt { x0: f64, y0: f64, y: f64, base: f64, a: f64, d: f64, xh: f64, asc: f64, desc: f64 }
 
-struct HostTimer { id: i64, due: i64, fn_v: Val, interval: i64, live: bool, realm: i64 = 0 }
+struct HostTimer { id: i64, due: i64, fn_v: Val, interval: i64, live: bool, realm: i64 = 0, args: i64 = -1 }
 
 root struct Es {
     fuel: i64 = -1,

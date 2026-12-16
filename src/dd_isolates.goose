@@ -225,10 +225,7 @@ thread_fn js_thread(slot: i64, dev: bool, limit: i64) {
             event.data.append("worker heap budget exhausted");
         }
         event.second = gc_ns;
-        event.third = -1;
-        for t in vm.timers {
-            if t.live && (event.third < 0 || t.due < event.third) { event.third = t.due; }
-        }
+        event.third = compact_timers(vm);
         assert(qput(event));
         dd_notify();
     }

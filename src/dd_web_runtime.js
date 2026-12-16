@@ -867,7 +867,11 @@
         yield value;
       }
     } finally {
-      reader.releaseLock();
+      try {
+        if (!this._closed && !this._errored) await reader.cancel();
+      } finally {
+        reader.releaseLock();
+      }
     }
   };
 
@@ -1378,7 +1382,7 @@
     return concatBytes([u32le(u8.length), u8]);
   }
 
-  function gcmPayload(algorithm, key, data) {
+  function gcmPayload(algorithm, raw, data) {
     const requested = algorithm.tagLength;
     const bits = requested === undefined ? 128 : Number(requested);
     if (![32, 64, 96, 104, 112, 120, 128].includes(bits)) {
@@ -1386,19 +1390,79 @@
     }
     const iv = toUint8Array(algorithm.iv);
     const aad = algorithm.additionalData ? toUint8Array(algorithm.additionalData) : new Uint8Array(0);
-    return concatBytes([u32le(bits / 8), packSlice(key._raw), packSlice(iv), packSlice(aad), toUint8Array(data)]);
+    return concatBytes([u32le(bits / 8), packSlice(raw), packSlice(iv), packSlice(aad), toUint8Array(data)]);
+  }
+
+  const keyStates = new WeakMap();
+  const getKeyState = keyStates.get.bind(keyStates);
+  const setKeyState = keyStates.set.bind(keyStates);
+
+  function keyState(key) {
+    const state = getKeyState(key);
+    if (!state) throw new TypeError("Expected a CryptoKey");
+    return state;
+  }
+
+  function operationKey(key, name, usage) {
+    const state = keyState(key);
+    if (state.algorithm.name.toUpperCase() !== name || !state.usages.includes(usage)) {
+      throw new DOMException("Key does not support this operation", "InvalidAccessError");
+    }
+    return state;
+  }
+
+  function copyAlgorithm(algorithm) {
+    const alg = typeof algorithm === "string" ? { name: algorithm } : { ...algorithm };
+    if (alg.hash && typeof alg.hash === "object") alg.hash = { ...alg.hash };
+    return alg;
   }
 
   class CryptoKey {
-    constructor(type, extractable, algorithm, usages, raw) {
-      this.type = type;
-      this.extractable = !!extractable;
-      this.algorithm = algorithm;
-      this.usages = usages.slice();
-      this._raw = raw;
-    }
+    constructor() { throw new TypeError("Illegal constructor"); }
+    get type() { return "secret"; }
+    get extractable() { return keyState(this).extractable; }
+    get algorithm() { return copyAlgorithm(keyState(this).algorithm); }
+    get usages() { return keyState(this).usages.slice(); }
   }
   G.CryptoKey = CryptoKey;
+
+  function secretKey(algorithm, extractable, usages, raw) {
+    const key = Object.create(CryptoKey.prototype);
+    setKeyState(key, { algorithm: copyAlgorithm(algorithm), extractable: !!extractable, usages: Array.from(usages), raw });
+    return key;
+  }
+
+  function hmac(algorithm, key, data, usage) {
+    const name = (typeof algorithm === "string" ? algorithm : algorithm.name).toUpperCase();
+    if (name !== "HMAC") throw new DOMException("Unsupported sign algorithm: " + name, "NotSupportedError");
+    const state = operationKey(key, name, usage);
+    const hid = hashAlgId(state.algorithm.hash || "SHA-256");
+    const payload = concatBytes([u32le(hid), packSlice(state.raw), toUint8Array(data)]);
+    const resB64 = bridge(13, 5, bytesToBase64(payload), "", "");
+    if (!resB64) throw new DOMException("HMAC sign failed", "OperationError");
+    return base64ToBytes(resB64).buffer;
+  }
+
+  function derive(algorithm, baseKey, length, usage) {
+    const name = (typeof algorithm === "string" ? algorithm : algorithm.name).toUpperCase();
+    const raw = operationKey(baseKey, name, usage).raw;
+    const outLen = length >> 3;
+    if (name === "PBKDF2") {
+      const hid = hashAlgId(algorithm.hash || "SHA-256");
+      const payload = concatBytes([u32le(hid), u32le(algorithm.iterations >>> 0), u32le(outLen), packSlice(raw), toUint8Array(algorithm.salt)]);
+      const resB64 = bridge(13, 8, bytesToBase64(payload), "", "");
+      if (!resB64) throw new DOMException("PBKDF2 failed", "OperationError");
+      return base64ToBytes(resB64).buffer;
+    }
+    if (name === "HKDF") {
+      const hid = hashAlgId(algorithm.hash || "SHA-256");
+      const payload = concatBytes([u32le(hid), u32le(outLen), packSlice(raw), packSlice(toUint8Array(algorithm.salt)), toUint8Array(algorithm.info)]);
+      const resB64 = bridge(13, 9, bytesToBase64(payload), "", "");
+      if (!resB64) throw new DOMException("HKDF failed", "OperationError");
+      return base64ToBytes(resB64).buffer;
+    }
+    throw new DOMException("Unsupported deriveBits algorithm: " + name, "NotSupportedError");
+  }
 
   const subtle = {
     async digest(algorithm, data) {
@@ -1409,30 +1473,23 @@
     },
     async importKey(format, keyData, algorithm, extractable, keyUsages) {
       if (format !== "raw") throw new DOMException("Only raw key format is supported", "NotSupportedError");
-      const alg = typeof algorithm === "string" ? { name: algorithm } : { ...algorithm };
-      return new CryptoKey("secret", extractable, alg, keyUsages, toUint8Array(keyData).slice());
+      return secretKey(algorithm, extractable, keyUsages, toUint8Array(keyData).slice());
     },
     async exportKey(format, key) {
-      if (format !== "raw" || !key.extractable) throw new DOMException("Key cannot be exported", "InvalidAccessError");
-      return key._raw.slice().buffer;
+      const state = keyState(key);
+      if (format !== "raw" || !state.extractable) throw new DOMException("Key cannot be exported", "InvalidAccessError");
+      return state.raw.slice().buffer;
     },
     async generateKey(algorithm, extractable, keyUsages) {
-      const alg = typeof algorithm === "string" ? { name: algorithm } : { ...algorithm };
-      const lenBits = alg.length || 256;
+      const lenBits = typeof algorithm === "string" ? 256 : algorithm.length || 256;
       const bytes = base64ToBytes(bridge(14, lenBits >> 3, "", "", ""));
-      return new CryptoKey("secret", extractable, alg, keyUsages, bytes);
+      return secretKey(algorithm, extractable, keyUsages, bytes);
     },
     async sign(algorithm, key, data) {
-      const name = (typeof algorithm === "string" ? algorithm : algorithm.name).toUpperCase();
-      if (name !== "HMAC") throw new DOMException("Unsupported sign algorithm: " + name, "NotSupportedError");
-      const hid = hashAlgId(key.algorithm.hash || "SHA-256");
-      const payload = concatBytes([u32le(hid), packSlice(key._raw), toUint8Array(data)]);
-      const resB64 = bridge(13, 5, bytesToBase64(payload), "", "");
-      if (!resB64) throw new DOMException("HMAC sign failed", "OperationError");
-      return base64ToBytes(resB64).buffer;
+      return hmac(algorithm, key, data, "sign");
     },
     async verify(algorithm, key, signature, data) {
-      const expected = new Uint8Array(await subtle.sign(algorithm, key, data));
+      const expected = new Uint8Array(hmac(algorithm, key, data, "verify"));
       const actual = toUint8Array(signature);
       if (expected.length !== actual.length) return false;
       let diff = 0;
@@ -1442,7 +1499,7 @@
     async encrypt(algorithm, key, data) {
       const name = (typeof algorithm === "string" ? algorithm : algorithm.name).toUpperCase();
       if (name !== "AES-GCM") throw new DOMException("Unsupported encrypt algorithm: " + name, "NotSupportedError");
-      const payload = gcmPayload(algorithm, key, data);
+      const payload = gcmPayload(algorithm, operationKey(key, name, "encrypt").raw, data);
       const resB64 = bridge(13, 6, bytesToBase64(payload), "", "");
       if (!resB64) throw new DOMException("AES-GCM encrypt failed", "OperationError");
       return base64ToBytes(resB64).buffer;
@@ -1450,32 +1507,16 @@
     async decrypt(algorithm, key, data) {
       const name = (typeof algorithm === "string" ? algorithm : algorithm.name).toUpperCase();
       if (name !== "AES-GCM") throw new DOMException("Unsupported decrypt algorithm: " + name, "NotSupportedError");
-      const payload = gcmPayload(algorithm, key, data);
+      const payload = gcmPayload(algorithm, operationKey(key, name, "decrypt").raw, data);
       const resB64 = bridge(13, 7, bytesToBase64(payload), "", "");
       if (resB64 === null) throw new DOMException("AES-GCM decrypt failed", "OperationError");
       return base64ToBytes(resB64).buffer;
     },
     async deriveBits(algorithm, baseKey, length) {
-      const name = (typeof algorithm === "string" ? algorithm : algorithm.name).toUpperCase();
-      const outLen = length >> 3;
-      if (name === "PBKDF2") {
-        const hid = hashAlgId(algorithm.hash || "SHA-256");
-        const payload = concatBytes([u32le(hid), u32le(algorithm.iterations >>> 0), u32le(outLen), packSlice(baseKey._raw), toUint8Array(algorithm.salt)]);
-        const resB64 = bridge(13, 8, bytesToBase64(payload), "", "");
-        if (!resB64) throw new DOMException("PBKDF2 failed", "OperationError");
-        return base64ToBytes(resB64).buffer;
-      }
-      if (name === "HKDF") {
-        const hid = hashAlgId(algorithm.hash || "SHA-256");
-        const payload = concatBytes([u32le(hid), u32le(outLen), packSlice(baseKey._raw), packSlice(toUint8Array(algorithm.salt)), toUint8Array(algorithm.info)]);
-        const resB64 = bridge(13, 9, bytesToBase64(payload), "", "");
-        if (!resB64) throw new DOMException("HKDF failed", "OperationError");
-        return base64ToBytes(resB64).buffer;
-      }
-      throw new DOMException("Unsupported deriveBits algorithm: " + name, "NotSupportedError");
+      return derive(algorithm, baseKey, length, "deriveBits");
     },
     async deriveKey(algorithm, baseKey, derivedKeyType, extractable, keyUsages) {
-      const bits = await subtle.deriveBits(algorithm, baseKey, derivedKeyType.length || 256);
+      const bits = derive(algorithm, baseKey, derivedKeyType.length || 256, "deriveKey");
       return subtle.importKey("raw", bits, derivedKeyType, extractable, keyUsages);
     },
   };

@@ -198,21 +198,29 @@ recursive fn run_event_loop(es: Es&, budget_ms: i64) {
         push(es, tm.fn_v);
         push(es, v_undef());
         var n: i64 = 0;
-        let extra = es.host_obj_cache.get(tm.id + 6000000000000);
-        if extra {
-            let ex: i64 = extra;
-            for i in es.objs[ex].el_len { push(es, el_get(es, ex, i)); n += 1; }
+        if tm.args >= 0 {
+            for i in es.objs[tm.args].el_len { push(es, el_get(es, tm.args, i)); n += 1; }
         }
         let r, ok = call_at(es, base + 2, n);
         if !ok { let e = es.exc; host_report(es, e); }
         es.sp = base;
     }
-    // compact dead timers
+}
+
+// A request can cancel the last timer without another event-loop wakeup.
+// Retire dead slots as part of scheduling the next wakeup after each turn.
+fn compact_timers(es: Es&) -> i64 {
+    var due: i64 = -1;
     var w: i64 = 0;
     for i in es.timers.len {
-        if es.timers[i].live { es.timers[w] = es.timers[i]; w += 1; }
+        let t = es.timers[i];
+        if !t.live { continue; }
+        if due < 0 || t.due < due { due = t.due; }
+        if w != i { es.timers[w] = t; }
+        w += 1;
     }
     es.timers.resize(w);
+    return due;
 }
 
 // Run a script then drain microtasks. Reports uncaught errors to console.

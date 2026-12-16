@@ -1080,7 +1080,62 @@ export default { async fetch(r) {
 
     worker = directory / "web-values.js"
     worker.write_text("""
+const weak = new WeakMap();
+function resolveWeak(resolve, key) { resolve(weak.get(weak.get(key))); }
+function discardBuffer() {
+  const key = {};
+  weak.set(key, {key, bytes: new Uint8Array(2200000)});
+}
 export default { async fetch(r) {
+  if (r.url.endsWith("/iterate")) {
+    async function consume(stream, mode) {
+      for await (const chunk of stream) {
+        if (mode === "return") return chunk;
+        if (mode === "throw") throw new Error("body");
+        if (mode !== "end") break;
+      }
+    }
+    const rows = [];
+    for (const mode of ["break", "return", "throw", "reject", "end"]) {
+      const events = [];
+      const stream = new ReadableStream({
+        start(c) { c.enqueue(1); if (mode === "end") c.close(); },
+        async cancel() {
+          await new Promise(resolve => setTimeout(resolve, 1));
+          events.push("cancelled");
+          if (mode === "reject") throw new Error("cleanup");
+        },
+      });
+      try { await consume(stream, mode); } catch (e) { events.push(e.message); }
+      rows.push([events.slice(), stream.locked]);
+    }
+    return Response.json(rows);
+  }
+  if (r.url.endsWith("/weak")) {
+    // The timer is the only owner of the first key across a GC boundary.
+    // Unreachable cycles must disappear to stay inside the worker budget.
+    discardBuffer();
+    return new Response(await new Promise(resolve => {
+      const first = {}, second = {};
+      weak.set(second, "alive");
+      weak.set(first, second);
+      setTimeout(resolveWeak, 1, resolve, first);
+    }));
+  }
+  if (r.url.endsWith("/timers")) {
+    const calls = [];
+    const record = (a, b) => calls.push(a + b);
+    clearTimeout(setTimeout(record, 0, "cancel", "timeout"));
+    clearInterval(setInterval(record, 1, "cancel", "interval"));
+    await new Promise(resolve => setTimeout((a, b) => { record(a, b); resolve(); }, 0, "one", "shot"));
+    await new Promise(resolve => {
+      const id = setInterval((a, b) => {
+        record(a, b);
+        if (calls.length >= 3) { clearInterval(id); resolve(); }
+      }, 1, "re", "peat");
+    });
+    return Response.json(calls);
+  }
   if (r.url.endsWith("/decoders")) {
     const bytes = a => new Uint8Array(a);
     const le = new TextDecoder(" UTF-16 ");
@@ -1141,6 +1196,16 @@ export default { async fetch(r) {
 }};
 """)
     run_cli(cli, private, token, ["deploy", "web-values", str(worker), "--public", "--cache"])
+    st, _, body = http_req(public, "GET", "/iterate", {"Host": "web-values.example.com"})
+    assert st == 200 and json.loads(body) == [
+        [["cancelled"], False], [["cancelled"], False], [["cancelled", "body"], False],
+        [["cancelled", "cleanup"], False], [[], False],
+    ], (st, body)
+    for _ in range(8):
+        st, _, body = http_req(public, "GET", "/weak", {"Host": "web-values.example.com"})
+        assert (st, body) == (200, b"alive"), (st, body)
+    st, _, body = http_req(public, "GET", "/timers", {"Host": "web-values.example.com"})
+    assert st == 200 and json.loads(body) == ["oneshot", "repeat", "repeat"], (st, body)
     st, _, body = http_req(public, "GET", "/decoders", {"Host": "web-values.example.com"})
     assert st == 200 and json.loads(body) == [
         "utf-16le", "utf-16be", "windows-1252", "AB", "€é", "\ufeffA",
@@ -2828,6 +2893,30 @@ export default {
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("abc")));
     const hex = bytes => Array.from(new Uint8Array(bytes)).map(b => b.toString(16).padStart(2, "0")).join("");
     const digestHex = hex(digest);
+    if (url.pathname === "/keys") {
+      const subtle = crypto.subtle;
+      const alg = {name: "HMAC", hash: {name: "SHA-256"}};
+      const data = new Uint8Array([1, 2, 3]);
+      const signer = await subtle.importKey("raw", data, alg, false, ["sign"]);
+      const verifier = await subtle.importKey("raw", data, alg, true, ["verify"]);
+      const generated = await subtle.generateKey({name: "AES-GCM", length: 128}, false, ["encrypt"]);
+      const rows = [];
+      for (const key of [signer, generated]) {
+        rows.push([key instanceof CryptoKey, key.extractable, Object.keys(key), JSON.stringify(key)]);
+        Object.defineProperty(key, "extractable", {value: true});
+        try { await subtle.exportKey("raw", key); } catch (e) { rows.push(e.name); }
+      }
+      alg.hash.name = "SHA-512";
+      signer.algorithm.hash.name = "SHA-512";
+      verifier.usages.push("sign");
+      data[0] = 0;
+      const exported = new Uint8Array(await subtle.exportKey("raw", verifier));
+      exported[0] = 0;
+      const sig = await subtle.sign("HMAC", signer, data);
+      rows.push(await subtle.verify("HMAC", verifier, sig, data));
+      try { await subtle.sign("HMAC", verifier, data); } catch (e) { rows.push(e.name); }
+      return Response.json(rows);
+    }
     if (url.pathname === "/tags") {
       const key = await crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", false, ["encrypt", "decrypt"]);
       const input = new Uint8Array([0, 1, 2, 255]);
@@ -2904,6 +2993,11 @@ export default {
             assert cv["pbkdf"] == hashlib.pbkdf2_hmac("sha256", b"secret", b"salt", 2).hex(), cv
             prk = hmac.digest(b"salt", b"secret", "sha256")
             assert cv["hkdf"] == hmac.digest(prk, b"info\x01", "sha256").hex(), cv
+            st, _, body = http_req(pub_port, "GET", "/keys", {"Host": "cws.example.com"})
+            assert st == 200 and json.loads(body) == [
+                [True, False, [], "{}"], "InvalidAccessError",
+                [True, False, [], "{}"], "InvalidAccessError", True, "InvalidAccessError",
+            ], (st, body)
             st, _, body = http_req(pub_port, "GET", "/tags", {"Host": "cws.example.com"})
             # Node createCipheriv("aes-128-gcm") with zero key and IV, AAD 090807 and plaintext 000102ff.
             vector = "0389d83115e9b7d5df22baa4b190bdc1f2de9b64"
