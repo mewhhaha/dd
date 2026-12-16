@@ -177,7 +177,7 @@ fn memo_serve(cidx: i64, repeated: bool&) -> bool {
     let e = g_memo.entries[i];
     if e.worker < 0 { return false; }
     let worker = e.worker;
-    if e.size != input.len || !g_rt.workers[worker].active || !g_rt.workers[worker].is_public ||
+    if e.size != input.len || !rt_worker_active(g_rt.workers[worker]) || !g_rt.workers[worker].is_public ||
         e.generation != g_rt.workers[worker].generation { return false; }
     let bytes = pool_slot_slice(g_results, i);
     if bytes[..e.size] != input { return false; }

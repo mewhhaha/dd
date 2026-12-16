@@ -102,6 +102,7 @@ root struct DdRuntime {
     dev_mode: bool = false,
     str_buf: u8[>..] = [],
     workers: WorkerEntry[>..] = [],
+    next_expiry_ms: i64 = 0,
     next_scriptw_id: i64 = 1,
     // WebSocket state
     ws_buf: u8[>..] = [],
@@ -290,11 +291,42 @@ fn dd_module_value(es: Es&, t: i64) -> i64 {
     return out;
 }
 
+fn rt_schedule_expiry(deadline: i64) {
+    if g_rt.next_expiry_ms == 0 || deadline < g_rt.next_expiry_ms {
+        g_rt.next_expiry_ms = deadline;
+    }
+}
+
+// The event loop also runs this when idle. Lookups check deadlines directly
+// so a long turn or a busy control database cannot extend a deployment.
+fn rt_expire_temporary_workers() {
+    if g_rt.next_expiry_ms == 0 { return; }
+    let now = now_unix_ms();
+    if now < g_rt.next_expiry_ms { return; }
+    g_rt.next_expiry_ms = 0;
+    for w, i in g_rt.workers {
+        if !w.active || !w.temporary { continue; }
+        if w.expires_at_ms > now {
+            rt_schedule_expiry(w.expires_at_ms);
+            continue;
+        }
+        g_rt.workers[i].active = false;
+        retire_worker(w);
+    }
+    if !ctrl_expire_deployments(g_storage, now) {
+        write_stderr("dd_server: failed to clear expired deployments, retrying\n");
+        rt_schedule_expiry(now + 1000);
+    }
+}
+
+fn rt_worker_active(w: const WorkerEntry&) -> bool {
+    return w.active && (!w.temporary || w.expires_at_ms > now_unix_ms());
+}
+
 fn rt_find_worker(name: const u8[:]) -> i64 {
     for i in g_rt.workers.len {
         let w = g_rt.workers[i];
-        if !w.active { continue; }
-        if g_rt.str_buf[w.name_off..w.name_off + w.name_len] == name {
+        if g_rt.str_buf[w.name_off..w.name_off + w.name_len] == name && rt_worker_active(w) {
             return i;
         }
     }
@@ -1389,6 +1421,7 @@ fn rt_clear_restore_failure(name: const u8[:]) {
 
 fn rt_publish_worker(name: const u8[:], candidate: WorkerEntry) {
     rt_clear_restore_failure(name);
+    if candidate.temporary { rt_schedule_expiry(candidate.expires_at_ms); }
     let existing = rt_find_worker(name);
     if existing < 0 {
         g_rt.workers.push(candidate);
@@ -1419,15 +1452,19 @@ fn rt_restore_from_storage() {
             continue;
         }
         let dep_id = sql_cell_bytes(res, r, 1);
+        let temp = sql_cell_i64(res, r, 7) != 0;
+        let exp = sql_cell_i64(res, r, 8);
+        let now = now_unix_ms();
+        if temp && exp <= now {
+            rt_schedule_expiry(now);
+            continue;
+        }
         let source = sql_cell_bytes(res, r, 2);
         let cfg = sql_cell_bytes(res, r, 3);
         let assets = sql_cell_bytes(res, r, 4);
         let smods = sql_cell_bytes(res, r, 5);
         var ahdrs: u8[>..] = [];
         if !sql_cell_is_null(res, r, 6) { ahdrs.append(sql_cell_bytes(res, r, 6)); }
-        let temp = sql_cell_i64(res, r, 7) != 0;
-        var exp: i64 = 0;
-        if !sql_cell_is_null(res, r, 8) { exp = sql_cell_i64(res, r, 8); }
         var err: u8[>..] = [];
         var candidate = WorkerEntry {};
         if !rt_prepare_worker(candidate, wname, dep_id, source, cfg, assets, smods, ahdrs[..], temp, exp, err) {
@@ -1450,6 +1487,13 @@ fn rt_deploy(
     out_dep_id: u8[>..]&,
     err_out: u8[>..]&,
 ) -> i64 {
+    if temporary {
+        let idx = rt_find_worker(name);
+        if idx >= 0 && !g_rt.workers[idx].temporary {
+            err_out.append("cannot replace a permanent worker with a temporary deployment");
+            return ERR_CONFLICT;
+        }
+    }
     var dep_id: u8[>..] = [];
     let exp_ms = if temporary { now_unix_ms() + 3600000 } else { 0 };
     // Compile and initialize before changing either active deployment pointer.
@@ -1498,6 +1542,10 @@ fn rt_rollback(name: const u8[:], dep_id: const u8[:], err_out: u8[>..]&) -> i64
     let temp = sql_cell_i64(res, 0, 7) != 0;
     var exp: i64 = 0;
     if !sql_cell_is_null(res, 0, 8) { exp = sql_cell_i64(res, 0, 8); }
+    if temp && exp <= now_unix_ms() {
+        err_out.append("expired temporary deployment cannot be rolled back");
+        return ERR_CONFLICT;
+    }
     var candidate = WorkerEntry {};
     if !rt_prepare_worker(
         candidate,

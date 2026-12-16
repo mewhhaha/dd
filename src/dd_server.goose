@@ -1307,6 +1307,7 @@ fn main() {
         return;
     }
     rt_restore_from_storage();
+    rt_expire_temporary_workers();
     init_fetches();
 
     g_srv.public_listener = tcp::listen(g_srv.bind_public[..]);
@@ -1367,6 +1368,7 @@ fn main() {
             wait_ms = min(wait_ms, max(0, (g_srv.drain_deadline - clock_ns()) / 1000000));
         }
         let n = tcp::wait(poll, wait_ms);
+        rt_expire_temporary_workers();
         if process::interrupted() { break; }
         if n < 0 { write_stderr("poll failed\n"); break; }
         for i in poll.handles.len {

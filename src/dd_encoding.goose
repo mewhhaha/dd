@@ -129,6 +129,14 @@ fn prepare_buffered(cidx: i64, choice: EncodingChoice, status: i64, headers: con
     }
     var vary = false;
     let codec = choose_encoding(choice, status, headers, vary);
+    if head && body.len == 0 && codec > 0 && choice.required && g_encoding.enabled {
+        // There is no representation to compress. Do not report the size
+        // of a compressed empty frame for a stream of unknown length.
+        var fields: u8[>..] = [];
+        encoding_headers(headers, codec, vary, fields);
+        http_write_response(status, "", fields[..], body, true, keep, wire);
+        return false;
+    }
     if codec > 0 && (body.len >= ENCODE_MIN || choice.required) &&
         g_encoding.buffered + headers.len + body.len <= ENCODE_BYTES && reserve_encoding() {
         var job = EncodeJob { conn: cidx, handle: g_pool.conns[cidx].handle, codec: codec,

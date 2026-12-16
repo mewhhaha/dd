@@ -382,6 +382,15 @@ fn ctrl_save_deployment(
     return true;
 }
 
+// Only remove pointers whose current deployment has expired. Keep history
+// and never clear a replacement published under the same worker name.
+fn ctrl_expire_deployments(st: DdStorage&, now: i64) -> bool {
+    var p = SqlParams {};
+    sqlp_reset(p);
+    sqlp_i64(p, now);
+    return dd_db_exec(st.control_db, "DELETE FROM active_deployments WHERE EXISTS (SELECT 1 FROM deployments d WHERE d.deployment_id = active_deployments.deployment_id AND d.worker_name = active_deployments.worker_name AND d.temporary = 1 AND d.expires_at_ms <= ?)", sqlp_finish(p)) >= 0;
+}
+
 fn ctrl_undeploy(st: DdStorage&, worker: const u8[:]) -> i64 {
     var p = SqlParams {};
     sqlp_reset(p);

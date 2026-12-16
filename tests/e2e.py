@@ -717,6 +717,132 @@ export default {async fetch(r, env) {
             raise AssertionError(f"no outbox entries for {name}")
 
 
+def check_temporary_deployments(cli, directory, private, token, public, start_server, wait_ready):
+    data = directory / "temporary"
+    worker = directory / "temporary.js"
+    worker.write_text('export default {fetch() {return new Response("live")}}')
+
+    def deploy(name, *flags):
+        result = run_cli(cli, private, token, ["deploy", name, str(worker), "--public", *flags])
+        return json.loads(result.stdout)["deployment_id"]
+
+    def status(name):
+        return http_req(public, "GET", "/", {"Host": name + ".example.com"})[0]
+
+    proc = start_server(data)
+    try:
+        wait_ready(proc)
+        for name in ("stale", "live", "renew", "permanent"):
+            deploy(name, "--temporary")
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+    # Move the deadlines in the stopped fixture instead of waiting an hour.
+    with closing(sqlite3.connect(data / "control.db")) as db, db:
+        deadline = int(time.time() * 1000) + 3000
+        db.execute("UPDATE deployments SET expires_at_ms = CASE WHEN worker_name='stale' THEN 1 ELSE ? END",
+                   (deadline,))
+        expired_id = db.execute("SELECT deployment_id FROM deployments WHERE worker_name='live'").fetchone()[0]
+
+    proc = start_server(data)
+    try:
+        wait_ready(proc)
+        assert status("stale") == 404 and status("live") == 200
+        renewed = deploy("renew", "--temporary")
+        permanent = deploy("permanent")
+        rejected = run_cli(cli, private, token, ["deploy", "permanent", str(worker), "--temporary"],
+                           expect_ok=False)
+        assert rejected.returncode and json.loads(rejected.stdout)["code"] == "conflict", rejected
+        # The idle event loop must clear the pointer without a request to the expired worker.
+        with closing(sqlite3.connect(data / "control.db")) as db:
+            while True:
+                active = dict(db.execute("SELECT worker_name, deployment_id FROM active_deployments"))
+                if "live" not in active:
+                    break
+                assert time.time() < deadline / 1000 + 3, active
+                time.sleep(0.05)
+            assert active == {"renew": renewed, "permanent": permanent}, active
+        assert status("live") == 404
+        assert status("renew") == 200 and status("permanent") == 200
+        rollback = run_cli(cli, private, token, ["rollback", "live", expired_id], expect_ok=False)
+        assert rollback.returncode and json.loads(rollback.stdout)["code"] == "conflict", rollback
+        assert status("live") == 404
+    finally:
+        proc.terminate()
+        proc.wait(timeout=5)
+
+
+def check_http_bodies(cli, directory, private, token, public):
+    worker = directory / "bodies.js"
+    worker.write_text("""
+export default {async fetch(r) {
+  const path = new URL(r.url).pathname;
+  if (path === "/stream") return new Response(new ReadableStream({}), {headers: {"content-type": "text/plain"}});
+  if (path === "/explicit") return new Response(null, {headers: {"content-length": "123"}});
+  if (path === "/small") return new Response("héllo");
+  if (path === "/empty") return new Response("");
+  if (path === "/large") return new Response("response text ".repeat(2048));
+  if (path === "/response") {
+    const params = new URLSearchParams("intent=checkout&email=a%2Bb%40example.com");
+    const fields = await new Response(params).formData();
+    const parts = new FormData();
+    parts.append("x", "first");
+    parts.append("x", "second");
+    parts.append("file", new File([new Uint8Array([0,255,1])], "a;b.bin"));
+    const data = await new Response(parts).formData();
+    return Response.json([fields.get("email"), data.getAll("x"), data.get("file").name,
+                          Array.from(await data.get("file").bytes())]);
+  }
+  let form;
+  try { form = await r.formData(); }
+  catch (e) { return Response.json([e.name, r.bodyUsed], {status: 400}); }
+  let second;
+  try { await r.text(); } catch (e) { second = e.name; }
+  const file = form.get("file");
+  return Response.json([form.get("intent"), form.getAll("slug"), r.bodyUsed, second,
+    file ? [file instanceof File, file.name, file.type, Array.from(await file.bytes())] : null]);
+}};
+""")
+    run_cli(cli, private, token, ["deploy", "bodies", str(worker), "--public"])
+    host = {"Host": "bodies.example.com"}
+    for path, codec in [("/small", "identity"), ("/large", "gzip")]:
+        headers = {**host, "Accept-Encoding": codec}
+        st, get_headers, data = http_req(public, "GET", path, headers)
+        assert st == 200 and data
+        st, head, body = http_req(public, "HEAD", path, headers)
+        assert st == 200 and not body and int(head["content-length"]) == len(data), head
+        assert head.get("content-encoding") == get_headers.get("content-encoding")
+    st, headers, body = http_req(public, "HEAD", "/empty", host)
+    assert st == 200 and not body and headers["content-length"] == "0", headers
+    st, headers, body = http_req(public, "HEAD", "/explicit", host)
+    assert st == 200 and not body and headers["content-length"] == "123", headers
+    for codec in ("identity", "gzip, identity;q=0"):
+        st, headers, body = http_req(public, "HEAD", "/stream", {**host, "Accept-Encoding": codec})
+        assert st == 200 and not body and "content-length" not in headers, headers
+
+    def post(media, data):
+        st, _, body = http_req(public, "POST", "/", {**host, "Content-Type": media}, data)
+        return st, json.loads(body)
+
+    result = post("application/x-www-form-urlencoded; charset=UTF-8",
+                  b"intent=add+to+cart&slug=tea%2Bmilk&slug=%E2%82%AC")
+    assert result == (200, ["add to cart", ["tea+milk", "€"], True, "TypeError", None]), result
+    media = 'multipart/form-data; boundary="part"'
+    payload = b"\xff\x00\r\n--part-extra\r\n\x80"
+    data = (b'--part\r\nContent-Disposition: form-data; name="intent"\r\n\r\ncheckout\r\n'
+            b'--part\r\ncontent-disposition: form-data; name="slug"\r\n\r\ncaf\xc3\xa9\r\n'
+            b'--part\r\nContent-Disposition: form-data; name="file"; filename="a;b.bin"\r\n'
+            b'Content-Type: application/octet-stream\r\n\r\n' + payload + b'\r\n--part--\r\n')
+    result = post(media, data)
+    assert result == (200, ["checkout", ["café"], True, "TypeError",
+                            [True, "a;b.bin", "application/octet-stream", list(payload)]]), result
+    for invalid, data in [(media, data[:-10]), ("multipart/form-data", data), ("text/plain", b"x=1")]:
+        assert post(invalid, data) == (400, ["TypeError", True])
+    st, _, body = http_req(public, "GET", "/response", host)
+    assert st == 200 and json.loads(body) == ["a+b@example.com", ["first", "second"], "a;b.bin", [0, 255, 1]], body
+
+
 def check_web_apis(cli, directory, private, token, public):
     urls = directory / "url-params.js"
     urls.write_text("""
@@ -1422,6 +1548,7 @@ def main() -> None:
                 raise RuntimeError(f"dd_server exited during startup with status {proc.returncode}")
             raise RuntimeError(f"dd_server startup exceeded {timeout}s")
 
+        check_temporary_deployments(args.cli, tmp_path, priv_url, admin_token, pub_port, start_server, wait_ready)
         proc = start_server(data_dir)
         try:
             wait_ready(proc)
@@ -1462,6 +1589,7 @@ def main() -> None:
             print("PASS 2/10: CLI deploy/invoke + public Host routing (hello, router)")
 
             check_web_apis(args.cli, tmp_path, priv_url, admin_token, pub_port)
+            check_http_bodies(args.cli, tmp_path, priv_url, admin_token, pub_port)
             check_storage_values(args.cli, tmp_path, priv_url, admin_token, pub_port, data_dir)
             check_storage_views(args.cli, tmp_path, priv_url, admin_token, pub_port)
             check_memory_effects(args.cli, tmp_path, priv_url, admin_token, pub_port, data_dir)

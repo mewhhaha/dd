@@ -426,7 +426,9 @@ fn http_write_response(
         out.append("\r\n");
     }
     let no_body = http_status_forbids_body(status);
-    if !has_cl && !no_body {
+    // HEAD may have no buffered representation (for example a stream).
+    // Only synthesize a length when there are bytes to measure.
+    if !has_cl && !no_body && (!is_head || body.len > 0) {
         out.append("content-length: ");
         format_int(out, body.len);
         out.append("\r\n");

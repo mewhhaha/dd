@@ -991,6 +991,90 @@
     return { bytes: utf8Encode(String(body)), stream: null };
   }
 
+  // Split parameters only outside quoted strings (filenames can contain
+  // semicolons). Quoted pairs escape the next character.
+  function formParameter(header, key) {
+    let pos = header.indexOf(";");
+    while (pos >= 0) {
+      const start = pos + 1;
+      let quoted = false;
+      pos = start;
+      while (pos < header.length) {
+        const c = header[pos];
+        if (!quoted && c === ";") break;
+        if (quoted && c === "\\") pos++;
+        else if (c === '"') quoted = !quoted;
+        pos++;
+      }
+      const item = header.slice(start, pos);
+      const eq = item.indexOf("=");
+      if (eq > 0 && item.slice(0, eq).trim().toLowerCase() === key) {
+        const value = item.slice(eq + 1).trim();
+        if (!value.startsWith('"')) return value;
+        if (quoted || !value.endsWith('"')) throw new TypeError("Invalid quoted form parameter");
+        return value.slice(1, -1).replace(/\\(.)/g, "$1");
+      }
+      if (pos >= header.length) break;
+    }
+    return null;
+  }
+
+  function parseFormData(type, bytes) {
+    const form = new FormData();
+    const media = type.split(";")[0].trim().toLowerCase();
+    if (media === "application/x-www-form-urlencoded") {
+      // Preserve a literal leading '?' in the first field name.
+      const fields = new URLSearchParams("?" + utf8Decode(bytes));
+      fields.forEach((value, name) => form.append(name, value));
+      return form;
+    }
+    if (media !== "multipart/form-data") throw new TypeError("Expected a form data body");
+    const boundary = formParameter(type, "boundary");
+    if (!boundary || /[\r\n]/.test(boundary)) throw new TypeError("Invalid multipart boundary");
+
+    // Latin-1 gives one code unit per byte. Search for delimiter lines in
+    // this string, but decode only headers and text fields as UTF-8.
+    const wire = asciiBytesToString(bytes);
+    const marker = "--" + boundary;
+    function delimiter(start) {
+      let at = start;
+      while ((at = wire.indexOf(marker, at)) >= 0) {
+        const end = at + marker.length;
+        if ((at === 0 || wire.slice(at - 2, at) === "\r\n") &&
+            (wire.slice(end, end + 2) === "\r\n" ||
+             (wire.slice(end, end + 2) === "--" &&
+              (end + 2 === wire.length || wire.slice(end + 2, end + 4) === "\r\n")))) return at;
+        at++;
+      }
+      throw new TypeError("Missing multipart delimiter");
+    }
+    let at = delimiter(0);
+    while (true) {
+      const lineEnd = at + marker.length;
+      if (wire.slice(lineEnd, lineEnd + 2) === "--") return form;
+      const start = lineEnd + 2;
+      at = delimiter(start);
+      const split = wire.indexOf("\r\n\r\n", start);
+      if (split < start || split + 4 > at - 2) throw new TypeError("Malformed multipart body");
+      let disposition = "";
+      let contentType = "text/plain";
+      for (const header of utf8Decode(bytes.subarray(start, split)).split("\r\n")) {
+        const colon = header.indexOf(":");
+        if (colon < 1) throw new TypeError("Invalid multipart header");
+        const key = header.slice(0, colon).trim().toLowerCase();
+        if (key === "content-disposition") disposition = header.slice(colon + 1).trim();
+        if (key === "content-type") contentType = header.slice(colon + 1).trim();
+      }
+      const name = formParameter(disposition, "name");
+      if (name === null || disposition.split(";")[0].trim().toLowerCase() !== "form-data") {
+        throw new TypeError("Invalid form data disposition");
+      }
+      const filename = formParameter(disposition, "filename");
+      const data = bytes.subarray(split + 4, at - 2);
+      form.append(name, filename === null ? utf8Decode(data) : new File([data], filename, { type: contentType }));
+    }
+  }
+
   class BodyMixin {
     constructor(bytes, stream) {
       this._bodyBytes = bytes;
@@ -1019,6 +1103,10 @@
     async bytes() { return (await this._consumeBytes()).slice(); }
     async text() { return utf8Decode(await this._consumeBytes()); }
     async json() { return JSON.parse(await this.text()); }
+    async formData() {
+      const type = this.headers.get("content-type") || "";
+      return parseFormData(type, await this._consumeBytes());
+    }
     async blob() {
       const b = await this._consumeBytes();
       const ct = this.headers ? (this.headers.get("content-type") || "") : "";
@@ -2152,6 +2240,8 @@
       signal: st.abortController.signal,
     });
 
+    const head = method === "HEAD";
+    const acceptEncoding = head && !devMode && request.headers.get("accept-encoding");
     st.request = request;
     const waitList = [];
     const ctx = {
@@ -2167,16 +2257,24 @@
       .then(async (resp) => {
         if (st.cancelled) return;
         if (!(resp instanceof Response)) throw new TypeError("Worker fetch() must return a Response");
-        const isNull = NULL_BODY_STATUSES.has(resp.status) || method === "HEAD";
-        const isStreaming = !isNull && resp._bodyStream instanceof ReadableStream && !resp._wsHandle;
+        const isNull = NULL_BODY_STATUSES.has(resp.status);
+        const isStreaming = !head && !isNull && resp._bodyStream instanceof ReadableStream && !resp._wsHandle;
         if (!isStreaming) {
-          const respBytes = isNull ? new Uint8Array(0) : await resp._consumeBytes();
+          // HEAD normally needs only the length. Pass buffered bytes when
+          // the host may compress them, but never drain a stream to measure it.
+          const measureEncoded = acceptEncoding && acceptEncoding !== "identity";
+          const respBytes = isNull || head ? (measureEncoded && resp._bodyBytes || new Uint8Array(0))
+            : await resp._consumeBytes();
           if (waitList.length > 0) await Promise.all(waitList);
           if (!st.cancelled) {
+            const headers = resp.headers._toPairs();
+            if (head && !isNull && resp._bodyBytes && !resp.headers.has("content-length")) {
+              headers.push(["content-length", String(resp._bodyBytes.byteLength)]);
+            }
             bridge(devMode ? 21 : 20, streamId, JSON.stringify({
               streaming: false,
               status: resp.status,
-              headers: resp.headers._toPairs(),
+              headers,
               body_b64: bytesToBase64(respBytes),
               ws_handle: resp._wsHandle || "",
             }), "", "");
