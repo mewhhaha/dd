@@ -9,7 +9,7 @@ flowchart LR
   Loop -->|shard batch| Pool[Goose SQLite workers]
   Pool -->|full sync| DB[SQLite]
   Pool -->|completion| Loop
-  Loop -->|one pull at a time| JS[Default JS realm]
+  Loop -->|one pull at a time| JS[Default JS isolate pool]
   JS -->|outbound request| Transfers[Goose HTTP workers]
   Transfers -->|completion| Loop
   Loop -->|ready sockets| TCP[POSIX poll]
@@ -102,7 +102,7 @@ When a callback starts with `get` or `delete`, one SQLite statement reads the en
 
 For a partial snapshot the host keeps the reservation until the callback finishes. The adapter fetches additional keys or matching prefixes on demand and checks the original revision on each lookup. Staged puts and deletes take precedence over fetched rows. A list without a prefix still loads the whole entity. Scriptw passes the parsed mutation array directly to the commit transaction.
 
-A successful transaction can accept a socket, send text or binary frames, or close sockets in the same room. The event loop applies these actions only after commit and skips them on idempotent replay. Upgrades and socket events use the synchronous lane. Frame type 1 carries a binding, entity and event to `wake(event, env)`. Ordinary HTTP frames always use type 0. Open connections and pending socket actions live in the server process.
+A successful transaction can accept a socket, send text or binary frames, or close sockets in the same room. The event loop applies these actions only after commit and skips them on idempotent replay. Scriptw upgrades use the synchronous lane. Production wake events use the same scheduler, storage queues and execution permits as direct Scriptw requests. Frame type 1 carries a binding, entity and event to `wake(event, env)`. Ordinary HTTP frames always use type 0. Open connections and pending socket actions live in the server process.
 
 [Timers](../src/dd_scriptw_timers.js) run after promise jobs when `fetch` or a `waitUntil` task is pending. The scheduler parks a delayed invocation until its monotonic wake time or deadline. With no deadline, the scheduler permits up to 30 seconds of cumulative sleep. Other lanes can run during the wait. The synchronous lane rejects positive delays. A UUID request draws random bytes locally on the guest thread and prevents result reuse.
 
@@ -151,13 +151,23 @@ First use of a shard still opens the database and restores its floor on the serv
 
 #### Default JavaScript runtime
 
-[The worker host](../src/dd_worker.goose) creates a realm for each deployment in one Goose VM. Each realm has its own global object, web API constructors, module state, private dispatch hooks and outbound rules. Shared native built-ins are read-only, so workers that patch their prototypes need to use local wrappers. Realms share a process and heap. JavaScript service calls serialize the request and response, and the target builds its own bindings and task list. Replacement retires the old realm once its streams, service calls and transfers finish.
+[The isolate pool](../src/dd_isolates.goose) assigns one Goose thread to each warm deployment. Each thread constructs its own VM, native prototypes, module graph, timers, job queue and garbage collector. Threads share a process. A process crash still affects every worker. Up to eight isolates can run concurrently. A single isolate runs one JavaScript turn at a time.
 
-[Production HTTP](../src/dd_js_http.goose) runs the handler and resumes it on transfer completion or timer expiry. A streamed response gets one read after the previous chunk has passed through compression and drained from the socket. Concurrent readers of a tee share one upstream pull. Production request bodies and outbound HTTP responses are buffered. Module initialization and WebSocket callbacks still have synchronous callers. The event loop waits for outstanding SQLite batches to return shared connections before resuming JavaScript that may access storage.
+The event loop owns sockets, host policy and SQLite connections. Queues carry copied bytes, IDs and numbers. JavaScript service calls serialize the request, start a separate task in the target VM and deliver the result to the original promise. The host checks a unique instance ID before delivering a network completion. An old completion cannot enter a replacement heap. A synchronous host operation can wait for an outstanding SQLite batch to finish.
+
+Deployment waits for validation. When all slots are occupied, the least recently used idle isolate can be evicted. Active streams, service calls, wake callbacks and outbound transfers hold their slots. A request to an evicted deployment waits for module initialization in the new VM. Requests that need a slot when all slots are busy can fail. A WebSocket connection alone does not pin the heap. Store room data in Memory.
+
+[Production HTTP](../src/dd_js_http.goose) schedules both ordinary fetches and default JavaScript WebSocket upgrades. The server buffers the handshake and any early frames until the handler returns the accepted handle. A streamed response gets one read after the previous chunk has passed through compression and drained from the socket. Concurrent readers of a tee share one upstream pull. Production request bodies and outbound HTTP responses are buffered.
+
+[Wake scheduling](../src/dd_wakes.goose) orders events by worker, binding and entity across connections. The queue holds at most 64 events per room, 512 in total and 16 MiB of serialized events. Overload closes the sending socket with code 1013. A failed or expired callback closes its socket with 1011. A default JavaScript wake timeout discards the isolate and rejects late host calls. Other in-flight requests in that isolate can fail. DD leaves committed transactions intact and does not replay the event. The development transport uses the asynchronous default JavaScript path. Scriptw wake events in development still use the synchronous adapter.
 
 Each VM turn gets ten million work units, including microtasks and optimized loops. A pending production fetch has 30 seconds to produce response headers. A stream can continue after that. The work budget cannot interrupt a native function in progress.
 
-[Outbound transfers](../src/dd_outbound.goose) use four threads with at most 16 requests queued or running. The host checks the destination parsed by libcurl before every transfer. Automatic redirects are disabled in libcurl so each redirect passes through the same check. A completion carries the initiating realm and request ID back to the event loop.
+The VM checks an estimate of heap use periodically during execution, before allocating JavaScript ArrayBuffers and at turn boundaries. It accounts for object, element, property, environment, text, byte, code and map storage. It can discard an over-budget isolate. Allocator capacity, native memory and transient copies can exceed the estimate. Use process-level limits when a hard memory ceiling is required.
+
+The private `/metrics` endpoint exposes `dd_js_heap_bytes` and cumulative `dd_js_gc_nanoseconds` per resident worker. These gauges reset on replacement. `dd_js_evictions_total` counts slot replacements under pressure. `dd_ws_pending` includes queued and running callbacks.
+
+[Outbound transfers](../src/dd_outbound.goose) use four threads with at most 16 requests queued or running. The host checks the destination parsed by libcurl before every transfer. Automatic redirects are disabled in libcurl so each redirect passes through the same check. A completion carries the initiating instance and request ID back to the event loop.
 
 - Supports ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`), service bindings to JS, Scriptw and pure Wasm workers, static assets with `_headers` glob rules, `ctx.waitUntil`, WebCrypto (`src/platform/crypto.goose`), and native AOT-accelerated UTF-8/Base64/TypedArray linear buffer ops.
 - `dd_dev_runtime` implements the `--stdio` NDJSON control protocol and per-worker loopback `127.0.0.1:0` HTTP/WebSocket listeners expected by `packages/dd-vite`, preserving listener ports across hot redeploys and reporting live `DdRuntimeWorkerStats`.

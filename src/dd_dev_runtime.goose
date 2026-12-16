@@ -10,6 +10,7 @@ import dd_crypto;
 import dd_http;
 import dd_storage;
 import dd_worker;
+import dd_isolates;
 import dd_outbound;
 import dd_conn;
 import platform.process;
@@ -269,6 +270,7 @@ fn dev_pump_stream_req(cidx: i64) {
                 }
                 rt_stream_req_chunk(sid, piece[..]);
                 pool_flush_stream_actions(g_dev_pool);
+            pool_flush_ws_actions(g_dev_pool);
                 dev_flush_console_events();
             } else if st == 2 {
                 if raw_len < 2 { break; }
@@ -290,6 +292,7 @@ fn dev_pump_stream_req(cidx: i64) {
                 g_dev_pool.conns[cidx].stream_chunk_state = 0;
                 rt_stream_req_eof(sid);
                 pool_flush_stream_actions(g_dev_pool);
+            pool_flush_ws_actions(g_dev_pool);
                 dev_flush_console_events();
                 break;
             }
@@ -326,7 +329,11 @@ fn dev_process_conn(cidx: i64) {
         let widx = g_dev_pool.conns[cidx].role - 100;
         let valid_w = widx >= 0 && widx < g_rt.workers.len && g_rt.workers[widx].active;
         let is_ws = http_is_websocket_upgrade(req);
-        if valid_w && !is_ws && !g_rt.workers[widx].is_wasm {
+        if valid_w && !g_rt.workers[widx].is_wasm {
+            if is_ws && g_dev_pool.conns[cidx].upgrade < 0 && !pool_begin_upgrade(g_dev_pool, cidx, req) {
+                pool_close_conn(g_dev_pool, cidx);
+                return;
+            }
             // Full-duplex streaming path for JS workers in dev mode!
             var full_url: u8[>..] = [];
             if !http_req_header(req, "x-dd-dev-request-url", full_url) || ascii_trim(full_url[..]).len == 0 {
@@ -350,6 +357,7 @@ fn dev_process_conn(cidx: i64) {
                 g_dev_pool.conns[cidx].stream_keep_alive = req.keep_alive;
                 g_dev_pool.conns[cidx].stream_is_head = req.method[..] == "HEAD";
                 pool_flush_stream_actions(g_dev_pool);
+            pool_flush_ws_actions(g_dev_pool);
                 dev_flush_console_events();
                 dev_pump_stream_req(cidx);
                 break;
@@ -381,6 +389,7 @@ fn dev_process_conn(cidx: i64) {
             g_dev_pool.conns[cidx].stream_keep_alive = req.keep_alive;
             g_dev_pool.conns[cidx].stream_is_head = req.method[..] == "HEAD";
             pool_flush_stream_actions(g_dev_pool);
+            pool_flush_ws_actions(g_dev_pool);
             dev_flush_console_events();
             if g_dev_pool.conns[cidx].mode == CONN_STREAM { break; }
             continue;
@@ -468,12 +477,14 @@ fn main() {
     loop {
         if g_dev_should_exit || process::interrupted() { break; }
         tcp::reset(poll);
+        let completion = tcp::completion_fd();
+        tcp::watch(poll, completion, false);
         tcp::watch(poll, 0, false);
         for w in g_rt.workers {
             if w.active && w.listener_handle >= 0 { tcp::watch(poll, w.listener_handle, false); }
         }
         pool_watch(g_dev_pool, poll);
-        let poll_ms: i64 = if g_rt.active_streams > 0 { 5 } else { 100 };
+        let poll_ms: i64 = if g_rt.active_streams > 0 || js_pending() { 5 } else { 100 };
         let n = tcp::wait(poll, poll_ms);
         if process::interrupted() { break; }
         if n < 0 { write_stderr("poll failed\n"); break; }
@@ -481,6 +492,7 @@ fn main() {
             let flags = tcp::ready(poll, i);
             if flags == 0 { continue; }
             let h = poll.handles[i];
+            if h == completion { let _fd = tcp::completion_fd(); continue; }
             if h == 0 {
                 // stdin readable or EOF
                 var eof = false;
@@ -537,9 +549,10 @@ fn main() {
                 }
             }
         }
-        if g_rt.active_streams > 0 || transfer_count > 0 {
+        if g_rt.active_streams > 0 || js_pending() {
             rt_tick_streams();
             pool_flush_stream_actions(g_dev_pool);
+            pool_flush_ws_actions(g_dev_pool);
             dev_flush_console_events();
         }
     }
@@ -549,6 +562,7 @@ fn main() {
             tcp::close(g_rt.workers[i].listener_handle);
         }
     }
+    js_shutdown();
     stop_transfers();
     script_shutdown();
     storage_close(g_storage);

@@ -2100,6 +2100,10 @@ recursive fn run(es: Es&, floor: i64) -> i64 {
         // A depleted turn must leave the interpreter even when the
         // program catches ordinary exceptions. Restore the caller's frame.
         if es.fuel >= 0 {
+            if es.heap_limit > 0 && (es.fuel & 1023) == 0 && js_heap_bytes(es) > es.heap_limit {
+                es.heap_exceeded = true;
+                es.fuel = 0;
+            }
             if es.fuel == 0 {
                 es.exc = v_str(atom(es, "worker execution budget exhausted"));
                 let fr = es.frames[floor];

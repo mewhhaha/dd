@@ -310,11 +310,6 @@ struct PaintSample { mark: i64 = 0, signature: u64 = 0, changed: bool = false }
 struct SeedProp { key: i64, v: Val, flags: i32, getter: i32, setter: i32 }
 struct SeedEntry { key: Val, v: Val }
 struct Realm {
-    rules_off: i64 = 0,
-    rules_len: i64 = 0,
-    transfers: i64 = 0,
-    users: i64 = 0,
-    retiring: bool = false,
     embedded: bool = false,
     trace_nodes: i32 = 0,
     damage_mark: i64 = 0,
@@ -546,6 +541,8 @@ struct HostTimer { id: i64, due: i64, fn_v: Val, interval: i64, live: bool, real
 
 root struct Es {
     fuel: i64 = -1,
+    heap_limit: i64 = 0,
+    heap_exceeded: bool = false,
     units: u16[>..] = [],
     recent_text: i64[>..] = [],
     strs: Str[>..] = [], rooms: Room[>..] = [],
@@ -2279,4 +2276,11 @@ fn env_copy(es: Es&, e: i64) -> i64 {
     for i in src.len { es.env_vals.push(es.env_vals[src.start + i]); }
     es.envs.push(Env { parent: src.parent, start: start, len: src.len });
     return id;
+}
+
+// Logical bytes in the JS heap, independent of the allocator's spare capacity.
+fn js_heap_bytes(es: const Es&) -> i64 {
+    return es.objs.len * 96 + es.props.len * 40 + es.els.len * 16 + es.env_vals.len * 16 +
+        es.envs.len * 32 + es.units.len * 2 + es.bytes.len + es.ipix.len +
+        es.src.len + es.code.len + es.consts.len * 16 + es.mapents.len * 48;
 }

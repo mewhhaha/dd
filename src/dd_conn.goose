@@ -26,6 +26,8 @@ struct ConnEntry {
     fetch_deferred: bool = false,
     eof: bool = false,
     stream_id: i64 = 0,
+    upgrade: i64 = -1,
+    upgrade_close: bool = false,
     stream_req_chunked: bool = false,
     stream_req_done: bool = false,
     stream_chunk_state: i64 = 0, // 0 = size line, 1 = chunk data, 2 = trailing CRLF, 3 = final CRLF/trailers
@@ -149,10 +151,52 @@ fn pool_find_by_handle(p: const ConnPool&, handle: i64) -> i64 {
     return -1;
 }
 
+// Keep the handshake and any early frames together until fetch returns
+// the accepted handle. A failed upgrade must never write partial frames.
+fn pool_begin_upgrade(p: ConnPool&, idx: i64, req: const HttpRequest&) -> bool {
+    var wire: u8[>..] = [];
+    if !ws_write_handshake_response(req, wire) { return false; }
+    let slot = pool_alloc_slot(p, 256);
+    pool_slot_append(p, slot, wire[..]);
+    p.conns[idx].upgrade = slot;
+    return true;
+}
+
+fn pool_discard_upgrade(p: ConnPool&, idx: i64) {
+    let c = p.conns[idx];
+    if c.upgrade < 0 { return; }
+    pool_free_slot(p, c.upgrade);
+    p.conns[idx].upgrade = -1;
+    p.conns[idx].upgrade_close = false;
+    for s, i in g_rt.ws_sessions {
+        if s.conn_handle == c.handle { g_rt.ws_sessions[i].open = false; }
+    }
+}
+
+fn pool_finish_upgrade(p: ConnPool&, idx: i64, handle: const u8[:]) {
+    let c = p.conns[idx];
+    var accepted = false;
+    for s in g_rt.ws_sessions {
+        if s.conn_handle == c.handle && g_rt.ws_buf[s.id_off..s.id_off+s.id_len] == handle { accepted = true; break; }
+    }
+    if !accepted || c.upgrade < 0 { pool_close_conn(p, idx); return; }
+    var wire: u8[>..] = [];
+    wire.append(pool_slot_slice(p, c.upgrade));
+    pool_free_slot(p, c.upgrade);
+    p.conns[idx].upgrade = -1;
+    p.conns[idx].stream_id = 0;
+    p.conns[idx].mode = CONN_WS;
+    p.conns[idx].close_after_write = c.upgrade_close;
+    pool_queue_write(p, idx, wire[..]);
+    pool_flush_write(p, idx);
+    if p.conns[idx].active && p.slots[c.in_slot].len > 0 { pool_pump_ws_frames(p, idx); }
+}
+
 fn pool_close_conn(p: ConnPool&, idx: i64) {
     if idx < 0 || idx >= p.conns.len { return; }
     if !p.conns[idx].active { return; }
     let h = p.conns[idx].handle;
+    pool_discard_upgrade(p, idx);
     let was_ws = p.conns[idx].mode == CONN_WS;
     let old_sid = p.conns[idx].stream_id;
     tcp::close(h);
@@ -217,17 +261,18 @@ fn pool_flush_ws_actions(p: ConnPool&) {
         if cidx < 0 { continue; }
         let data = g_rt.ws_out_buf[act.data_off..act.data_off + act.data_len];
         var frame: u8[>..] = [];
-        if act.kind == 1 {
-            ws_encode_frame(WS_OP_TEXT, data, frame);
-            pool_queue_write(p, cidx, frame[..]);
-        } else if act.kind == 2 {
-            ws_encode_frame(WS_OP_BINARY, data, frame);
-            pool_queue_write(p, cidx, frame[..]);
-        } else if act.kind == 3 {
-            ws_encode_close(act.code, data, frame);
-            pool_queue_write(p, cidx, frame[..]);
-            p.conns[cidx].close_after_write = true;
+        if act.kind == 1 { ws_encode_frame(WS_OP_TEXT, data, frame); }
+        else if act.kind == 2 { ws_encode_frame(WS_OP_BINARY, data, frame); }
+        else if act.kind == 3 { ws_encode_close(act.code, data, frame); }
+        let upgrade = p.conns[cidx].upgrade;
+        if upgrade >= 0 {
+            pool_slot_append(p, upgrade, frame[..]);
+            if act.kind == 3 { p.conns[cidx].upgrade_close = true; }
+            continue;
         }
+        if p.conns[cidx].mode != CONN_WS { continue; }
+        pool_queue_write(p, cidx, frame[..]);
+        if act.kind == 3 { p.conns[cidx].close_after_write = true; }
         pool_flush_write(p, cidx);
     }
     g_rt.ws_out.clear();
@@ -259,6 +304,16 @@ fn pool_flush_stream_actions(p: ConnPool&) {
             var status: i64 = 200;
             let stn = json::member(root, "status");
             if stn { let n, ok = json::as_i64(stn); if ok { status = n; } }
+            if status == 101 {
+                let hn = json::member(root, "ws_handle");
+                if hn {
+                    let handle, valid = json::as_string(hn);
+                    if valid { pool_finish_upgrade(p, cidx, handle); continue; }
+                }
+                pool_close_conn(p, cidx);
+                continue;
+            }
+            pool_discard_upgrade(p, cidx);
             var streaming = false;
             let smn = json::member(root, "streaming");
             if smn { let b, ok = json::as_bool(smn); if ok { streaming = b; } }
@@ -323,6 +378,7 @@ fn pool_flush_stream_actions(p: ConnPool&) {
             pool_flush_write(p, cidx);
         } else if act.kind == 4 {
             // Error
+            pool_discard_upgrade(p, cidx);
             let keep = p.conns[cidx].stream_keep_alive;
             let is_head = p.conns[cidx].stream_is_head;
             let started = p.conns[cidx].stream_resp_started;
@@ -386,8 +442,10 @@ fn pool_pump_ws_frames(p: ConnPool&, idx: i64) {
             ws_encode_close(code, reason[..], reply);
             pool_queue_write(p, idx, reply[..]);
             p.conns[idx].close_after_write = true;
-            pool_flush_write(p, idx);
+            // Flushing can close the socket immediately and report 1006.
+            // Queue the peer's close frame first so its code and reason win.
             rt_invoke_ws_wake(h, "socketclose", false, "", code, reason[..]);
+            pool_flush_write(p, idx);
             pool_flush_ws_actions(p);
             break;
         } else if frame.opcode == WS_OP_TEXT {

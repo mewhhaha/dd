@@ -10,6 +10,7 @@ import dd_encoding;
 import dd_conn;
 import dd_worker;
 import dd_storage;
+import dd_wakes;
 import scriptw.host;
 import sqlite.host;
 import platform.tcp;
@@ -25,6 +26,7 @@ const FETCH_WRITE: i64 = 5;
 const FETCH_ENCODING: i64 = 6;
 
 struct FetchJob {
+    wake_id: i64 = 0,
     worker: i64 = -1,
     conn: i64 = -1,
     stream_handle: i64 = -1,
@@ -163,7 +165,15 @@ fn defer_fetch(cidx: i64) {
 
 fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], errors: const u8[:]) {
     let job = g_fetch.jobs[slot];
-    if job.stream_handle < 0 && executor::expired(job.deadline) {
+    if job.wake_id > 0 {
+        let w = g_rt.workers[job.worker];
+        let name = g_rt.str_buf[w.name_off..w.name_off+w.name_len];
+        if logs.len > 0 { record_worker_console(name, "log", logs); }
+        if errors.len > 0 { record_worker_console(name, "error", errors); }
+        if executor::expired(job.deadline) { wake_done(job.wake_id, "WebSocket wake deadline exceeded"); }
+        else if op == -2 || op == 5 { wake_done(job.wake_id, ""); }
+        else { wake_done(job.wake_id, "Scriptw wake failed"); }
+    } else if job.stream_handle < 0 && executor::expired(job.deadline) {
         var response: u8[>..] = [];
         http_write_response(504, "Gateway Timeout", "", "Scriptw deadline exceeded", job.head, job.keep, response);
         if !job.keep { g_pool.conns[job.conn].close_after_write = true; }
@@ -186,6 +196,7 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
     g_fetch.input_bytes -= job.request_bytes;
     let scratch = SCRIPTW_SLOTS + slot;
     pool_slot_consume(g_pending, scratch, g_pending.slots[scratch].len);
+    if job.wake_id > 0 { return; }
     let conn = g_pool.conns[job.conn];
     if job.stream_handle >= 0 && conn.handle != job.stream_handle { return; }
     if conn.encoding_pending { return; }
@@ -265,9 +276,27 @@ fn admit_fetch(cidx: i64, worker: i64, head: bool, keep: bool, size: i64) -> i64
             }
         }
     }
-    g_pool.conns[cidx].fetch_pending = true;
+    if cidx >= 0 { g_pool.conns[cidx].fetch_pending = true; }
     g_rt.workers[worker].reuse_count += 1;
     return slot;
+}
+
+// Wake frames use the same execution permits, asynchronous Memory
+// operations and real timer suspensions as direct Scriptw requests.
+fn queue_script_wakes() {
+    for job, i in wakes {
+        if fetch_full() { break; }
+        if job.id == 0 || job.script < 0 || job.started { continue; }
+        var input: u8[>..] = [];
+        script_wake_payload(job, input);
+        let slot = admit_fetch(-1, job.script, false, false, input.len);
+        wakes[i].started = true;
+        g_fetch.jobs[slot].wake_id = job.id;
+        let end = g_fetch.jobs[slot].deadline;
+        if end == 0 || end > job.deadline { g_fetch.jobs[slot].deadline = job.deadline; }
+        dd_guest_interrupt(slot, 0);
+        submit_fetch(slot, g_rt.workers[job.script].scriptw_id, input[..], 0);
+    }
 }
 
 fn queue_fetch(cidx: i64, worker: i64, url: const u8[:], req: const HttpRequest&, repeated: bool) {
@@ -372,6 +401,7 @@ fn handle_bridge(slot: i64, op: i64, transfer: StorageToken, a: const u8[:], b: 
     }
     if op < 0 || op == 5 { complete_fetch(slot, op, a, b, c); return; }
     if op == SCRIPTW_STREAM_START || op == SCRIPTW_STREAM_CHUNK {
+        if g_fetch.jobs[slot].wake_id > 0 { submit_fetch(slot, 0, "", -3); return; }
         stream_write(slot, op, a);
         return;
     }

@@ -58,6 +58,18 @@ For a pure Wasm worker, pass its `.wasm` file to the same command (`./out/dd dep
 - Use `asset_excludes` in `deploy-config` for files or directories relative to `assets_dir`. The CLI also skips the entrypoint, deployment config and declared module files.
 - Scoped deployment tokens require permission for each binding, including the target of a service binding. Use `mint-token --any-binding` only when the token should allow all bindings. The token-free development option `--allow-insecure-private-loopback` applies only to private listeners on `127.0.0.1` or `[::1]`.
 
+### JavaScript workers and WebSockets
+
+The default runtime keeps up to eight warm JavaScript workers. Each has a separate Goose thread, heap and garbage collector. Under pressure, the least recently used idle worker gives up its slot. A cold request reruns module initialization. Keep durable state in Memory or KV.
+
+| Environment variable | Default | Effect |
+| --- | --- | --- |
+| `DD_JS_ISOLATES` | `8` | Set the number of resident default JavaScript workers from 1 to 8. |
+| `DD_JS_HEAP_MB` | `128` | Set the estimated JavaScript heap budget per worker in MiB from 8 to 2048. Native allocations and queue storage are separate. |
+| `DD_WS_WAKE_TIMEOUT_MS` | `30000` | Set the WebSocket callback deadline, including time queued, from 1 to 86400000 ms. |
+
+The server delivers WebSocket events in order for each Memory entity. Different rooms can make progress while a handler awaits I/O. If a callback times out, DD closes the affected socket and discards the affected JavaScript isolate. Other requests sharing that isolate can fail. The next request can reload it. See [scheduling and memory accounting](docs/architecture.md#default-javascript-runtime) for limits and metrics.
+
 ### HTTP response compression
 
 `dd_server` automatically negotiates Brotli (`br`), Zstandard (`zstd`), gzip and deflate for worker responses and static assets. It normally compresses text, JSON, XML, SVG and Wasm bodies of at least 1 KiB when the result saves space. Direct JavaScript and Scriptw streams flush after each chunk. Server-sent events, range responses and already encoded bodies pass through unchanged.

@@ -288,6 +288,11 @@ recursive fn native_bytes(es: Es&, id: i64, ab: i64, argc: i64) -> Val, bool {
     let a3 = arg(es, ab, argc, 3);
     let a4 = arg(es, ab, argc, 4);
     if id == 1464 { // buffer(n, proto)
+        if es.heap_limit > 0 && a0.n > (es.heap_limit - js_heap_bytes(es)) as f64 {
+            es.heap_exceeded = true;
+            es.fuel = 0;
+            return v_undef(), false;
+        }
         let o = buffer_new(es, a0.n as! i64, a1.r);
         return v_obj(o), true;
     }

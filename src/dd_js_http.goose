@@ -5,6 +5,7 @@ import os;
 import dd_common;
 import dd_http;
 import dd_worker;
+import dd_isolates;
 import dd_conn;
 import dd_encoding;
 import http_encoding;
@@ -86,6 +87,7 @@ fn end_js_http(i: i64) {
 
 fn fail_js_http(i: i64, message: const u8[:]) {
     let job = js_replies[i];
+    pool_discard_upgrade(g_pool, job.conn);
     if job.started {
         // Never send a successful terminal chunk on a failed response.
         pool_close_conn(g_pool, job.conn);
@@ -108,6 +110,12 @@ fn js_metadata(i: i64, streaming: bool, payload: const u8[:]) {
         return;
     }
     var wire: u8[>..] = [];
+    if status == 101 {
+        release_js(i);
+        pool_finish_upgrade(g_pool, job.conn, handle[..]);
+        return;
+    }
+    pool_discard_upgrade(g_pool, job.conn);
     if !streaming {
         if job.cache >= 0 {
             let key = pool_slot_slice(js_keys, job.cache);
@@ -188,11 +196,11 @@ fn js_wait_ms() -> i64 {
         let conn = g_pool.conns[job.conn];
         if conn.stream_id != job.sid || (job.pull && g_pool.slots[conn.out_slot].len == 0) { return 0; }
     }
-    return if g_rt.active_streams > 0 || transfer_count > 0 { 5 } else { 250 };
+    return if g_rt.active_streams > 0 || js_pending() { 5 } else { 250 };
 }
 
 fn pump_js_http() {
-    if js_replies.len == 0 && g_rt.stream_out.len == 0 && transfer_count == 0 && g_rt.active_streams == 0 && g_rt.cancelled_streams.len == 0 { return; }
+    if js_replies.len == 0 && g_rt.stream_out.len == 0 && transfer_count == 0 && g_rt.active_streams == 0 && g_rt.cancelled_streams.len == 0 && !js_pending() && g_rt.ws_out.len == 0 { return; }
     // An ES continuation can synchronously use any storage shard. Publish
     // completed version floors before resuming it, and yield to any batch
     // that still owns a connection. Timers and suspended Scriptw fetches
@@ -203,6 +211,7 @@ fn pump_js_http() {
         if batch_in_progress() { return; }
     }
     rt_tick_streams();
+    queue_script_wakes();
     var n = js_replies.len;
     while n > 0 {
         n -= 1;

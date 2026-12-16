@@ -137,13 +137,13 @@ def check_encodings(port):
             assert not wire.read(1)
 
 
-def check_websocket(pub_port: int, worker: str, origin: int | None = None) -> None:
+def open_websocket(pub_port: int, worker: str, path="/ws") -> socket.socket:
     # Raw RFC 6455 WebSocket handshake + text + binary + close
     ws_sock = socket.create_connection(("127.0.0.1", pub_port), timeout=5)
     try:
         key = base64.b64encode(b"0123456789abcdef").decode()
         hs = (
-            "GET /ws HTTP/1.1\r\n"
+            f"GET {path} HTTP/1.1\r\n"
             f"Host: {worker}.example.com\r\n"
             "Upgrade: websocket\r\n"
             "Connection: Upgrade\r\n"
@@ -162,6 +162,15 @@ def check_websocket(pub_port: int, worker: str, origin: int | None = None) -> No
         ).decode()
         assert expected_accept.encode() in resp_hdr, resp_hdr
 
+        return ws_sock
+    except BaseException:
+        ws_sock.close()
+        raise
+
+
+def check_websocket(pub_port: int, worker: str, origin: int | None = None) -> None:
+    ws_sock = open_websocket(pub_port, worker)
+    try:
         ws_sock.sendall(ws_encode_client_frame(1, b"hello-ws"))
         op, data = ws_recv_frame(ws_sock)
         assert op == 1 and data == b"hello-ws", (op, data)
@@ -598,6 +607,56 @@ export default { async fetch(req) {
                 assert get("site", "/public.txt")[2] == b"published"
                 release.set()
                 assert decoder.decompress(response.read()) == b"last" and decoder.eof
+
+            # Hold the first room's handler at a real I/O boundary. A
+            # second socket in that room must queue, while another room
+            # and an unrelated HTTP worker continue to make progress.
+            entered.clear()
+            release.clear()
+            deploy("rooms", """
+export default {
+  fetch(r, env) {
+    return env.ROOM.get(new URL(r.url).pathname).atomic(tx => tx.accept(r).response);
+  },
+  async wake(e) {
+    if (e.type === "socketclose") {
+      return e.stub.atomic(tx => tx.put("closed", e.code + ":" + e.reason));
+    }
+    if (e.data === "closed") {
+      return e.stub.atomic(tx => tx.sockets.send(e.handle, tx.get("closed")));
+    }
+    if (e.data === "hold") await fetch("ORIGIN/wait");
+    if (e.data === "hang") await new Promise(() => {});
+    await e.stub.atomic(tx => {
+      const n = (tx.get("count") ?? 0) + 1;
+      tx.put("count", n);
+      tx.sockets.send(e.handle, e.data + ":" + n);
+    });
+  }
+};
+""".replace("ORIGIN", url), "--memory-binding", "ROOM", "--egress-allow-host", "127.0.0.1")
+            with open_websocket(public, "rooms", "/a") as first, \
+                    open_websocket(public, "rooms", "/a") as second, \
+                    open_websocket(public, "rooms", "/b") as other:
+                first.sendall(ws_encode_client_frame(1, b"hold"))
+                assert entered.wait(3)
+                second.sendall(ws_encode_client_frame(1, b"next"))
+                other.sendall(ws_encode_client_frame(1, b"free"))
+                assert ws_recv_frame(other) == (1, b"free:1")
+                assert get("outbound", "/tee")[2] == b"donedone"
+                release.set()
+                assert ws_recv_frame(first) == (1, b"hold:1")
+                assert ws_recv_frame(second) == (1, b"next:2")
+                second.sendall(ws_encode_client_frame(1, b"hang"))
+                op, data = ws_recv_frame(second)
+                assert op == 8 and struct.unpack("!H", data[:2])[0] == 1011
+                first.sendall(ws_encode_client_frame(1, b"again"))
+                assert ws_recv_frame(first) == (1, b"again:3")
+                with open_websocket(public, "rooms", "/a") as leaving:
+                    leaving.sendall(ws_encode_client_frame(8, struct.pack("!H", 1000) + b"bye"))
+                    assert ws_recv_frame(leaving)[0] == 8
+                first.sendall(ws_encode_client_frame(1, b"closed"))
+                assert ws_recv_frame(first) == (1, b"1000:bye")
         finally:
             release.set()
             origin.shutdown()
@@ -616,6 +675,29 @@ export default {fetch(r) {
     st, _, body = get("limited", "/busy")
     assert st == 500 and b"budget" in body, (st, body)
     assert get("limited")[2] == b"available"
+
+    # Three isolate slots, with a sixteen MiB per-VM budget on this server.
+    # A local prototype change is visible to the same worker until eviction.
+    deploy("warm", """
+let n = 0;
+Array.prototype.local = "warm";
+export default { fetch() { return new Response([].local + ++n); } };
+""")
+    assert get("warm")[2] == b"warm1"
+    deploy("heap", """
+export default { fetch(r) {
+  if (r.url.endsWith("/large")) return new Response(new Uint8Array(20 * 1024 * 1024));
+  return new Response(typeof [].local);
+}};
+""")
+    assert get("heap")[2] == b"undefined"
+    status, _, text = get("heap", "/large")
+    assert status == 500 and b"heap budget" in text, (status, text[:120])
+    assert get("warm")[2] == b"warm2"
+    assert get("heap")[2] == b"undefined"
+    for i in range(3):
+        deploy(f"idle{i}", 'export default {fetch(){return new Response("ok")}}')
+    assert get("warm")[2] == b"warm1"
 
 
 def main() -> None:
@@ -1807,7 +1889,8 @@ export default {
             # suspended fetch is still busy even after the timeout elapses.
             proc.terminate()
             proc.wait(timeout=5)
-            proc = start_server(tmp_path / "expiry", DD_SCRIPTW_IDLE_MS="250", DD_PUBLIC_SCHEME="https")
+            proc = start_server(tmp_path / "expiry", DD_SCRIPTW_IDLE_MS="250", DD_PUBLIC_SCHEME="https",
+                                DD_JS_ISOLATES="3", DD_JS_HEAP_MB="16", DD_WS_WAKE_TIMEOUT_MS="2000")
             wait_ready(proc)
             changing.write_text("""
 let n = 0;

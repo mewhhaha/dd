@@ -9,6 +9,8 @@ import dd_crypto;
 import dd_http;
 import dd_storage;
 import dd_worker;
+import dd_isolates;
+import dd_wakes;
 import dd_conn;
 import dd_scheduler;
 import dd_encoding;
@@ -238,6 +240,23 @@ fn write_metrics_text(out: u8[>..]&) {
     format_int(out, pool_active_count(g_pool));
     out.append("\n# HELP dd_runtime_active_deployments Active worker deployments.\n# TYPE dd_runtime_active_deployments gauge\ndd_runtime_active_deployments ");
     format_int(out, rt_active_worker_count());
+    out.append("\n# TYPE dd_js_evictions_total counter\ndd_js_evictions_total ");
+    format_int(out, js_evictions);
+    out.append("\n# TYPE dd_ws_pending gauge\ndd_ws_pending ");
+    format_int(out, wakes.len);
+    out.append("\n# TYPE dd_js_heap_bytes gauge\n# TYPE dd_js_gc_nanoseconds gauge");
+    for w in g_rt.workers {
+        if !w.active || w.realm < 1 { continue; }
+        let slot = js_find(w.realm);
+        if slot < 0 { continue; }
+        let name = g_rt.str_buf[w.name_off..w.name_off+w.name_len];
+        out.append("\ndd_js_heap_bytes{worker=");
+        json::format_string(out, name); out.append("} ");
+        format_int(out, js_slots[slot].heap);
+        out.append("\ndd_js_gc_nanoseconds{worker=");
+        json::format_string(out, name); out.append("} ");
+        format_int(out, js_slots[slot].gc_ns);
+    }
     out.append("\n# HELP dd_runtime_restore_failures Persisted workers that failed restoration.\n# TYPE dd_runtime_restore_failures gauge\ndd_runtime_restore_failures ");
     format_int(out, g_rt.restore_failures.len);
     out.append("\n# HELP dd_state_committed_commands Committed SQLite state commands.\n# TYPE dd_state_committed_commands counter\ndd_state_committed_commands ");
@@ -729,12 +748,15 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
         queue_fetch(cidx, worker_idx, full_url, req, repeated);
         return;
     }
-    if !w.scriptw || w.bindings_len > 0 { drain_fetches(); }
-
-    if !w.is_wasm && !is_ws {
+    if !w.is_wasm {
+        if is_ws && !pool_begin_upgrade(g_pool, cidx, req) {
+            send_error(cidx, ERR_BAD_REQUEST, "invalid WebSocket upgrade", is_head, false);
+            return;
+        }
         start_js_http(cidx, worker_idx, full_url, req, front_ns[..]);
         return;
     }
+    if !w.scriptw || w.bindings_len > 0 { drain_fetches(); }
     // A WebSocket upgrade has to transfer the connection synchronously.
     var st: i64 = 200;
     var hdrs: u8[>..] = [];
@@ -1253,8 +1275,6 @@ fn main() {
             if cidx < 0 { continue; }
             // pump_fetches handles writable Scriptw streams on the next turn.
             if g_pool.conns[cidx].fetch_pending { continue; }
-            // WebSocket callbacks may invoke the synchronous storage API.
-            if g_pool.conns[cidx].mode == CONN_WS { drain_fetches(); }
             if (flags & tcp::WRITE) != 0 {
                 pool_flush_write(g_pool, cidx);
             }
@@ -1285,6 +1305,7 @@ fn main() {
     drain_fetches();
     stop_js_http();
     stop_encodings();
+    js_shutdown();
     stop_transfers();
     var cp_out: u8[>..] = [];
     let _cp = storage_checkpoint_json(g_storage, cp_out);

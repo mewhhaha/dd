@@ -1675,7 +1675,14 @@
             },
             accept(request) {
               if (!alive) throw new Error("memory transaction handle has expired");
-              const handle = bridge(16, "accept", worker, binding, entityKey);
+              let handle;
+              for (const [id, stream] of activeStreams) {
+                if (stream.request === request) {
+                  handle = bridge(28, id, worker, binding, entityKey);
+                  break;
+                }
+              }
+              if (!handle) throw new TypeError("Expected a pending WebSocket upgrade");
               const resp = new Response(null, { status: 101, _wsHandle: handle });
               return { handle, response: resp };
             },
@@ -1772,8 +1779,8 @@
   // Service calls cross realms as serialized data. The target constructs
   // its own Request, environment and task list. No ambient worker switch.
   hooks.__dd_service = async (raw, depth) => {
-    bridge(25, 1, "", "", "");
     try {
+      await initialized;
       const data = JSON.parse(raw);
       const req = new Request(data.url, { method: data.method, headers: data.headers,
         body: data.body_b64 ? base64ToBytes(data.body_b64) : undefined });
@@ -1789,9 +1796,11 @@
       return JSON.stringify({ status: response.status, headers: response.headers._toPairs(), body_b64: bytesToBase64(bytes) });
     } catch (e) {
       return JSON.stringify({ error: String(e) });
-    } finally {
-      bridge(25, -1, "", "", "");
     }
+  };
+
+  hooks.__dd_dispatch_service = (id, raw, depth) => {
+    hooks.__dd_service(raw, depth).then(result => bridge(26, id, result, "", ""));
   };
 
   function makeServiceBinding(targetWorker, depth) {
@@ -1801,10 +1810,10 @@
         const req = input instanceof Request ? (init ? new Request(input, init) : input) : new Request(input, init);
         const body = req.method === "GET" || req.method === "HEAD" ? "" : bytesToBase64(await req._consumeBytes());
         const payload = JSON.stringify({ method: req.method, url: req.url, headers: req.headers._toPairs(), body_b64: body });
-        const target = bridge(18, targetWorker, "", "", "");
-        if (!target) throw new Error("service target worker not found: " + targetWorker);
-        const raw = typeof target === "function" ? await target(payload, depth + 1) :
-          bridge(12, targetWorker, payload, "", "");
+        const id = bridge(18, targetWorker, payload, String(depth + 1), "");
+        if (!id) throw new Error("service target worker unavailable: " + targetWorker);
+        const raw = id < 0 ? bridge(12, targetWorker, payload, "", "") :
+          await new Promise(resolve => transfers.set(id, resolve));
         if (!raw) throw new TypeError("service binding fetch failed");
         const res = JSON.parse(raw);
         if (res.error) throw new Error(res.error);
@@ -1863,6 +1872,7 @@
     return normalizeModPath(dir + spec);
   }
 
+  let initialized;
   let entry; // One module graph per worker generation.
 
   async function instantiateModuleGraph(entrySource, serverModules) {
@@ -1957,7 +1967,6 @@
   }
 
   // --- Host invocation hooks ---
-  hooks.__dd_last_result = "";
   hooks.__dd_last_done = false;
   hooks.__dd_last_error = "";
 
@@ -1965,10 +1974,9 @@
     currentWorkerName = workerName;
     hooks.__dd_last_done = false;
     hooks.__dd_last_error = "";
-    hooks.__dd_last_result = "";
     const config = configJson ? JSON.parse(configJson) : {};
     const serverModules = serverModulesJson ? JSON.parse(serverModulesJson) : [];
-    Promise.resolve()
+    initialized = Promise.resolve()
       .then(() => instantiateModuleGraph(source, serverModules))
       .then((ns) => {
         const handler = ns.default;
@@ -1976,7 +1984,6 @@
           throw new TypeError("Worker module must export default object with fetch() handler");
         }
         entry = { handler, config };
-        hooks.__dd_last_result = "ok";
         hooks.__dd_last_done = true;
       })
       .catch((e) => {
@@ -1985,58 +1992,10 @@
       });
   };
 
-  hooks.__dd_invoke_fetch = async function (workerName, reqJson) {
-    hooks.__dd_last_done = false;
-    hooks.__dd_last_error = "";
-    hooks.__dd_last_result = "";
-    if (!entry) {
-      hooks.__dd_last_error = "Worker not loaded: " + workerName;
-      hooks.__dd_last_done = true;
-      return;
-    }
-
-    try {
-      const reqData = JSON.parse(reqJson);
-      const bodyBytes = reqData.body_b64 ? base64ToBytes(reqData.body_b64) : undefined;
-      const method = (reqData.method || "GET").toUpperCase();
-      const request = new Request(reqData.url, {
-        method,
-        headers: reqData.headers || [],
-        body: method !== "GET" && method !== "HEAD" && bodyBytes && bodyBytes.length > 0 ? bodyBytes : undefined,
-      });
-      const env = buildEnv(workerName, entry.config);
-      const waitList = [];
-      const ctx = {
-        waitUntil(p) { waitList.push(Promise.resolve(p).catch(() => {})); },
-        passThroughOnException() {},
-      };
-
-      const resp = await entry.handler.fetch(request, env, ctx);
-      if (!(resp instanceof Response)) throw new TypeError("Worker fetch() must return a Response");
-      const isNull = NULL_BODY_STATUSES.has(resp.status) || method === "HEAD";
-      const respBytes = isNull ? new Uint8Array(0) : await resp._consumeBytes();
-      if (waitList.length > 0) await Promise.all(waitList);
-      hooks.__dd_last_result = JSON.stringify({
-        status: resp.status,
-        headers: resp.headers._toPairs(),
-        body_b64: bytesToBase64(respBytes),
-        ws_handle: resp._wsHandle || "",
-      });
-    } catch (e) {
-      hooks.__dd_last_error = e && e.stack ? String(e.stack) : String(e);
-    } finally {
-      hooks.__dd_last_done = true;
-    }
-  };
-
   // --- Streaming fetch hooks for production and development ---
   const activeStreams = new Map();
 
   hooks.__dd_start_stream_fetch = function (streamId, workerName, reqJson, hasReqBody, devMode) {
-    if (!entry) {
-      bridge(24, streamId, "Worker not loaded: " + workerName, "", "");
-      return;
-    }
     const reqData = JSON.parse(reqJson);
     const method = (reqData.method || "GET").toUpperCase();
     const st = {
@@ -2071,15 +2030,18 @@
       body: reqBody,
     });
 
-    const env = buildEnv(workerName, entry.config);
+    st.request = request;
     const waitList = [];
     const ctx = {
       waitUntil(p) { waitList.push(Promise.resolve(p).catch(() => {})); },
       passThroughOnException() {},
     };
 
-    Promise.resolve()
-      .then(() => entry.handler.fetch(request, env, ctx))
+    initialized
+      .then(() => {
+        if (st.cancelled) return;
+        return entry.handler.fetch(request, buildEnv(workerName, entry.config), ctx);
+      })
       .then(async (resp) => {
         if (st.cancelled) return;
         if (!(resp instanceof Response)) throw new TypeError("Worker fetch() must return a Response");
@@ -2199,13 +2161,10 @@
     }
   };
 
-  hooks.__dd_invoke_wake = function (workerName, binding, entityKey, evJson) {
-    hooks.__dd_last_done = false;
-    hooks.__dd_last_error = "";
-    hooks.__dd_last_result = "";
+  hooks.__dd_invoke_wake = async function (id, workerName, binding, entityKey, evJson) {
+    await initialized;
     if (!entry || typeof entry.handler.wake !== "function") {
-      hooks.__dd_last_result = "ok";
-      hooks.__dd_last_done = true;
+      bridge(27, id, "", "", "");
       return;
     }
     const evData = JSON.parse(evJson);
@@ -2221,15 +2180,7 @@
     const env = buildEnv(workerName, entry.config);
     Promise.resolve()
       .then(() => entry.handler.wake(event, env))
-      .then(() => {
-        hooks.__dd_last_result = "ok";
-        hooks.__dd_last_done = true;
-      })
-      .catch((e) => {
-        hooks.__dd_last_error = e && e.stack ? String(e.stack) : String(e);
-        hooks.__dd_last_done = true;
-      })
-      .finally(() => {
-      });
+      .then(() => bridge(27, id, "", "", ""),
+        e => bridge(27, id, String(e && e.stack || e), "", ""));
   };
 })();

@@ -26,6 +26,8 @@ import dd_http;
 import dd_storage;
 import platform.http;
 import dd_outbound;
+import dd_isolates;
+import dd_wakes;
 import platform.tcp;
 import platform.crypto;
 
@@ -33,6 +35,10 @@ const WEB_RUNTIME_JS: const u8[:] = embed_file("dd_web_runtime.js");
 
 struct WorkerEntry {
     realm: i64 = -1,
+    modules_off: i64 = 0,
+    modules_len: i64 = 0,
+    rules_off: i64 = 0,
+    rules_len: i64 = 0,
     active: bool = false,
     name_off: i64 = 0,
     name_len: i64 = 0,
@@ -123,7 +129,6 @@ root struct DdRuntime {
     restore_failures: Span[>..] = [],
     ws_seq: i64 = 1,
     // Full-duplex streaming state (used by dd_dev_runtime)
-    boot: i64[>..] = [],
     streams: dictionary<i64, i64> = dictionary<i64, i64> {},
     next_stream_id: i64 = 1,
     active_streams: i64 = 0,
@@ -134,7 +139,6 @@ root struct DdRuntime {
 
 var g_storage = DdStorage {};
 var g_rt = DdRuntime {};
-var g_es = Es {};
 
 // --- ES VM required host hooks ---
 fn host_leaf(es: Es&, op: i64, base: i64, argc: i64) -> bool {
@@ -491,7 +495,7 @@ fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> 
     return true;
 }
 
-fn ws_register(w: const u8[:], b: const u8[:], ent: const u8[:], opened: bool, sid: u8[>..]&) -> i64 {
+fn ws_register(conn: i64, w: const u8[:], b: const u8[:], ent: const u8[:], opened: bool, sid: u8[>..]&) -> i64 {
     sid.append("ws-");
     format_int(sid, g_rt.ws_seq);
     g_rt.ws_seq += 1;
@@ -502,7 +506,7 @@ fn ws_register(w: const u8[:], b: const u8[:], ent: const u8[:], opened: bool, s
     g_rt.ws_sessions.push(WsSessionRec {
         open: opened,
         id_off: ioff, id_len: sid.len,
-        conn_handle: g_rt.ws_pending_conn,
+        conn_handle: conn,
         worker_off: woff, worker_len: w.len,
         binding_off: boff, binding_len: b.len,
         entity_off: eoff, entity_len: ent.len,
@@ -560,7 +564,7 @@ fn scriptw_memory_reply(worker: const u8[:], binding: const u8[:], entity: const
             let data, _ = json::as_string(dn);
             if kind == "accept" && upgrade && g_rt.script_accept < 0 {
                 var sid: u8[>..] = [];
-                g_rt.script_accept = ws_register(worker, binding, entity, false, sid);
+                g_rt.script_accept = ws_register(g_rt.ws_pending_conn, worker, binding, entity, false, sid);
             } else {
                 for i in g_rt.ws_sessions.len {
                     let s = g_rt.ws_sessions[i];
@@ -687,15 +691,53 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
     let a3 = arg(es, ab, argc, 3);
     let a4 = arg(es, ab, argc, 4);
 
+    if op == 13 {
+        // Crypto op(sub_op, payload_b64)
+        let sub = a1.n as! i64;
+        var pb64: u8[>..] = []; js_val_to_utf8(es, a2, pb64);
+        var payload: u8[>..] = [];
+        if !base64::decode(payload, pb64[..]) { return v_null(), true; }
+        var raw_out: u8[>..] = [];
+        if !webcrypto::run(sub, payload[..], raw_out) { return v_null(), true; }
+        var b64: u8[>..] = [];
+        base64::encode(b64, raw_out[..]);
+        return v_str(str_new(es, b64[..])), true;
+    }
+    if op == 14 {
+        // Random bytes(count) -> b64
+        let n = a1.n as! i64;
+        if n <= 0 || n > 65536 { return v_str(str_new(es, "")), true; }
+        var raw: u8[>..] = [];
+        raw.resize(n, 0);
+        let _ok = random_bytes(raw[..]);
+        var b64: u8[>..] = [];
+        base64::encode(b64, raw[..]);
+        return v_str(str_new(es, b64[..])), true;
+    }
+    if op == 19 {
+        let realm = realm_now(es);
+        if a1.k == VK_OBJ && es.realms[realm].hooks < 0 { es.realms[realm].hooks = a1.r; }
+        return v_undef(), true;
+    }
+    return js_rpc(es, op, a1, a2, a3, a4), true;
+}
+
+// All stateful host operations execute on the socket loop.
+fn js_bridge(msg: const JsPacket&, reply: JsPacket&) {
+    let op = msg.op;
+    let field1 = msg.data[..msg.first];
+    let field2 = msg.data[msg.first..msg.second];
+    let field3 = msg.data[msg.second..msg.third];
+    let field4 = msg.data[msg.third..];
     if op == 1 {
         // KV get(worker, binding, key)
-        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
-        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
-        var k: u8[>..] = []; js_val_to_utf8(es, a3, k);
+        let w = field1;
+        let b = field2;
+        let k = field3;
         var val: u8[>..] = [];
         var enc: u8[>..] = [];
         let rc = state_kv_get(g_storage, w[..], b[..], k[..], val, enc);
-        if rc <= 0 { return v_null(), true; }
+        if rc <= 0 { reply.kind = VK_NULL; return; }
         var b64: u8[>..] = [];
         base64::encode(b64, val[..]);
         var out: u8[>..] = [];
@@ -704,18 +746,18 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         out.append(",\"enc\":");
         json::format_string(out, enc[..]);
         out.push('}');
-        return v_str(str_new(es, out[..])), true;
+        reply.kind = VK_STR; reply.data.append(out[..]); return;
     }
     if op == 2 {
         // KV put(worker, binding, key, payload_json)
-        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
-        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
-        var k: u8[>..] = []; js_val_to_utf8(es, a3, k);
-        var pay: u8[>..] = []; js_val_to_utf8(es, a4, pay);
+        let w = field1;
+        let b = field2;
+        let k = field3;
+        let pay = field4;
         var doc: json::Node[>..] = [];
         var dec: u8[>..] = [];
         let root, err = json::parse(pay[..], doc, dec);
-        if err.len > 0 || !root { return v_bool(false), true; }
+        if err.len > 0 || !root { reply.kind = VK_BOOL; reply.id = if false { 1 } else { 0 }; return; }
         var val_bytes: u8[>..] = [];
         var enc_s: u8[>..] = [];
         let vn = json::member(root, "val_b64");
@@ -730,20 +772,20 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         }
         if enc_s.len == 0 { enc_s.append("text"); }
         let ok = state_kv_put(g_storage, w[..], b[..], k[..], val_bytes[..], enc_s[..]);
-        return v_bool(ok), true;
+        reply.kind = VK_BOOL; reply.id = if ok { 1 } else { 0 }; return;
     }
     if op == 3 {
         // KV delete(worker, binding, key)
-        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
-        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
-        var k: u8[>..] = []; js_val_to_utf8(es, a3, k);
-        return v_bool(state_kv_delete(g_storage, w[..], b[..], k[..])), true;
+        let w = field1;
+        let b = field2;
+        let k = field3;
+        reply.kind = VK_BOOL; reply.id = if state_kv_delete(g_storage, w[..], b[..], k[..]) { 1 } else { 0 }; return;
     }
     if op == 4 {
         // KV list(worker, binding, opts_json)
-        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
-        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
-        var opts: u8[>..] = []; js_val_to_utf8(es, a3, opts);
+        let w = field1;
+        let b = field2;
+        let opts = field3;
         var prefix: u8[>..] = [];
         var cursor: u8[>..] = [];
         var limit: i64 = 1000;
@@ -760,49 +802,49 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         }
         var out: u8[>..] = [];
         if !state_kv_list_json(g_storage, w[..], b[..], prefix[..], limit, cursor[..], out) {
-            return v_null(), true;
+            reply.kind = VK_NULL; return;
         }
-        return v_str(str_new(es, out[..])), true;
+        reply.kind = VK_STR; reply.data.append(out[..]); return;
     }
     if op == 5 {
         // Memory load snapshot(worker, binding, entity)
-        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
-        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
-        var e: u8[>..] = []; js_val_to_utf8(es, a3, e);
+        let w = field1;
+        let b = field2;
+        let e = field3;
         var out: u8[>..] = [];
         if !state_mem_load_snapshot_json(g_storage, w[..], b[..], e[..], out) {
-            return v_null(), true;
+            reply.kind = VK_NULL; return;
         }
-        return v_str(str_new(es, out[..])), true;
+        reply.kind = VK_STR; reply.data.append(out[..]); return;
     }
     if op == 6 {
         // Memory get idempotency command(worker, binding, entity, idem_key)
-        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
-        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
-        var e: u8[>..] = []; js_val_to_utf8(es, a3, e);
-        var k: u8[>..] = []; js_val_to_utf8(es, a4, k);
+        let w = field1;
+        let b = field2;
+        let e = field3;
+        let k = field4;
         var blob: u8[>..] = [];
         let rc = state_mem_get_command(g_storage, w[..], b[..], e[..], k[..], blob);
-        if rc <= 0 { return v_null(), true; }
-        return v_str(str_new(es, blob[..])), true;
+        if rc <= 0 { reply.kind = VK_NULL; return; }
+        reply.kind = VK_STR; reply.data.append(blob[..]); return;
     }
     if op == 7 {
         // Memory commit(worker, binding, entity, commit_json)
-        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
-        var b: u8[>..] = []; js_val_to_utf8(es, a2, b);
-        var e: u8[>..] = []; js_val_to_utf8(es, a3, e);
-        var pay: u8[>..] = []; js_val_to_utf8(es, a4, pay);
+        let w = field1;
+        let b = field2;
+        let e = field3;
+        let pay = field4;
         var doc: json::Node[>..] = [];
         var dec: u8[>..] = [];
         let root, err = json::parse(pay[..], doc, dec);
-        if err.len > 0 || !root { return v_str(str_new(es, "{\"status\":0}")), true; }
+        if err.len > 0 || !root { reply.kind = VK_STR; reply.data.append("{\"status\":0}"); return; }
         let ops = json::member(root, "ops");
         let version = json::member(root, "version");
-        if !ops || !json_is_arr(ops) || !version { return v_null(), true; }
+        if !ops || !json_is_arr(ops) || !version { reply.kind = VK_NULL; return; }
         let raw, valid = json::as_string(version);
-        if !valid { return v_null(), true; }
+        if !valid { reply.kind = VK_NULL; return; }
         let expected, ok = parse_i64_decimal(raw);
-        if !ok || expected < 0 { return v_null(), true; }
+        if !ok || expected < 0 { reply.kind = VK_NULL; return; }
 
         var idem_key: u8[>..] = [];
         var idem_res: u8[>..] = [];
@@ -821,26 +863,26 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
             json::format_string(out, replay[..]);
         }
         out.push('}');
-        return v_str(str_new(es, out[..])), true;
+        reply.kind = VK_STR; reply.data.append(out[..]); return;
     }
     if op == 8 {
         // Cache get(ns, key)
-        var ns: u8[>..] = []; js_val_to_utf8(es, a1, ns);
-        var k: u8[>..] = []; js_val_to_utf8(es, a2, k);
+        let ns = field1;
+        let k = field2;
         var out: u8[>..] = [];
         let rc = cache_get_json(g_storage, ns[..], k[..], out);
-        if rc <= 0 { return v_null(), true; }
-        return v_str(str_new(es, out[..])), true;
+        if rc <= 0 { reply.kind = VK_NULL; return; }
+        reply.kind = VK_STR; reply.data.append(out[..]); return;
     }
     if op == 9 {
         // Cache put(ns, key, payload_json)
-        var ns: u8[>..] = []; js_val_to_utf8(es, a1, ns);
-        var k: u8[>..] = []; js_val_to_utf8(es, a2, k);
-        var pay: u8[>..] = []; js_val_to_utf8(es, a3, pay);
+        let ns = field1;
+        let k = field2;
+        let pay = field3;
         var doc: json::Node[>..] = [];
         var dec: u8[>..] = [];
         let root, err = json::parse(pay[..], doc, dec);
-        if err.len > 0 || !root { return v_bool(false), true; }
+        if err.len > 0 || !root { reply.kind = VK_BOOL; reply.id = if false { 1 } else { 0 }; return; }
         var status: i64 = 200;
         let sn = json::member(root, "status");
         if sn { let n, ok = json::as_i64(sn); if ok { status = n; } }
@@ -897,28 +939,30 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         } else {
             hdr_json.append("{\"pairs\":[],\"__req_vary\":{}}");
         }
-        return v_bool(cache_put(g_storage, ns[..], k[..], status, hdr_json[..], body[..], vary[..], exp_ms)), true;
+        reply.kind = VK_BOOL; reply.id = if cache_put(g_storage, ns[..], k[..], status, hdr_json[..], body[..], vary[..], exp_ms) { 1 } else { 0 }; return;
     }
     if op == 10 {
         // Cache delete(ns, key)
-        var ns: u8[>..] = []; js_val_to_utf8(es, a1, ns);
-        var k: u8[>..] = []; js_val_to_utf8(es, a2, k);
-        return v_bool(cache_delete(g_storage, ns[..], k[..])), true;
+        let ns = field1;
+        let k = field2;
+        reply.kind = VK_BOOL; reply.id = if cache_delete(g_storage, ns[..], k[..]) { 1 } else { 0 }; return;
     }
     if op == 11 {
-        let realm = realm_now(es);
-        let r = es.realms[realm];
-        var pay: u8[>..] = [];
-        js_val_to_utf8(es, a1, pay);
-        let ticket = submit_transfer(realm, g_rt.str_buf[r.rules_off..r.rules_off + r.rules_len], pay[..]);
-        if ticket != 0 { es.realms[realm].transfers += 1; }
-        return v_int(ticket), true;
+        let lane = js_slots[msg.slot];
+        let ticket = submit_transfer(lane.instance, g_rt.str_buf[lane.rules_off..lane.rules_off+lane.rules_len], field1);
+        if ticket != 0 {
+            js_slots[msg.slot].pins += 1;
+            js_slots[msg.slot].transfers += 1;
+        }
+        reply.kind = VK_NUM;
+        reply.id = ticket;
+        return;
     }
     if op == 12 {
-        var target: u8[>..] = []; js_val_to_utf8(es, a1, target);
-        var req: u8[>..] = []; js_val_to_utf8(es, a2, req);
+        let target = field1;
+        let req = field2;
         let idx = rt_find_worker(target[..]);
-        if idx < 0 || !g_rt.workers[idx].is_wasm || req.len < 2 { return v_null(), true; }
+        if idx < 0 || !g_rt.workers[idx].is_wasm || req.len < 2 { reply.kind = VK_NULL; return; }
         var out: u8[>..] = [];
         var err: u8[>..] = [];
         let ok = if g_rt.workers[idx].scriptw {
@@ -930,62 +974,43 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
             json::format_string(out, err[..]);
             out.push('}');
         }
-        return v_str(str_new(es, out[..])), true;
-    }
-    if op == 13 {
-        // Crypto op(sub_op, payload_b64)
-        let sub = a1.n as! i64;
-        var pb64: u8[>..] = []; js_val_to_utf8(es, a2, pb64);
-        var payload: u8[>..] = [];
-        if !base64::decode(payload, pb64[..]) { return v_null(), true; }
-        var raw_out: u8[>..] = [];
-        if !webcrypto::run(sub, payload[..], raw_out) { return v_null(), true; }
-        var b64: u8[>..] = [];
-        base64::encode(b64, raw_out[..]);
-        return v_str(str_new(es, b64[..])), true;
-    }
-    if op == 14 {
-        // Random bytes(count) -> b64
-        let n = a1.n as! i64;
-        if n <= 0 || n > 65536 { return v_str(str_new(es, "")), true; }
-        var raw: u8[>..] = [];
-        raw.resize(n, 0);
-        let _ok = random_bytes(raw[..]);
-        var b64: u8[>..] = [];
-        base64::encode(b64, raw[..]);
-        return v_str(str_new(es, b64[..])), true;
+        reply.kind = VK_STR; reply.data.append(out[..]); return;
     }
     if op == 15 {
         // Console log(level, message)
-        var lvl: u8[>..] = []; js_val_to_utf8(es, a1, lvl);
-        var msg: u8[>..] = []; js_val_to_utf8(es, a2, msg);
-        var worker: u8[>..] = []; js_val_to_utf8(es, a3, worker);
-        record_worker_console(worker[..], lvl[..], msg[..]);
-        return v_undef(), true;
+        let lvl = field1;
+        let text = field2;
+        let worker = field3;
+        record_worker_console(worker[..], lvl[..], text[..]);
+        return;
+    }
+    if op == 28 {
+        for stream, i in js_live {
+            if stream.id == msg.id && stream.slot == msg.slot && stream.upgrade >= 0 {
+                let _session = ws_register(stream.upgrade, field2, field3, field4, true, reply.data);
+                reply.kind = VK_STR;
+                js_live[i].upgrade = -1;
+                return;
+            }
+        }
+        reply.kind = VK_NULL;
+        return;
     }
     if op == 16 {
         // WebSocket op(sub, a2, a3, a4)
-        var sub: u8[>..] = []; js_val_to_utf8(es, a1, sub);
-        if sub[..] == "accept" {
-            var w: u8[>..] = []; js_val_to_utf8(es, a2, w);
-            var b: u8[>..] = []; js_val_to_utf8(es, a3, b);
-            var ent: u8[>..] = []; js_val_to_utf8(es, a4, ent);
-            var sid: u8[>..] = [];
-            let _session = ws_register(w[..], b[..], ent[..], true, sid);
-            return v_str(str_new(es, sid[..])), true;
-        }
+        let sub = field1;
         if sub[..] == "list" {
-            var w: u8[>..] = []; js_val_to_utf8(es, a2, w);
-            var b: u8[>..] = []; js_val_to_utf8(es, a3, b);
-            var ent: u8[>..] = []; js_val_to_utf8(es, a4, ent);
+            let w = field2;
+            let b = field3;
+            let ent = field4;
             var out: u8[>..] = [];
             ws_list(w[..], b[..], ent[..], out);
-            return v_str(str_new(es, out[..])), true;
+            reply.kind = VK_STR; reply.data.append(out[..]); return;
         }
         if sub[..] == "send_text" || sub[..] == "send_bin" || sub[..] == "close" {
-            var hid: u8[>..] = []; js_val_to_utf8(es, a2, hid);
-            var d3: u8[>..] = []; js_val_to_utf8(es, a3, d3);
-            var d4: u8[>..] = []; js_val_to_utf8(es, a4, d4);
+            let hid = field2;
+            let d3 = field3;
+            let d4 = field4;
             for i in g_rt.ws_sessions.len {
                 let s = g_rt.ws_sessions[i];
                 if !s.open { continue; }
@@ -1011,20 +1036,20 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
                     break;
                 }
             }
-            return v_undef(), true;
+            return;
         }
-        return v_undef(), true;
+        return;
     }
     if op == 17 {
         // Asset fetch(worker, path)
-        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
-        var path: u8[>..] = []; js_val_to_utf8(es, a2, path);
+        let w = field1;
+        let path = field2;
         let idx = rt_find_worker(w[..]);
         var st: i64 = 404;
         var hdrs: u8[>..] = [];
         var body: u8[>..] = [];
         if idx < 0 || !rt_lookup_asset(idx, path[..], st, hdrs, body) {
-            return v_str(str_new(es, "{\"found\":false}")), true;
+            reply.kind = VK_STR; reply.data.append("{\"found\":false}"); return;
         }
         var b64: u8[>..] = [];
         base64::encode(b64, body[..]);
@@ -1053,41 +1078,27 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         out.append("],\"body_b64\":");
         json::format_string(out, b64[..]);
         out.push('}');
-        return v_str(str_new(es, out[..])), true;
+        reply.kind = VK_STR; reply.data.append(out[..]); return;
     }
     if op == 18 {
-        var w: u8[>..] = []; js_val_to_utf8(es, a1, w);
-        let idx = rt_find_worker(w[..]);
-        if idx < 0 { return v_null(), true; }
-        let entry = g_rt.workers[idx];
-        if entry.is_wasm { return v_bool(true), true; }
-        return realm_hook(es, entry.realm, "__dd_service");
-    }
-    if op == 19 {
-        let realm = realm_now(es);
-        if a1.k == VK_OBJ && es.realms[realm].hooks < 0 { es.realms[realm].hooks = a1.r; }
-        return v_undef(), true;
-    }
-    if op == 25 {
-        let realm = realm_now(es);
-        es.realms[realm].users += a1.n as! i64;
-        if es.realms[realm].retiring { retire_realm(realm); }
-        return v_undef(), true;
+        reply.kind = VK_NUM;
+        reply.id = js_service_start(msg.slot, field1, field2, field3);
+        return;
     }
     if op == 20 || op == 21 {
         // Streaming response metadata ready: (streamId, meta_json)
-        let sid = a1.n as! i64;
-        var meta: u8[>..] = []; js_val_to_utf8(es, a2, meta);
+        let sid = msg.id;
+        let meta = field2;
         let off = g_rt.stream_out_buf.len;
         g_rt.stream_out_buf.append(meta[..]);
         g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: if op == 20 { 5 } else { 1 }, data_off: off, data_len: meta.len });
-        return v_undef(), true;
+        return;
     }
     if op == 22 {
         // Streaming response body chunk: (streamId, chunk_b64, done_str)
-        let sid = a1.n as! i64;
-        var b64: u8[>..] = []; js_val_to_utf8(es, a2, b64);
-        var done_s: u8[>..] = []; js_val_to_utf8(es, a3, done_s);
+        let sid = msg.id;
+        let b64 = field2;
+        let done_s = field3;
         if done_s[..] == "1" {
             g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: 3, data_off: 0, data_len: 0 });
         } else if b64.len == 0 && !g_rt.dev_mode {
@@ -1101,33 +1112,12 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
                 g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: 2, data_off: off, data_len: raw.len });
             }
         }
-        return v_undef(), true;
+        return;
     }
-    if op == 23 {
-        let sid = a1.n as! i64;
-        if !g_rt.streams.contains(sid) { return v_undef(), true; }
-        g_rt.streams.remove(sid);
-        let realm = realm_now(es);
-        es.realms[realm].users -= 1;
-        if es.realms[realm].retiring { retire_realm(realm); }
-        var wn: u8[>..] = []; js_val_to_utf8(es, a2, wn);
-        let widx = rt_find_worker(wn[..]);
-        if widx >= 0 && g_rt.workers[widx].realm == realm && g_rt.workers[widx].inflight_total > 0 {
-            g_rt.workers[widx].inflight_total -= 1;
-        }
-        if g_rt.active_streams > 0 { g_rt.active_streams -= 1; }
-        return v_undef(), true;
-    }
-    if op == 24 {
-        // Streaming fetch error: (streamId, err_msg)
-        let sid = a1.n as! i64;
-        var em: u8[>..] = []; js_val_to_utf8(es, a2, em);
-        let off = g_rt.stream_out_buf.len;
-        g_rt.stream_out_buf.append(em[..]);
-        g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: 4, data_off: off, data_len: em.len });
-        return v_undef(), true;
-    }
-    return v_undef(), true;
+    if op == 23 { stream_finished(msg.id); }
+    if op == 24 { stream_failure(msg.id, field2); }
+    if op == 26 { js_service_done(msg.slot, msg.id, field2); }
+    if op == 27 { wake_done(msg.id, field2); }
 }
 
 // --- Runtime lifecycle & execution ---
@@ -1137,36 +1127,30 @@ fn rt_init(data_dir: const u8[:], in_memory: bool, dev_mode: bool) -> bool {
         return false;
     }
     let _events = tcp::completion_fd();
-    es_init(g_es);
-    g_es.gc_host = true;
-    host_clock(g_es);
-    // Compile the API once. Each deployment instantiates its own closures
-    // and web constructors in a new global environment.
-    if !compile_boot(URL_JS) || !compile_boot(READABLE_JS) || !compile_boot(STRUCTURED_JS) ||
-        !compile_boot(WEB_RUNTIME_JS) { return false; }
-    g_es.quiet_tmpls = g_es.tmpls.len;
-    // The VM uses shared intrinsic prototype IDs. Keep this seed immutable.
-    // The global bindings themselves are copied with their original flags.
-    for i in g_es.objs.len {
-        if i == g_es.global { continue; }
-        g_es.objs[i].extensible = false;
-        var prop: i64 = g_es.objs[i].first;
-        while prop >= 0 {
-            g_es.props[prop].flags = (g_es.props[prop].flags & (PF_ENUM | PF_ACCESSOR)) as i32;
-            prop = g_es.props[prop].next;
-        }
-    }
-    gc_init(g_es, g_es.objs.len);
+    js_pool_init();
     g_rt.initialized = true;
     return true;
 }
 
-fn compile_boot(src: const u8[:]) -> bool {
-    let start = g_es.src.len;
-    g_es.src.append(src);
-    let t = compile_source(g_es, start, g_es.src.len, false);
+fn js_init_heap(vm: Es&) -> bool {
+    var boot: i64[>..] = [];
+    es_init(vm);
+    vm.gc_host = true;
+    host_clock(vm);
+    // The prelude and all constructors belong to this thread.
+    if !compile_boot(vm, boot, URL_JS) || !compile_boot(vm, boot, READABLE_JS) || !compile_boot(vm, boot, STRUCTURED_JS) ||
+        !compile_boot(vm, boot, WEB_RUNTIME_JS) { return false; }
+    vm.quiet_tmpls = vm.tmpls.len;
+    gc_init(vm, vm.objs.len);
+    return new_worker_realm(vm, boot[..]) == 1;
+}
+
+fn compile_boot(vm: Es&, boot: i64[>..]&, src: const u8[:]) -> bool {
+    let start = vm.src.len;
+    vm.src.append(src);
+    let t = compile_source(vm, start, vm.src.len, false);
     if t < 0 { return false; }
-    g_rt.boot.push(t);
+    boot.push(t);
     return true;
 }
 
@@ -1177,113 +1161,56 @@ fn realm_hook(es: Es&, realm: i64, name: const u8[:]) -> Val, bool {
     return es.props[p].v, true;
 }
 
-fn begin_turn(realm: i64) {
-    g_es.realm = realm;
-    g_es.fuel = 10000000;
-    host_clock(g_es);
+fn begin_turn(vm: Es&, realm: i64) {
+    vm.realm = realm;
+    vm.fuel = 10000000;
+    host_clock(vm);
 }
 
-fn new_worker_realm(rules: const u8[:]) -> i64 {
-    let global = obj_new(g_es, P_OBJECT, OC_PLAIN);
-    let off, len = rt_push_str(rules);
-    let r = Realm { global: global, rules_off: off, rules_len: len, .. };
-    var realm = g_es.realms.len;
-    if g_es.free_realms.len > 0 {
-        realm = g_es.free_realms.pop();
-        g_es.realms[realm] = r;
-    } else { g_es.realms.push(r); }
-    var prop: i64 = g_es.objs[g_es.global].first;
+fn new_worker_realm(vm: Es&, boot: const i64[:]) -> i64 {
+    let global = obj_new(vm, P_OBJECT, OC_PLAIN);
+    let realm = vm.realms.len;
+    vm.realms.push(Realm { global: global, .. });
+    var prop: i64 = vm.objs[vm.global].first;
     while prop >= 0 {
-        let p = g_es.props[prop];
+        let p = vm.props[prop];
         var value = p.v;
-        if value.k == VK_OBJ && value.r == g_es.global { value = v_obj(global); }
-        put_prop(g_es, global, p.key, value, p.flags);
+        if value.k == VK_OBJ && value.r == vm.global { value = v_obj(global); }
+        put_prop(vm, global, p.key, value, p.flags);
         prop = p.next;
     }
-    begin_turn(realm);
-    for t in g_rt.boot {
-        let f = closure_in_world(g_es, t, -1, realm * 2);
-        let _v, ok = call0(g_es, v_obj(f), v_obj(global));
+    begin_turn(vm, realm);
+    for t in boot {
+        let f = closure_in_world(vm, t, -1, realm * 2);
+        let _v, ok = call0(vm, v_obj(f), v_obj(global));
         if !ok {
-            report_uncaught(g_es, g_es.exc);
-            g_es.realms[realm].retired = true;
+            report_uncaught(vm, vm.exc);
+            vm.realms[realm].retired = true;
             return -1;
         }
     }
     return realm;
 }
 
-fn retire_realm(realm: i64) {
-    if realm < 1 { return; }
-    g_es.realms[realm].retiring = true;
-    if g_es.realms[realm].users > 0 || g_es.realms[realm].transfers > 0 { return; }
-    g_es.realms[realm].retired = true;
-    for i in g_es.timers.len {
-        if g_es.timers[i].realm == realm { g_es.timers[i].live = false; }
-    }
-}
-
 fn retire_worker(w: WorkerEntry) {
     if w.scriptw { script_forget(w.scriptw_id); }
-    retire_realm(w.realm);
+    let slot = js_find(w.realm);
+    if slot >= 0 { js_slots[slot].retiring = true; }
 }
 
-fn check_turn(realm: i64, sid: i64) {
-    if g_es.fuel != 0 || realm < 1 { return; }
-    begin_turn(realm);
-    let fn_v, found = realm_hook(g_es, realm, "__dd_limit");
-    if found { let _v, _ok = call1(g_es, fn_v, v_undef(), v_int(sid)); }
-    for i in g_es.timers.len {
-        if g_es.timers[i].realm == realm { g_es.timers[i].live = false; }
+fn check_turn(vm: Es&, realm: i64, sid: i64) {
+    if vm.fuel != 0 || realm < 1 { return; }
+    begin_turn(vm, realm);
+    let fn_v, found = realm_hook(vm, realm, "__dd_limit");
+    if found { let _v, _ok = call1(vm, fn_v, v_undef(), v_int(sid)); }
+    for i in vm.timers.len {
+        if vm.timers[i].realm == realm { vm.timers[i].live = false; }
     }
 }
 
-fn pump_transfers() {
-    while transfer_count > 0 {
-        let done, ready = qpoll<TransferResult>();
-        if !ready { break; }
-        transfer_count -= 1;
-        g_es.realms[done.realm].transfers -= 1;
-        begin_turn(done.realm);
-        let callback, found = realm_hook(g_es, done.realm, "__dd_transfer");
-        if !found { continue; }
-        let base = g_es.sp;
-        push(g_es, callback);
-        push(g_es, v_undef());
-        push(g_es, v_int(done.id));
-        push(g_es, v_str(str_new(g_es, done.bytes[..])));
-        let _v, _ok = call_at(g_es, base + 2, 2);
-        g_es.sp = base;
-        run_microtasks(g_es);
-        check_turn(done.realm, 0);
-        if g_es.realms[done.realm].retiring { retire_realm(done.realm); }
-    }
-}
-
-// Initialization and WebSocket hooks have a synchronous caller. Ordinary
-// production responses use the event loop and never wait here for I/O.
-fn rt_pump_es_until_done(realm: i64) -> bool {
-    var poll = tcp::PollSet {};
-    let until = clock_ns() + 30000000000;
-    while g_es.fuel > 0 && clock_ns() < until {
-        host_clock(g_es);
-        run_event_loop(g_es, 0);
-        let done, ok = realm_hook(g_es, realm, "__dd_last_done");
-        if ok && truthy(g_es, done) { return true; }
-        var pending = transfer_count > 0;
-        for t in g_es.timers { if t.live { pending = true; break; } }
-        if !pending { return false; }
-        tcp::reset(poll);
-        tcp::watch(poll, tcp::completion_fd(), false);
-        let _n = tcp::wait(poll, 5);
-        pump_transfers();
-    }
-    return false;
-}
-
-fn rt_read_es_global_str(realm: i64, name: const u8[:], out: u8[>..]&) {
-    let v, ok = realm_hook(g_es, realm, name);
-    if ok && v.k == VK_STR { str_utf8(g_es, v.r, out); }
+fn rt_read_es_global_str(vm: Es&, realm: i64, name: const u8[:], out: u8[>..]&) {
+    let v, ok = realm_hook(vm, realm, name);
+    if ok && v.k == VK_STR { str_utf8(vm, v.r, out); }
 }
 
 fn rt_prepare_worker(
@@ -1405,50 +1332,23 @@ fn rt_prepare_worker(
         wasm_module = wasm_compile(wasm_bytes[..], err_out);
         if wasm_module.index < 0 || !wasm_check_worker(wasm_module, err_out) { return false; }
     } else {
-        // Validate & load JS worker into Goose ES VM.
-        realm = new_worker_realm(rules[..]);
-        if realm < 0 { err_out.append("web API initialization failed"); return false; }
-        let load_fn, ok_fn = realm_hook(g_es, realm, "__dd_load_worker");
-        if !ok_fn || load_fn.k != VK_OBJ {
-            retire_realm(realm);
-            err_out.append("internal error: __dd_load_worker missing");
-            return false;
-        }
-        let base = g_es.sp;
-        push(g_es, load_fn);
-        push(g_es, v_undef());
-        push(g_es, v_str(str_new(g_es, name)));
-        push(g_es, v_str(str_new(g_es, source)));
-        push(g_es, v_str(str_new(g_es, config_json)));
-        push(g_es, v_str(str_new(g_es, server_modules_json)));
-        let _r, call_ok = call_at(g_es, base + 2, 4);
-        g_es.sp = base;
-        if !call_ok {
-            retire_realm(realm);
-            err_out.append("failed to invoke worker loader");
-            return false;
-        }
-        let done = rt_pump_es_until_done(realm);
-        var load_err: u8[>..] = [];
-        rt_read_es_global_str(realm, "__dd_last_error", load_err);
-        if !done || load_err.len > 0 {
-            retire_realm(realm);
-            if load_err.len > 0 { err_out.append(load_err[..]); }
-            else { err_out.append("worker module failed to initialize"); }
-            return false;
-        }
+        js_serial += 1;
+        realm = js_serial;
     }
 
+    let moff, mlen = rt_push_str(server_modules_json);
+    let roff, rlen = rt_push_str(rules[..]);
     let noff, nlen = rt_push_str(name);
     let doff, dlen = rt_push_str(dep_id);
     let coff, clen = rt_push_str(config_json);
     let aoff, alen = rt_push_str(assets_json);
     let hoff, hlen = rt_push_str(asset_headers);
-    let woff, wlen = rt_push_str(if scriptw { source } else { wasm_bytes[..] });
+    let woff, wlen = rt_push_str(if scriptw || !is_wasm { source } else { wasm_bytes[..] });
     let boff, blen = rt_push_str(binding_names[..]);
 
     candidate = WorkerEntry {
         active: true, realm: realm,
+        modules_off: moff, modules_len: mlen, rules_off: roff, rules_len: rlen,
         name_off: noff, name_len: nlen,
         dep_off: doff, dep_len: dlen,
         cfg_off: coff, cfg_len: clen,
@@ -1466,6 +1366,7 @@ fn rt_prepare_worker(
         spawn_count: 1,
         ..
     };
+    if realm > 0 && js_load(candidate, err_out) < 0 { return false; }
     return true;
 }
 
@@ -1818,44 +1719,8 @@ fn rt_invoke_fetch(
     req_json.push('}');
 
     var res_json: u8[>..] = [];
-    if w.is_wasm {
-        g_rt.ws_pending_conn = -1;
-        if !rt_run_wasm(worker_idx, req_json[..], res_json, err_out) { return false; }
-    } else {
-        begin_turn(w.realm);
-        let inv_fn, ok_fn = realm_hook(g_es, w.realm, "__dd_invoke_fetch");
-        if !ok_fn || inv_fn.k != VK_OBJ {
-            err_out.append("internal error: __dd_invoke_fetch missing");
-            g_rt.ws_pending_conn = -1;
-            return false;
-        }
-
-        let base = g_es.sp;
-        push(g_es, inv_fn);
-        push(g_es, v_undef());
-        push(g_es, v_str(str_new(g_es, g_rt.str_buf[w.name_off..w.name_off + w.name_len])));
-        push(g_es, v_str(str_new(g_es, req_json[..])));
-        let _r, call_ok = call_at(g_es, base + 2, 2);
-        g_es.sp = base;
-        if !call_ok {
-            err_out.append("failed to invoke worker fetch");
-            g_rt.ws_pending_conn = -1;
-            return false;
-        }
-
-        let done = rt_pump_es_until_done(w.realm);
-        g_rt.ws_pending_conn = -1;
-
-        var inv_err: u8[>..] = [];
-        rt_read_es_global_str(w.realm, "__dd_last_error", inv_err);
-        if !done || inv_err.len > 0 {
-            if inv_err.len > 0 { err_out.append(inv_err[..]); }
-            else { err_out.append("worker fetch did not settle"); }
-            return false;
-        }
-
-        rt_read_es_global_str(w.realm, "__dd_last_result", res_json);
-    }
+    g_rt.ws_pending_conn = -1;
+    if !rt_run_wasm(worker_idx, req_json[..], res_json, err_out) { return false; }
     return decode_response(res_json[..], out_status, out_headers, out_body, out_ws_handle, err_out);
 }
 
@@ -1901,7 +1766,6 @@ fn decode_response(res_json: const u8[:], out_status: i64&, out_headers: u8[>..]
         let sh, okw = json::as_string(wsn);
         if okw && sh.len > 0 { out_ws_handle.append(sh); }
     }
-    gc_idle(g_es);
     return true;
 }
 
@@ -1918,8 +1782,6 @@ fn rt_invoke_ws_wake(conn_handle: i64, ev_type: const u8[:], is_binary: bool, da
     if sess_idx < 0 { return; }
     let s = g_rt.ws_sessions[sess_idx];
     let wname = g_rt.ws_buf[s.worker_off..s.worker_off + s.worker_len];
-    let bname = g_rt.ws_buf[s.binding_off..s.binding_off + s.binding_len];
-    let ename = g_rt.ws_buf[s.entity_off..s.entity_off + s.entity_len];
     let hid = g_rt.ws_buf[s.id_off..s.id_off + s.id_len];
 
     let widx = rt_find_worker(wname);
@@ -1949,38 +1811,7 @@ fn rt_invoke_ws_wake(conn_handle: i64, ev_type: const u8[:], is_binary: bool, da
     json::format_string(ev_json, close_reason);
     ev_json.push('}');
 
-    g_rt.active_worker_name.clear();
-    g_rt.active_worker_name.append(wname);
-
-    if w.scriptw {
-        var input: u8[>..] = [];
-        input.push(1);
-        put_bytes_u32(input, bname);
-        put_bytes_u32(input, ename);
-        put_bytes_u32(input, ev_json[..]);
-        var output: u8[>..] = [];
-        var err: u8[>..] = [];
-        if !rt_run_wasm(widx, input[..], output, err) { rt_record_console("error", err[..]); }
-        if ev_type == "socketclose" { g_rt.ws_sessions[sess_idx].open = false; }
-        return;
-    }
-    begin_turn(w.realm);
-    let wake_fn, ok_fn = realm_hook(g_es, w.realm, "__dd_invoke_wake");
-    if !ok_fn || wake_fn.k != VK_OBJ { return; }
-    let base = g_es.sp;
-    push(g_es, wake_fn);
-    push(g_es, v_undef());
-    push(g_es, v_str(str_new(g_es, g_rt.ws_buf[s.worker_off..s.worker_off + s.worker_len])));
-    push(g_es, v_str(str_new(g_es, g_rt.ws_buf[s.binding_off..s.binding_off + s.binding_len])));
-    push(g_es, v_str(str_new(g_es, g_rt.ws_buf[s.entity_off..s.entity_off + s.entity_len])));
-    push(g_es, v_str(str_new(g_es, ev_json[..])));
-    let _r, _ok = call_at(g_es, base + 2, 4);
-    g_es.sp = base;
-    let _done = rt_pump_es_until_done(w.realm);
-    if ev_type == "socketclose" {
-        g_rt.ws_sessions[sess_idx].open = false;
-    }
-    gc_idle(g_es);
+    enqueue_wake(sess_idx, ev_json[..], ev_type == "socketclose");
 }
 
 // --- Worker stats matching `DdRuntimeWorkerStats` contract ---
@@ -1991,9 +1822,14 @@ fn rt_write_worker_stats_json(worker_idx: i64, out: u8[>..]&) {
     out.append(",\"temporary\":"); json::format_bool(out, w.temporary);
     out.append(",\"expires_at_ms\":");
     if w.temporary && w.expires_at_ms > 0 { format_int(out, w.expires_at_ms); } else { out.append("null"); }
-    out.append(",\"queued\":0,\"busy\":"); format_int(out, w.inflight_total);
+    let slot = js_find(w.realm);
+    var warm: i64 = 0;
+    for lane in js_slots { if lane.realm > 0 { warm += 1; } }
+    out.append(",\"queued\":"); format_int(out, if slot >= 0 { js_slots[slot].queued } else { 0 });
+    out.append(",\"busy\":"); format_int(out, w.inflight_total);
     out.append(",\"inflight_total\":"); format_int(out, w.inflight_total);
-    out.append(",\"wait_until_total\":0,\"isolates_total\":1");
+    out.append(",\"wait_until_total\":0,\"isolates_total\":");
+    format_int(out, if slot >= 0 || w.is_wasm { 1 } else { 0 });
     out.append(",\"hibernated_isolates\":0,\"hibernated_bytes\":0,\"hibernate_count\":0,\"wake_count\":0");
     out.append(",\"spawn_count\":"); format_int(out, w.spawn_count);
     out.append(",\"reuse_count\":"); format_int(out, w.reuse_count);
@@ -2008,8 +1844,10 @@ fn rt_write_worker_stats_json(worker_idx: i64, out: u8[>..]&) {
     out.append(",\"memory_candidate_rejected_owner_lease_count\":0,\"memory_candidate_rejected_isolate_state_count\":0");
     out.append(",\"memory_candidate_heads_inspected_count\":0,\"memory_dispatch_no_ready_candidate_count\":0");
     out.append(",\"runtime_ready_work_budget_exhausted_count\":0,\"runtime_max_ready_work_batch_size\":64");
-    out.append(",\"global_isolate_budget\":64,\"global_isolates_total\":"); format_int(out, rt_active_worker_count());
-    out.append(",\"global_isolates_starting\":0,\"global_internal_rescue_isolates\":0,\"global_isolate_slots_available\":64");
+    out.append(",\"global_isolate_budget\":"); format_int(out, js_slots.len);
+    out.append(",\"global_isolates_total\":"); format_int(out, warm);
+    out.append(",\"global_isolates_starting\":0,\"global_internal_rescue_isolates\":0,\"global_isolate_slots_available\":");
+    format_int(out, js_slots.len - warm);
     out.append(",\"scale_up_waiting_pools\":0,\"scale_up_budget_denied_count\":0");
     out.append(",\"memory_outbox_claim_batch_count\":0,\"memory_outbox_claim_row_count\":0,\"memory_outbox_saturated_batch_count\":0");
     out.append(",\"memory_outbox_delivery_success_count\":0,\"memory_outbox_delivery_retry_count\":0,\"memory_outbox_terminal_drop_count\":0");
@@ -2039,7 +1877,6 @@ fn rt_start_stream_fetch(
 
     g_rt.active_worker_name.clear();
     g_rt.active_worker_name.append(wname);
-    g_rt.ws_pending_conn = conn_handle;
 
     var req_json: u8[>..] = [];
     req_json.append("{\"method\":");
@@ -2076,106 +1913,74 @@ fn rt_start_stream_fetch(
     json::format_string(req_json, b64[..]);
     req_json.push('}');
 
-    begin_turn(w.realm);
+    let slot = js_acquire(worker_idx);
     g_rt.streams.insert(sid, w.realm);
-    g_es.realms[w.realm].users += 1;
-    let start_fn, ok_fn = realm_hook(g_es, w.realm, "__dd_start_stream_fetch");
-    if ok_fn && start_fn.k == VK_OBJ {
-        let base = g_es.sp;
-        push(g_es, start_fn);
-        push(g_es, v_undef());
-        push(g_es, v_int(sid));
-        push(g_es, v_str(str_new(g_es, g_rt.str_buf[w.name_off..w.name_off + w.name_len])));
-        push(g_es, v_str(str_new(g_es, req_json[..])));
-        push(g_es, v_bool(has_req_stream));
-        push(g_es, v_bool(g_rt.dev_mode));
-        let _r, _ok = call_at(g_es, base + 2, 5);
-        g_es.sp = base;
-        run_microtasks(g_es);
-        check_turn(w.realm, sid);
-        if !_ok && g_rt.streams.contains(sid) {
-            g_rt.streams.remove(sid);
-            g_rt.active_streams -= 1;
-            g_es.realms[w.realm].users -= 1;
-            g_rt.workers[worker_idx].inflight_total -= 1;
-            let off = g_rt.stream_out_buf.len;
-            g_rt.stream_out_buf.append("invalid worker request");
-            g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: 4, data_off: off, data_len: g_rt.stream_out_buf.len - off });
+    if slot < 0 || !js_room(slot, req_json.len) {
+        stream_failure(sid, "worker isolate unavailable");
+        g_rt.streams.remove(sid);
+        g_rt.active_streams -= 1;
+        g_rt.workers[worker_idx].inflight_total -= 1;
+        return sid;
+    }
+    js_slots[slot].pins += 1;
+    js_live.push(JsStream { sid, slot, if http_is_websocket_upgrade(req) { conn_handle } else { -1 } });
+    var msg = JsPacket { kind: JS_FETCH, id: sid, num: if has_req_stream { 1 } else { 0 }, .. };
+    js_pack(msg, g_rt.str_buf[w.name_off..w.name_off+w.name_len], req_json[..], "", "");
+    js_post(slot, msg);
+    return sid;
+}
+
+fn stream_finished(sid: i64) {
+    for item, i in js_live {
+        if item.id == sid {
+            let last = js_live.pop();
+            if i < js_live.len { js_live[i] = last; }
+            break;
         }
     }
-    g_rt.ws_pending_conn = -1;
-    return sid;
+    let realm = g_rt.streams.get(sid);
+    guard realm else { return; }
+    let slot = js_find(realm);
+    if slot >= 0 { js_slots[slot].pins -= 1; }
+    for w, i in g_rt.workers {
+        if w.realm == realm && w.inflight_total > 0 { g_rt.workers[i].inflight_total -= 1; break; }
+    }
+    g_rt.streams.remove(sid);
+    g_rt.active_streams -= 1;
+}
+
+fn stream_failure(sid: i64, data: const u8[:]) {
+    let off = g_rt.stream_out_buf.len;
+    g_rt.stream_out_buf.append(data);
+    g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: 4, data_off: off, data_len: data.len });
 }
 
 fn rt_stream_req_chunk(stream_id: i64, chunk: const u8[:]) {
     if chunk.len == 0 { return; }
     var b64: u8[>..] = [];
     base64::encode(b64, chunk);
-    let realm = g_rt.streams.get(stream_id);
-    guard realm else { return; }
-    begin_turn(realm);
-    let fn_v, ok_fn = realm_hook(g_es, realm, "__dd_stream_req_chunk");
-    if ok_fn && fn_v.k == VK_OBJ {
-        let base = g_es.sp;
-        push(g_es, fn_v);
-        push(g_es, v_undef());
-        push(g_es, v_int(stream_id));
-        push(g_es, v_str(str_new(g_es, b64[..])));
-        let _r, _ok = call_at(g_es, base + 2, 2);
-        g_es.sp = base;
-        run_microtasks(g_es);
-        check_turn(realm, stream_id);
-    }
+    stream_message(stream_id, "__dd_stream_req_chunk", b64[..]);
 }
 
-fn rt_stream_req_eof(stream_id: i64) {
-    let realm = g_rt.streams.get(stream_id);
-    guard realm else { return; }
-    begin_turn(realm);
-    let fn_v, ok_fn = realm_hook(g_es, realm, "__dd_stream_req_eof");
-    if ok_fn && fn_v.k == VK_OBJ {
-        let base = g_es.sp;
-        push(g_es, fn_v);
-        push(g_es, v_undef());
-        push(g_es, v_int(stream_id));
-        let _r, _ok = call_at(g_es, base + 2, 1);
-        g_es.sp = base;
-        run_microtasks(g_es);
-        check_turn(realm, stream_id);
-    }
-}
-
+fn rt_stream_req_eof(stream_id: i64) { stream_signal(stream_id, "__dd_stream_req_eof"); }
 fn rt_stream_cancel(stream_id: i64) { stream_signal(stream_id, "__dd_stream_cancel"); }
+fn stream_signal(stream_id: i64, name: const u8[:]) { stream_message(stream_id, name, ""); }
 
-fn stream_signal(stream_id: i64, name: const u8[:]) {
-    if stream_id <= 0 { return; }
+fn stream_message(stream_id: i64, name: const u8[:], data: const u8[:]) {
     let realm = g_rt.streams.get(stream_id);
     guard realm else { return; }
-    begin_turn(realm);
-    let fn_v, ok_fn = realm_hook(g_es, realm, name);
-    if ok_fn && fn_v.k == VK_OBJ {
-        let base = g_es.sp;
-        push(g_es, fn_v);
-        push(g_es, v_undef());
-        push(g_es, v_int(stream_id));
-        let _r, _ok = call_at(g_es, base + 2, 1);
-        g_es.sp = base;
-        run_microtasks(g_es);
-        check_turn(realm, stream_id);
-    }
+    let slot = js_find(realm);
+    if slot < 0 { return; }
+    var msg = JsPacket { kind: JS_SIGNAL, id: stream_id, .. };
+    js_pack(msg, name, data, "", "");
+    js_post(slot, msg);
 }
 
 fn rt_tick_streams() {
-    // Socket cleanup can run during storage or encoding completion.
-    // Enter the VM only on the next scheduled JS turn.
     while g_rt.cancelled_streams.len > 0 {
         let sid = g_rt.cancelled_streams.pop();
         rt_stream_cancel(sid);
     }
-    pump_transfers();
-    begin_turn(0);
-    run_event_loop(g_es, 0);
-    check_turn(g_es.realm, 0);
-    // A long-lived stream must not postpone collection for other workers.
-    gc_idle(g_es);
+    js_pump();
+    pump_wakes();
 }
