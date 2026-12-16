@@ -74,6 +74,14 @@ fn reduce_loop(es: Es&, id: i64, base: i64, env: i64) -> i64 {
     if plan.right >= 0 { right = series(es, env, base + plan.right, index); }
     var sum = old.n;
     var i = start.n as! i64;
+    // A reduced loop still does at least a test, load, add and increment
+    // per item. Limit work before entering any of the native loops.
+    let stop = n;
+    if es.fuel >= 0 {
+        if es.fuel < 4 { es.fuel = 0; return top; }
+        let bound = start.n + ((es.fuel / 4) as f64);
+        if n > bound { n = bound; }
+    }
     if left.start == -1 && right.start == -1 && plan.acc_op == OP_ADD && plan.term_op == OP_MUL {
         while (i as f64) < n { sum += (i as f64) * (i as f64); i += 1; }
     } else if plan.right < 0 && plan.acc_op == OP_ADD && left.start >= 0 && left.field < 0 {
@@ -100,9 +108,10 @@ fn reduce_loop(es: Es&, id: i64, base: i64, env: i64) -> i64 {
         }
     }
     if i == (start.n as! i64) { es.reductions[id].warmup = 8; return top; }
+    if es.fuel >= 0 { es.fuel -= 4 * (i - (start.n as! i64)); }
     es.env_vals[acc] = v_num(sum);
     es.env_vals[index] = v_int(i);
-    if (i as f64) < n { return top; }
+    if (i as f64) < stop { return top; }
     return base + code_operand(es, base + plan.exit);
 }
 

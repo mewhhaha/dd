@@ -1,6 +1,6 @@
 # Runtime architecture
 
-The server runs as one native process. The HTTP loop owns worker metadata and sockets. Scriptw and SQLite workers communicate through typed Goose queues and a nonblocking notification pipe.
+The server runs as one native process. The HTTP loop owns worker metadata and sockets. Scriptw, SQLite, compression and HTTP transfer workers communicate through typed Goose queues and a nonblocking notification pipe.
 
 ```mermaid
 flowchart LR
@@ -9,6 +9,9 @@ flowchart LR
   Loop -->|shard batch| Pool[Goose SQLite workers]
   Pool -->|full sync| DB[SQLite]
   Pool -->|completion| Loop
+  Loop -->|one pull at a time| JS[Default JS realm]
+  JS -->|outbound request| Transfers[Goose HTTP workers]
+  Transfers -->|completion| Loop
   Loop -->|ready sockets| TCP[POSIX poll]
 ```
 
@@ -24,8 +27,10 @@ For standalone tests, `goosew --target wasm-direct --wasm-bundled-host --wasm-me
 
 ### 1. HTTP/1.1 & WebSocket transport (`src/dd_http.goose`, `src/dd_conn.goose`)
 - The Goose event loop builds a `tcp::PollSet` for the listeners and active connections. A generation counter distinguishes a new connection from an earlier one that used the same file descriptor.
+- Each ready socket gets one read per turn. The input buffer is limited to the body limit plus 64 KiB for framing. Public request URLs use the server's configured `DD_PUBLIC_SCHEME`.
+- The optional front cache stores a single buffered variant per deployment and URL. A hit requires matching request headers named by `Vary`. Requests with cookies or authorization bypass both reads and writes. The server skips storage for `Set-Cookie`, `Vary: *`, private responses and responses that forbid reuse. A namespace change leaves prior entries unused.
 - Full HTTP/1.1 parser & serializer supporting keep-alive, `Content-Length`, and chunked transfer encoding.
-- In `dd_dev_runtime`, full-duplex incremental chunked streaming (`http_parse_headers` + per-connection byte-streaming chunk decoder + `Transfer-Encoding: chunked` streaming responses) delivers request chunks to `request.body` before upload EOF and cancels worker `ReadableStream`s immediately on client disconnect or abort.
+- In `dd_dev_runtime`, full-duplex incremental chunked streaming (`http_parse_headers` + per-connection byte-streaming chunk decoder + `Transfer-Encoding: chunked` streaming responses) delivers request chunks to `request.body` before upload EOF and schedules cancellation of worker `ReadableStream`s on client disconnect or abort.
 - RFC 6455 WebSocket handshake (`SHA-1` + `258EAFA5-E914-47DA-95CA-C5AB0DC85B11`), masked client frame unmasking, text/binary/ping/pong/close handling, and durable socket wake dispatch.
 
 #### Response compression
@@ -36,7 +41,7 @@ The [HTTP policy](../src/http_encoding.goose) selects a representation for each 
 - Text except `text/event-stream`, JSON, XML, structured JSON and XML types including SVG, JavaScript and Wasm are eligible. The server skips requests with `Range`, status 206, responses with a range or digest header, bodyless statuses and requests or responses with `Cache-Control: no-transform`. Set `DD_COMPRESSION=0` to disable automatic encoding.
 - Eligible representations vary on `Accept-Encoding`. Encoded responses use a weak validator for a worker's strong ETag, drop byte-range advertising and compute the length from the encoded bytes. HEAD sends headers only. Buffered responses normally need at least 1,024 input bytes and savings of more than 32 bytes. When identity is forbidden, an acceptable coding can still be used below these thresholds.
 - [Two Goose threads](../src/dd_encoding.goose) start on demand. Up to 16 buffered jobs and active streams combined can reserve capacity. Buffered jobs share a 16 MiB input budget including response headers. If capacity runs out, DD serves identity when allowed or returns 503. Workers return complete wire bytes to the event loop, which verifies the connection generation before writing and preserves pipeline order.
-- Direct Scriptw streams negotiate before sending headers, without a size threshold. The guest waits while the encoder flushes one application chunk and the socket drains. Only then can it supply the next chunk. The final job emits the codec trailer before the HTTP terminator. A failed stream closes the connection without a successful terminator.
+- Direct default JavaScript and Scriptw streams negotiate before sending headers, without a size threshold. The guest waits while the encoder flushes one application chunk and the socket drains. Only then can it supply the next chunk. The final job emits the codec trailer before the HTTP terminator. A failed stream closes the connection without a successful terminator.
 
 ### 2. Storage & durability (`src/dd_storage.goose`, `src/sqlite/host.goose`)
 - Uses SQLite in WAL mode for disk databases with a 500 ms busy timeout, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, and 8-attempt bounded backoff retries on busy/locked conflicts.
@@ -142,10 +147,18 @@ Independent Memory callbacks keep separate entity reservations. Once callbacks h
 
 Background tasks publish their results to bounded queues and signal a shared pipe watched by the HTTP event loop. Goose drains notifications before checking the queues and resumes whichever requests are ready. The private `/metrics` endpoint counts overlapping scheduled requests (`dd_scriptw_parallel_requests`) and successful multi-write transactions (`dd_kv_group_commits`).
 
-First use of a shard still opens the database and restores its floor on the server thread. CPU work on that thread can delay polling. Deployments, checkpoints, shutdown and synchronous handlers that need shared storage wait for active fetches. Front-cache workers, WebSockets, service calls and the development runtime retain synchronous dispatch.
+First use of a shard still opens the database and restores its floor on the server thread. CPU work on that thread can delay polling. Deployments, checkpoints, shutdown and synchronous handlers that need shared storage wait for active fetches. Scriptw front-cache workers and Scriptw service targets retain synchronous dispatch.
 
 #### Default JavaScript runtime
-- Hosts a pure-Goose ES202x + WebAssembly VM (`src/es_*.goose`) with generational/mark-sweep + text-compacting GC (`es_gc.goose`) invoked between requests.
+
+[The worker host](../src/dd_worker.goose) creates a realm for each deployment in one Goose VM. Each realm has its own global object, web API constructors, module state, private dispatch hooks and outbound rules. Shared native built-ins are read-only, so workers that patch their prototypes need to use local wrappers. Realms share a process and heap. JavaScript service calls serialize the request and response, and the target builds its own bindings and task list. Replacement retires the old realm once its streams, service calls and transfers finish.
+
+[Production HTTP](../src/dd_js_http.goose) runs the handler and resumes it on transfer completion or timer expiry. A streamed response gets one read after the previous chunk has passed through compression and drained from the socket. Concurrent readers of a tee share one upstream pull. Production request bodies and outbound HTTP responses are buffered. Module initialization and WebSocket callbacks still have synchronous callers. The event loop waits for outstanding SQLite batches to return shared connections before resuming JavaScript that may access storage.
+
+Each VM turn gets ten million work units, including microtasks and optimized loops. A pending production fetch has 30 seconds to produce response headers. A stream can continue after that. The work budget cannot interrupt a native function in progress.
+
+[Outbound transfers](../src/dd_outbound.goose) use four threads with at most 16 requests queued or running. The host checks the destination parsed by libcurl before every transfer. Automatic redirects are disabled in libcurl so each redirect passes through the same check. A completion carries the initiating realm and request ID back to the event loop.
+
 - Supports ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`), service bindings to JS, Scriptw and pure Wasm workers, static assets with `_headers` glob rules, `ctx.waitUntil`, WebCrypto (`src/platform/crypto.goose`), and native AOT-accelerated UTF-8/Base64/TypedArray linear buffer ops.
 - `dd_dev_runtime` implements the `--stdio` NDJSON control protocol and per-worker loopback `127.0.0.1:0` HTTP/WebSocket listeners expected by `packages/dd-vite`, preserving listener ports across hot redeploys and reporting live `DdRuntimeWorkerStats`.
 
@@ -157,7 +170,7 @@ The server, development runtime and CLI import only the modules they use. The pl
 | --- | --- | --- |
 | Process and TCP | `src/platform/process.goose`, `tcp.goose` handle exit, signals, address parsing, connection IDs and poll sets | `host/native/posix.c` calls POSIX socket, poll and signal functions. The same adapter signals background completions |
 | Response compression | `src/http_encoding.goose` selects variants and `src/dd_encoding.goose` schedules buffered and streaming work | `host/native/encoding.c` owns the Brotli, Zstandard and zlib encoder handles |
-| Outbound HTTP | `src/platform/http.goose` validates requests, sets redirect limits and selects headers for the decoded response | `host/native/curl.c` reuses a libcurl connection pool for synchronous HTTP and HTTPS |
+| Outbound HTTP | `src/platform/http.goose` validates requests and selects headers for the decoded response | `host/native/curl.c` parses destinations and reuses a libcurl handle per transfer thread |
 | WebCrypto | `src/platform/crypto.goose` decodes byte strings, validates parameters and allocates results | `host/native/crypto.c` uses OpenSSL for digests, HMAC, AES-GCM, PBKDF2 and HKDF |
 | Local SQL | `src/sqlite/host.goose` binds parameters, decodes rows, retries lock conflicts and performs batches. `dd_storage.goose` owns schemas and version floors | `host/native/sqlite.c` calls SQLite and caches prepared statements |
 | Scriptw | `src/scriptw/host.goose` manages wtime stores, worker threads, continuations, warm reuse and snapshot restoration | `src/guest/driver.goose` drives native wtime. `host/native/guest.c` loads it and manages handle lifetimes and interrupt words |

@@ -51,9 +51,16 @@ curl -H 'Host: hello.example.com' http://127.0.0.1:8080/
 
 For a pure Wasm worker, pass its `.wasm` file to the same command (`./out/dd deploy hello worker.wasm --public`).
 
+### Deployment settings
+
+- Production JavaScript workers start with outbound HTTP disabled. Add `--egress-allow-host api.example.com` to `dd deploy` for each permitted host, or set `"egress_allow_hosts": ["api.example.com:443"]` in the deployment config. A host without a port matches any port. Redirects and WebSocket wake handlers use the same rules. The local development runtime allows outbound HTTP by default.
+- When a proxy terminates TLS, set `DD_PUBLIC_SCHEME=https` so workers see the public URL. The Fly configuration sets it. Local servers default to `http`.
+- Use `asset_excludes` in `deploy-config` for files or directories relative to `assets_dir`. The CLI also skips the entrypoint, deployment config and declared module files.
+- Scoped deployment tokens require permission for each binding, including the target of a service binding. Use `mint-token --any-binding` only when the token should allow all bindings. The token-free development option `--allow-insecure-private-loopback` applies only to private listeners on `127.0.0.1` or `[::1]`.
+
 ### HTTP response compression
 
-`dd_server` automatically negotiates Brotli (`br`), Zstandard (`zstd`), gzip and deflate for worker responses and static assets. It normally compresses text, JSON, XML, SVG and Wasm bodies of at least 1 KiB when the result saves space. Direct Scriptw streams flush after each chunk. Server-sent events, range responses and already encoded bodies pass through unchanged.
+`dd_server` automatically negotiates Brotli (`br`), Zstandard (`zstd`), gzip and deflate for worker responses and static assets. It normally compresses text, JSON, XML, SVG and Wasm bodies of at least 1 KiB when the result saves space. Direct JavaScript and Scriptw streams flush after each chunk. Server-sent events, range responses and already encoded bodies pass through unchanged.
 
 Return `Cache-Control: no-transform` to skip compression for a response. Set `DD_COMPRESSION=0` to turn it off for the server. See [negotiation and backpressure](docs/architecture.md#response-compression) for ordering, limits and overload behavior.
 

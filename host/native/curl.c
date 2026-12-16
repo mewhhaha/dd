@@ -2,12 +2,21 @@
 #include "bytes.h"
 #include <curl/curl.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <string.h>
 
 // Goose allocates each output once the transfer has completed.
 typedef struct { uint8_t *ptr; size_t len, cap; } Sink;
-static Sink response[3];
-static CURL *easy;
+static _Thread_local Sink response[3];
+static _Thread_local CURL *easy;
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static CURLcode initialized;
+static void init(void) { initialized = curl_global_init(CURL_GLOBAL_DEFAULT); }
+
+void http_close(void) {
+    if (easy) curl_easy_cleanup(easy);
+    easy = NULL;
+}
 
 static size_t append(char *p, size_t size, size_t count, void *ctx) {
     Sink *s = ctx;
@@ -47,11 +56,35 @@ static char *string(Bytes src) {
     return text;
 }
 
+// Use the transfer library's own URL parser for the policy decision.
+int64_t http_authority(Bytes src, Bytes dst) {
+    if (pthread_once(&once, init) || initialized != CURLE_OK) return -1;
+    char *url = string(src), *host = NULL, *port = NULL;
+    CURLU *u = curl_url();
+    int64_t n = -1;
+    if (u && url && !curl_url_set(u, CURLUPART_URL, url, CURLU_DISALLOW_USER)
+        && !curl_url_get(u, CURLUPART_HOST, &host, 0)
+        && !curl_url_get(u, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT)) {
+        size_t h = strlen(host), p = strlen(port);
+        if (h + 1 + p <= dst.len) {
+            memcpy(dst.ptr, host, h);
+            dst.ptr[h] = ':';
+            memcpy(dst.ptr + h + 1, port, p);
+            n = h + 1 + p;
+        }
+    }
+    curl_free(port);
+    curl_free(host);
+    curl_url_cleanup(u);
+    free(url);
+    return n;
+}
+
 // Keep the connection pool between transfers, never the request options.
 int64_t http_perform(Bytes method, Bytes url, Bytes headers, Bytes body,
                      int64_t timeout, int64_t redirects) {
     if (!easy) {
-        if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) return -1;
+        if (pthread_once(&once, init) || initialized != CURLE_OK) return -1;
         easy = curl_easy_init();
         if (!easy) return -1;
     }

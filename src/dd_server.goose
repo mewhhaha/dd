@@ -12,6 +12,9 @@ import dd_worker;
 import dd_conn;
 import dd_scheduler;
 import dd_encoding;
+import dd_js_http;
+import dd_outbound;
+import http_encoding;
 import platform.process;
 import platform.tcp;
 
@@ -24,6 +27,7 @@ root struct ServerState {
     public_base_domain: u8[>..] = [],
     private_token: u8[>..] = [],
     data_dir: u8[>..] = [],
+    public_https: bool = false,
     allow_insecure_private_loopback: bool = false,
     max_body_bytes: i64 = 67108864,
     script_threads: i64 = 1,
@@ -96,6 +100,14 @@ fn parse_server_args() -> bool {
         }
     }
 
+    var scheme: u8[>..] = [];
+    env_or("DD_PUBLIC_SCHEME", "http", scheme);
+    if scheme[..] != "http" && scheme[..] != "https" {
+        write_stderr("DD_PUBLIC_SCHEME must be http or https\n");
+        return false;
+    }
+    g_srv.public_https = scheme[..] == "https";
+
     var insec: u8[>..] = [];
     if env("DD_ALLOW_INSECURE_PRIVATE_LOOPBACK", insec) && (insec[..] == "1" || insec[..] == "true") {
         g_srv.allow_insecure_private_loopback = true;
@@ -160,7 +172,9 @@ fn extract_bearer_token(req: const HttpRequest&, out: u8[>..]&) -> bool {
 
 fn private_is_authorized(req: const HttpRequest&) -> bool {
     if g_srv.private_token.len == 0 {
-        return g_srv.allow_insecure_private_loopback;
+        let addr = g_srv.bind_private[..];
+        return g_srv.allow_insecure_private_loopback &&
+            (ascii_starts_with(addr, "127.0.0.1:") || ascii_starts_with(addr, "[::1]:"));
     }
     var got: u8[>..] = [];
     if !extract_bearer_token(req, got) { return false; }
@@ -300,12 +314,35 @@ fn write_admin_status_json(out: u8[>..]&) {
 }
 
 // --- Deploy payload parsing & optional token capability enforcement ---
+fn binding_field_matches(left: const json::Node&, right: const json::Node&, key: const u8[:]) -> bool {
+    let a = json::member(left, key);
+    let b = json::member(right, key);
+    if !a || !b { return false; }
+    let x, valid = json::as_string(a);
+    let y, ok = json::as_string(b);
+    return valid && ok && ascii_trim(x) == ascii_trim(y);
+}
+
+fn binding_permitted(caps: const json::Node&, binding: const json::Node&) -> bool {
+    let allowed = json::member(caps, "bindings");
+    if !allowed || !json_is_arr(allowed) { return false; }
+    var item .= allowed.first;
+    while item {
+        if binding_field_matches(item, binding, "type") && binding_field_matches(item, binding, "binding") {
+            if !json::member(binding, "service") || binding_field_matches(item, binding, "service") { return true; }
+        }
+        item .= item.next;
+    }
+    return false;
+}
+
 fn check_deploy_token_caps(
     caps_json: const u8[:],
     worker: const u8[:],
     is_public: bool,
     source_len: i64,
     asset_count: i64,
+    config: const json::Node?,
     err_out: u8[>..]&,
 ) -> bool {
     var doc: json::Node[>..] = [];
@@ -338,6 +375,23 @@ fn check_deploy_token_caps(
     if apr { let b, ok = json::as_bool(apr); if ok { allow_priv = b; } }
     if is_public && !allow_pub { err_out.append("token cannot deploy public workers"); return false; }
     if !is_public && !allow_priv { err_out.append("token cannot deploy private workers"); return false; }
+
+    var any_binding = false;
+    let ab = json::member(root, "allow_any_bindings");
+    if ab { let b, ok = json::as_bool(ab); any_binding = ok && b; }
+    if config && !any_binding {
+        let bindings = json::member(config, "bindings");
+        if bindings {
+            var requested .= bindings.first;
+            while requested {
+                if !binding_permitted(root, requested) {
+                    err_out.append("token does not allow this binding");
+                    return false;
+                }
+                requested .= requested.next;
+            }
+        }
+    }
 
     let ms = json::member(root, "max_source_bytes");
     if ms {
@@ -468,7 +522,7 @@ fn handle_deploy_request(cidx: i64, req: const HttpRequest&, is_public_endpoint:
 
     if is_public_endpoint {
         var cap_err: u8[>..] = [];
-        if !check_deploy_token_caps(tok_caps[..], norm_name[..], is_pub, source.len, asset_count, cap_err) {
+        if !check_deploy_token_caps(tok_caps[..], norm_name[..], is_pub, source.len, asset_count, cfg_n, cap_err) {
             send_error(cidx, ERR_FORBIDDEN, cap_err[..], is_head, req.keep_alive);
             return;
         }
@@ -577,6 +631,39 @@ fn handle_mint_token(cidx: i64, req: const HttpRequest&, is_head: bool) {
 }
 
 // --- Execute worker invocation (shared by public hostname routing & /v1/invoke/:worker) ---
+// Keep one representation per URL. Compare every Vary field before reuse,
+// preserving repeated header order and distinguishing absent from empty.
+fn front_variant(req: const HttpRequest&, vary: const u8[:], signature: u8[>..]&) -> bool {
+    var pos: i64 = 0;
+    while pos < vary.len {
+        var end = find_byte(vary, ',', pos);
+        if end < 0 { end = vary.len; }
+        let name = ascii_trim(vary[pos..end]);
+        if name == "*" || name.len == 0 { return false; }
+        signature.push('[');
+        for h in req.headers {
+            if ascii_eq_ignore_case(req.hdr_buf[h.name_off..h.name_off+h.name_len], name) {
+                json::format_string(signature, req.hdr_buf[h.val_off..h.val_off+h.val_len]);
+                signature.push(',');
+            }
+        }
+        signature.push(']');
+        pos = end + 1;
+    }
+    return true;
+}
+
+fn front_matches(req: const HttpRequest&, root: const json::Node&) -> bool {
+    let v = json::member(root, "vary");
+    if !v { return false; }
+    let stored, ok = json::as_string(v);
+    if !ok { return false; }
+    let split = find_byte(stored, '\n', 0);
+    if split < 0 { return false; }
+    var expected: u8[>..] = [];
+    return front_variant(req, stored[..split], expected) && expected[..] == stored[split + 1..];
+}
+
 fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: const HttpRequest&, req_path: const u8[:], repeated: bool) {
     let is_head = req.method[..] == "HEAD";
     let is_get = req.method[..] == "GET";
@@ -596,15 +683,17 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
 
     // 2. Opt-in deployment-scoped front cache lookup for GET/HEAD.
     var front_ns: u8[>..] = [];
-    if !is_ws && w.cache_enabled && (is_get || is_head) {
-        front_ns.append("front:");
+    var credentials: u8[>..] = [];
+    if !is_ws && w.cache_enabled && (is_get || is_head) &&
+        !http_req_header(req, "cookie", credentials) && !http_req_header(req, "authorization", credentials) {
+        front_ns.append("front:v2:");
         front_ns.append(g_rt.str_buf[w.dep_off..w.dep_off + w.dep_len]);
         var cached_json: u8[>..] = [];
         if cache_get_json(g_storage, front_ns[..], full_url, cached_json) > 0 {
             var cdoc: json::Node[>..] = [];
             var cdec: u8[>..] = [];
             let croot, cerr = json::parse(cached_json[..], cdoc, cdec);
-            if cerr.len == 0 && croot {
+            if cerr.len == 0 && croot && front_matches(req, croot) {
                 var cst: i64 = 200;
                 let sn = json::member(croot, "status");
                 if sn { let n, ok = json::as_i64(sn); if ok { cst = n; } }
@@ -635,14 +724,18 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
         }
     }
 
-    // WebSocket and front-cache handling stay on the synchronous path.
+    // Direct Scriptw responses use the Wasm scheduler.
     if w.scriptw && !is_ws && !w.cache_enabled {
         queue_fetch(cidx, worker_idx, full_url, req, repeated);
         return;
     }
     if !w.scriptw || w.bindings_len > 0 { drain_fetches(); }
 
-    // 3. Invoke JS or pure-Wasm worker.
+    if !w.is_wasm && !is_ws {
+        start_js_http(cidx, worker_idx, full_url, req, front_ns[..]);
+        return;
+    }
+    // A WebSocket upgrade has to transfer the connection synchronously.
     var st: i64 = 200;
     var hdrs: u8[>..] = [];
     var body: u8[>..] = [];
@@ -668,16 +761,25 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
         return;
     }
 
+    if is_get { store_front(req, front_ns[..], full_url, st, hdrs[..], body[..]); }
+    send_worker_response(cidx, req, st, hdrs[..], body[..]);
+    pool_flush_ws_actions(g_pool);
+}
+
+fn store_front(req: const HttpRequest&, front_ns: const u8[:], full_url: const u8[:],
+    st: i64, hdrs: const u8[:], body: const u8[:]) {
     // 5. Store in front cache if enabled and cacheable.
-    if !is_ws && w.cache_enabled && is_get && st == 200 && front_ns.len > 0 {
+    if st == 200 && front_ns.len > 0 {
         // Check if cache-control allows caching with max-age.
+        var shareable = true;
+        var vary: u8[>..] = [];
         var max_age: i64 = -1;
         var pos: i64 = 0;
         var hjson: u8[>..] = [];
         hjson.push('[');
         var hfirst = true;
         while pos < hdrs.len {
-            var nl = find_byte(hdrs[..], '\n', pos);
+            var nl = find_byte(hdrs, '\n', pos);
             if nl < 0 { nl = hdrs.len; }
             let line = ascii_trim(hdrs[pos..nl]);
             let col = find_byte(line, ':', 0);
@@ -691,9 +793,18 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
                 hjson.push(',');
                 json::format_string(hjson, hv);
                 hjson.push(']');
+                if ascii_eq_ignore_case(hn, "set-cookie") { shareable = false; }
+                if ascii_eq_ignore_case(hn, "vary") {
+                    if vary.len > 0 { vary.push(','); }
+                    vary.append(hv);
+                }
                 if ascii_eq_ignore_case(hn, "cache-control") {
-                    if find_sub(hv, "no-store", 0) < 0 && find_sub(hv, "private", 0) < 0 {
-                        let ma = find_sub(hv, "max-age=", 0);
+                    var lower: u8[>..] = [];
+                    for c in hv { lower.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }); }
+                    if find_sub(lower[..], "no-store", 0) >= 0 || find_sub(lower[..], "private", 0) >= 0 ||
+                        find_sub(lower[..], "no-cache", 0) >= 0 { shareable = false; }
+                    if shareable {
+                        let ma = find_sub(lower[..], "max-age=", 0);
                         if ma >= 0 {
                             var d_end = ma + 8;
                             while d_end < hv.len && hv[d_end] >= '0' && hv[d_end] <= '9' { d_end += 1; }
@@ -706,14 +817,14 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
             pos = nl + 1;
         }
         hjson.push(']');
-        if max_age > 0 {
+        var signature: u8[>..] = [];
+        if shareable && max_age > 0 && front_variant(req, vary[..], signature) {
+            vary.push('\n');
+            vary.append(signature[..]);
             let exp_ms = now_unix_ms() + max_age * 1000;
-            let _ok = cache_put(g_storage, front_ns[..], full_url, st, hjson[..], body[..], "", exp_ms);
+            let _ok = cache_put(g_storage, front_ns, full_url, st, hjson[..], body, vary[..], exp_ms);
         }
     }
-
-    send_worker_response(cidx, req, st, hdrs[..], body[..]);
-    pool_flush_ws_actions(g_pool);
 }
 
 // --- Route private control-plane request ---
@@ -997,7 +1108,7 @@ fn route_public(cidx: i64, req: const HttpRequest&, repeated: bool) {
     }
 
     var full_url: u8[>..] = [];
-    full_url.append("http://");
+    full_url.append(if g_srv.public_https { "https://" } else { "http://" });
     full_url.append(ascii_trim(host[..]));
     full_url.append(path);
     if req.query.len > 0 { full_url.push('?'); full_url.append(req.query[..]); }
@@ -1040,7 +1151,7 @@ fn process_connection_input(cidx: i64, req: HttpRequest&) {
     // A client may finish sending before we have answered its pipeline.
     // Only close once no complete request remains and the output drains.
     let conn = g_pool.conns[cidx];
-    if conn.active && conn.eof && !conn.fetch_deferred &&
+    if conn.active && conn.mode == CONN_HTTP && conn.eof && !conn.fetch_deferred &&
         (!conn.fetch_pending || g_pool.slots[conn.in_slot].len == 0) {
         g_pool.conns[cidx].close_after_write = true;
         if !conn.fetch_pending { pool_flush_write(g_pool, cidx); }
@@ -1118,7 +1229,7 @@ fn main() {
         tcp::watch(poll, g_srv.private_listener, false);
         pool_watch(g_pool, poll);
         watch_fetch_writes(poll);
-        let poll_ms: i64 = if g_fetch.buffered.len > 0 && !fetch_full() { 0 } else { 250 };
+        let poll_ms: i64 = if g_fetch.buffered.len > 0 && !fetch_full() { 0 } else { js_wait_ms() };
         let n = tcp::wait(poll, fetch_wait_ms(poll_ms));
         if process::interrupted() { break; }
         if n < 0 { write_stderr("poll failed\n"); break; }
@@ -1149,21 +1260,13 @@ fn main() {
             }
             if !g_pool.conns[cidx].active { continue; }
             if (flags & (tcp::READ | tcp::CLOSED)) != 0 {
-                var closed = false;
-                loop {
-                    let r = tcp::read(h, read_tmp[..]);
-                    if r > 0 {
-                        pool_slot_append(g_pool, g_pool.conns[cidx].in_slot, read_tmp[..r]);
-                        // poll is level-triggered. A short read can leave the
-                        // socket to the next turn without probing for EAGAIN.
-                        if r < read_tmp.len { break; }
-                    } else if r == 0 || r == -2 {
-                        closed = true;
-                        break;
-                    } else {
-                        break;
-                    }
-                }
+                // Level-triggered polling gives each socket one bounded turn.
+                let input = g_pool.conns[cidx].in_slot;
+                let remaining = g_srv.max_body_bytes + 65536 - g_pool.slots[input].len;
+                if remaining <= 0 { pool_close_conn(g_pool, cidx); continue; }
+                let r = tcp::read(h, read_tmp[..min(remaining, read_tmp.len)]);
+                if r > 0 { pool_slot_append(g_pool, input, read_tmp[..r]); }
+                let closed = r == 0 || r == -2;
                 if closed { g_pool.conns[cidx].eof = true; }
                 if closed || g_pool.slots[g_pool.conns[cidx].in_slot].len > 0 {
                     process_connection_input(cidx, req);
@@ -1173,13 +1276,16 @@ fn main() {
                 }
             }
         }
+        pump_js_http();
         pump_fetches();
         if g_srv.shutting_down { break; }
     }
 
     // Graceful shutdown: checkpoint SQLite stores and close listeners.
     drain_fetches();
+    stop_js_http();
     stop_encodings();
+    stop_transfers();
     var cp_out: u8[>..] = [];
     let _cp = storage_checkpoint_json(g_storage, cp_out);
     tcp::close(g_srv.public_listener);

@@ -530,10 +530,13 @@
   }
 
   // --- DOMException ---
+  function setErrorName(error, name) {
+    Object.defineProperty(error, "name", { value: String(name), writable: true, configurable: true });
+  }
   class DOMException extends Error {
     constructor(message = "", name = "Error") {
       super(String(message));
-      this.name = String(name);
+      setErrorName(this, name);
     }
   }
   G.DOMException = DOMException;
@@ -678,6 +681,17 @@
   }
 
   // --- Headers ---
+  function headerName(name) {
+    const s = String(name);
+    if (!s || /[^a-zA-Z0-9!#$%&'*+.^_\x60|~-]/.test(s)) throw new TypeError("Invalid HTTP header name");
+    return s.toLowerCase();
+  }
+  function headerValue(value) {
+    const s = String(value);
+    if (/[\x00-\x08\x0a-\x1f\x7f]/.test(s)) throw new TypeError("Invalid HTTP header value");
+    return s.replace(/^[ \t]+|[ \t]+$/g, "");
+  }
+
   class Headers {
     constructor(init) {
       this._map = new Map();
@@ -694,8 +708,8 @@
       }
     }
     append(name, value) {
-      const k = String(name).toLowerCase();
-      const v = String(value).trim();
+      const k = headerName(name);
+      const v = headerValue(value);
       if (k === "set-cookie") {
         this._setCookies.push(v);
         const prev = this._map.get(k);
@@ -706,19 +720,19 @@
       this._map.set(k, prev !== undefined ? prev + ", " + v : v);
     }
     delete(name) {
-      const k = String(name).toLowerCase();
+      const k = headerName(name);
       this._map.delete(k);
       if (k === "set-cookie") this._setCookies = [];
     }
     get(name) {
-      const v = this._map.get(String(name).toLowerCase());
+      const v = this._map.get(headerName(name));
       return v === undefined ? null : v;
     }
     getSetCookie() { return this._setCookies.slice(); }
-    has(name) { return this._map.has(String(name).toLowerCase()); }
+    has(name) { return this._map.has(headerName(name)); }
     set(name, value) {
-      const k = String(name).toLowerCase();
-      const v = String(value).trim();
+      const k = headerName(name);
+      const v = headerValue(value);
       this._map.set(k, v);
       if (k === "set-cookie") this._setCookies = [v];
     }
@@ -1228,17 +1242,17 @@
     return parts.join(" ");
   }
   G.console = {
-    log(...args) { bridge(15, "info", formatConsoleArgs(args), "", ""); },
-    info(...args) { bridge(15, "info", formatConsoleArgs(args), "", ""); },
-    debug(...args) { bridge(15, "debug", formatConsoleArgs(args), "", ""); },
-    warn(...args) { bridge(15, "warn", formatConsoleArgs(args), "", ""); },
-    error(...args) { bridge(15, "error", formatConsoleArgs(args), "", ""); },
+    log(...args) { bridge(15, "info", formatConsoleArgs(args), currentWorkerName, ""); },
+    info(...args) { bridge(15, "info", formatConsoleArgs(args), currentWorkerName, ""); },
+    debug(...args) { bridge(15, "debug", formatConsoleArgs(args), currentWorkerName, ""); },
+    warn(...args) { bridge(15, "warn", formatConsoleArgs(args), currentWorkerName, ""); },
+    error(...args) { bridge(15, "error", formatConsoleArgs(args), currentWorkerName, ""); },
   };
 
   // --- Cache API ---
   let currentWorkerName = "";
-  let currentEgressAllow = null;
-  let currentDevUnscopedFetch = false;
+  const hooks = Object.create(null);
+  bridge(19, hooks, "", "", "");
 
   function cacheKeyFor(reqOrUrl) {
     const req = reqOrUrl instanceof Request ? reqOrUrl : new Request(String(reqOrUrl));
@@ -1321,40 +1335,55 @@
     async open(name) { return new Cache(String(name)); },
   };
 
-  // --- Outbound fetch ---
+  // Every hop goes back through the same deployment policy in Goose.
+  const transfers = new Map();
+  hooks.__dd_transfer = (id, result) => {
+    const resolve = transfers.get(id);
+    transfers.delete(id);
+    if (resolve) resolve(result);
+  };
   G.fetch = async function fetch(input, init) {
     const req = input instanceof Request ? (init ? new Request(input, init) : input) : new Request(input, init);
-    const parsed = new URL(req.url);
-    if (!currentDevUnscopedFetch && Array.isArray(currentEgressAllow)) {
-      const host = parsed.hostname.toLowerCase();
-      const hostPort = parsed.host.toLowerCase();
-      const allowed = currentEgressAllow.some((h) => {
-        const rule = String(h).toLowerCase();
-        return rule === "*" || rule === host || rule === hostPort;
-      });
-      if (!allowed) {
-        throw new TypeError(`Outbound fetch to host "${parsed.host}" is not allowed by egress_allow_hosts`);
+    let method = req.method;
+    let url = new URL(req.url);
+    const headers = new Headers(req.headers);
+    if (req.signal) req.signal.throwIfAborted();
+    let body = method === "GET" || method === "HEAD" ? "" : bytesToBase64(await req._consumeBytes());
+    for (let hop = 0; ; ++hop) {
+      if (req.signal) req.signal.throwIfAborted();
+      const id = bridge(11, JSON.stringify({
+        method, url: url.href, headers: headers._toPairs(), body_b64: body,
+      }), "", "", "");
+      if (!id) throw new TypeError("fetch unavailable");
+      const raw = await new Promise(resolve => transfers.set(id, resolve));
+      const res = JSON.parse(raw);
+      if (res.error) throw new TypeError(res.error);
+      const redirect = [301, 302, 303, 307, 308].includes(res.status);
+      const location = redirect && new Headers(res.headers).get("location");
+      if (redirect && req.redirect === "error") throw new TypeError("Unexpected redirect");
+      if (redirect && location !== null && req.redirect !== "manual") {
+        if (hop >= 20) throw new TypeError("Too many redirects");
+        const next = new URL(location, url.href);
+        if (url.origin !== next.origin) {
+          headers.delete("authorization");
+          headers.delete("cookie");
+          headers.delete("proxy-authorization");
+        }
+        if (((res.status === 301 || res.status === 302) && method === "POST") ||
+            (res.status === 303 && method !== "HEAD" && method !== "GET")) {
+          method = "GET";
+          body = "";
+          headers.delete("content-type");
+          headers.delete("content-length");
+        }
+        url = next;
+        continue;
       }
+      const empty = NULL_BODY_STATUSES.has(res.status) || method === "HEAD";
+      return new Response(empty ? null : base64ToBytes(res.body_b64 || ""), {
+        status: res.status, headers: res.headers, url: res.url || url.href,
+      });
     }
-    const bodyBytes = req.method === "GET" || req.method === "HEAD" ? new Uint8Array(0) : await req._consumeBytes();
-    const payload = JSON.stringify({
-      method: req.method,
-      url: req.url,
-      headers: req.headers._toPairs(),
-      body_b64: bytesToBase64(bodyBytes),
-      follow_redirects: req.redirect !== "manual",
-    });
-    const raw = bridge(11, payload, "", "", "");
-    if (!raw) throw new TypeError("fetch failed");
-    const res = JSON.parse(raw);
-    if (res.error) throw new TypeError(res.error);
-    const respBytes = res.body_b64 ? base64ToBytes(res.body_b64) : null;
-    const isNull = NULL_BODY_STATUSES.has(res.status) || req.method === "HEAD";
-    return new Response(isNull ? null : respBytes, {
-      status: res.status,
-      headers: res.headers || [],
-      url: res.url || req.url,
-    });
   };
 
   // --- WebAssembly (wired to Goose es_wasm_run intrinsics) ---
@@ -1368,11 +1397,11 @@
       tDo: G.__dd_wasm_table_do, mem: G.__dd_wasm_mem, memBuf: G.__dd_wasm_mem_buf,
       memGrow: G.__dd_wasm_mem_grow, info: G.__dd_wasm_info, hooks: G.__dd_wasm_hooks,
     };
-    for (const k of Object.keys(G)) if (k.startsWith("__dd_wasm_")) delete G[k];
+    for (const k of Object.getOwnPropertyNames(G)) if (k.startsWith("__dd_wasm_")) delete G[k];
 
-    class CompileError extends Error { constructor(m) { super(m); this.name = "CompileError"; } }
-    class LinkError extends Error { constructor(m) { super(m); this.name = "LinkError"; } }
-    class RuntimeError extends Error { constructor(m) { super(m); this.name = "RuntimeError"; } }
+    class CompileError extends Error { constructor(m) { super(m); setErrorName(this, "CompileError"); } }
+    class LinkError extends Error { constructor(m) { super(m); setErrorName(this, "LinkError"); } }
+    class RuntimeError extends Error { constructor(m) { super(m); setErrorName(this, "RuntimeError"); } }
     const KIND_NAMES = ["function", "table", "memory", "global", "tag"];
 
     class Module {
@@ -1710,7 +1739,7 @@
           }
           if (commitRes.status === -1) {
             const conflict = new Error("memory.atomic snapshot changed before commit");
-            conflict.name = "MemoryConflictError";
+            setErrorName(conflict, "MemoryConflictError");
             throw conflict;
           }
           if (commitRes.status !== 1) {
@@ -1740,58 +1769,47 @@
     };
   }
 
-  let serviceCallDepth = 0;
+  // Service calls cross realms as serialized data. The target constructs
+  // its own Request, environment and task list. No ambient worker switch.
+  hooks.__dd_service = async (raw, depth) => {
+    bridge(25, 1, "", "", "");
+    try {
+      const data = JSON.parse(raw);
+      const req = new Request(data.url, { method: data.method, headers: data.headers,
+        body: data.body_b64 ? base64ToBytes(data.body_b64) : undefined });
+      const work = [];
+      const env = buildEnv(currentWorkerName, entry.config, depth);
+      const response = await entry.handler.fetch(req, env, {
+        waitUntil(p) { work.push(Promise.resolve(p).catch(() => {})); },
+        passThroughOnException() {},
+      });
+      if (!(response instanceof Response)) throw new TypeError("Invalid service response");
+      const bytes = await response._consumeBytes();
+      await Promise.all(work);
+      return JSON.stringify({ status: response.status, headers: response.headers._toPairs(), body_b64: bytesToBase64(bytes) });
+    } catch (e) {
+      return JSON.stringify({ error: String(e) });
+    } finally {
+      bridge(25, -1, "", "", "");
+    }
+  };
 
-  async function invokeWasmService(targetWorker, req) {
-    const body = req.method === "GET" || req.method === "HEAD" ? new Uint8Array(0) : await req._consumeBytes();
-    const raw = bridge(12, targetWorker, JSON.stringify({
-      method: req.method,
-      url: req.url,
-      headers: Array.from(req.headers.entries()),
-      body_b64: bytesToBase64(body),
-    }), "", "");
-    if (!raw) throw new TypeError("service binding fetch failed");
-    const res = JSON.parse(raw);
-    if (res.error) throw new Error(res.error);
-    const empty = req.method === "HEAD" || NULL_BODY_STATUSES.has(res.status);
-    return new Response(empty ? null : base64ToBytes(res.body_b64), {
-      status: res.status, headers: res.headers,
-    });
-  }
-
-  function makeServiceBinding(targetWorker) {
+  function makeServiceBinding(targetWorker, depth) {
     return {
       async fetch(input, init) {
-        if (serviceCallDepth >= 16) throw new Error("service binding recursion depth exceeded");
+        if (depth >= 16) throw new Error("service binding recursion depth exceeded");
         const req = input instanceof Request ? (init ? new Request(input, init) : input) : new Request(input, init);
-        const infoRaw = bridge(18, targetWorker, "", "", "");
-        if (!infoRaw) throw new Error("service target worker not found: " + targetWorker);
-        const info = JSON.parse(infoRaw);
-        if (!info.is_wasm && info.key && loadedWorkers.has(info.key)) {
-          const targetEntry = loadedWorkers.get(info.key);
-          const prevWorker = currentWorkerName;
-          const prevEgress = currentEgressAllow;
-          currentWorkerName = targetWorker;
-          currentEgressAllow = targetEntry.config && Array.isArray(targetEntry.config.egress_allow_hosts) && targetEntry.config.egress_allow_hosts.length > 0
-            ? targetEntry.config.egress_allow_hosts : null;
-          serviceCallDepth++;
-          const waitList = [];
-          const ctx = {
-            waitUntil(p) { waitList.push(Promise.resolve(p).catch(() => {})); },
-            passThroughOnException() {},
-          };
-          try {
-            const resp = await targetEntry.handler.fetch(req, buildEnv(targetWorker, targetEntry.config), ctx);
-            if (!(resp instanceof Response)) throw new TypeError("Service worker fetch() must return a Response");
-            if (waitList.length > 0) await Promise.all(waitList);
-            return resp;
-          } finally {
-            serviceCallDepth--;
-            currentWorkerName = prevWorker;
-            currentEgressAllow = prevEgress;
-          }
-        }
-        return invokeWasmService(targetWorker, req);
+        const body = req.method === "GET" || req.method === "HEAD" ? "" : bytesToBase64(await req._consumeBytes());
+        const payload = JSON.stringify({ method: req.method, url: req.url, headers: req.headers._toPairs(), body_b64: body });
+        const target = bridge(18, targetWorker, "", "", "");
+        if (!target) throw new Error("service target worker not found: " + targetWorker);
+        const raw = typeof target === "function" ? await target(payload, depth + 1) :
+          bridge(12, targetWorker, payload, "", "");
+        if (!raw) throw new TypeError("service binding fetch failed");
+        const res = JSON.parse(raw);
+        if (res.error) throw new Error(res.error);
+        const empty = req.method === "HEAD" || NULL_BODY_STATUSES.has(res.status);
+        return new Response(empty ? null : base64ToBytes(res.body_b64), { status: res.status, headers: res.headers });
       },
     };
   }
@@ -1811,13 +1829,13 @@
     };
   }
 
-  function buildEnv(worker, config) {
+  function buildEnv(worker, config, depth = 0) {
     const env = {};
     const bindings = (config && config.bindings) || [];
     for (const b of bindings) {
       if (b.type === "kv") env[b.binding] = makeKvBinding(worker, b.binding);
       else if (b.type === "memory") env[b.binding] = makeMemoryBinding(worker, b.binding);
-      else if (b.type === "service") env[b.binding] = makeServiceBinding(b.service);
+      else if (b.type === "service") env[b.binding] = makeServiceBinding(b.service, depth);
     }
     env.ASSETS = makeAssetsBinding(worker);
     return env;
@@ -1845,7 +1863,7 @@
     return normalizeModPath(dir + spec);
   }
 
-  const loadedWorkers = new Map(); // key = worker + "@" + depId -> { handler, config }
+  let entry; // One module graph per worker generation.
 
   async function instantiateModuleGraph(entrySource, serverModules) {
     const table = new Map();
@@ -1939,14 +1957,15 @@
   }
 
   // --- Host invocation hooks ---
-  G.__dd_last_result = "";
-  G.__dd_last_done = false;
-  G.__dd_last_error = "";
+  hooks.__dd_last_result = "";
+  hooks.__dd_last_done = false;
+  hooks.__dd_last_error = "";
 
-  G.__dd_load_worker = function (key, source, configJson, serverModulesJson) {
-    G.__dd_last_done = false;
-    G.__dd_last_error = "";
-    G.__dd_last_result = "";
+  hooks.__dd_load_worker = function (workerName, source, configJson, serverModulesJson) {
+    currentWorkerName = workerName;
+    hooks.__dd_last_done = false;
+    hooks.__dd_last_error = "";
+    hooks.__dd_last_result = "";
     const config = configJson ? JSON.parse(configJson) : {};
     const serverModules = serverModulesJson ? JSON.parse(serverModulesJson) : [];
     Promise.resolve()
@@ -1956,33 +1975,25 @@
         if (!handler || (typeof handler.fetch !== "function" && typeof handler.wake !== "function")) {
           throw new TypeError("Worker module must export default object with fetch() handler");
         }
-        loadedWorkers.set(key, { handler, config });
-        G.__dd_last_result = "ok";
-        G.__dd_last_done = true;
+        entry = { handler, config };
+        hooks.__dd_last_result = "ok";
+        hooks.__dd_last_done = true;
       })
       .catch((e) => {
-        G.__dd_last_error = e && e.stack ? String(e.stack) : String(e);
-        G.__dd_last_done = true;
+        hooks.__dd_last_error = e && e.stack ? String(e.stack) : String(e);
+        hooks.__dd_last_done = true;
       });
   };
 
-  G.__dd_invoke_fetch = async function (key, workerName, reqJson, devUnscoped) {
-    G.__dd_last_done = false;
-    G.__dd_last_error = "";
-    G.__dd_last_result = "";
-    const entry = loadedWorkers.get(key);
+  hooks.__dd_invoke_fetch = async function (workerName, reqJson) {
+    hooks.__dd_last_done = false;
+    hooks.__dd_last_error = "";
+    hooks.__dd_last_result = "";
     if (!entry) {
-      G.__dd_last_error = "Worker not loaded: " + key;
-      G.__dd_last_done = true;
+      hooks.__dd_last_error = "Worker not loaded: " + workerName;
+      hooks.__dd_last_done = true;
       return;
     }
-    const prevWorker = currentWorkerName;
-    const prevEgress = currentEgressAllow;
-    const prevUnscoped = currentDevUnscopedFetch;
-    currentWorkerName = workerName;
-    currentEgressAllow = entry.config && Array.isArray(entry.config.egress_allow_hosts) && entry.config.egress_allow_hosts.length > 0
-      ? entry.config.egress_allow_hosts : null;
-    currentDevUnscopedFetch = !!devUnscoped;
 
     try {
       const reqData = JSON.parse(reqJson);
@@ -2005,29 +2016,25 @@
       const isNull = NULL_BODY_STATUSES.has(resp.status) || method === "HEAD";
       const respBytes = isNull ? new Uint8Array(0) : await resp._consumeBytes();
       if (waitList.length > 0) await Promise.all(waitList);
-      G.__dd_last_result = JSON.stringify({
+      hooks.__dd_last_result = JSON.stringify({
         status: resp.status,
         headers: resp.headers._toPairs(),
         body_b64: bytesToBase64(respBytes),
         ws_handle: resp._wsHandle || "",
       });
     } catch (e) {
-      G.__dd_last_error = e && e.stack ? String(e.stack) : String(e);
+      hooks.__dd_last_error = e && e.stack ? String(e.stack) : String(e);
     } finally {
-      currentWorkerName = prevWorker;
-      currentEgressAllow = prevEgress;
-      currentDevUnscopedFetch = prevUnscoped;
-      G.__dd_last_done = true;
+      hooks.__dd_last_done = true;
     }
   };
 
-  // --- Full-duplex streaming fetch hooks (used by dd_dev_runtime) ---
+  // --- Streaming fetch hooks for production and development ---
   const activeStreams = new Map();
 
-  G.__dd_start_stream_fetch = function (streamId, key, workerName, reqJson, hasReqBody, devUnscoped) {
-    const entry = loadedWorkers.get(key);
+  hooks.__dd_start_stream_fetch = function (streamId, workerName, reqJson, hasReqBody, devMode) {
     if (!entry) {
-      bridge(24, streamId, "Worker not loaded: " + key, "", "");
+      bridge(24, streamId, "Worker not loaded: " + workerName, "", "");
       return;
     }
     const reqData = JSON.parse(reqJson);
@@ -2064,14 +2071,6 @@
       body: reqBody,
     });
 
-    const prevWorker = currentWorkerName;
-    const prevEgress = currentEgressAllow;
-    const prevUnscoped = currentDevUnscopedFetch;
-    currentWorkerName = workerName;
-    currentEgressAllow = entry.config && Array.isArray(entry.config.egress_allow_hosts) && entry.config.egress_allow_hosts.length > 0
-      ? entry.config.egress_allow_hosts : null;
-    currentDevUnscopedFetch = !!devUnscoped;
-
     const env = buildEnv(workerName, entry.config);
     const waitList = [];
     const ctx = {
@@ -2080,13 +2079,7 @@
     };
 
     Promise.resolve()
-      .then(() => {
-        currentWorkerName = workerName;
-        currentEgressAllow = entry.config && Array.isArray(entry.config.egress_allow_hosts) && entry.config.egress_allow_hosts.length > 0
-          ? entry.config.egress_allow_hosts : null;
-        currentDevUnscopedFetch = !!devUnscoped;
-        return entry.handler.fetch(request, env, ctx);
-      })
+      .then(() => entry.handler.fetch(request, env, ctx))
       .then(async (resp) => {
         if (st.cancelled) return;
         if (!(resp instanceof Response)) throw new TypeError("Worker fetch() must return a Response");
@@ -2096,7 +2089,7 @@
           const respBytes = isNull ? new Uint8Array(0) : await resp._consumeBytes();
           if (waitList.length > 0) await Promise.all(waitList);
           if (!st.cancelled) {
-            bridge(21, streamId, JSON.stringify({
+            bridge(devMode ? 21 : 20, streamId, JSON.stringify({
               streaming: false,
               status: resp.status,
               headers: resp.headers._toPairs(),
@@ -2117,6 +2110,10 @@
         st.reader = reader;
         try {
           while (!st.cancelled) {
+            // The production transport grants one pull after the preceding
+            // write (and any encoding work) has drained.
+            if (!devMode) await new Promise(resolve => { st.resume = resolve; });
+            if (st.cancelled) break;
             const chunk = await reader.read();
             if (st.cancelled) break;
             if (chunk.done) {
@@ -2124,9 +2121,8 @@
               st.doneSent = true;
               break;
             }
-            if (chunk.value && chunk.value.byteLength > 0) {
-              bridge(22, streamId, bytesToBase64(toUint8Array(chunk.value)), "0", "");
-            }
+            const bytes = chunk.value ? toUint8Array(chunk.value) : new Uint8Array(0);
+            bridge(22, streamId, bytesToBase64(bytes), "0", "");
           }
         } finally {
           st.reader = null;
@@ -2141,15 +2137,11 @@
         }
       })
       .finally(() => {
-        activeStreams.delete(streamId);
-        bridge(23, streamId, workerName, "", "");
-        currentWorkerName = prevWorker;
-        currentEgressAllow = prevEgress;
-        currentDevUnscopedFetch = prevUnscoped;
+        if (activeStreams.delete(streamId)) bridge(23, streamId, workerName, "", "");
       });
   };
 
-  G.__dd_stream_req_chunk = function (streamId, b64) {
+  hooks.__dd_stream_req_chunk = function (streamId, b64) {
     const st = activeStreams.get(streamId);
     if (!st || st.cancelled || !st.reqController) return;
     const bytes = base64ToBytes(b64);
@@ -2158,7 +2150,7 @@
     }
   };
 
-  G.__dd_stream_req_eof = function (streamId) {
+  hooks.__dd_stream_req_eof = function (streamId) {
     const st = activeStreams.get(streamId);
     if (!st || !st.reqController) return;
     const ctrl = st.reqController;
@@ -2166,10 +2158,35 @@
     try { ctrl.close(); } catch {}
   };
 
-  G.__dd_stream_cancel = function (streamId) {
+  hooks.__dd_stream_pull = function (streamId) {
+    const st = activeStreams.get(streamId);
+    if (st && st.resume) {
+      const resume = st.resume;
+      st.resume = null;
+      resume();
+    }
+  };
+
+  hooks.__dd_limit = function (id) {
+    // Cleanup runs on a fresh host turn. Do not execute user cancel hooks
+    // while unwinding a depleted invocation.
+    for (const [sid, st] of activeStreams) {
+      if (id && sid !== id) continue;
+      st.cancelled = true;
+      activeStreams.delete(sid);
+      bridge(24, sid, "worker execution budget exhausted", "", "");
+      bridge(23, sid, st.workerName, "", "");
+    }
+    activeMemoryTxDepth = 0;
+  };
+
+  hooks.__dd_stream_cancel = function (streamId) {
     const st = activeStreams.get(streamId);
     if (!st) return;
     st.cancelled = true;
+    activeStreams.delete(streamId);
+    bridge(23, streamId, st.workerName, "", "");
+    if (st.resume) st.resume();
     const ctrl = st.reqController;
     st.reqController = null;
     if (ctrl) {
@@ -2182,18 +2199,15 @@
     }
   };
 
-  G.__dd_invoke_wake = function (key, workerName, binding, entityKey, evJson) {
-    G.__dd_last_done = false;
-    G.__dd_last_error = "";
-    G.__dd_last_result = "";
-    const entry = loadedWorkers.get(key);
+  hooks.__dd_invoke_wake = function (workerName, binding, entityKey, evJson) {
+    hooks.__dd_last_done = false;
+    hooks.__dd_last_error = "";
+    hooks.__dd_last_result = "";
     if (!entry || typeof entry.handler.wake !== "function") {
-      G.__dd_last_result = "ok";
-      G.__dd_last_done = true;
+      hooks.__dd_last_result = "ok";
+      hooks.__dd_last_done = true;
       return;
     }
-    const prevWorker = currentWorkerName;
-    currentWorkerName = workerName;
     const evData = JSON.parse(evJson);
     const memBinding = makeMemoryBinding(workerName, binding);
     const event = {
@@ -2208,15 +2222,14 @@
     Promise.resolve()
       .then(() => entry.handler.wake(event, env))
       .then(() => {
-        G.__dd_last_result = "ok";
-        G.__dd_last_done = true;
+        hooks.__dd_last_result = "ok";
+        hooks.__dd_last_done = true;
       })
       .catch((e) => {
-        G.__dd_last_error = e && e.stack ? String(e.stack) : String(e);
-        G.__dd_last_done = true;
+        hooks.__dd_last_error = e && e.stack ? String(e.stack) : String(e);
+        hooks.__dd_last_done = true;
       })
       .finally(() => {
-        currentWorkerName = prevWorker;
       });
   };
 })();

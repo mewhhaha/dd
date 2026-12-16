@@ -178,6 +178,7 @@ recursive fn run_event_loop(es: Es&, budget_ms: i64) {
     var loop_guard: i64 = 0;
     loop {
         run_microtasks(es);
+        if es.fuel == 0 { break; }
         var best: i64 = -1;
         for t, i in es.timers {
             if !t.live { continue; }

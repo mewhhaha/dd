@@ -163,8 +163,8 @@ fn pool_close_conn(p: ConnPool&, idx: i64) {
     p.conns[idx].stream_id = 0;
     p.conns[idx].in_slot = -1;
     p.conns[idx].out_slot = -1;
-    if old_sid > 0 {
-        rt_stream_cancel(old_sid);
+    if old_sid > 0 && g_rt.streams.contains(old_sid) {
+        g_rt.cancelled_streams.push(old_sid);
     }
     if was_ws {
         rt_invoke_ws_wake(h, "socketclose", false, "", 1006, "");

@@ -310,6 +310,11 @@ struct PaintSample { mark: i64 = 0, signature: u64 = 0, changed: bool = false }
 struct SeedProp { key: i64, v: Val, flags: i32, getter: i32, setter: i32 }
 struct SeedEntry { key: Val, v: Val }
 struct Realm {
+    rules_off: i64 = 0,
+    rules_len: i64 = 0,
+    transfers: i64 = 0,
+    users: i64 = 0,
+    retiring: bool = false,
     embedded: bool = false,
     trace_nodes: i32 = 0,
     damage_mark: i64 = 0,
@@ -540,6 +545,7 @@ struct LineAt { x0: f64, y0: f64, y: f64, base: f64, a: f64, d: f64, xh: f64, as
 struct HostTimer { id: i64, due: i64, fn_v: Val, interval: i64, live: bool, realm: i64 = 0 }
 
 root struct Es {
+    fuel: i64 = -1,
     units: u16[>..] = [],
     recent_text: i64[>..] = [],
     strs: Str[>..] = [], rooms: Room[>..] = [],

@@ -770,6 +770,22 @@ fn expire_idle_fetches() {
     }
 }
 
+fn poll_batch(rows: u8[>..]&) -> bool {
+    rows.clear();
+    var memory = MemoryResult {};
+    let done = dd_db_poll(rows, memory);
+    if done == -1 { return false; }
+    finish_batch(if done >= 0 { done } else { -2 - done }, done >= 0, rows[..], memory);
+    return true;
+}
+
+fn batch_in_progress() -> bool {
+    if g_fetch.active > 0 {
+        for busy in g_fetch.busy { if busy { return true; } }
+    }
+    return false;
+}
+
 fn pump_fetches() {
     pump_encodings();
     expire_idle_fetches();
@@ -785,13 +801,7 @@ fn pump_fetches() {
             if reply.transfer.observer >= 0 { let _ = sql_memory_unpin(reply.transfer.observer); }
             continue;
         }
-        a.clear();
-        var memory = MemoryResult {};
-        let done = dd_db_poll(a, memory);
-        if done != -1 {
-            finish_batch(if done >= 0 { done } else { -2 - done }, done >= 0, a[..], memory);
-            continue;
-        }
+        if poll_batch(a) { continue; }
         wake_fetches();
         var retry = false;
         for i in SCRIPTW_SLOTS {

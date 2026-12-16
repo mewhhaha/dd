@@ -341,7 +341,8 @@ fn scan_loop(es: Es&, env: i64, top: i64, operand: i64) {
     if start.k != VK_NUM || !(start.n >= 0.0 && start.n < len as f64) || floor(start.n) != start.n { return; }
     let needle = if es.code[operand] == OP_CONST { es.consts[code_operand(es, operand + 1)] } else { es.env_vals[local_slot(es, env, operand + 1)] };
     var i = start.n as! i64;
-    let limit = min(len, i + 4096);
+    var limit = min(len, i + 4096);
+    if es.fuel >= 0 { limit = min(limit, i + es.fuel); }
     if needle.k == VK_OBJ && len <= es.objs[items].el_cap {
         // Object equality only needs the reference. Never skip a hole,
         // which may resolve to an inherited value or call a getter.
@@ -358,6 +359,7 @@ fn scan_loop(es: Es&, env: i64, top: i64, operand: i64) {
             i += 1;
         }
     }
+    if es.fuel >= 0 { es.fuel -= i - (start.n as! i64); }
     if i != start.n as! i64 { es.env_vals[at] = v_int(i); }
 }
 recursive fn loose_eq(es: Es&, a: Val, b: Val) -> bool, bool {
@@ -1478,6 +1480,8 @@ recursive fn run_microtasks(es: Es&) {
     if es.in_jobs { return; }
     es.in_jobs = true;
     while es.job_head < es.jobs.len {
+        if es.fuel == 0 { es.jobs.clear(); es.job_head = 0; break; }
+        if es.fuel > 0 { es.fuel -= 1; }
         let j = es.jobs[es.job_head];
         es.job_head += 1;
         run_job(es, j);
@@ -2093,6 +2097,19 @@ recursive fn run(es: Es&, floor: i64) -> i64 {
         fi = es.fp - 1; pc = es.frames[fi].pc; env = es.frames[fi].env; code_base = es.tmpls[es.frames[fi].tmpl].code_start;
     }
     loop {
+        // A depleted turn must leave the interpreter even when the
+        // program catches ordinary exceptions. Restore the caller's frame.
+        if es.fuel >= 0 {
+            if es.fuel == 0 {
+                es.exc = v_str(atom(es, "worker execution budget exhausted"));
+                let fr = es.frames[floor];
+                es.sp = fr.args - 2;
+                es.hp = fr.hbase;
+                es.fp = floor;
+                return 1;
+            }
+            es.fuel -= 1;
+        }
         let op = es.code[pc];
         pc += 1;
         var ok = true;

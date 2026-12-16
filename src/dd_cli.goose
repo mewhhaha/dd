@@ -9,7 +9,7 @@ import platform.process;
 import platform.http;
 
 fn print_usage() {
-    write_stdout("Usage: dd [--server URL] <command> [options]\n\nCommands:\n  deploy <name> <file> [--public] [--scriptw] [--cache] [--assets-dir DIR] [--kv-binding NAME] [--memory-binding NAME] [--service-binding NAME=TARGET] [--server-module TYPE:PATH[=FILE]] [--temporary] [--raw-source]\n  deploy-config <config.json> [--temporary] [--raw-source]\n  invoke <name> [--method M] [--path P] [--header K:V] [--body-file F]\n  list-deployments [--worker NAME]\n  inspect-deployment <id>\n  undeploy <worker>\n  rollback <worker> <deployment_id>\n  mint-token [--id ID] [--name NAME] [--worker W] [--any-worker] [--public] [--private] [--any-binding] [--max-uses N] [--expires-in-seconds S]\n  list-tokens\n  get-token <id>\n  delete-token <id>\n  auth login --token <TOKEN> | auth logout | auth status\n");
+    write_stdout("Usage: dd [--server URL] <command> [options]\n\nCommands:\n  deploy <name> <file> [--public] [--scriptw] [--cache] [--egress-allow-host HOST] [--assets-dir DIR] [--kv-binding NAME] [--memory-binding NAME] [--service-binding NAME=TARGET] [--server-module TYPE:PATH[=FILE]] [--temporary] [--raw-source]\n  deploy-config <config.json> [--temporary] [--raw-source]\n  invoke <name> [--method M] [--path P] [--header K:V] [--body-file F]\n  list-deployments [--worker NAME]\n  inspect-deployment <id>\n  undeploy <worker>\n  rollback <worker> <deployment_id>\n  mint-token [--id ID] [--name NAME] [--worker W] [--any-worker] [--public] [--private] [--any-binding] [--max-uses N] [--expires-in-seconds S]\n  list-tokens\n  get-token <id>\n  delete-token <id>\n  auth login --token <TOKEN> | auth logout | auth status\n");
 }
 
 fn auth_file_path(out: u8[>..]&) -> bool {
@@ -116,12 +116,48 @@ fn http_call(
     return true;
 }
 
-fn collect_assets_dir(root_dir: const u8[:], initial_rel: const u8[:], out_assets: u8[>..]&, count: i64&, asset_headers_out: u8[>..]&) {
+// All paths in this set are normalized before directory traversal.
+root struct AssetFilter {
+    inputs: u8[>..] = [],
+    paths: u8[>..] = [],
+    entries: Span[>..] = [],
+}
+
+fn exclude_asset(filter: AssetFilter&, path: const u8[:]) -> bool {
+    var normalized: u8[>..] = [];
+    if !normalize_module_path(path, normalized) { return false; }
+    filter.entries.push(Span { off: filter.paths.len, len: normalized.len });
+    filter.paths.append(normalized[..]);
+    return true;
+}
+
+fn asset_excluded(filter: const AssetFilter&, path: const u8[:]) -> bool {
+    for entry in filter.entries {
+        if filter.paths[entry.off..entry.off + entry.len] == path { return true; }
+    }
+    return false;
+}
+
+fn exclude_input(filter: AssetFilter&, path: const u8[:]) {
+    var id: u8[16] = [0; 16];
+    if process::file_id(path, id[..]) { filter.inputs.append(id[..]); }
+}
+
+fn is_deployment_input(filter: const AssetFilter&, path: const u8[:]) -> bool {
+    var id: u8[16] = [0; 16];
+    if !process::file_id(path, id[..]) { return true; }
+    var off: i64 = 0;
+    while off < filter.inputs.len {
+        if filter.inputs[off..off + id.len] == id[..] { return true; }
+        off += id.len;
+    }
+    return false;
+}
+
+fn collect_assets_dir(root_dir: const u8[:], filter: const AssetFilter&, out_assets: u8[>..]&, count: i64&, asset_headers_out: u8[>..]&) {
     var rel_buf: u8[>..] = [];
     var stack: Span[>..<] = [];
-    let off0 = rel_buf.len;
-    rel_buf.append(initial_rel);
-    stack.push(Span { off: off0, len: initial_rel.len });
+    stack.push(Span {});
 
     while stack.len > 0 {
         let top = stack.pop();
@@ -141,6 +177,7 @@ fn collect_assets_dir(root_dir: const u8[:], initial_rel: const u8[:], out_asset
             var next_rel: u8[>..] = [];
             if rel.len > 0 { next_rel.append(rel); next_rel.push('/'); }
             next_rel.append(entry);
+            if asset_excluded(filter, next_rel[..]) { continue; }
             var full: u8[>..] = [];
             full.append(root_dir);
             full.push('/');
@@ -149,7 +186,7 @@ fn collect_assets_dir(root_dir: const u8[:], initial_rel: const u8[:], out_asset
                 let noff = rel_buf.len;
                 rel_buf.append(next_rel[..]);
                 stack.push(Span { off: noff, len: next_rel.len });
-            } else if file_exists(full[..]) {
+            } else if file_exists(full[..]) && !is_deployment_input(filter, full[..]) {
                 var data: u8[>..] = [];
                 if !read_file(full[..], data) { continue; }
                 if next_rel[..] == "_headers" {
@@ -285,10 +322,12 @@ fn main() {
         var cache_on = false;
         var temporary = false;
         var assets_dir: u8[>..] = [];
+        var hosts: u8[>..] = [];
         var bindings_json: u8[>..] = [];
         var binding_count: i64 = 0;
         var smods_json: u8[>..] = [];
         var smod_count: i64 = 0;
+        var filter = AssetFilter {};
         var trace_worker: u8[>..] = [];
         var trace_path: u8[>..] = [];
         trace_path.append("/ingest");
@@ -302,6 +341,12 @@ fn main() {
             else if fl[..] == "--temporary" { temporary = true; }
             else if fl[..] == "--raw-source" { }
             else if fl[..] == "--assets-dir" && j + 1 < argc { j += 1; assets_dir.clear(); arg(j, assets_dir); }
+            else if fl[..] == "--egress-allow-host" && j + 1 < argc {
+                j += 1;
+                var host: u8[>..] = []; arg(j, host);
+                if hosts.len > 0 { hosts.push(','); }
+                json::format_string(hosts, host[..]);
+            }
             else if fl[..] == "--kv-binding" && j + 1 < argc {
                 j += 1; var b: u8[>..] = []; arg(j, b);
                 if binding_count > 0 { bindings_json.push(','); }
@@ -339,6 +384,7 @@ fn main() {
                 if eq >= 0 { mpath = rest[..eq]; mfile = rest[eq + 1..]; }
                 var mbytes: u8[>..] = [];
                 if !read_file(mfile, mbytes) { write_stderr("failed to read server module file\n"); process::exit(1); return; }
+                exclude_input(filter, mfile);
                 var mb64: u8[>..] = [];
                 base64::encode(mb64, mbytes[..]);
                 if smod_count > 0 { smods_json.push(','); }
@@ -376,7 +422,8 @@ fn main() {
         var asset_count: i64 = 0;
         var asset_headers: u8[>..] = [];
         if assets_dir.len > 0 {
-            collect_assets_dir(assets_dir[..], "", assets_json, asset_count, asset_headers);
+            exclude_input(filter, file_path[..]);
+            collect_assets_dir(assets_dir[..], filter, assets_json, asset_count, asset_headers);
         }
 
         var body: u8[>..] = [];
@@ -402,6 +449,9 @@ fn main() {
         body.append("},\"bindings\":[");
         body.append(bindings_json[..]);
         body.append("]");
+        if hosts.len > 0 {
+            body.append(",\"egress_allow_hosts\":["); body.append(hosts[..]); body.push(']');
+        }
         if trace_worker.len > 0 {
             body.append(",\"internal\":{\"trace\":{\"worker\":");
             json::format_string(body, trace_worker[..]);
@@ -501,7 +551,37 @@ fn main() {
             if oka && adir_rel.len > 0 {
                 var adir_full: u8[>..] = [];
                 join_rel(base_dir[..], adir_rel, adir_full);
-                collect_assets_dir(adir_full[..], "", assets_json, acount, ahdrs);
+                var filter = AssetFilter {};
+                exclude_input(filter, ep_full[..]);
+                exclude_input(filter, cfg_path[..]);
+                let excludes = json::member(root, "asset_excludes");
+                if excludes {
+                    if !json_is_arr(excludes) { write_stderr("asset_excludes must be an array\n"); process::exit(1); return; }
+                    var cur .= excludes.first;
+                    while cur {
+                        let path, ok = json::as_string(cur);
+                        if !ok || !exclude_asset(filter, path) { write_stderr("invalid asset exclusion\n"); process::exit(1); return; }
+                        cur .= cur.next;
+                    }
+                }
+                let modules = json::member(root, "server_modules");
+                if modules {
+                    var module .= modules.first;
+                    while module {
+                        var file .= json::member(module, "file");
+                        if !file || json_is_null(file) { file .= json::member(module, "path"); }
+                        if file {
+                            let path, ok = json::as_string(file);
+                            if ok {
+                                var full: u8[>..] = [];
+                                join_rel(base_dir[..], path, full);
+                                exclude_input(filter, full[..]);
+                            }
+                        }
+                        module .= module.next;
+                    }
+                }
+                collect_assets_dir(adir_full[..], filter, assets_json, acount, ahdrs);
             }
         }
 
@@ -513,6 +593,15 @@ fn main() {
         body.append(",\"config\":{\"public\":");
         json::format_bool(body, is_pub);
         if scriptw { body.append(",\"runtime\":\"scriptw\""); }
+        var egress .= json::member(root, "egress_allow_hosts");
+        if cfg_sub && json_is_obj(cfg_sub) {
+            let nested = json::member(cfg_sub, "egress_allow_hosts");
+            if nested { egress .= nested; }
+        }
+        if egress {
+            body.append(",\"egress_allow_hosts\":");
+            json_serialize_node(egress, body);
+        }
         var bindings .= json::member(root, "bindings");
         if cfg_sub && json_is_obj(cfg_sub) {
             let nested = json::member(cfg_sub, "bindings");

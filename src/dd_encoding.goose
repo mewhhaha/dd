@@ -19,8 +19,11 @@ const ENCODE_BYTES: i64 = 16 << 20;
 const ENCODE_BODY: i64 = -1;
 const ENCODE_END: i64 = -2;
 const ENCODE_STOP: i64 = -3;
+const ENCODE_JS_PART: i64 = -4;
+const ENCODE_JS_END: i64 = -5;
 
 struct EncodeJob {
+    sid: i64 = 0,
     slot: i64 = ENCODE_BODY,
     conn: i64 = -1,
     handle: i64 = -1,
@@ -36,6 +39,7 @@ struct EncodeJob {
 }
 
 struct Encoded {
+    sid: i64 = 0,
     slot: i64, conn: i64, handle: i64,
     encoder: i64 = 0,
     size: i64 = 0,
@@ -54,7 +58,7 @@ struct EncodingPool {
 var g_encoding = EncodingPool {};
 
 fn encode_work(job: const EncodeJob&, result: Encoded&) {
-    let finish = job.slot < 0;
+    let finish = job.slot < 0 && job.slot != ENCODE_JS_PART;
     let ctx = if job.encoder == 0 { encoder_new(job.codec) } else { job.encoder };
     let body = job.bytes[job.offset..];
     var data: u8[>..] = [];
@@ -89,7 +93,7 @@ thread_fn encoding_worker() {
     loop {
         let job = qget<EncodeJob>();
         if job.slot == ENCODE_STOP { return; }
-        var result = Encoded { slot: job.slot, conn: job.conn, handle: job.handle, size: job.bytes.len, .. };
+        var result = Encoded { sid: job.sid, slot: job.slot, conn: job.conn, handle: job.handle, size: job.bytes.len, .. };
         encode_work(job, result);
         assert(qput(result));
         dd_notify();
@@ -174,6 +178,10 @@ fn pump_encodings() {
         // TCP handles include a generation, so even descriptor reuse can't
         // send a late completion to a new connection.
         let live = conn.active && conn.handle == done.handle;
+        if done.slot == ENCODE_JS_PART || done.slot == ENCODE_JS_END {
+            finish_js_encoding(done, live);
+            continue;
+        }
         if done.slot >= 0 {
             if !live || done.failed {
                 if live { pool_close_conn(g_pool, done.conn); }

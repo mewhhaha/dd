@@ -10,6 +10,7 @@ import dd_crypto;
 import dd_http;
 import dd_storage;
 import dd_worker;
+import dd_outbound;
 import dd_conn;
 import platform.process;
 import platform.tcp;
@@ -521,18 +522,13 @@ fn main() {
             if (flags & tcp::WRITE) != 0 { pool_flush_write(g_dev_pool, cidx); }
             if !g_dev_pool.conns[cidx].active { continue; }
             if (flags & (tcp::READ | tcp::CLOSED)) != 0 {
-                var closed = false;
-                loop {
-                    let r = tcp::read(h, read_tmp[..]);
-                    if r > 0 {
-                        pool_slot_append(g_dev_pool, g_dev_pool.conns[cidx].in_slot, read_tmp[..r]);
-                    } else if r == 0 || r == -2 {
-                        closed = true;
-                        break;
-                    } else {
-                        break;
-                    }
-                }
+                // Level-triggered polling gives each socket one bounded turn.
+                let input = g_dev_pool.conns[cidx].in_slot;
+                let remaining = 67108864 + 65536 - g_dev_pool.slots[input].len;
+                if remaining <= 0 { pool_close_conn(g_dev_pool, cidx); continue; }
+                let r = tcp::read(h, read_tmp[..min(remaining, read_tmp.len)]);
+                if r > 0 { pool_slot_append(g_dev_pool, input, read_tmp[..r]); }
+                let closed = r == 0 || r == -2;
                 if g_dev_pool.conns[cidx].active && g_dev_pool.slots[g_dev_pool.conns[cidx].in_slot].len > 0 {
                     dev_process_conn(cidx);
                 }
@@ -541,7 +537,7 @@ fn main() {
                 }
             }
         }
-        if g_rt.active_streams > 0 {
+        if g_rt.active_streams > 0 || transfer_count > 0 {
             rt_tick_streams();
             pool_flush_stream_actions(g_dev_pool);
             dev_flush_console_events();
@@ -553,6 +549,7 @@ fn main() {
             tcp::close(g_rt.workers[i].listener_handle);
         }
     }
+    stop_transfers();
     script_shutdown();
     storage_close(g_storage);
 }

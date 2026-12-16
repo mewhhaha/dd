@@ -137,7 +137,7 @@ def check_encodings(port):
             assert not wire.read(1)
 
 
-def check_websocket(pub_port: int, worker: str) -> None:
+def check_websocket(pub_port: int, worker: str, origin: int | None = None) -> None:
     # Raw RFC 6455 WebSocket handshake + text + binary + close
     ws_sock = socket.create_connection(("127.0.0.1", pub_port), timeout=5)
     try:
@@ -169,6 +169,12 @@ def check_websocket(pub_port: int, worker: str) -> None:
         ws_sock.sendall(ws_encode_client_frame(2, b"\x00\x7f\xff"))
         op, data = ws_recv_frame(ws_sock)
         assert op == 2 and data == b"\x00\x7f\xff", (op, data)
+
+        if origin is not None:
+            for host, expected in [("127.0.0.1", b"decoded"), ("localhost", b"denied")]:
+                endpoint = f"http://{host}:{origin}/final"
+                ws_sock.sendall(ws_encode_client_frame(1, endpoint.encode()))
+                assert ws_recv_frame(ws_sock) == (1, expected)
 
         ws_sock.sendall(ws_encode_client_frame(1, b"bye"))
         op, data = ws_recv_frame(ws_sock)
@@ -207,6 +213,7 @@ def check_outbound(port: int) -> None:
         thread = threading.Thread(target=origin.serve_forever)
         thread.start()
         try:
+            check_websocket(port, "cws", origin.server_port)
             url = f"http://127.0.0.1:{origin.server_port}/start"
             st, _, body = http_req(port, "GET", "/outbound", {"Host": "cws.example.com", "X-Endpoint": url})
             assert st == 200, (st, body)
@@ -456,6 +463,159 @@ def ws_recv_frame(sock: socket.socket) -> tuple[int, bytes]:
         length = struct.unpack("!Q", recv_exact(8))[0]
     payload = recv_exact(length)
     return opcode, payload
+
+
+def check_worker_runtime(cli, directory, private, token, public):
+    def deploy(name, source, *flags):
+        file = directory / (name + ".js")
+        file.write_text(source)
+        run_cli(cli, private, token, ["deploy", name, str(file), "--public", *flags])
+
+    def get(name, path="/", **headers):
+        return http_req(public, "GET", path, {"Host": name + ".example.com", **headers})
+
+    # Each worker gets its own global and web constructors. A pair of
+    # overlapping service calls must keep independent Cache API namespaces.
+    for name in ("left", "right"):
+        deploy(name, """
+globalThis.label = "NAME";
+export default { async fetch(r) {
+  const key = "https://service.test/item";
+  await caches.default.put(key, new Response(globalThis.label, {headers: {"Cache-Control":"max-age=90"}}));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  return new Response(await (await caches.default.match(key)).text());
+}};
+""".replace("NAME", name))
+    deploy("caller", """
+export default { async fetch(r, env) {
+  const pair = await Promise.all([env.LEFT.fetch(r.url), env.RIGHT.fetch(r.url)]);
+  return Response.json([typeof globalThis.label, typeof globalThis.__dd_invoke_fetch,
+    await pair[0].text(), await pair[1].text(), new URL(r.url).protocol]);
+}};
+""", "--service-binding", "LEFT=left", "--service-binding", "RIGHT=right")
+    st, _, body = get("caller")
+    assert st == 200 and json.loads(body) == ["undefined", "undefined", "left", "right", "https:"], body
+
+    deploy("variants", r"""
+let n = 0;
+export default { fetch(r) {
+  if (r.url.endsWith("/validate")) {
+    let rejected = 0;
+    try { new Headers({"bad name":"a"}); } catch { rejected++; }
+    try { new Headers().set("x-example", "first\nsecond"); } catch { rejected++; }
+    return new Response(String(rejected));
+  }
+  const headers = new Headers({"Cache-Control":"public, max-age=60", "Vary":"Accept-Language"});
+  if (r.url.endsWith("/session")) headers.set("Set-Cookie", "theme=day");
+  return new Response(String(++n), {headers});
+}};
+""", "--cache")
+    assert get("variants", "/validate")[2] == b"2"
+    assert get("variants")[2] == b"1"
+    assert get("variants", Cookie="theme=dark")[2] == b"2"
+    assert get("variants", Authorization="Bearer fixture")[2] == b"3"
+    assert get("variants")[2] == b"1"
+    assert get("variants", **{"Accept-Language": "fr"})[2] == b"4"
+    assert get("variants", "/session")[2] != get("variants", "/session")[2]
+
+    site = directory / "site"
+    site.mkdir()
+    (site / "app.js").write_text('export default {fetch() {return new Response("fallback")}}')
+    (site / "notes.txt").write_text("local")
+    (site / "public.txt").write_text("published")
+    config = site / "dd.json"
+    config.write_text(json.dumps({"name": "site", "entrypoint": "./app.js", "public": True,
+                                  "assets_dir": ".", "asset_excludes": ["/notes.txt"]}))
+    run_cli(cli, private, token, ["deploy-config", str(config)])
+    for path in ("/app.js", "/dd.json", "/notes.txt"):
+        assert get("site", path)[2] == b"fallback", path
+    assert get("site", "/public.txt")[2] == b"published"
+
+    # No timing benchmark. A real HTTP response is held until the client
+    # has seen the first compressed chunk and another request has completed.
+    entered, release = threading.Event(), threading.Event()
+
+    class Origin(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", f"http://localhost:{self.server.server_port}/final")
+                self.end_headers()
+                return
+            if self.path == "/wait":
+                entered.set()
+                release.wait(10)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"last")
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin) as origin:
+        thread = threading.Thread(target=origin.serve_forever)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{origin.server_port}"
+            source = """
+const base = "ORIGIN";
+export default { async fetch(req) {
+  if (req.url.endsWith("/stream")) {
+    const enc = new TextEncoder();
+    return new Response(new ReadableStream({async start(c) {
+      c.enqueue(enc.encode("first"));
+      const last = await (await fetch(base + "/wait")).text();
+      c.enqueue(enc.encode(last));
+      c.close();
+    }}), {headers: {"Content-Type":"text/plain"}});
+  }
+  if (req.url.endsWith("/tee")) {
+    const [a,b] = new ReadableStream({async pull(c) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      c.enqueue("done"); c.close();
+    }}).tee();
+    const pair = await Promise.all([a.getReader().read(),b.getReader().read()]);
+    return new Response(pair[0].value + pair[1].value);
+  }
+  try {
+    const response = await fetch(base + new URL(req.url).pathname);
+    return new Response(await response.text());
+  } catch (e) { return new Response(e.message); }
+}};
+""".replace("ORIGIN", url)
+            deploy("offline", source)
+            deploy("outbound", source, "--egress-allow-host", "127.0.0.1")
+            assert b"egress_allow_hosts" in get("offline", "/final")[2]
+            assert b"egress_allow_hosts" in get("outbound", "/redirect")[2]
+            assert get("outbound", "/tee")[2] == b"donedone"
+            with closing(http.client.HTTPConnection("127.0.0.1", public, timeout=5)) as conn:
+                conn.request("GET", "/stream", headers={"Host": "outbound.example.com", "Accept-Encoding": "gzip"})
+                response = conn.getresponse()
+                assert response.status == 200, response.read()
+                assert entered.wait(3)
+                decoder = zlib.decompressobj(31)
+                assert decoder.decompress(response.read1(1024)) == b"first"
+                assert get("site", "/public.txt")[2] == b"published"
+                release.set()
+                assert decoder.decompress(response.read()) == b"last" and decoder.eof
+        finally:
+            release.set()
+            origin.shutdown()
+            thread.join()
+
+    deploy("limited", """
+export default {fetch(r) {
+  if (r.url.endsWith("/busy")) {
+    let n = 0;
+    for (let i=0; i<3000000; ++i) n += i;
+    return new Response(String(n));
+  }
+  return new Response("available");
+}};
+""")
+    st, _, body = get("limited", "/busy")
+    assert st == 500 and b"budget" in body, (st, body)
+    assert get("limited")[2] == b"available"
 
 
 def main() -> None:
@@ -1456,6 +1616,12 @@ export default {
   },
   async wake(event) {
     if (event.type !== "socketmessage") return;
+    if (typeof event.data === "string" && event.data.startsWith("http://")) {
+      let result;
+      try { result = await (await fetch(event.data)).text(); }
+      catch (e) { result = e.message.includes("egress_allow_hosts") ? "denied" : String(e); }
+      return event.stub.atomic(tx => tx.sockets.send(event.handle, result));
+    }
     await event.stub.atomic(tx => {
       if (event.data === "bye") tx.sockets.close(event.handle, 1000, "done");
       else tx.sockets.send(event.handle, event.data);
@@ -1468,7 +1634,7 @@ export default {
                 args.cli,
                 priv_url,
                 admin_token,
-                ["deploy", "cws", str(crypto_ws), "--public", "--memory-binding", "WS_MEM"],
+                ["deploy", "cws", str(crypto_ws), "--public", "--memory-binding", "WS_MEM", "--egress-allow-host", "127.0.0.1"],
             )
             st, _, body = http_req(pub_port, "GET", "/crypto", {"Host": "cws.example.com"})
             assert st == 200, (st, body)
@@ -1482,7 +1648,6 @@ export default {
             assert cv["hkdf"] == hmac.digest(prk, b"info\x01", "sha256").hex(), cv
             check_outbound(pub_port)
 
-            check_websocket(pub_port, "cws")
             check_websocket(pub_port, "stateful")
             print("PASS 8/10: WebCrypto, outbound redirects and gzip, RFC 6455 WebSockets")
 
@@ -1502,6 +1667,10 @@ export default {
             st, _, body = http_req(pub_port, "GET", "/", {"Host": "scoped-w.example.com"})
             assert st == 200 and b"hello" in body.lower()
 
+            scoped_binding = run_cli(args.cli, pub_url, scoped_tok,
+                ["deploy", "scoped-w", "examples/hello.js", "--public", "--memory-binding", "ROOM"],
+                expect_ok=False)
+            assert scoped_binding.returncode != 0 and "binding" in scoped_binding.stdout, scoped_binding
             # Disallowed worker must be rejected (403)
             denied = run_cli(
                 args.cli,
@@ -1638,7 +1807,7 @@ export default {
             # suspended fetch is still busy even after the timeout elapses.
             proc.terminate()
             proc.wait(timeout=5)
-            proc = start_server(tmp_path / "expiry", DD_SCRIPTW_IDLE_MS="250")
+            proc = start_server(tmp_path / "expiry", DD_SCRIPTW_IDLE_MS="250", DD_PUBLIC_SCHEME="https")
             wait_ready(proc)
             changing.write_text("""
 let n = 0;
@@ -1749,6 +1918,7 @@ export default { async fetch(req, env) {
             finally:
                 peer.terminate()
                 peer.wait(timeout=5)
+            check_worker_runtime(args.cli, tmp_path, priv_url, admin_token, pub_port)
             print("PASS 10/10: deployment lifecycle, admin controls, restart and module cache eviction")
             print("\nALL 10 E2E SUITES PASSED!")
         except Exception:

@@ -29,7 +29,22 @@ int64_t posix_pin_cpu(int64_t index) {
 #include <signal.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+// Compare deployment inputs by file identity even when CLI paths mix
+// relative names, absolute names and symbolic links.
+uint8_t posix_file_id(Bytes path, Bytes dst) {
+    char name[PATH_MAX];
+    if (path.len >= sizeof name || memchr(path.ptr, 0, path.len) || dst.len != 16) return 0;
+    memcpy(name, path.ptr, path.len);
+    name[path.len] = 0;
+    struct stat st;
+    if (stat(name, &st) != 0) return 0;
+    uint64_t id[2] = { st.st_dev, st.st_ino };
+    memcpy(dst.ptr, id, sizeof id);
+    return 1;
+}
 
 static _Atomic sig_atomic_t interrupted;
 static void interrupt(int sig) { (void)sig; interrupted = 1; }
