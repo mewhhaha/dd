@@ -8,34 +8,32 @@ Use [KV](examples/wait-until-kv.js) for lookups, [Memory](examples/memory.js) fo
 
 ## Edge workloads
 
-The first four workers use the default JavaScript runtime. The [Hono storefront](examples/vite-hono/src/worker.ts) uses [Scriptw](#run-a-javascript-worker-with-scriptw) to render a cart, read KV, and update a durable request counter.
+We ran the same worker bundles on `dd` and [Cloudflare’s workerd](https://github.com/cloudflare/workerd) on a shared Ryzen 7 7800X3D Linux host. Both served one local HTTP client. The Hono cart uses [Scriptw](#run-a-javascript-worker-with-scriptw) on `dd`. All other rows use the default JavaScript runtime on `dd`.
 
-| Workload | Cold start | First request | Warm p50 | Warm p95 | RAM |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Route a URL | 40 ms | 0.85 ms | 0.34 ms | 1.73 ms | 12.3 MiB |
-| Filter 128 JSON rows | 46 ms | 0.98 ms | 0.43 ms | 2.17 ms | 12.3 MiB |
-| Read a hot KV key | 54 ms | 2.24 ms | 0.34 ms | 2.00 ms | 12.9 MiB |
-| Increment a durable counter | 46 ms | 7.56 ms | 3.04 ms | 7.02 ms | 29.9 MiB |
-| Render a Hono cart (Scriptw) | 842 ms | 175.10 ms | 4.90 ms | 10.57 ms | 174.0 MiB |
+| Workload | dd cold | workerd cold | dd warm | workerd warm | dd RAM | workerd RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Route a URL | 25 ms | 32 ms | 0.36 ms | 0.28 ms | 14.7 MiB | 61.5 MiB |
+| Filter 128 JSON rows | 22 ms | 34 ms | 0.43 ms | 0.31 ms | 15.2 MiB | 67.3 MiB |
+| Read a hot KV key | 22 ms | 33 ms | 0.35 ms | 0.39 ms | 16.0 MiB | 70.1 MiB |
+| Increment a durable counter | 27 ms | 39 ms | 2.13 ms | 1.79 ms | 25.7 MiB | 68.9 MiB |
+| Render a Hono cart | 445 ms | 52 ms | 2.81 ms | 2.43 ms | 176.6 MiB | 76.2 MiB |
 
-**Cold start** measures a server restart through the first complete response. It includes the **first request**, timed separately after the server reports ready. Warm requests reuse the connection and worker. RAM is the whole server’s proportional set size (PSS) with one worker, measured 250 ms after traffic stops.
-
-For the same URL route, native Scriptw reduced warm p50 from 0.34 to 0.28 ms. Cold start rose from 40 to 421 ms and RAM from 12.3 to 130 MiB.
-
-These are medians of seven runs on a shared Linux machine with a Ryzen 7 7800X3D and local NVMe storage. Each run measured 200 paced requests over loopback HTTP/1.1 without TLS. [Compare both runtimes and reproduce the measurements](benchmarks/worker-http/README.md#edge-workloads).
+**Cold** measures process launch through the first complete response. **Warm** is median latency on a persistent connection. **RAM** is proportional set size (PSS) for the whole server, sampled 250 ms after traffic stopped.
 
 ### Framework workloads
 
-These production builds use the default JavaScript runtime. Each request loads a product and cart, increments a durable counter, and waits on a 1 ms timer. The first request also seeds the KV catalog.
+Across the four product page workloads below, **dd used 58–73% less resident memory**. Its median warm requests took **3.8–5.3 times as long** as workerd’s. Each request loads a product and cart, increments a durable counter, and waits on a 1 ms timer.
 
-| Product page | Body | Cold start | First request | Warm p50 | Warm p95 | RAM |
+| Workload | dd cold | workerd cold | dd warm | workerd warm | dd RAM | workerd RAM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Solid 2.0 SSR | 766 B | 231 ms | 163 ms | 13.0 ms | 23.0 ms | 22.1 MiB |
-| React Router framework mode | 14.4 kB | 282 ms | 205 ms | 60.7 ms | 101.3 ms | 33.2 MiB |
-| RSC document | 28.9 kB | 402 ms | 220 ms | 88.5 ms | 170.8 ms | 44.8 MiB |
-| RSC Flight payload | 17.2 kB | 298 ms | 157 ms | 30.0 ms | 48.8 ms | 39.1 MiB |
+| Solid 2.0 SSR | 235 ms | 86 ms | 14.9 ms | 3.88 ms | 21.4 MiB | 79.9 MiB |
+| React Router framework mode | 426 ms | 225 ms | 57.0 ms | 10.8 ms | 33.2 MiB | 99.9 MiB |
+| RSC document | 495 ms | 162 ms | 63.7 ms | 13.9 ms | 42.7 MiB | 137.8 MiB |
+| RSC Flight payload | 376 ms | 183 ms | 34.6 ms | 6.53 ms | 39.1 MiB | 94.0 MiB |
 
-Solid renders a smaller page. React Router renders the full storefront. The React Server Components (RSC) document includes HTML and Flight data. The Flight row measures a separate navigation request. [See the worker code, timing ranges, and benchmark commands](benchmarks/worker-http/README.md#framework-workloads).
+Solid renders a smaller page than the React storefront. The React Server Components (RSC) document includes HTML and Flight data. The Flight row measures a separate navigation request. The first request also seeds the KV catalog.
+
+These are medians of six paired rounds with 100 warm requests per round. Both servers use local SQLite for state. The workerd benchmark uses a Durable Object adapter. The measurements include host contention and exclude TLS, internet latency and browser rendering. [See first-request latency, warm p95, CPU time, storage differences and reproduction steps](benchmarks/worker-http/README.md#paired-runs-with-workerd).
 
 ## Quickstart
 

@@ -1,4 +1,4 @@
-"""Measure one deployed worker per fresh dd process on Linux."""
+"""Measure one deployed worker per fresh Linux process, optionally paired with workerd."""
 import argparse
 from contextlib import closing, contextmanager
 import http.client
@@ -7,6 +7,8 @@ import math
 import os
 from pathlib import Path
 import secrets
+import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -19,20 +21,62 @@ WARMUP = 10
 PAUSE = 0.003
 
 
+def configure_workerd(work, source, stateful, rsc):
+    work = Path(work)
+    shutil.copyfile(source, work / "worker.js")
+    modules = ["worker.js"]
+    storage = ""
+    if stateful:
+        (work / "state").mkdir()
+        modules.insert(0, "workerd-store.js")
+        shutil.copy(WORKER.with_name("workerd-store.js"), work)
+        storage = """
+            durableObjectNamespaces = [(className = "Storefront", uniqueKey = "bench", enableSql = true)],
+            durableObjectStorage = (localDisk = "data"),
+            bindings = [(name = "SITES", durableObjectNamespace = (className = "Storefront"))],
+        """
+    if rsc:
+        modules.append("workerd-context.js")
+        shutil.copy(WORKER.with_name("workerd-context.js"), work)
+        shim = work / "workerd-store.js"
+        shim.write_text('import "./workerd-context.js";\n' + shim.read_text())
+    entries = ", ".join(f'(name = "{name}", esModule = embed "{name}")' for name in modules)
+    disk = ', (name = "data", disk = (path = "state", writable = true))' if stateful else ''
+    flags = 'compatibilityFlags = ["nodejs_als"],' if rsc else ''
+    (work / "config.capnp").write_text(f"""
+        using W = import "/workerd/workerd.capnp";
+        const config :W.Config = (
+          services = [(name = "edge", worker = (
+            compatibilityDate = "2026-01-01", {flags}
+            {storage}
+            modules = [{entries}]
+          )){disk}],
+          sockets = [(name = "http", http = (), service = "edge")]
+        );
+    """)
+
+
 @contextmanager
-def server(work, env):
+def server(work, env, workerd=None, paired=False):
     public, private = port(), port()
     while private == public:
         private = port()
-    command = [Path("out/dd_server").resolve(), "--bind-public-addr", f"127.0.0.1:{public}",
-               "--bind-private-addr", f"127.0.0.1:{private}", "--public-base-domain", "example.com"]
+    addr = f"127.0.0.1:{public}"
+    if workerd:
+        command = [workerd.resolve(), "serve", "config.capnp", "--socket-addr=http=" + addr]
+    else:
+        command = [Path("out/dd_server").resolve(), "--bind-public-addr", addr,
+                   "--bind-private-addr", f"127.0.0.1:{private}", "--public-base-domain", "example.com"]
     start = time.perf_counter_ns()
     proc = subprocess.Popen(command, cwd=work, env=env, stdout=subprocess.DEVNULL)
     try:
         while True:
             if proc.poll() is not None or time.perf_counter_ns() - start > 60e9:
-                raise RuntimeError("dd failed to become ready")
+                raise RuntimeError(f"{command[0]} failed to become ready")
             try:
+                if paired:
+                    with socket.create_connection(("127.0.0.1", public), timeout=5):
+                        break
                 with closing(http.client.HTTPConnection("127.0.0.1", private, timeout=5)) as probe:
                     probe.request("GET", "/readyz")
                     response = probe.getresponse()
@@ -83,7 +127,7 @@ def fetch(client, path, headers, expected):
     return response, len(body)
 
 
-def measure(args, work, runtime, route, source, bindings):
+def measure(args, work, runtime, route, source, bindings, workerd=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("DD_")}
     env["DD_PRIVATE_TOKEN"] = secrets.token_hex(24)
     flags = list(bindings)
@@ -92,25 +136,33 @@ def measure(args, work, runtime, route, source, bindings):
         flags.append("--scriptw")
     headers = {"Host": "edge.example.com"}
     # Deploy and seed outside the timed process. Restart with the same database.
-    with server(work, env) as (client, private, _, _):
-        subprocess.run([Path("out/dd").resolve(), "--server", f"http://127.0.0.1:{private}",
-                        "deploy", "edge", source.resolve(), "--public", *flags],
-                       check=True, env=env, cwd=work, stdout=subprocess.DEVNULL, timeout=60)
-        if route == "/read":
-            fetch(client, "/a", headers, b"a" * 32)
-        if route == "/increment":
-            for i in range(12):
-                fetch(client, f"/seed/{i}", headers, b"ok")
+    if workerd:
+        configure_workerd(work, source, bool(bindings), runtime == "react-router-rsc")
+    if not workerd or route in ("/read", "/increment"):
+        with server(work, env, workerd, bool(args.workerd)) as (client, private, _, _):
+            if not workerd:
+                subprocess.run([Path("out/dd").resolve(), "--server", f"http://127.0.0.1:{private}",
+                                "deploy", "edge", source.resolve(), "--public", *flags],
+                               check=True, env=env, cwd=work, stdout=subprocess.DEVNULL, timeout=60)
+            if route == "/read":
+                fetch(client, "/a", headers, b"a" * 32)
+            if route == "/increment":
+                for i in range(12):
+                    fetch(client, f"/seed/{i}", headers, b"ok")
 
     samples = []
     sizes = []
-    with server(work, env) as (client, _, pid, start):
+    with server(work, env, workerd, bool(args.workerd)) as (client, _, pid, start):
+        # Linux process CPU clock includes all threads in this server, excluding the client.
+        cpu_clock = (~pid << 3) | 2
         for index in range(1 + WARMUP + args.requests):
             i = index + 1
             headers["X-Request-ID"] = str(i)
             check = expected_body(runtime, route, i)
             if i > 1:
                 time.sleep(PAUSE)
+            if args.workerd and index == WARMUP + 1:
+                cpu_start = time.clock_gettime_ns(cpu_clock)
             before = time.perf_counter_ns()
             response, size = fetch(client, route, headers, check)
             end = time.perf_counter_ns()
@@ -128,6 +180,8 @@ def measure(args, work, runtime, route, source, bindings):
             elif index > WARMUP:
                 sizes.append(size)
                 samples.append((end - before) / 1e3)
+        if args.workerd:
+            cpu_us = (time.clock_gettime_ns(cpu_clock) - cpu_start) / (1000 * len(samples))
         client.close()
         time.sleep(0.25)
         pss = process_tree_pss_kib(pid) / 1024
@@ -135,6 +189,8 @@ def measure(args, work, runtime, route, source, bindings):
                   warm_p95_us=sorted(samples)[math.ceil(0.95 * len(samples)) - 1], pss_mib=pss)
     if route.startswith("/projects/"):
         result["response_bytes"] = statistics.median(sizes)
+    if args.workerd:
+        result["cpu_us_per_request"] = cpu_us
     return result
 
 
@@ -166,6 +222,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=7)
     parser.add_argument("--requests", type=int, default=200)
+    parser.add_argument("--workerd", type=Path, help="pair each case with this local workerd binary")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--hono-worker", type=Path)
     group.add_argument("--frameworks", action="store_true", help="run only the product page workers")
@@ -177,14 +234,23 @@ def main():
     for i in range(args.rounds):
         offset = i % len(cases)
         for case in cases[offset:] + cases[:offset]:
-            name = " ".join(case[:2])
-            with tempfile.TemporaryDirectory(dir="out") as work:
-                row = measure(args, work, *case)
-            print(i + 1, name, row, file=sys.stderr, flush=True)
-            results.setdefault(name, []).append(row)
+            engines = [None, args.workerd] if args.workerd else [None]
+            if i % 2:
+                engines.reverse()
+            for engine in engines:
+                prefix = ("workerd " if engine else "dd ") if args.workerd else ""
+                name = prefix + " ".join(case[:2])
+                with tempfile.TemporaryDirectory(dir="out") as work:
+                    row = measure(args, work, *case, workerd=engine)
+                print(i + 1, name, row, file=sys.stderr, flush=True)
+                results.setdefault(name, []).append(row)
     medians = {name: {key: statistics.median(row[key] for row in rows) for key in rows[0]}
                for name, rows in results.items()}
-    print(json.dumps({"requests": args.requests, "medians": medians, "rounds": results}, indent=2))
+    report = {"requests": args.requests, "medians": medians, "rounds": results}
+    if args.workerd:
+        report["workerd"] = subprocess.check_output([args.workerd.resolve(), "--version"],
+                                                     text=True, stderr=subprocess.STDOUT).strip()
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

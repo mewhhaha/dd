@@ -1,5 +1,74 @@
 # Worker HTTP benchmark
 
+## Paired runs with workerd
+
+These results compare [dd at `96ab215`](https://github.com/mewhhaha/dd/commit/96ab21507c9b000376fd4045c656e1a6766406dd) with the native Linux x86-64 binary from [workerd 1.20261214.1](https://www.npmjs.com/package/workerd/v/1.20261214.1). Both run the same worker source on the same host. The comparison covers local HTTP responses and local disk storage. It excludes Cloudflare’s network, distributed Workers KV, browser hydration and asset downloads.
+
+### How to read the comparison
+
+- **Cold** starts just before process launch and ends after the first complete response. Both servers start with a configured worker and a warm OS file cache. The client polls the public TCP port every millisecond. **First** is the HTTP portion of cold time, including a new connection after the port opens. The [standalone dd runs](#edge-workloads) below use an HTTP readiness check instead.
+- **Warm** p50 and p95 cover 100 distinct request IDs after the first response and 10 warmups on one persistent HTTP/1.1 connection. The client pauses 3 ms after each response, outside the timer. **CPU** is the server process CPU time across all threads over the warm interval divided by 100. It excludes the Python client.
+- **RAM** is proportional set size (PSS) for the whole server process tree 250 ms after disconnect. Each case runs alone. The shared Ryzen 7 7800X3D host was also running other jobs. Scheduling delays varied between rounds, particularly for tail latency.
+- Each value is the median across six rounds. The [runner](edge.py) rotates workload order and runs the two servers back to back for each case. Each server goes first three times. The [edge results](workerd-edge-results.json) and [framework results](workerd-framework-results.json) include all rounds. A label such as `workerd scriptw /json` identifies the workerd measurement paired with dd’s Scriptw run. Workerd always runs JavaScript in V8.
+
+### Local storage and request handling
+
+Routing and JSON processing use a plain worker on both servers. For the other cases, dd supplies KV and Memory backed by local SQLite. The [workerd adapter](workerd-store.js) routes the request by hostname to a [SQLite-backed Durable Object](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/). It runs the worker inside the object so Memory callbacks can use synchronous reads and writes in `transactionSync`. KV and Memory have separate key prefixes in the same object. The benchmark uses one tenant and one shopper. It measures the cost of each storage path without assuming equivalent commit or replication guarantees.
+
+The KV and counter workers start from data written by a previous process on the same disk. The product pages and cart initialize their own catalogs during the first request. The [RSC shim](workerd-context.js) connects the bundled Vite adapter to workerd’s `AsyncLocalStorage`. The client checks every response, including the rendered counter and header on the product routes. See [framework workloads](#framework-workloads) for what each page renders.
+
+### Edge results
+
+| Workload | Runtime | Cold (ms) | First (ms) | Warm p50 (ms) | Warm p95 (ms) | CPU (µs/req) | RAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Route a URL | dd | 25 | 1.24 | 0.36 | 1.12 | 247 | 14.7 |
+| Route a URL | workerd | 32 | 8.95 | 0.28 | 0.76 | 140 | 61.5 |
+| Filter 128 JSON rows | dd | 22 | 1.23 | 0.43 | 1.55 | 326 | 15.2 |
+| Filter 128 JSON rows | workerd | 34 | 9.47 | 0.31 | 0.72 | 182 | 67.3 |
+| Read a hot KV key | dd | 22 | 1.73 | 0.35 | 1.10 | 250 | 16.0 |
+| Read a hot KV key | workerd | 33 | 11.0 | 0.39 | 0.79 | 272 | 70.1 |
+| Increment a durable counter | dd | 27 | 5.90 | 2.13 | 3.62 | 978 | 25.7 |
+| Increment a durable counter | workerd | 39 | 12.9 | 1.79 | 4.13 | 490 | 68.9 |
+| Route a URL | dd Scriptw | 258 | 8.78 | 0.27 | 1.05 | 148 | 130.7 |
+| Route a URL | workerd | 30 | 8.76 | 0.23 | 0.63 | 124 | 60.7 |
+| Filter 128 JSON rows | dd Scriptw | 225 | 7.18 | 0.24 | 0.98 | 146 | 131.9 |
+| Filter 128 JSON rows | workerd | 28 | 8.40 | 0.23 | 0.67 | 151 | 67.8 |
+| Read a hot KV key | dd Scriptw | 259 | 10.9 | 0.24 | 1.34 | 98 | 131.5 |
+| Read a hot KV key | workerd | 32 | 10.1 | 0.39 | 0.76 | 275 | 69.6 |
+| Increment a durable counter | dd Scriptw | 275 | 17.8 | 1.53 | 2.84 | 390 | 139.2 |
+| Increment a durable counter | workerd | 32 | 11.7 | 1.41 | 2.45 | 393 | 70.1 |
+| Render a Hono cart | dd Scriptw | 445 | 111.5 | 2.81 | 5.10 | 1343 | 176.6 |
+| Render a Hono cart | workerd | 52 | 28.9 | 2.43 | 3.48 | 595 | 76.2 |
+
+### Framework results
+
+On all four routes, workerd had lower warm p50 latency and dd used less resident memory in every paired round. The percentages in the README compare the six-round medians for each route. Per-request CPU time also differed substantially. For the RSC document, dd used 45.5 ms of CPU per warm request and workerd used 6.2 ms.
+
+| Workload | Runtime | Cold (ms) | First (ms) | Warm p50 (ms) | Warm p95 (ms) | CPU (µs/req) | RAM (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Solid 2.0 SSR | dd | 235 | 155.9 | 14.9 | 28.9 | 2116 | 21.4 |
+| Solid 2.0 SSR | workerd | 86 | 49.8 | 3.88 | 12.8 | 1095 | 79.9 |
+| React Router framework mode | dd | 426 | 232.6 | 57.0 | 107.8 | 25239 | 33.2 |
+| React Router framework mode | workerd | 225 | 128.5 | 10.8 | 36.0 | 3562 | 99.9 |
+| RSC document | dd | 495 | 240.6 | 63.7 | 170.4 | 45480 | 42.7 |
+| RSC document | workerd | 162 | 119.5 | 13.9 | 31.3 | 6249 | 137.8 |
+| RSC Flight payload | dd | 376 | 188.4 | 34.6 | 77.7 | 10625 | 39.1 |
+| RSC Flight payload | workerd | 183 | 120.0 | 6.53 | 24.9 | 2553 | 94.0 |
+
+### Reproduce the paired runs
+
+Build the [Hono bundle](#stateful-hono-cart) and [three framework workers](#run-the-framework-benchmark) first. Use the same CPU list and filesystem for both servers. The commands below run the packaged ELF directly, avoiding the Node.js launcher.
+
+```sh
+./build.sh server cli
+npm install --prefix out/workerd --ignore-scripts --no-audit --no-fund workerd@1.20261214.1
+workerd=out/workerd/node_modules/@cloudflare/workerd-linux-64/bin/workerd
+taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py --workerd "$workerd" \
+  --hono-worker out/bench/store.js --rounds 6 --requests 100 > out/workerd-edge.json
+taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py --workerd "$workerd" \
+  --frameworks --rounds 6 --requests 100 > out/workerd-frameworks.json
+```
+
 ## Edge workloads
 
 [The edge benchmark](edge.py) measures a server restart, the first request after readiness, warm latency, and resident memory. Each case runs alone with one deployed worker. The [December 16 run](edge-results.json) used [dd at `ca6dff2`](https://github.com/mewhhaha/dd/commit/ca6dff2f2a5a09cafd2ce8e27f53ab5fccdcbeae) on Linux x86-64, a Ryzen 7 7800X3D, and an ext4 filesystem on local NVMe. Other CPU-intensive jobs shared the host, so scheduling delays are part of these results.
