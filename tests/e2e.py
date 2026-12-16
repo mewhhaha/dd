@@ -885,6 +885,15 @@ export default {async fetch(r) {
   if (path === "/small") return new Response("héllo");
   if (path === "/empty") return new Response("");
   if (path === "/large") return new Response("response text ".repeat(2048));
+  if (path === "/upload") {
+    const parts = new FormData();
+    parts.append('first"\\nline', "text");
+    parts.append('file"\\r\\npart', new Blob([new Uint8Array([0, 255, 1])]), 'a"b\\rc\\nd%20.txt');
+    const req = new Request(r.url, {method: "POST", body: parts});
+    const parsed = await req.clone().formData();
+    const file = parsed.get('file"\\r\\npart');
+    return Response.json([await req.text(), parsed.get('first"\\r\\nline'), file.name, Array.from(await file.bytes())]);
+  }
   if (path === "/response") {
     const params = new URLSearchParams("intent=checkout&email=a%2Bb%40example.com");
     const fields = await new Response(params).formData();
@@ -943,6 +952,12 @@ export default {async fetch(r) {
         assert post(invalid, data) == (400, ["TypeError", True])
     st, _, body = http_req(public, "GET", "/response", host)
     assert st == 200 and json.loads(body) == ["a+b@example.com", ["first", "second"], "a;b.bin", [0, 255, 1]], body
+    st, _, body = http_req(public, "GET", "/upload", host)
+    assert st == 200, body
+    wire, text, filename, data = json.loads(body)
+    assert 'Content-Disposition: form-data; name="first%22%0D%0Aline"\r\n\r\ntext\r\n' in wire, wire
+    assert 'name="file%22%0D%0Apart"; filename="a%22b%0Dc%0Ad%20.txt"\r\n' in wire, wire
+    assert (text, filename, data) == ("text", 'a"b\rc\nd%20.txt', [0, 255, 1])
 
 
 def check_web_apis(cli, directory, private, token, public):
@@ -978,6 +993,34 @@ export default { async fetch(r) {
     }}).getReader();
     const pair = await Promise.all([reader.read(), reader.read()]);
     return Response.json([calls, result.value, pair[0].value, pair[1].value]);
+  }
+  if (r.url.endsWith("/release")) {
+    let source, cancelled = false;
+    const stream = new ReadableStream({
+      start(c) { source = c; },
+      cancel() { cancelled = true; },
+    });
+    const old = stream.getReader();
+    const pending = [old.read(), old.read(), old.closed];
+    old.releaseLock();
+    const next = stream.getReader();
+    const first = next.read();
+    old.releaseLock();
+    pending.push(old.read(), old.cancel());
+    source.enqueue("first");
+    source.enqueue("second");
+    source.close();
+    // Closing the source does not finish a reader with queued data.
+    pending.push(next.closed);
+    next.releaseLock();
+    const last = stream.getReader();
+    const errors = [];
+    for (const p of pending) {
+      try { await p; } catch (e) { errors.push(e.name); }
+    }
+    const second = await last.read();
+    await last.closed;
+    return Response.json([errors, cancelled, (await first).value, second.value, (await last.read()).done]);
   }
   if (r.url.endsWith("/stream-read")) {
     const message = new Response(new ReadableStream({start(c) {
@@ -1028,6 +1071,10 @@ export default { async fetch(r) {
         assert st == 200 and json.loads(body) == [1, "timer", 1, 2], (name, st, body)
         st, _, body = http_req(public, "GET", "/stream-error", {"Host": name + ".example.com"})
         assert (st, body) == (200, b"rejected"), (name, st, body)
+        st, _, body = http_req(public, "GET", "/release", {"Host": name + ".example.com"})
+        assert st == 200 and json.loads(body) == [
+            ["TypeError"] * 6, False, "first", "second", True,
+        ], (name, st, body)
         st, _, body = http_req(public, "GET", "/stream-read", {"Host": name + ".example.com"})
         assert st == 200 and json.loads(body) == [False, True, "TypeError"], (name, st, body)
 

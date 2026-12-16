@@ -1048,6 +1048,10 @@
     return concatBytes(chunks);
   }
 
+  function escapeFormName(value) {
+    return value.replace(/"/g, "%22").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+  }
+
   function initBody(body, headers) {
     if (body === null || body === undefined) return { bytes: null, stream: null };
     if (body instanceof ReadableStream) return { bytes: null, stream: body };
@@ -1068,13 +1072,15 @@
       if (!headers.has("content-type")) headers.set("content-type", "multipart/form-data; boundary=" + boundary);
       const chunks = [];
       for (const [k, v] of body.entries()) {
+        // Field names use CRLF. Filenames preserve their original line endings.
+        const name = escapeFormName(k.replace(/\r\n|\r|\n/g, "\r\n"));
         if (v instanceof Blob) {
-          const fname = v instanceof File ? v.name : "blob";
-          chunks.push(utf8Encode(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"; filename="${fname}"\r\nContent-Type: ${v.type || "application/octet-stream"}\r\n\r\n`));
+          const fname = v instanceof File ? escapeFormName(v.name) : "blob";
+          chunks.push(utf8Encode(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"; filename="${fname}"\r\nContent-Type: ${v.type || "application/octet-stream"}\r\n\r\n`));
           chunks.push(v._bytes);
           chunks.push(utf8Encode("\r\n"));
         } else {
-          chunks.push(utf8Encode(`--${boundary}\r\nContent-Disposition: form-data; name="${k}"\r\n\r\n${v}\r\n`));
+          chunks.push(utf8Encode(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${v}\r\n`));
         }
       }
       chunks.push(utf8Encode(`--${boundary}--\r\n`));
@@ -1112,6 +1118,12 @@
       if (pos >= header.length) break;
     }
     return null;
+  }
+
+  function dispositionParameter(header, key) {
+    const value = formParameter(header, key);
+    // Decode only the three multipart escapes, leaving unrelated %xx data alone.
+    return value === null ? null : value.replace(/%22/g, '"').replace(/%0D/gi, "\r").replace(/%0A/gi, "\n");
   }
 
   function parseFormData(type, bytes) {
@@ -1160,11 +1172,11 @@
         if (key === "content-disposition") disposition = header.slice(colon + 1).trim();
         if (key === "content-type") contentType = header.slice(colon + 1).trim();
       }
-      const name = formParameter(disposition, "name");
+      const name = dispositionParameter(disposition, "name");
       if (name === null || disposition.split(";")[0].trim().toLowerCase() !== "form-data") {
         throw new TypeError("Invalid form data disposition");
       }
-      const filename = formParameter(disposition, "filename");
+      const filename = dispositionParameter(disposition, "filename");
       const data = bytes.subarray(split + 4, at - 2);
       form.append(name, filename === null ? utf8Decode(data) : new File([data], filename, { type: contentType }));
     }

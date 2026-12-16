@@ -3,7 +3,7 @@
     constructor(stream) { this._stream = stream; }
     get desiredSize() { return this._stream._closed ? 0 : Math.max(0, 1 - this._stream._queue.length); }
     enqueue(chunk) {
-      if (this._stream._closed || this._stream._errored) throw new TypeError("Stream is closed or errored");
+      if (this._stream._closeRequested || this._stream._errored) throw new TypeError("Stream is closed or errored");
       this._stream._enqueue(chunk);
     }
     close() { this._stream._close(); }
@@ -21,9 +21,11 @@
     }
     read() {
       const s = this._stream;
+      if (!s) return Promise.reject(new TypeError("Reader lock released"));
       s._disturbed = true;
       if (s._queue.length > 0) {
         const val = s._queue.shift();
+        if (s._closeRequested && !s._queue.length) s._close();
         return Promise.resolve({ value: val, done: false });
       }
       if (s._errored) return Promise.reject(s._errorVal);
@@ -34,10 +36,21 @@
       });
     }
     cancel(reason) {
+      if (!this._stream) return Promise.reject(new TypeError("Reader lock released"));
       return this._stream._cancel(reason);
     }
     releaseLock() {
-      if (this._stream && this._stream._reader === this) this._stream._reader = null;
+      const s = this._stream;
+      if (!s) return;
+      this._stream = null;
+      s._reader = null;
+      const error = new TypeError("Reader lock released");
+      // A settled closed promise stays settled for its original observers.
+      if (s._closed || s._errored) this.closed = Promise.reject(error);
+      else this._rejectClosed(error);
+      this.closed.catch(() => {});
+      // Only the lock holder can have pending reads. Leave queued data intact.
+      s._rejectReads(error);
     }
   }
 
@@ -47,6 +60,7 @@
       this._queue = [];
       this._waiters = [];
       this._disturbed = false;
+      this._closeRequested = false;
       this._closed = false;
       this._errored = false;
       this._errorVal = undefined;
@@ -80,6 +94,10 @@
     }
     _close() {
       if (this._closed || this._errored) return;
+      // Closing stops the producer immediately. The reader stays active
+      // until the last queued chunk is consumed or cancelled.
+      this._closeRequested = true;
+      if (this._queue.length) return;
       this._closed = true;
       while (this._waiters.length > 0) {
         this._waiters.shift().resolve({ value: undefined, done: true });
@@ -98,7 +116,7 @@
       while (this._waiters.length > 0) this._waiters.shift().reject(reason);
     }
     _maybePull() {
-      if (this._starting || this._closed || this._errored || !this._waiters.length) return;
+      if (this._starting || this._closeRequested || this._errored || !this._waiters.length) return;
       // Coalesce demand during pull. An outstanding read alone is not a
       // reason to pull again when the producer will enqueue asynchronously.
       if (this._pulling) { this._pullAgain = true; return; }
