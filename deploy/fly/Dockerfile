@@ -2,13 +2,13 @@
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends build-essential ca-certificates clang curl \
+  && apt-get install -y --no-install-recommends build-essential ca-certificates clang curl git \
     libcurl4-openssl-dev libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev libssl-dev pkg-config python3 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
 COPY build.sh ./
-COPY scripts/build-native.py scripts/build-guest.py ./scripts/
+COPY scripts/build-native.py scripts/build-guest.py scripts/prepare-scriptw.py ./scripts/
 COPY host/native ./host/native
 COPY src ./src
 RUN --mount=type=cache,target=/workspace/toolchain \

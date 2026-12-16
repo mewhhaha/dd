@@ -102,18 +102,27 @@ fn module_entry(m: const wdec::Module&) -> ModuleEntry {
 // into its pool so neither the bytes nor decoded instructions need copying.
 // On failure the caller discards the engine with its partially filled pool.
 fn engine_compile_single(eng: Engine&, raw: const u8[:], codegen: bool = false, fuel: bool = false) -> i64, wtype::Error {
+    let mid, err, _ = engine_compile_single_stage(eng, raw, codegen, fuel);
+    return mid, err;
+}
+
+// Hosts distinguish invalid input from an error while interning the types
+// of an already valid module. Preserve that distinction without parsing text.
+enum CompileStage { Decode, Validate, Intern, Ready }
+
+fn engine_compile_single_stage(eng: Engine&, raw: const u8[:], codegen: bool, fuel: bool) -> i64, wtype::Error, CompileStage {
     let ed = wdec::decode_module(raw, eng.config.features, eng.config.limits, eng.pool);
-    if !wtype::err_is_ok(ed) { return -1, ed; }
+    if !wtype::err_is_ok(ed) { return -1, ed, CompileStage.Decode; }
     let ev = if codegen { wval::validate_for_codegen(eng.pool,eng.config.features,eng.config.limits,fuel) }
         else { wval::validate_for_runtime(eng.pool, eng.config.features, eng.config.limits) };
-    if !wtype::err_is_ok(ev) { return -1, ev; }
+    if !wtype::err_is_ok(ev) { return -1, ev, CompileStage.Validate; }
     let ec = intern_module_types(eng, eng.pool);
-    if !wtype::err_is_ok(ec) { return -1, ec; }
+    if !wtype::err_is_ok(ec) { return -1, ec, CompileStage.Intern; }
     for bi in eng.pool.bodies.len {
         register_body(eng,eng.pool.bodies[bi]);
     }
     eng.modules.push(module_entry(eng.pool));
-    return 0, wtype::err_ok();
+    return 0, wtype::err_ok(), CompileStage.Ready;
 }
 
 fn engine_compile_module(eng: Engine&, raw: const u8[:]) -> ModuleHandle, wtype::Error {
@@ -701,10 +710,27 @@ struct ExecutionLimits {
 }
 
 root struct Store {
+    // The Store owns these reservations until the end of its key lease. Guest
+    // pointers must never outlive their protection key, even on errors.
+    private_key: i64 = 0,
+    key_thread: i64 = 0,
+    keyed_worker: bool = false,
+    // Linux x64 opt-in. Run each native segment in a joined task
+    // sharing Store mappings but owning its fault handlers.
+    native_signal_recovery: bool = false,
+    keyed_bases: i64[>..<] = [],
+    keyed_scope: bool = false,
+    keyed_paused: bool = false,
+    keyed_stack: i64 = 0,
+    keyed_frames: i64 = 0,
+    keyed_locals: i64 = 0,
+    keyed_labels: i64 = 0,
+
     // Allocate one stable slot on first use. Read-only Store APIs can
     // update the event sink without acquiring write access to guest state.
     counter_storage: CounterSnapshot[>..] = [],
     perf: CounterSnapshot&? = null,
+    opcode_words: u64[>..] = [],
     store_id: u64 = 0,
     features: wtype::FeatureSet = wtype::FeatureSet {},
     engine_id: u64 = 0,
@@ -724,6 +750,7 @@ root struct Store {
     mem_pages: SparsePage[>..<] = [],
     mem_buckets: i64[>..<] = [],
     total_mem_bytes: u64 = 0,
+    max_declared_memory_bytes: i64 = -1,
     has_concurrent_memory: bool = false,
 
     tables: TableInst[>..] = [],
@@ -828,12 +855,17 @@ root struct Store {
 
     cancelled: bool = false,
     memory_worker: bool = false,
+    // Optional borrowed stop word for a scoped native worker group.
+    group_interrupt: i64 = 0,
     // Optional one-shot cancellation at a committed bulk operation boundary.
     bulk_cancel_after: u64 = 0,
 
     budget: ExecutionLimits = ExecutionLimits {},
+    async_fuel_interval: u64 = 0,
     budget_active: bool = false,
     epoch_deadline: i64 = -1,
+    native_epoch: i64 = 0,
+    native_epoch_node: u64 = 0,
 
     // Per-invocation source instruction fuel
     fuel_active: bool = false,
@@ -905,6 +937,36 @@ fn reset_performance_counters(s: Store&) {
 
 fn disable_performance_counters(s: Store&) {
     s.perf .= null;
+    s.opcode_words.clear();
+}
+
+// Coverage observes dispatched instructions in this Store, including traps
+// and worker invocations. Keep it separate from resets of the event totals.
+fn clear_opcode_coverage(s: Store&) {
+    if s.perf == null { reset_performance_counters(s); }
+    s.opcode_words.clear();
+    s.opcode_words.resize(1024, 0);
+}
+
+fn record_opcode(s: Store&, op: u16) {
+    if s.opcode_words.len > 0 {
+        s.opcode_words[op >> 6] |= (1 as u64) << ((op & 63) as u32);
+    }
+}
+
+fn opcode_coverage(s: const Store&, out: u16[>..]&) {
+    opcode_keys(s.opcode_words, out);
+}
+
+fn opcode_keys(words: const u64[:], out: u16[>..]&) {
+    out.clear();
+    for i in words.len {
+        let bits = words[i];
+        if bits == 0 { continue; }
+        for j in 64 {
+            if (bits & ((1 as u64) << (j as u32))) != 0 { out.push((i*64+j) as u16); }
+        }
+    }
 }
 
 fn store_init(s: Store&, eng: const Engine&) {
@@ -917,6 +979,7 @@ fn store_init(s: Store&, eng: const Engine&) {
     s.engine_id = eng.engine_id;
     s.features = eng.config.features;
     s.limits = eng.config.limits;
+    s.max_declared_memory_bytes = if eng.pool_limits.enabled { eng.pool_limits.max_memory_size } else { -1 };
     s.fuel_active = s.limits.has_fuel;
     s.fuel_remaining = s.limits.fuel;
 }
@@ -1376,6 +1439,10 @@ fn mem_fill(s: Store&, dest: u32, dst: u64, byte: u8, n: u64) -> wtype::Error {
 let SHARED_DIRECTORY_BYTES: u64 = (1 as u64) << 42;
 
 fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
+    if s.max_declared_memory_bytes != -1 {
+        let problem = pool_memory_error(s.max_declared_memory_bytes,mt);
+        if problem.len != 0 { return 0,wtype::err_new(wtype::ErrorKind.ResourceLimit,problem); }
+    }
     let page_limit = (0xffffffffffffffff as u64) >> mt.page_size_log2;
     if mt.limits.min > page_limit {
         return 0, wtype::err_new(wtype::ErrorKind.ResourceLimit, "memory allocation overflow");
@@ -1398,7 +1465,9 @@ fn mem_alloc(s: Store&, mt: wtype::MemoryType) -> u32, wtype::Error {
     }
     let addr = s.mems.len as u32;
     var flat0 = false;
-    if addr == 0 && byte_len <= s.dense_limit && (byte_len & 3) == 0 {
+    // Eager dense allocation is reserved for small memory32 modules; memory64
+    // starts sparse (4 KiB demand chunks) to avoid zeroing unused 64 KiB pages.
+    if addr == 0 && mt.index_type == wtype::IndexType.I32 && byte_len <= s.dense_limit && (byte_len & 3) == 0 {
         flat0 = true;
         s.fast_mem0.resize((byte_len >> 2) as i64, 0);
     }
@@ -1434,7 +1503,7 @@ fn mem_grow(s: Store&, mem_addr: u32, delta: u64) -> u64, bool {
         if new_bytes <= s.dense_limit && (new_bytes & 3) == 0 {
             s.fast_mem0.resize((new_bytes >> 2) as i64, 0);
         } else {
-            // Migrate non-zero flat words to sparse chunk table before exceeding 1 MiB
+            // Migrate non-zero flat words to sparse chunk table when exceeding the dense limit
             s.mems[0].is_flat0 = false;
             for wi in s.fast_mem0.len {
                 let w = s.fast_mem0[wi];
@@ -1708,11 +1777,30 @@ fn remaining_labels(s: const Store&) -> i64 {
 }
 
 fn store_cancel(s: Store&) { s.cancelled = true; }
+
+// Only polled native lifts use this quantum. The synchronous execution
+// path retains the full budget. Omit interval to disable periodic yields.
+fn fuel_async_yield_interval(s: Store&, interval: const u64&? = null) -> wtype::Error {
+    if !s.budget.has_fuel {
+        return wtype::err_new(wtype::ErrorKind.Host,"fuel consumption is not configured on this Store");
+    }
+    if interval {
+        if interval == 0 {
+            return wtype::err_new(wtype::ErrorKind.Host,"fuel_async_yield_interval must be greater than zero");
+        }
+        s.async_fuel_interval = interval;
+    } else { s.async_fuel_interval = 0; }
+    return wtype::err_ok();
+}
 fn store_is_cancelled(s: const Store&) -> bool {
-    return s.cancelled || (s.memory_worker && view_io(13,0,6,0) == 1);
+    return s.cancelled || (s.memory_worker && view_io(13,0,6,0) == 1)
+        || (s.group_interrupt != 0 && view_atomic(s.group_interrupt,0,8,0,0,0) != 0);
 }
 fn store_reset_cancellation(s: Store&) {
     if s.memory_worker { let _ = view_io(13,0,7,0); }
+    // Acknowledge a terminated group for this Store alone. The shared
+    // word stays set for siblings and future spawn attempts.
+    if s.group_interrupt != 0 && view_atomic(s.group_interrupt,0,8,0,0,0) != 0 { s.group_interrupt = 0; }
     s.cancelled = false;
 }
 
@@ -1720,7 +1808,7 @@ fn store_reset_cancellation(s: Store&) {
 // exposing scheduler events to the guest or requiring a host callback.
 fn execution_quantum(s: const Store&) -> i64 {
     if s.quantum > 0 { return s.quantum; }
-    return if s.memory_worker { 1024 } else { 0 };
+    return if s.memory_worker || s.group_interrupt != 0 { 1024 } else { 0 };
 }
 
 fn eng_subtype(eng: const Engine&, mod_id: i64, tidx: u32) -> wtype::SubTypeRec {

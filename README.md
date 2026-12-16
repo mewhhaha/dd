@@ -21,13 +21,13 @@ Public requests reach workers by hostname (`<worker>.<base-domain>`), and worker
 
 ## Quickstart
 
-Install Python 3, Clang, `pkg-config`, SQLite 3.35+, libcurl 7.85+, OpenSSL 3+, Brotli, Zstandard 1.4+ and zlib development files. On Linux x86-64, the pinned toolchain needs glibc 2.38 for `goosew` and 2.39 for `wtime-aot` when building native Scriptw support or standalone tests. On Debian Trixie or Ubuntu 24.04, install the native dependencies with the following command.
+Install Python 3, Git, Clang, `pkg-config`, SQLite 3.35+, libcurl 7.85+, OpenSSL 3+, Brotli, Zstandard 1.4+ and zlib development files. On Linux x86-64, the pinned toolchain needs glibc 2.38 for `goosew` and 2.39 for `wtime-aot` when building native Scriptw support or standalone tests. On Debian Trixie or Ubuntu 24.04, install the native dependencies with the following command.
 
 ```sh
-sudo apt-get install build-essential python3 clang curl pkg-config libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev libcurl4-openssl-dev libssl-dev ca-certificates
+sudo apt-get install build-essential python3 clang curl git pkg-config libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev libcurl4-openssl-dev libssl-dev ca-certificates
 ```
 
-Build all targets (fetches pinned `goosew` and `wtime-aot` automatically into `toolchain/` on first run):
+Build all targets. The first run downloads pinned tools and compiler sources into `toolchain/` and verifies the archives.
 
 ```sh
 ./build.sh
@@ -109,9 +109,9 @@ export default {
 };
 ```
 
-[The Hono benchmark](benchmarks/worker-http/README.md#stateful-hono-cart) uses the **preview** compiler for the bundled storefront. The regular compiler supports the counter above but rejects the larger Hono bundle during Wasm validation.
+[The Hono benchmark](benchmarks/worker-http/README.md#stateful-hono-cart) uses the regular server with a bundled storefront worker.
 
-Both Scriptw builds use [Goose code](src/scriptw/web.goose) to emit the worker’s `Request`, `Response`, `Headers`, `waitUntil` and storage methods as Wasm. They share the [URL implementation](src/dd_url.js) and [readable streams](src/dd_readable.js) with the default runtime.
+Scriptw uses [Goose code](src/scriptw/web.goose) to emit the worker’s `Request`, `Response`, `Headers`, `waitUntil` and storage methods as Wasm. It shares the [URL implementation](src/dd_url.js) and [readable streams](src/dd_readable.js) with the default runtime.
 
 Use `await request.arrayBuffer()` to read binary data. Both `Request` and `Response` support `formData()` for URL-encoded and multipart text fields. Multipart file uploads are unsupported. For direct HTTP requests without the front cache, return a `Response` with a `ReadableStream` of byte chunks. Use `new TextEncoder().encode(text)` to turn a string into a chunk. A slow reader pauses the next pull until the previous chunk drains.
 
@@ -123,7 +123,7 @@ DD keeps up to eight instances and releases them after 60 seconds of inactivity.
 
 Compiled code can outlive an idle instance. The server caches up to eight deployments and 24 MiB of Wasm bytes, plus their native code when available. Starting a new instance from cached code still runs the module initializer with fresh memory. A restart clears the cache.
 
-On Linux x86-64, dd runs Scriptw workers as native code through the embedded Goose wtime compiler. Both the standard and preview compilers support suspension and resumption during storage calls. Other platforms use the interpreter. Set `DD_SCRIPTW_NATIVE=0` to select the interpreter or `DD_SCRIPTW_NATIVE=required` to fail if native execution is unavailable. The default JavaScript VM and direct Wasm workers keep their existing execution paths.
+On Linux x86-64, dd runs Scriptw workers as native code through the embedded Goose wtime compiler. Workers can suspend and resume during storage calls. Other platforms use the interpreter. Set `DD_SCRIPTW_NATIVE=0` to select the interpreter or `DD_SCRIPTW_NATIVE=required` to fail if native execution is unavailable. The default JavaScript VM and direct Wasm workers keep their existing execution paths.
 
 For direct HTTP requests without the front cache, dd can run up to eight Scriptw requests concurrently. While one SQLite shard commits, other shards can serve requests. Ready KV writes or independent Memory commits on the same shard can share a disk sync. Native executors run another ready request while a guest waits for SQLite or a timer. `DD_SCRIPTW_THREADS` limits simultaneous tasks to 1–8 (default 1). For CPU-heavy work on Linux x86-64, `DD_SCRIPTW_CORES=2` overrides that limit and gives each executor its own wtime library. This costs more memory and can slow storage-heavy workloads. The optional `DD_SCRIPTW_TIMEOUT_MS` sets a deadline for scheduled fetches. A timed-out transaction may already have committed. See [scheduling and durability](docs/architecture.md#scheduling-and-durable-kv-commits) for ordering and limits.
 
@@ -133,16 +133,14 @@ Warm workers run every fetch, including byte-identical GETs. In isolated mode, d
 
 Use the default JavaScript runtime for module graphs, outbound fetch, service clients and the Cache API. Scriptw buffers incoming bodies and requires a buffered response for service calls and the front cache. Default workers can call Scriptw workers through service bindings. A failed Scriptw compilation rejects the deployment and leaves the active version in place.
 
-### Try the Scriptw Goose preview
+### Run a Scriptw worker
 
-The optional server uses [Scriptw PR #57 at `9805181`](https://github.com/mewhhaha/scriptw/commit/980518196ccb4dea6aeabf3b1b9537aad70f8d49) for `--scriptw` deployments. The regular server keeps `90ca824`. Both use the Goose ES VM for ordinary JavaScript deployments. The preview supports more JavaScript features, including private fields, generators, Unicode normalization and `Intl.NumberFormat`. Its compiled server module is about twice as large and fresh requests can take longer.
-
-The build downloads and verifies the pinned archive, then applies dd's [HTTP and storage integration](src/scriptw/preview). Use separate ports and a separate data directory so the regular server never has to reload preview-only workers.
+The server and dev runtime use [Scriptw at `5895cf5`](https://github.com/mewhhaha/scriptw/commit/5895cf51bc3702cea79c6d7868befbd71c2b9433) for `--scriptw` deployments. The default JavaScript runtime remains the Goose ES VM. The example below uses private fields, generators, Unicode normalization and `Intl.NumberFormat`.
 
 ```sh
-./build.sh scriptw-preview
+./build.sh server cli
 export DD_PRIVATE_TOKEN=local-dev
-./out/dd_server_scriptw --data-dir ./out/scriptw-data \
+./out/dd_server --data-dir ./out/scriptw-data \
   --bind-public-addr 127.0.0.1:8082 --bind-private-addr 127.0.0.1:8083
 ```
 
@@ -155,7 +153,7 @@ curl -H 'Host: report.example.com' --data '[["café",12000],["cafe\u0301",345]]'
 # [["café","12,345"]]
 ```
 
-Run `just test-scriptw-preview` to build this server and exercise the full end-to-end suite with the preview example.
+Run `just test-e2e` to exercise this example with the regular worker suite.
 
 ## Fast-turnaround compilation & tests
 
@@ -174,7 +172,9 @@ python3 scripts/verify-durable-state.py --server out/dd_server # 5-gen SIGKILL c
 node scripts/check-dd-dev-transport.mjs                      # dd-vite dev runtime + streaming + WS + chat
 ```
 
-The server embeds the decoder, validator and interpreter from [wtime PR #7](https://github.com/mewhhaha/wtime/pull/7) at `194877f`. The Linux x86-64 server and dev runtime also include its native embedding library. Use `DD_BUILD_NATIVE_GUEST=0 ./build.sh server` to omit the library. On Linux, run `./build.sh wtime-preview && ./out/dd_test_wtime` to try its Goose AOT compiler too. The build verifies the pinned archive, bootstraps the compiler with the released `wtime-aot` and produces a separate standalone test binary.
+The server embeds the decoder, validator and interpreter from [Goose wtime](https://github.com/mewhhaha/wtime/commit/c502bdec94e6673904a69f30d1d2d106f5089175) at `c502bde`. Linux x86-64 builds also include its native guest library. Use `DD_BUILD_NATIVE_GUEST=0 ./build.sh server` to omit the library.
+
+On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, which builds `out/dd_test`. Other hosts use the release compiler directly. Run `./build.sh test-bootstrap && ./out/dd_test_bootstrap` to check the release compiler separately.
 
 See the [worker examples](examples/), [architecture](docs/architecture.md), [Vite and Vitest guide](docs/development.md#vite-and-vitest-worker-development), and [Fly deployment guide](deploy/fly/README.md).
 

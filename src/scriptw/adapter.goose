@@ -124,8 +124,13 @@ fn emit_dd_state(wm: WasmModule&, rt: const RtPlan&) {
     // during module initialization. Discard such realms after the call.
     w_global_get(b, rt.g_rng_state); w_i64_const(b, 88172645463325252); w_i64_ne(b);
     w_if(b, WT_VOID); w_i32_const(b, 0); w_return(b); w_end(b);
+    // Scriptw stores primitive constants in immutable Wasm globals.
+    // Allocate shadow slots only for globals we can restore.
     let count = wm.globals.len;
+    var mutable_globals: i64[>..] = [];
     for i in count {
+        if !wm.globals[i].mutable { continue; }
+        mutable_globals.push(i);
         if wm.globals[i].valtype == WT_I32 {
             let _ = wm_add_global_i32(wm, true, 0);
         } else {
@@ -143,9 +148,9 @@ fn emit_dd_state(wm: WasmModule&, rt: const RtPlan&) {
         w_if(b, WT_VOID);
             w_i32_const(b, 1); w_memory_grow(b); w_drop(b);
         w_end(b);
-        for i in count { w_global_get(b, i); w_global_set(b, count + i); }
+        for id, i in mutable_globals { w_global_get(b, id); w_global_set(b, count + i); }
     w_else(b);
-        for i in count { w_global_get(b, count + i); w_global_set(b, i); }
+        for id, i in mutable_globals { w_global_get(b, count + i); w_global_set(b, id); }
     w_end(b);
     w_i32_const(b, 1);
     wm_set_func_body(wm, f, 0, 0, 0, b[..]);

@@ -185,6 +185,7 @@ fn eval_const_expr(
     for ip in expr.start..expr.start + expr.len {
         let ins = eng.pool.insns[ip];
         let op = ins.opcode;
+        record_opcode(s, op);
         if op == 0x0B { break; }
         else if op == 0x41 { estack.push(wtype::val_u32(ins.a)); }
         else if op == 0x42 { estack.push(wtype::val_u64(ins.u64_val)); }
@@ -1382,7 +1383,10 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
         let op = ins.opcode;
         s.frames[fi_idx].ip = ip + 1;
         let counters = s.perf;
-        if counters { record_dispatch(counters,ins); }
+        if counters {
+            record_dispatch(counters, ins);
+            record_opcode(s, op);
+        }
 
         var step_err = wtype::err_ok();
 
@@ -2422,7 +2426,9 @@ fn run_active_frames<H>(eng: Engine&, s: Store&, start_stack: i64, start_frames:
                                 interrupt = true;
                             }
                         }
-                        let rc = view_wait(s.mems[mem_addr].view_base,ea,width,value,limit);
+                        let base = s.mems[mem_addr].view_base;
+                        let rc = if s.group_interrupt == 0 { view_wait(base,ea,width,value,limit) }
+                            else { view_group_wait(base,ea,width,value,limit,s.group_interrupt) };
                         if rc == -125 {
                             step_err = wtype::err_new(wtype::ErrorKind.ResourceLimit,"execution cancelled during atomic wait");
                         } else if rc == 2 && interrupt {

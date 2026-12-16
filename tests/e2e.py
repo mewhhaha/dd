@@ -1458,8 +1458,6 @@ export default {async fetch(r, env) {
         assert st == 200, (name, st, body)
         stored, clone = json.loads(body)
         expected = [True] * 6 + [4, 2, -42, 2.5, 2, 6, True, True, True, 0, 37, [True, True, 3, 10]]
-        if flags and stored[-1] is None:  # Stable Scriptw has no DataView constructor.
-            expected[-1] = None
         assert stored == expected, (name, body)
         if not flags or clone is not None:
             assert clone == expected, (name, body)
@@ -2003,8 +2001,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--server", default=str(ROOT / "out" / "dd_server"))
     parser.add_argument("--cli", default=str(ROOT / "out" / "dd"))
-    parser.add_argument("--scriptw-preview", action="store_true",
-                        help="Also check the compiler from the pinned Scriptw Goose PR")
+    # Older callers pass this flag. The regular compiler now runs these cases.
+    parser.add_argument("--scriptw-preview", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     warm_workers = os.environ.get("DD_SCRIPTW_IDLE_MS") != "0"
@@ -3216,8 +3214,8 @@ export default {
             proc.wait(timeout=5)
             proc = start_server(data_dir)
             # Startup recompiles every active Scriptw deployment before
-            # listening. The preview also compiles Unicode and Intl support.
-            wait_ready(proc, 60 if args.scriptw_preview else 15)
+            # listening, including Unicode and Intl support.
+            wait_ready(proc, 60)
             assert state("/once") == b"9" and state("/inc") == b"10"
             assert json.loads(state("/read")) == ["tea", 255, "blue", True]
             st, _, body = http_req(pub_port, "POST", "/after", compiled_host, b"fourth")
@@ -3250,20 +3248,19 @@ export default {
                 assert scriptw_metric(b"dd_scriptw_native_module_loads") > 0
             st, _, body = http_req(pub_port, "POST", "/evicted", compiled_host, b"fifth")
             assert st == 201 and json.loads(body)["old"] == "fourth!", (st, body)
-            if args.scriptw_preview:
-                run_cli(args.cli, priv_url, admin_token,
-                        ["deploy", "report", "examples/scriptw-preview.js", "--scriptw", "--public"])
-                # The worker creates a new report for each request.
-                # The Map must start empty, and Unicode and locale tables must
-                # still give the same answer after the preceding invocation.
-                for amount in (12000, 7000):
-                    raw = json.dumps([["café", amount], ["cafe\u0301", 345]]).encode()
-                    st, _, body = http_req(pub_port, "POST", "/", {"Host": "report.example.com"}, raw)
-                    assert st == 200 and json.loads(body) == [["café", f"{amount + 345:,}"]], body
-                # Exercise collection between fetches with large temporary
-                # buffers and a response held live while waitUntil runs.
-                pressure = tmp_path / "pressure.js"
-                pressure.write_text("""
+            run_cli(args.cli, priv_url, admin_token,
+                    ["deploy", "report", "examples/scriptw-preview.js", "--scriptw", "--public"])
+            # The worker creates a new report for each request.
+            # The Map must start empty, and Unicode and locale tables must
+            # still give the same answer after the preceding invocation.
+            for amount in (12000, 7000):
+                raw = json.dumps([["café", amount], ["cafe\u0301", 345]]).encode()
+                st, _, body = http_req(pub_port, "POST", "/", {"Host": "report.example.com"}, raw)
+                assert st == 200 and json.loads(body) == [["café", f"{amount + 345:,}"]], body
+            # Exercise collection between fetches with large temporary
+            # buffers and a response held live while waitUntil runs.
+            pressure = tmp_path / "pressure.js"
+            pressure.write_text("""
 let visits = 0;
 export default {
   fetch(req, env, ctx) {
@@ -3275,16 +3272,16 @@ export default {
   }
 };
 """)
-                run_cli(args.cli, priv_url, admin_token,
-                        ["deploy", "pressure", str(pressure), "--scriptw", "--public"])
-                for i in range(1, 8):
-                    st, _, body = http_req(pub_port, "GET", "/", {"Host": "pressure.example.com", "x-check": str(i)})
-                    assert (st, body) == (200, f"{i}-{i if warm_workers else 1}".encode()), (i, st, body)
-                invalid.write_text("export default { fetch() { return import('./missing.js'); } };")
-                rejected = run_cli(args.cli, priv_url, admin_token,
-                                   ["deploy", "report", str(invalid), "--scriptw"], expect_ok=False)
-                assert rejected.returncode and "bundled worker" in rejected.stdout, rejected
-                print("PASS Scriptw preview: private fields, iteration, Unicode, Intl and request-local reports")
+            run_cli(args.cli, priv_url, admin_token,
+                    ["deploy", "pressure", str(pressure), "--scriptw", "--public"])
+            for i in range(1, 8):
+                st, _, body = http_req(pub_port, "GET", "/", {"Host": "pressure.example.com", "x-check": str(i)})
+                assert (st, body) == (200, f"{i}-{i if warm_workers else 1}".encode()), (i, st, body)
+            invalid.write_text("export default { fetch() { return import('./missing.js'); } };")
+            rejected = run_cli(args.cli, priv_url, admin_token,
+                               ["deploy", "report", str(invalid), "--scriptw"], expect_ok=False)
+            assert rejected.returncode and "bundled worker" in rejected.stdout, rejected
+            print("PASS Scriptw: private fields, iteration, Unicode, Intl and request-local reports")
             # Use a short idle timeout in a separate data directory. A
             # suspended fetch is still busy even after the timeout elapses.
             proc.terminate()

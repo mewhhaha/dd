@@ -65,9 +65,10 @@
 +    web_install(b, wm, rt, m);
      w_def_builtin(b, wm, rt, m, 0, "print", BI_PRINT, 1);
      w_def_builtin(b, wm, rt, m, 0, "isNaN", BI_IS_NAN, 1);
-@@ -2452,4 +2454,5 @@
-     rx_between(b, 0, BI_JSON_STRINGIFY, BI_JSON_IS_RAW);
-     w_if(b, WT_VOID); w_builtin_tail(b, json); w_end(b);
+@@ -2618,5 +2620,6 @@
+         rx_between(b, 0, BI_JSON_STRINGIFY, BI_JSON_IS_RAW);
+         w_if(b, WT_VOID); w_builtin_tail(b, json); w_end(b);
+     }
 +    web_dispatch(b, rt);
      foreign_dispatch(b, wm, rt, m);
      if rt.extended_globals {
