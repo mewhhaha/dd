@@ -2006,11 +2006,11 @@
       return m;
     }
 
-    function link(m, visited, order) {
+    function link(m, visited, order, pending) {
       if (visited.has(m)) return;
       visited.add(m);
       if (!m.evaluation) {
-        for (const d of m.deps) link(d, visited, order);
+        for (const d of m.deps) link(d, visited, order, pending);
       }
       order.push(m);
       if (m.body) return;
@@ -2019,27 +2019,58 @@
       const dynamicImport = async spec => importModule(resolveModPath(m.path, spec));
       const [body, ...getters] = m.make(meta, dynamicImport, ...m.deps.map((d) => d.ns));
       m.body = body;
+      m.bindings = new Map();
+      const explicit = new Set();
+      const forwards = [];
       let g = 0;
-      const names = new Map();
       for (const [name, dep, imported] of m.exports) {
-        if (name !== null) {
-          names.set(name, dep < 0 ? getters[g++] : (imported === null ? () => m.deps[dep].ns : () => m.deps[dep].ns[imported]));
-        } else if (dep >= 0) {
-          const depNs = m.deps[dep].ns;
-          for (const k of Object.keys(depNs)) {
-            if (k !== "default" && !names.has(k)) names.set(k, () => depNs[k]);
+        if (name !== null) explicit.add(name);
+        if (dep < 0) m.bindings.set(name, getters[g++]);
+        else if (name !== null && imported === null) m.bindings.set(name, () => m.deps[dep].ns);
+        else forwards.push({ source: m.deps[dep], name, imported });
+      }
+      pending.push({ m, explicit, forwards });
+    }
+
+    function forwardBinding(bindings, name, getter) {
+      const prev = bindings.get(name);
+      if (getter === undefined || prev === getter || prev === null) return false;
+      bindings.set(name, prev === undefined ? getter : null);
+      return true;
+    }
+
+    function installExports(pending) {
+      // Propagate live getters, never values. A cycle can expose new names
+      // on either side until every binding is stable. null means ambiguous.
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const { m, explicit, forwards } of pending) {
+          for (const { source, name, imported } of forwards) {
+            if (name !== null) {
+              if (forwardBinding(m.bindings, name, source.bindings.get(imported))) changed = true;
+              continue;
+            }
+            for (const [key, getter] of source.bindings) {
+              if (key === "default" || explicit.has(key)) continue;
+              if (forwardBinding(m.bindings, key, getter)) changed = true;
+            }
           }
         }
       }
-      for (const [name, getter] of names.entries()) {
-        Object.defineProperty(m.ns, name, { get: getter, enumerable: true });
+      for (const { m } of pending) {
+        for (const [name, getter] of m.bindings) {
+          if (getter) Object.defineProperty(m.ns, name, { get: getter, enumerable: true });
+        }
       }
     }
 
     async function importModule(path) {
       const m = loadMod(path);
       const order = [];
-      link(m, new Set(), order);
+      const pending = [];
+      link(m, new Set(), order, pending);
+      installExports(pending);
       // Keep depth-first evaluation order. Concurrent imports share each
       // module's promise, including a failed evaluation or top-level await.
       for (const dep of order) {
@@ -2084,6 +2115,7 @@
     const reqData = JSON.parse(reqJson);
     const method = (reqData.method || "GET").toUpperCase();
     const st = {
+      abortController: new AbortController(),
       reqController: null,
       reader: null,
       cancelled: false,
@@ -2113,6 +2145,7 @@
       method,
       headers: reqData.headers || [],
       body: reqBody,
+      signal: st.abortController.signal,
     });
 
     st.request = request;
@@ -2233,16 +2266,19 @@
     st.cancelled = true;
     activeStreams.delete(streamId);
     bridge(23, streamId, st.workerName, "", "");
+    // Notify work waiting on request.signal even before a response reader exists.
+    try { st.abortController.abort(); } catch {}
+    const reason = st.abortController.signal.reason;
     if (st.resume) st.resume();
     const ctrl = st.reqController;
     st.reqController = null;
     if (ctrl) {
-      try { ctrl.error(new DOMException("The operation was aborted.", "AbortError")); } catch {}
+      try { ctrl.error(reason); } catch {}
     }
     const reader = st.reader;
     st.reader = null;
     if (reader) {
-      try { Promise.resolve(reader.cancel()).catch(() => {}); } catch {}
+      try { Promise.resolve(reader.cancel(reason)).catch(() => {}); } catch {}
     }
   };
 

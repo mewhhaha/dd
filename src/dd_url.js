@@ -237,11 +237,7 @@
     set search(v) {
       const s = String(v);
       this._search = s ? (s.startsWith("?") ? s : "?" + s) : "";
-      this._params = new URLSearchParams(this._search);
-      this._params._onChange = () => {
-        const q = this._params.toString();
-        this._search = q ? "?" + q : "";
-      };
+      this._params._list = new URLSearchParams(this._search)._list;
     }
     get searchParams() { return this._params; }
     get hash() { return this._hash; }
@@ -264,7 +260,8 @@
       this._pathname = parsed._pathname;
       this._search = parsed._search;
       this._hash = parsed._hash;
-      this._params = parsed._params;
+      // searchParams stays live even for references obtained before this assignment.
+      this._params._list = parsed._params._list;
     }
     toString() { return this.href; }
     toJSON() { return this.href; }

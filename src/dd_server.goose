@@ -1396,6 +1396,12 @@ fn main() {
                 if remaining <= 0 { pool_close_conn(g_pool, cidx); continue; }
                 let r = tcp::read(h, read_tmp[..min(remaining, read_tmp.len)]);
                 if r > 0 { pool_slot_append(g_pool, input, read_tmp[..r]); }
+                // A reset cannot receive the pending response. A clean EOF can
+                // still be a half-close from a client waiting for its reply.
+                if r == -2 && g_pool.conns[cidx].mode == CONN_STREAM {
+                    pool_close_conn(g_pool, cidx);
+                    continue;
+                }
                 let closed = r == 0 || r == -2;
                 if closed { g_pool.conns[cidx].eof = true; }
                 if closed || g_pool.slots[g_pool.conns[cidx].in_slot].len > 0 {

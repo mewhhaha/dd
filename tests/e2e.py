@@ -668,6 +668,26 @@ export default {async fetch(r, env) {
 
 
 def check_web_apis(cli, directory, private, token, public):
+    urls = directory / "url-params.js"
+    urls.write_text("""
+export default { fetch() {
+  const url = new URL("https://old.test/?stale=1");
+  const params = url.searchParams;
+  url.href = "https://example.test/next?a=1#hash";
+  url.searchParams.set("a", "2");
+  const first = [url.search, url.href, params.get("a")];
+  url.search = "?b=3";
+  params.append("c", "4");
+  return Response.json([first, params === url.searchParams, url.href]);
+}};
+""")
+    for name, flags in [("url-js", []), ("url-sw", ["--scriptw"])]:
+        run_cli(cli, private, token, ["deploy", name, str(urls), "--public", *flags])
+        st, _, body = http_req(public, "GET", "/", {"Host": name + ".example.com"})
+        assert st == 200 and json.loads(body) == [
+            ["?a=2", "https://example.test/next?a=2#hash", "2"], True, "https://example.test/next?b=3&c=4#hash"
+        ], (name, st, body)
+
     worker = directory / "web-values.js"
     worker.write_text("""
 export default { async fetch(r) {
@@ -779,9 +799,28 @@ import "./last.js";
 globalThis.runs = (globalThis.runs || 0) + 1;
 export const answer = await Promise.resolve(add);
 """)
+    (site / "a.js").write_text("""
+export let a = 1;
+export function bump() { a++; }
+export const local = "left";
+export default 0;
+export * from "./b.js";
+""")
+    (site / "b.js").write_text('export const b = 2; export * from "./a.js"; export const local = "right";')
+    (site / "both.js").write_text('export * from "./a.js"; export * from "./b.js"; export {a as alias} from "./b.js";')
     (site / "app.js").write_text("""
 import cfg from "./settings.json" with {type:"json"};
-export default {async fetch() {
+import * as left from "./a.js";
+import {a as throughB} from "./b.js";
+export default {async fetch(req) {
+  if (req.url.endsWith("/cycle")) {
+    const right = await import("./b.js");
+    const both = await import("./both.js");
+    const old = throughB;
+    left.bump();
+    return Response.json([old, throughB, right.a, left.b, left.local, right.local,
+      "default" in right, both.a, both.alias, "local" in both]);
+  }
   const before = globalThis.runs || 0;
   const [a,b] = await Promise.all([import("./lib/lazy.js"), import("./lib/lazy.js")]);
   return Response.json([before, globalThis.runs, a === b, cfg.value + a.answer, globalThis.order]);
@@ -794,6 +833,9 @@ export default {async fetch() {
         {"type": "ESModule", "path": "lib/extra.js", "file": "./extra.js"},
         {"type": "ESModule", "path": "lib/first.js", "file": "./first.js"},
         {"type": "ESModule", "path": "lib/last.js", "file": "./last.js"},
+        {"type": "ESModule", "path": "./a.js"},
+        {"type": "ESModule", "path": "./b.js"},
+        {"type": "ESModule", "path": "./both.js"},
     ]
     spec = {"name": "modules", "entrypoint": "app.js", "public": True, "server_modules": modules}
     for assets in (False, True):
@@ -804,6 +846,8 @@ export default {async fetch() {
         for path, before in [("/", 0), ("/lazy.js", 1), ("/settings.json", 1)]:
             st, _, body = http_req(public, "GET", path, {"Host": "modules.example.com"})
             assert st == 200 and json.loads(body) == [before, 1, True, 42, "first-extra-last"], (path, st, body)
+        st, _, body = http_req(public, "GET", "/cycle", {"Host": "modules.example.com"})
+        assert st == 200 and json.loads(body) == [1, 2, 2, 2, "left", "right", False, 2, 2, False], (st, body)
     modules[1]["file"] = "missing.js"
     config.write_text(json.dumps(spec))
     result = run_cli(cli, private, token, ["deploy-config", str(config)], expect_ok=False)
@@ -929,6 +973,7 @@ export default { async fetch(req) {
     }
     return Response.json(out);
   }
+  if (req.url.endsWith("/relay")) return fetch(base + "/hold", {signal: req.signal});
   if (req.url.endsWith("/cancel")) {
     controller.abort(reason);
     return new Response("cancelled");
@@ -981,6 +1026,21 @@ export default { async fetch(req) {
                 assert get("outbound", "/cancel")[2] == b"cancelled"
                 assert held.result(timeout=3)[2] == b"same reason"
                 assert disconnected.wait(4)
+            # A reset while the handler awaits headers must abort the upstream.
+            held_open.clear()
+            disconnected.clear()
+            with socket.create_connection(("127.0.0.1", public), timeout=5) as conn:
+                conn.sendall(b"GET /relay HTTP/1.1\r\nHost: outbound.example.com\r\n\r\n")
+                assert held_open.wait(3)
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            assert disconnected.wait(4)
+            # Finishing only the request side still permits the response.
+            with socket.create_connection(("127.0.0.1", public), timeout=5) as conn:
+                conn.sendall(b"GET /final HTTP/1.1\r\nHost: outbound.example.com\r\n\r\n")
+                conn.shutdown(socket.SHUT_WR)
+                with http.client.HTTPResponse(conn) as response:
+                    response.begin()
+                    assert response.status == 200 and response.read() == b"last"
             assert get("outbound", "/timeout")[2] == b"TimeoutError"
             assert get("outbound", "/final")[2] == b"last"
             assert b"egress_allow_hosts" in get("offline", "/final")[2]
