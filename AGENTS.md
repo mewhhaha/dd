@@ -9,7 +9,7 @@
 
 ## Storage Rules
 
-- Use the `turso` crate directly for local DB access in this repo. Do not introduce `libsql` as a separate dependency.
+- Use SQLite through the native bindings in `src/sqlite/` for local database access.
 - KV storage semantics are `write-last` with monotonic versions.
 - KV and memory writes must remain contention-safe:
   - set a connection `busy_timeout`

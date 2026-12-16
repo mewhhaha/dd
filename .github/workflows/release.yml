@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - name: Verify Rust, npm and release tag versions
+      - name: Verify dd, npm and release tag versions
         env:
           RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: node scripts/check-release-version.mjs "$RELEASE_TAG"
@@ -40,7 +40,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # wtime v0.1.x currently targets x86_64-unknown-linux-gnu.
         include:
           - runner: ubuntu-latest
             package: dd-runtime-linux-x64
@@ -50,27 +49,17 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@v2
-      - name: Build dd_dev_runtime
-        env:
-          WTIME_TARGET_CPU: x86-64-v3
-        run: >-
-          cargo build --locked --profile dist
-          -p dd_server
-          --no-default-features
-          --features websocket,js-compiler,embed-bootstrap
-          --bin dd_dev_runtime
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev pkg-config
+      - run: ./build.sh dev
       - name: Smoke binary
         shell: bash
-        run: target/dist/${{ matrix.binary }} --help
+        run: out/${{ matrix.binary }} --help
       - name: Stage runtime package
         shell: bash
         run: |
           mkdir -p packages/${{ matrix.package }}/bin
-          cp target/dist/${{ matrix.binary }} packages/${{ matrix.package }}/bin/${{ matrix.binary }}
+          cp out/${{ matrix.binary }} packages/${{ matrix.package }}/bin/${{ matrix.binary }}
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.package }}
@@ -96,14 +85,14 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@v2
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev pkg-config
       - name: Build Linux platform binaries
-        env:
-          WTIME_TARGET_CPU: x86-64-v3
-        run: cargo build --locked --profile dist -p dd_server --bin dd_server -p cli --bin cli
+        run: |
+          ./build.sh server cli
+          mkdir -p target/dist
+          cp out/dd_server target/dist/
+          cp out/dd target/dist/cli
       - run: target/dist/dd_server --help
       - run: target/dist/cli --help
       - uses: anchore/sbom-action@v0
@@ -127,53 +116,8 @@ jobs:
             target/dist/cli
             dd-linux-x64.spdx.json
 
-  linux-runtime-only:
-    needs: validate-release
-    name: Linux runtime-only server (dist-small)
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@v2
-      - name: Build runtime-only dd_server and companion assets
-        env:
-          WTIME_TARGET_CPU: x86-64-v3
-        run: |
-          mkdir -p dist-runtime-only/assets
-          SCRIPTW_EXPORT_ASSETS_DIR="$PWD/dist-runtime-only/assets" \
-          SCRIPTW_INTL_DATA_PATH="$PWD/dist-runtime-only/assets/intl-data.pack" \
-          SCRIPTW_RUNTIME_NATIVE_PATH="$PWD/dist-runtime-only/assets/scriptw-runtime.so" \
-          DD_EXPORT_ASSETS_DIR="$PWD/dist-runtime-only/assets" \
-          cargo build --locked --profile dist-small \
-            -p dd_server --bin dd_server \
-            --no-default-features \
-            --features dd_server/websocket,dd_server/otel,dd_server/external-assets
-          cp target/dist-small/dd_server dist-runtime-only/dd_server
-      - run: dist-runtime-only/dd_server --help
-      - uses: actions/upload-artifact@v7
-        with:
-          name: dd-linux-runtime-only
-          path: dist-runtime-only
-          if-no-files-found: error
-      - uses: actions/attest-build-provenance@v4
-        with:
-          create-storage-record: false
-          subject-path: |
-            dist-runtime-only/dd_server
-            dist-runtime-only/assets/bootstrap.wtmn
-            dist-runtime-only/assets/scriptw-runtime.so
-            dist-runtime-only/assets/intl-data.pack
-
   package-and-verify:
-    needs: [runtime-binaries, linux-platform, linux-runtime-only]
+    needs: [runtime-binaries, linux-platform]
     name: Package and verify Linux release assets
     permissions:
       contents: read
@@ -199,11 +143,7 @@ jobs:
             artifacts/dd-runtime-linux-x64/README.md \
             artifacts/dd-linux-platform/target/dist/dd_server \
             artifacts/dd-linux-platform/target/dist/cli \
-            artifacts/dd-linux-platform/dd-linux-x64.spdx.json \
-            artifacts/dd-linux-runtime-only/dd_server \
-            artifacts/dd-linux-runtime-only/assets/bootstrap.wtmn \
-            artifacts/dd-linux-runtime-only/assets/scriptw-runtime.so \
-            artifacts/dd-linux-runtime-only/assets/intl-data.pack
+            artifacts/dd-linux-platform/dd-linux-x64.spdx.json
           do
             verified=0
             for attempt in 1 2 3; do

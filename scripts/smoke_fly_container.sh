@@ -216,14 +216,9 @@ export default {
 run_dd_cli() {
   if [ -n "${DD_CLI_BIN:-}" ]; then
     "$DD_CLI_BIN" "$@"
-  elif [ -x "target/debug/cli" ]; then
-    "target/debug/cli" "$@"
-  elif [ -x "target/release/cli" ]; then
-    "target/release/cli" "$@"
-  elif [ -x "target/dist/cli" ]; then
-    "target/dist/cli" "$@"
   else
-    cargo run --locked --quiet -p cli -- "$@"
+    if [ ! -x out/dd ]; then ./build.sh cli; fi
+    out/dd "$@"
   fi
 }
 

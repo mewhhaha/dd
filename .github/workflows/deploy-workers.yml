@@ -46,22 +46,14 @@ jobs:
             echo "Skipping superseded commit ${CI_COMMIT}."
             echo "deploy=false" >> "$GITHUB_OUTPUT"
           fi
-      # stable, pinned so workflow code cannot move underneath the deploy secret.
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
-        if: steps.current-commit.outputs.deploy == 'true'
-        with:
-          toolchain: 1.99.0
-      # v2, pinned so workflow code cannot move underneath the deploy secret.
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
-        if: steps.current-commit.outputs.deploy == 'true'
-        with:
-          shared-key: deploy-cli
       - name: Build deployment CLI
         if: steps.current-commit.outputs.deploy == 'true'
-        run: cargo build --locked -p cli
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev pkg-config
+          ./build.sh cli
       - name: Deploy chat worker
         if: steps.current-commit.outputs.deploy == 'true'
-        run: target/debug/cli deploy-config examples/chat-worker/dd.json
+        run: out/dd deploy-config examples/chat-worker/dd.json
         env:
           DD_TOKEN: ${{ secrets.DD_CHAT_DEPLOY_TOKEN }}
       - name: Smoke chat worker
@@ -137,19 +129,11 @@ jobs:
       - name: Build worker bundle
         if: steps.current-commit.outputs.deploy == 'true'
         run: pnpm --filter './examples/${{ matrix.example }}' build
-      # stable, pinned so workflow code cannot move underneath the deploy secret.
-      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4
-        if: steps.current-commit.outputs.deploy == 'true'
-        with:
-          toolchain: 1.99.0
-      # v2, pinned so workflow code cannot move underneath the deploy secret.
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
-        if: steps.current-commit.outputs.deploy == 'true'
-        with:
-          shared-key: deploy-cli
       - name: Build deployment CLI
         if: steps.current-commit.outputs.deploy == 'true'
-        run: cargo build --locked -p cli
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev pkg-config
+          ./build.sh cli
       - name: Deploy workers
         if: steps.current-commit.outputs.deploy == 'true'
         env:
@@ -160,7 +144,7 @@ jobs:
             echo "deploying examples/${{ matrix.example }}/${config}"
             # The generated configs point assets_dir at ../client, which sits
             # outside the config directory the vite build writes them into.
-            target/debug/cli --server "$DD_SERVER" \
+            out/dd --server "$DD_SERVER" \
               deploy-config "examples/${{ matrix.example }}/${config}" \
               --allow-outside-config-root
           done

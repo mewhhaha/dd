@@ -1,63 +1,35 @@
 # syntax=docker/dockerfile:1.7
-FROM rust:1.99-bookworm@sha256:59037199c44290f2befcdd58dcc540164763fc296950255aaefeef096a1866b0 AS builder
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS builder
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends \
-    build-essential \
-    ca-certificates \
-    clang \
-    cmake \
-    curl \
-    git \
-    libssl-dev \
-    ninja-build \
-    perl \
-    pkg-config \
+  && apt-get install -y --no-install-recommends build-essential ca-certificates clang curl \
+    libcurl4-openssl-dev libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev libssl-dev pkg-config python3 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
+COPY build.sh ./
+COPY scripts/build-native.py scripts/build-guest.py ./scripts/
+COPY host/native ./host/native
+COPY src ./src
+RUN --mount=type=cache,target=/workspace/toolchain \
+    --mount=type=cache,target=/workspace/out/native ./build.sh server
 
-COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
-COPY packages/dd-vite/src/shims ./packages/dd-vite/src/shims
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
-# Scriptw's build-time compilers read the exported Intl pack and native image.
-RUN --mount=type=cache,id=dd-cargo-registry,target=/usr/local/cargo/registry \
-  --mount=type=cache,id=dd-cargo-git,target=/usr/local/cargo/git \
-  --mount=type=cache,id=dd-cargo-target,target=/workspace/target \
-  mkdir -p /workspace/target/dist/assets /out/assets \
-  && WTIME_TARGET_CPU=x86-64-v3 \
-     SCRIPTW_EXPORT_ASSETS_DIR=/workspace/target/dist/assets \
-     SCRIPTW_INTL_DATA_PATH=/workspace/target/dist/assets/intl-data.pack \
-     SCRIPTW_RUNTIME_NATIVE_PATH=/workspace/target/dist/assets/scriptw-runtime.so \
-     DD_EXPORT_ASSETS_DIR=/workspace/target/dist/assets \
-     cargo build --locked --profile dist \
-     -p dd_server \
-     -p dd_init \
-     --no-default-features \
-     --features dd_server/websocket,dd_server/otel,dd_server/external-assets \
-  && cp /workspace/target/dist/dd_init /workspace/target/dist/dd_server /out/ \
-  && cp /workspace/target/dist/assets/bootstrap.wtmn \
-        /workspace/target/dist/assets/scriptw-runtime.so \
-        /workspace/target/dist/assets/intl-data.pack \
-        /out/assets/
-
-FROM gcr.io/distroless/cc-debian12@sha256:a90cf0f046efb32466b38b0972fef3a95e7c580e392e79ff1b7ac08c15fed0bc AS runtime
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends ca-certificates libcurl4t64 libssl3t64 libsqlite3-0 libbrotli1 libzstd1 zlib1g \
+  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 ENV BIND_PUBLIC_ADDR=0.0.0.0:8080
 ENV BIND_PRIVATE_ADDR=[::]:8081
 ENV PUBLIC_BASE_DOMAIN=example.com
-ENV RUST_LOG=info
-ENV DD_ASSETS_DIR=/app/assets
+ENV DD_DATA_DIR=/app/store
 
 VOLUME ["/app/store"]
 
-COPY --from=builder --chown=0:0 /out/assets /app/assets
-COPY --from=builder --chown=0:0 /out/dd_init /app/dd_init
-COPY --from=builder --chown=0:0 /out/dd_server /app/dd_server
+COPY --from=builder /workspace/out/dd_server /app/dd_server
 
 EXPOSE 8080
 USER 0:0
-ENTRYPOINT ["/app/dd_init"]
-CMD ["/app/dd_server"]
+ENTRYPOINT ["/app/dd_server"]

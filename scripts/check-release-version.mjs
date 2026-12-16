@@ -3,10 +3,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export async function checkReleaseVersion(root, tag) {
-  const cargo = await readFile(join(root, "Cargo.toml"), "utf8");
-  const workspace = cargo.split("[workspace.package]")[1]?.split(/\n\[/)[0];
-  const version = workspace?.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
-  if (!version) throw new Error("Cargo.toml must declare workspace.package.version");
+  const { version } = JSON.parse(await readFile(join(root, "packages", "dd-runtime", "package.json"), "utf8"));
+  if (!version) throw new Error("dd-runtime must declare the release version");
   if (tag && tag !== `v${version}`) {
     throw new Error(`Release tag ${tag} must match workspace version v${version}`);
   }
@@ -34,5 +32,5 @@ export async function checkReleaseVersion(root, tag) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
   const version = await checkReleaseVersion(root, process.argv[2]);
-  console.log(`Rust and all publishable npm packages agree on ${version}${process.argv[2] ? ` (${process.argv[2]})` : ""}`);
+  console.log(`dd and all publishable npm packages agree on ${version}${process.argv[2] ? ` (${process.argv[2]})` : ""}`);
 }

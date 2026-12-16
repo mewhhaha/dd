@@ -1,12 +1,5 @@
 version: 2
 updates:
-  - package-ecosystem: cargo
-    directory: /
-    schedule:
-      interval: weekly
-    groups:
-      rust-runtime:
-        patterns: ["*"]
   - package-ecosystem: npm
     directory: /
     schedule:

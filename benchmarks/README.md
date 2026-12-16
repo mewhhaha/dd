@@ -1,4 +1,8 @@
-# Benchmark configurations
+# Goose benchmarks
+
+Run `./build.sh storage-bench && ./out/dd_storage_bench` for direct KV timings and rollback checks. The [HTTP comparison](worker-http/README.md) measures the server, including durable storage. The scheduled job uses paced requests with distinct headers on both JavaScript paths and uploads raw latency and CPU measurements. The older throughput matrix requires binaries from the Rust tree.
+
+## Historical benchmark configurations
 
 The scripts in [`configs/`](configs/) are the canonical commands for the
 workloads we intentionally test. Raw sampler output is generated under

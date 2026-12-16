@@ -1,4 +1,12 @@
-# State storage and offline conversion
+# SQLite storage in the Goose server
+
+The server uses `control.db`, `cache.db` and 32 lazily opened shard files in `state/shard-00.db` through `state/shard-31.db`. See [storage and durability](architecture.md) for version ordering.
+
+For a migration, stop the old server cleanly, keep a backup of the entire data directory, and test the new binary on a copy. Check `/readyz`, deployed workers and representative KV, memory and cache entries. A local test restored a Scriptw deployment and read and updated a KV row written by the preceding Goose branch with Turso. That check covers a clean shutdown on this branch. It does not establish compatibility with every historical format or an unrecovered Turso WAL.
+
+## Historical storage layout and offline conversion
+
+The following notes describe the earlier Rust server. The conversion commands and tuning options apply to that version.
 
 The runtime stores KV and memory in `STORE/state/shard-00.db` through
 `shard-31.db`. `state-layout.json` fixes the format and SHA-256 routing algorithm;

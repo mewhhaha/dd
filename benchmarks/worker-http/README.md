@@ -2,6 +2,69 @@
 
 Each runtime serves [the same worker](worker.js). `/text` returns a constant string. `/json` parses a fixed 128-row document, sums the selected IDs and returns two integers. The Python client checks the HTTP status and exact body on every request.
 
+## Goose and released dd
+
+On Linux, build the Goose server and CLI and supply matching server and CLI binaries from the [dd v0.1.18 release](https://github.com/mewhhaha/dd/releases/tag/v0.1.18). Choose a directory on the filesystem you want to measure. The default temporary directory may be on tmpfs.
+
+```sh
+./build.sh server cli
+mkdir -p out/bench
+for clients in 1 8; do
+  taskset -c 4-7 python3 -B benchmarks/worker-http/compare-goose.py \
+    --baseline-server /path/to/dd-server-linux-x64 --baseline-cli /path/to/dd-cli-linux-x64 \
+    --directory "$PWD/out/bench" --rounds 6 --requests 400 --writes 64 --connections "$clients"
+done
+```
+
+To compare latency at a paced load use `--pause-ms 3 --connections 1 --unique-requests`. Each request gets a distinct header. The runner reports median and p99 latency excluding the pause, plus CPU time per request. Add `--default-runtime` to test ordinary JavaScript deployments on both servers.
+
+The runner deploys the same workers to the release's default JS runtime and to Goose with `--scriptw`. Add `--previous-goose /path/to/previous/out/dd_server` for a third build compatible with the current Goose CLI. Each build uses its own fresh data directory, full durability and persistent HTTP/1.1 connections. Each round rotates the order of the servers. The client keeps up to one request outstanding per connection and reads responses in rotation. Adjust CPU affinity to your machine.
+
+[The KV worker](kv.js) reads or overwrites one hot key with a 32-byte value, alternating values between write rounds. The client checks every response and reads the key back after each write round. Output includes each round's requests per second, the median, and median server process CPU time per request in microseconds. The rates include Python client overhead, scheduling, HTTP and any worker execution and storage operations. They measure warm end-to-end throughput at the chosen concurrency. Use `--directory /dev/shm` to investigate filesystem effects separately.
+
+Use `--memory --pause-ms 3 --connections 1` for [single-key Memory access](memory.js). The runner seeds 96 values of 256 characters and a counter in the same entity. It measures `read` and `atomic` against the counter, checks every result and reads the final count back. The counter sorts after the initial page, so this workload measures whether a single-key lookup avoids fetching unrelated rows. Set `DD_SCRIPTW_MEMO=0` to measure the SQLite lookup on every read. Each build uses an independent entity and every request carries a unique ID.
+
+Use `--memory-groups --connections 8 --pause-ms 15 --rounds 6 --writes 4` to send 24 paced waves of [independent increments](memory-groups.js). The eight entities share a Goose shard. Each sample covers the entire wave, from sending the first request to checking the last response. CPU time is also per wave. The runner reads the final count of each entity back. The measured builds may group different numbers of writes per transaction.
+
+To measure the first Hono request after idle expiry, add `DD_SCRIPTW_IDLE_MS=150` to the environment for the cart comparison below and use `--pause-ms 300 --requests 1`. The pause gives the instance time to expire between requests. The compiled module may remain cached.
+
+The standard workload repeats identical requests. Warm Scriptw instances execute every fetch. Set `DD_SCRIPTW_IDLE_MS=0` to measure isolated snapshots with deterministic result reuse, including the computation around a write. Every write still waits for a durable commit. Use the same command with these options to separate the effects.
+
+- `--unique-requests` changes the X-Request-ID header on every request. It forces fresh worker execution while allowing version-checked KV row hits.
+- `--distinct-keys` runs the [KV routes](kv-shards.js) with one key per connection across up to eight Goose shards. Each key gets a read-back check. Combine with `--unique-requests` to vary the headers too.
+- Set `DD_SCRIPTW_MEMO=0` in the environment to disable both result and row reuse.
+
+To compare execution threads, run the eight-connection command with `DD_SCRIPTW_THREADS=1`, then with `DD_SCRIPTW_THREADS=2` or higher. One thread keeps grouped commits enabled and gives a baseline for thread scheduling overhead. The private metrics `dd_scriptw_parallel_requests` and `dd_kv_group_commits` show whether the server grouped requests and writes.
+
+To isolate storage, run `./build.sh storage-bench && ./out/dd_storage_bench`. This measures elapsed time for checked reads, individual writes and groups of eight writes to one 32-byte value in an in-memory SQLite database, including the Goose storage layer and host calls. Untimed checks verify that a failed group rolls back and that a writer with a stale version can still advance the persisted floor and publish its update.
+
+## Stateful Hono cart
+
+Use the preview compiler and the repository’s installed Hono dependency. The following commands use Bun to bundle the existing TypeScript storefront. The last step spells the default export as an expression, which dd’s single-module loader requires.
+
+```sh
+./build.sh scriptw-preview
+mkdir -p out/bench
+bun build examples/vite-hono/src/worker.ts --target browser --format esm --outfile out/bench/bundle.js
+python3 - <<'PYTHON'
+from pathlib import Path
+bundle = Path("out/bench/bundle.js").read_text()
+prefix, marker, end = bundle.rpartition("export {")
+assert marker and end.split() == ["worker_default", "as", "default", "};"]
+Path("out/bench/store.js").write_text(prefix + "export default worker_default;\n")
+PYTHON
+DD_SCRIPTW_NATIVE=required python3 -B benchmarks/worker-http/compare-goose.py \
+  --baseline-server /path/to/dd-server-linux-x64 --baseline-cli /path/to/dd-cli-linux-x64 \
+  --server out/dd_server_scriptw --hono-worker out/bench/store.js --directory "$PWD/out/bench" \
+  --pause-ms 3 --connections 1 --rounds 5 --requests 20
+```
+
+The runner deploys the same bundle to both servers with `EXAMPLE_MEMORY` and `STORE_DB`. It keeps one session cookie per server, warms up with five requests, then rotates server order each round. Each `GET /api/cart` must render an empty cart and advance `x-memory-count` by exactly one. This includes framework routing, a timer, KV catalog reads, Memory transactions and HTML rendering. It does not measure checkout or streaming.
+
+## Historical Rust dd and workerd comparison
+
+The following commands apply to the Rust tree at the time of the measurements.
+
 Build dd with the `dist` profile (matching the Linux release workflow). Put `workerd` on your path, then run from the repository root with default runtime settings (no `DD_*` env flags).
 
 ```sh

@@ -13,11 +13,16 @@ import {
 const runtime = createDdRuntime();
 const name = "transport-smoke";
 const source = `
+let lastAbort = null;
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path === "/echo") return new Response(request.body);
+    if (path === "/abort-state") return Response.json([lastAbort, request.signal.aborted]);
     if (path === "/endless") {
+      request.signal.addEventListener("abort", () => {
+        lastAbort = [request.signal.aborted, request.signal.reason.name];
+      });
       return new Response(new ReadableStream({
         async pull(controller) {
           await new Promise(resolve => setTimeout(resolve, 10));
@@ -204,6 +209,10 @@ try {
     assert.ok(attempt < 100, "browser response cancellation must release native invocation");
     await delay(20);
   }
+
+  const abortState = await fetch(base + "/abort-state");
+  assert.deepEqual(await abortState.json(), [[true, "AbortError"], false],
+    "cancelling a response must abort only its own worker request");
 
   const controller = new AbortController();
   const abortBody = new ReadableStream({ start(stream) { stream.enqueue(new Uint8Array([1])); } });
