@@ -54,18 +54,27 @@ fn emit_rt_str_eq(wm: WasmModule&, rt: const RtPlan&) {
     w_local_get(b, 0); w_i32_load(b, 0); w_local_tee(b, 2);
     w_local_get(b, 1); w_i32_load(b, 0); w_i32_ne(b);
     w_if(b, WT_VOID); w_i32_const(b, 0); w_return(b); w_end(b);
-    w_i32_const(b, 0); w_local_set(b, 3);
-    w_block(b, WT_VOID);
-    w_loop(b, WT_VOID);
-        w_local_get(b, 3); w_local_get(b, 2); w_i32_ge_u(b); w_br_if(b, 1);
-        w_local_get(b, 0); w_local_get(b, 3); w_i32_add(b); w_i32_load8_u(b, 8);
-        w_local_get(b, 1); w_local_get(b, 3); w_i32_add(b); w_i32_load8_u(b, 8);
-        w_i32_ne(b);
+    w_local_get(b, 2); w_i32_eqz(b);
+    w_if(b, WT_VOID); w_i32_const(b, 1); w_return(b); w_end(b);
+    // Compare full words. Align the last load to the end of the string
+    // and mask off header bytes for names shorter than eight bytes.
+    w_block(b, WT_VOID); w_loop(b, WT_VOID);
+        w_local_get(b, 2); w_local_get(b, 3); w_i32_sub(b); w_i32_const(b, 8); w_i32_le_u(b); w_br_if(b, 1);
+        w_local_get(b, 0); w_local_get(b, 3); w_i32_add(b); w_i64_load(b, 8);
+        w_local_get(b, 1); w_local_get(b, 3); w_i32_add(b); w_i64_load(b, 8);
+        w_i64_ne(b);
         w_if(b, WT_VOID); w_i32_const(b, 0); w_return(b); w_end(b);
-        w_local_get(b, 3); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 3);
+        w_local_get(b, 3); w_i32_const(b, 8); w_i32_add(b); w_local_set(b, 3);
         w_br(b, 0);
     w_end(b); w_end(b);
-    w_i32_const(b, 1);
+    w_local_get(b, 0); w_local_get(b, 2); w_i32_add(b); w_i64_load(b, 0);
+    w_local_get(b, 1); w_local_get(b, 2); w_i32_add(b); w_i64_load(b, 0);
+    w_i64_xor(b);
+    w_local_get(b, 2); w_i32_const(b, 8); w_i32_lt_u(b);
+    w_if(b, WT_I64);
+        w_i32_const(b, 8); w_local_get(b, 2); w_i32_sub(b); w_i32_const(b, 3); w_i32_shl(b); w_i64_extend_i32_u(b);
+    w_else(b); w_i64_const(b, 0); w_end(b);
+    w_i64_shr_u(b); w_i64_eqz(b);
     wm_set_func_body(wm, rt.fn_str_eq, 2, 0, 0, b[..]);
 }
 

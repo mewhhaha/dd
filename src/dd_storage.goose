@@ -1187,7 +1187,38 @@ fn memory_items(db: i64, worker: const u8[:], binding: const u8[:], entity: cons
     return true;
 }
 
+// Open a snapshot at a specific key. Both subqueries share a SQLite
+// snapshot, including when the row or the entity does not yet exist.
+fn memory_point(db: i64, read_only: bool, worker: const u8[:], binding: const u8[:], entity: const u8[:],
+    key: const u8[:], expected: i64&, reply: u8[>..]&) -> bool {
+    var p = SqlParams {};
+    kv_params(p, worker, binding, entity);
+    sqlp_text(p, key);
+    var rows = SqlResult {};
+    let query = "SELECT COALESCE((SELECT max_version FROM memory_meta WHERE worker=?1 AND binding=?2 AND entity_key=?3),0),(SELECT value FROM memory_state WHERE worker=?1 AND binding=?2 AND entity_key=?3 AND item_key=?4 AND deleted=0)";
+    if !sql_query(db, query, p, rows) || rows.row_count != 1 { return false; }
+    expected = sql_cell_i64(rows, 0, 0);
+    if expected < 0 { return false; }
+    // Read-only callers need only the persisted codec bytes. The encoding
+    // of every value (including the empty string) is nonempty.
+    if read_only {
+        if !sql_cell_is_null(rows, 0, 1) { reply.append(sql_cell_bytes(rows, 0, 1)); }
+        return true;
+    }
+    reply.append("{\"partial\":true,\"items\":[");
+    if !sql_cell_is_null(rows, 0, 1) {
+        reply.append("{\"k\":");
+        json::format_string(reply, key);
+        reply.append(",\"v\":");
+        json::format_string(reply, sql_cell_bytes(rows, 0, 1));
+        reply.push('}');
+    }
+    reply.append("]}");
+    return true;
+}
+
 // The synchronous service lane and scheduled fetches use the same protocol.
+// p = read at key, u = begin update at key.
 // r = read, b = begin with an optional idempotency key, c = commit, a = abort.
 // A partial snapshot may request g + key or l + prefix under its lease.
 fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity: const u8[:],
@@ -1229,7 +1260,11 @@ fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity
     if kind == 'g' || kind == 'l' {
         return memory_items(db, worker, binding, entity, kind, payload, expected, reply);
     }
-    if expected >= 0 || (kind != 'r' && kind != 'b') { return false; }
+    if expected >= 0 { return false; }
+    if kind == 'p' || kind == 'u' {
+        return memory_point(db, kind == 'p', worker, binding, entity, payload, expected, reply);
+    }
+    if kind != 'r' && kind != 'b' { return false; }
     if kind == 'b' && payload.len > 0 {
         var replay: u8[>..] = [];
         let rc = state_mem_get_command(st, worker, binding, entity, payload, replay);

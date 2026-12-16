@@ -718,6 +718,17 @@ export default {
       const update = tx => { const n = (tx.get("pair") ?? 0) + 1; tx.put("pair", n); return n; };
       return Response.json(await Promise.all([memory.atomic(update), memory.atomic(update)]));
     }
+    if (path === "/point") {
+      return Response.json(await m.get("pages").read(tx => tx.get("row-7")));
+    }
+    if (path === "/json-keys") {
+      const text = await request.text();
+      let rows;
+      try { rows = JSON.parse(text); }
+      catch (err) { return new Response("invalid", { status: 400 }); }
+      rows[0].id = 99;
+      return Response.json(rows);
+    }
     if (path === "/pages") {
       const large = m.get("pages");
       await large.atomic(tx => {
@@ -764,6 +775,12 @@ export default {
             run_cli(args.cli, priv_url, admin_token, ["deploy", "stateful", str(stateful),
                     "--scriptw", "--public", "--memory-binding", "EXAMPLE_MEMORY"])
 
+            def scriptw_metric(metric=b"dd_scriptw_reused_results"):
+                st, _, rows = http_req(priv_port, "GET", "/metrics", {"Authorization": f"Bearer {admin_token}"})
+                assert st == 200
+                return int(next(line.split()[1] for line in rows.splitlines()
+                                if line.startswith(metric + b" ")))
+
             def state(path):
                 st, _, body = http_req(pub_port, "GET", path, {"Host": "stateful.example.com"})
                 assert st == 200, (st, body)
@@ -788,6 +805,43 @@ export default {
             assert json.loads(state("/pages")) == [
                 [5000, 7, None], [True, None, 90, 70, 5, 3], [None, 70, 9]
             ]
+            assert state("/point") == b"70"
+            points = scriptw_metric(b"dd_scriptw_memory_point_hits")
+            assert state("/point") == b"70"
+            if os.environ.get("DD_SCRIPTW_MEMO") != "0":
+                assert scriptw_metric(b"dd_scriptw_memory_point_hits") == points + 1
+            # The next point read must observe a commit outside the scheduler.
+            for shard in (data_dir / "state").glob("shard-*.db"):
+                db = sqlite3.connect(shard)
+                try:
+                    entity = "worker='stateful' AND binding='EXAMPLE_MEMORY' AND entity_key='pages'"
+                    if not db.execute(f"SELECT 1 FROM memory_meta WHERE {entity}").fetchone():
+                        continue
+                    with db:
+                        db.execute("UPDATE state_floor SET version=version+1 WHERE singleton=1")
+                        revision = db.execute("SELECT version FROM state_floor WHERE singleton=1").fetchone()[0]
+                        db.execute(f"UPDATE memory_meta SET max_version=? WHERE {entity}", (revision,))
+                        db.execute(f"UPDATE memory_state SET value=?,version=? WHERE {entity} AND item_key='row-7'",
+                                   (b'{"$dd":1,"o":[],"r":71}', revision))
+                    break
+                finally:
+                    db.close()
+            assert state("/point") == b"71"
+
+            # A parse failure must not leak cached names into the next input.
+            # Exercise collisions, raw escapes, duplicate names and byte lengths
+            # on either side of the eight-byte string comparison boundary.
+            keys_host = {"Host": "stateful.example.com"}
+            st, _, body = http_req(pub_port, "POST", "/json-keys", keys_host, b'[{"id": 8, "id":]')
+            assert (st, body) == (400, b'invalid'), (st, body)
+            raw = (br'[{"id":1,"enabled":true,"q":1,"a":2,"aa":3,"ab":4,"a":7},'
+                   br'{"id":2,"enabled":false,"\u0061":5,"a":6,"a\"b":8,"a\"b":9},'
+                   br'{"id":3, "12345678":8, "12345679":9, "123456789":1, "123456788":2}]')
+            expected = json.loads(raw)
+            expected[0]["id"] = 99
+            st, _, body = http_req(pub_port, "POST", "/json-keys", keys_host, raw)
+            assert st == 200 and json.loads(body) == expected, (st, body)
+
             assert state("/profile") == b"stored"
             assert json.loads(state("/read")) == ["tea", 255, "blue", True]
 
@@ -925,12 +979,6 @@ export default {
                 st, _, result = http_req(pub_port, "GET", path, {"Host": "replay.example.com", **headers})
                 assert st == 200, (st, result)
                 return result
-
-            def scriptw_metric(metric=b"dd_scriptw_reused_results"):
-                st, _, rows = http_req(priv_port, "GET", "/metrics", {"Authorization": f"Bearer {admin_token}"})
-                assert st == 200
-                return int(next(line.split()[1] for line in rows.splitlines()
-                                if line.startswith(metric + b" ")))
 
             for i in range(1, 5):
                 assert int(fetch_replay("/visits")) == (i if warm_workers else 1)

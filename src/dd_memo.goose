@@ -28,6 +28,16 @@ struct MemoEntry {
     key_end: i64 = 0,
 }
 
+struct MemoryPoint {
+    worker: i64 = -1,
+    binding_len: i64 = 0,
+    entity_end: i64 = 0,
+    query_len: i64 = 0,
+    revision: i64 = -1,
+    external_version: i64 = -1,
+    floor: i64 = -1,
+}
+
 struct HotRow {
     worker: i64 = -1,
     version: i64 = -1,
@@ -38,6 +48,8 @@ struct HotRow {
 
 root struct MemoTable {
     rows: HotRow[>..] = [],
+    points: MemoryPoint[>..] = [],
+    point_hits: i64 = 0,
     entries: MemoEntry[>..] = [],
     enabled: bool = true,
     hits: i64 = 0,
@@ -50,9 +62,12 @@ var g_results = ConnPool {};
 fn memo_init() {
     var tmp: u8[>..] = [];
     if env("DD_SCRIPTW_MEMO", tmp) && tmp[..] == "0" { g_memo.enabled = false; return; }
-    for _ in STATE_SHARDS { g_memo.rows.push(HotRow {}); }
+    for _ in STATE_SHARDS {
+        g_memo.rows.push(HotRow {});
+        g_memo.points.push(MemoryPoint {});
+    }
     for _ in MEMO_COUNT { g_memo.entries.push(MemoEntry {}); }
-    for _ in (MEMO_COUNT + STATE_SHARDS) {
+    for _ in (MEMO_COUNT + 2 * STATE_SHARDS) {
         let _slot = pool_alloc_slot(g_results, 512);
     }
 }
@@ -87,6 +102,43 @@ fn memo_save_row(job: FetchJob, data: const u8[:], value: const u8[:]) {
     pool_slot_append(g_results, i, value);
     g_memo.rows[job.shard] = HotRow { worker: job.worker, version: g_storage.shard_versions[job.shard], external_version: job.external_version,
         binding_len: job.binding_len, key_end: job.key_end };
+}
+
+// Called only for the next eligible operation on an idle shard. A hit
+// still owns the entity until the callback commits or releases it.
+fn memo_memory_point(slot: i64, job: FetchJob, query: const u8[:]) -> bool {
+    if !g_memo.enabled || query.len <= job.key_end || query[job.key_end] != 'p' { return false; }
+    let version = memo_version(job.shard);
+    if version < 0 { return false; }
+    let row = g_memo.points[job.shard];
+    if row.worker == job.worker && row.external_version == version &&
+        row.floor == g_storage.shard_versions[job.shard] && row.binding_len == job.binding_len &&
+        row.entity_end == job.key_end && row.query_len == query.len {
+        let data = pool_slot_slice(g_results, MEMO_COUNT + STATE_SHARDS + job.shard);
+        if data[..row.query_len] == query {
+            g_memo.point_hits += 1;
+            g_fetch.jobs[slot].expected = row.revision;
+            g_pending.slots[slot].len = job.key_end;
+            submit_fetch(slot, 0, data[row.query_len..], 0);
+            return true;
+        }
+    }
+    // Sample before submitting the query. A concurrent commit invalidates
+    // this observation even if it happens before SQLite reads the row.
+    g_fetch.jobs[slot].external_version = version;
+    return false;
+}
+
+fn memo_save_point(job: FetchJob, query: const u8[:], data: const u8[:]) {
+    if !g_memo.enabled || job.external_version < 0 || job.expected < 0 ||
+        query.len + data.len > MEMO_OUTPUT { return; }
+    let idx = MEMO_COUNT + STATE_SHARDS + job.shard;
+    pool_slot_consume(g_results, idx, g_results.slots[idx].len);
+    pool_slot_append(g_results, idx, query);
+    pool_slot_append(g_results, idx, data);
+    g_memo.points[job.shard] = MemoryPoint { worker: job.worker, binding_len: job.binding_len,
+        entity_end: job.key_end, query_len: query.len, revision: job.expected,
+        external_version: job.external_version, floor: g_storage.shard_versions[job.shard] };
 }
 
 fn memo_eligible(req: const HttpRequest&, size: i64) -> bool {

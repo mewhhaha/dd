@@ -60,35 +60,49 @@
         if (typeof cb !== "function") throw new TypeError("Memory requires a callback");
         if (active) throw new Error("Nested Memory transactions are not allowed");
         const idem = opts && opts.idempotencyKey ? String(opts.idempotencyKey) : "";
-        const snapshot = JSON.parse(binding.call(entity, write ? "b" + idem : "r"));
-        if (snapshot.replay !== undefined) return decode(snapshot.replay);
-        let release = write || snapshot.partial;
+        let snapshot;
+        let release = false;
         try {
           const values = new Map();
           const staged = new Map();
-          const items = snapshot.items;
-          for (let i = 0; i < items.length; i++) values.set(items[i].k, items[i].v);
-          // Reads beyond the initial page use the same host-held revision.
-          // Overlay staged mutations so a list cannot resurrect deleted keys.
-          const load = query => {
-            const rows = JSON.parse(binding.call(entity, query)).items;
-            for (let i = 0; i < rows.length; i++) {
-              const row = rows[i];
-              if (!staged.has(row.k)) values.set(row.k, row.v);
-            }
-          };
-          const ensure = k => {
-            if (snapshot.partial && !values.has(k) && !staged.has(k)) load("g" + k);
-          };
           let alive = true;
+          // Acquire the entity on first access. A get or delete can ask
+          // for its key in the same round trip that opens the snapshot.
+          const open = query => {
+            snapshot = JSON.parse(binding.call(entity, query));
+            if (snapshot.replay !== undefined) return;
+            release = write || snapshot.partial;
+            const items = snapshot.items;
+            for (let i = 0; i < items.length; i++) values.set(items[i].k, items[i].v);
+          };
+          // An idempotency hit must skip the callback entirely.
+          if (idem) {
+            open("b" + idem);
+            if (snapshot.replay !== undefined) return decode(snapshot.replay);
+          }
           const check = () => {
             if (!alive) throw new Error("Memory transaction handle has expired");
+            if (!snapshot) open(write ? "b" : "r");
+          };
+          const ensure = key => {
+            if (!alive) throw new Error("Memory transaction handle has expired");
+            const k = String(key);
+            if (!snapshot && !write) {
+              const raw = binding.call(entity, "p" + k);
+              release = true;
+              snapshot = { partial: true };
+              if (raw.length) values.set(k, raw);
+            } else if (!snapshot) {
+              open("u" + k);
+            } else if (snapshot.partial && !values.has(k) && !staged.has(k)) {
+              const rows = JSON.parse(binding.call(entity, "g" + k)).items;
+              if (rows.length) values.set(k, rows[0].v);
+            }
+            return k;
           };
           const tx = {
             get(key) {
-              check();
-              const k = String(key);
-              ensure(k);
+              const k = ensure(key);
               const raw = values.get(k);
               return raw === undefined ? null : decode(raw);
             },
@@ -97,7 +111,11 @@
               const prefix = options && options.prefix ? String(options.prefix) : "";
               const limit = options && options.limit ? Number(options.limit) : Infinity;
               if (snapshot.partial) {
-                load("l" + prefix);
+                const rows = JSON.parse(binding.call(entity, "l" + prefix)).items;
+                for (let i = 0; i < rows.length; i++) {
+                  const row = rows[i];
+                  if (!staged.has(row.k)) values.set(row.k, row.v);
+                }
                 if (!prefix) snapshot.partial = false;
               }
               const keys = [];
@@ -140,9 +158,7 @@
               staged.set(k, { op: "put", k, v, e: "v1" });
             };
             tx.delete = function (key) {
-              check();
-              const k = String(key);
-              ensure(k);
+              const k = ensure(key);
               staged.set(k, { op: "del", k });
               return values.delete(k);
             };

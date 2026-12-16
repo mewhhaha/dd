@@ -340,7 +340,7 @@ fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8
             return;
         }
     }
-    if op == 4 && job.expected < 0 { job.read_only = c.len > 0 && c[0] == 'r'; }
+    if op == 4 && job.expected < 0 { job.read_only = c.len > 0 && (c[0] == 'r' || c[0] == 'p'); }
     if !rt_scriptw_bound(job.worker, a, op == 4) {
         g_fetch.jobs[slot].can_memoize = false;
         submit_fetch(slot, 0, "", -2);
@@ -352,6 +352,7 @@ fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8
     job.order = g_fetch.sequence;
     job.op = op;
     job.same_read = false;
+    job.external_version = -1;
     job.binding_len = a.len;
     job.key_end = a.len + b.len;
     if op == 1 && memo_row(job, a, b) {
@@ -416,6 +417,7 @@ fn start_batch(shard: i64) -> bool {
         let job = g_fetch.jobs[slot];
         let w = g_rt.workers[job.worker];
         let db = ensure_state_shard(g_storage, shard);
+        if db >= 0 && memo_memory_point(slot, job, pool_slot_slice(g_pending, slot)) { return false; }
         var data: u8[>..] = [];
         data.append(g_rt.str_buf[w.name_off..w.name_off + w.name_len]);
         data.append(pool_slot_slice(g_pending, slot));
@@ -514,7 +516,8 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
             let w = g_rt.workers[job.worker];
             let args = pool_slot_slice(g_pending, first);
             let kind = args[job.key_end];
-            if kind == 'b' || kind == 'c' {
+            if kind == 'p' { memo_save_point(job, args, data); }
+            if kind == 'b' || kind == 'u' || kind == 'c' {
                 scriptw_memory_reply(g_rt.str_buf[w.name_off..w.name_off + w.name_len], args[..job.binding_len],
                     args[job.binding_len..job.key_end], version, reply, false);
             }

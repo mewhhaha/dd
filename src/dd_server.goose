@@ -224,6 +224,8 @@ fn write_metrics_text(out: u8[>..]&) {
     format_int(out, g_memo.hits);
     out.append("\n# TYPE dd_scriptw_local_kv_reads counter\ndd_scriptw_local_kv_reads ");
     format_int(out, g_fetch.local_reads);
+    out.append("\n# TYPE dd_scriptw_memory_point_hits counter\ndd_scriptw_memory_point_hits ");
+    format_int(out, g_memo.point_hits);
     out.append("\n# TYPE dd_scriptw_native_module_loads counter\ndd_scriptw_native_module_loads ");
     format_int(out, script_cache.native_loads);
     out.append("\n# TYPE dd_scriptw_cached_modules gauge\ndd_scriptw_cached_modules ");

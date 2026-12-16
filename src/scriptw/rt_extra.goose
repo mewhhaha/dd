@@ -1023,12 +1023,52 @@ fn emit_json_parse_arr(wm: WasmModule&, rt: RtPlan&, m: Model&, fn_arr: i64, fn_
     wm_set_func_body(wm, fn_arr, 7, 1, 0, b[..]);
 }
 
+// Within one parse, repeated short property names can reuse an immutable
+// JS string. Each of 16 slots holds the previous input pointer, span and
+// string. Match raw bytes through the closing quote, including escapes.
+fn emit_json_parse_key(wm: WasmModule&, ty_parse: i64, fn_str: i64, table: i64) -> i64 {
+    let f = wm_reserve_func(wm, ty_parse);
+    var b: u8[>..] = [];
+    // 0=start after opening quote, 1=end, 2=slot, 3=span, 4=next, 5=key
+    w_local_get(b, 1); w_local_get(b, 0); w_i32_sub(b); w_i32_const(b, 8); w_i32_lt_u(b);
+    w_if(b, WT_VOID);
+        w_local_get(b, 0); w_local_get(b, 1); w_call(b, fn_str); w_return(b);
+    w_end(b);
+    w_local_get(b, 0); w_i32_load8_u(b, 0); w_i32_const(b, 15); w_i32_and(b);
+    w_i32_const(b, 4); w_i32_shl(b); w_i32_const(b, table); w_i32_add(b); w_local_tee(b, 2);
+    w_i32_load(b, 4); w_local_tee(b, 3);
+    w_if(b, WT_VOID);
+        w_local_get(b, 2); w_i32_load(b, 0); w_i64_load(b, 0);
+        w_local_get(b, 0); w_i64_load(b, 0); w_i64_xor(b);
+        // Discard bytes beyond the quote on little-endian Wasm.
+        w_i32_const(b, 8); w_local_get(b, 3); w_i32_sub(b); w_i32_const(b, 3); w_i32_shl(b);
+        w_i64_extend_i32_u(b); w_i64_shl(b); w_i64_eqz(b);
+        w_if(b, WT_VOID);
+            w_local_get(b, 2); w_i64_load(b, 8);
+            w_local_get(b, 0); w_local_get(b, 3); w_i32_add(b); w_return(b);
+        w_end(b);
+    w_end(b);
+    w_local_get(b, 0); w_local_get(b, 1); w_call(b, fn_str);
+    w_local_set(b, 4); w_local_set(b, 5);
+    w_local_get(b, 4); w_local_get(b, 0); w_i32_sub(b); w_local_tee(b, 3);
+    w_i32_const(b, 8); w_i32_le_u(b);
+    w_if(b, WT_VOID);
+        w_local_get(b, 2); w_local_get(b, 0); w_i32_store(b, 0);
+        w_local_get(b, 2); w_local_get(b, 3); w_i32_store(b, 4);
+        w_local_get(b, 2); w_local_get(b, 5); w_i64_store(b, 8);
+    w_end(b);
+    w_local_get(b, 5); w_local_get(b, 4);
+    wm_set_func_body(wm, f, 3, 1, 0, b[..]);
+    return f;
+}
+
 // Inline key-value pair parser used inside emit_json_parse_obj: parses `"key" : val` into (key_loc, val_loc).
 fn w_json_parse_kv(
     b: u8[>..]&,
     wm: WasmModule&,
     rt: RtPlan&,
     m: Model&,
+    fn_key: i64,
     fn_str: i64,
     fn_num: i64,
     fn_arr: i64,
@@ -1040,7 +1080,7 @@ fn w_json_parse_kv(
     w_if(b, WT_VOID); w_json_throw_syntax(b, wm, rt, m, "Expected string key in JSON object"); w_end(b);
     w_local_get(b, 0); w_i32_load8_u(b, 0); w_i32_const(b, 34); w_i32_ne(b);
     w_if(b, WT_VOID); w_json_throw_syntax(b, wm, rt, m, "Expected string key in JSON object"); w_end(b);
-    w_local_get(b, 0); w_i32_const(b, 1); w_i32_add(b); w_local_get(b, 1); w_call(b, fn_str);
+    w_local_get(b, 0); w_i32_const(b, 1); w_i32_add(b); w_local_get(b, 1); w_call(b, fn_key);
     w_local_set(b, 0); w_local_set(b, key_loc);
     w_json_skip_ws(b, 0, 1, 2);
     w_local_get(b, 0); w_local_get(b, 1); w_i32_ge_u(b);
@@ -1054,7 +1094,7 @@ fn w_json_parse_kv(
 // Private helper: parse JSON object starting right after '{' -> (TAG_OBJ, new_p).
 // Uses exact-sized single allocations for 0/1/2-key objects, inline scan for 3..8 keys,
 // and an O(1) open-addressed FNV-1a index for >8 keys to avoid O(N^2) duplicate checks.
-fn emit_json_parse_obj(wm: WasmModule&, rt: RtPlan&, m: Model&, fn_obj: i64, fn_arr: i64, fn_str: i64, fn_num: i64, fn_hash: i64) {
+fn emit_json_parse_obj(wm: WasmModule&, rt: RtPlan&, m: Model&, fn_obj: i64, fn_arr: i64, fn_str: i64, fn_num: i64, fn_hash: i64, fn_key: i64) {
     var b: u8[>..] = [];
     // params: 0=p, 1=end
     // locals i32 (16): 2=c, 3=obj, 4=props, 5=len, 6=cap, 7=htab, 8=htab_cap,
@@ -1075,7 +1115,7 @@ fn emit_json_parse_obj(wm: WasmModule&, rt: RtPlan&, m: Model&, fn_obj: i64, fn_
     w_end(b);
 
     // Pair 0 buffered in Wasm locals (k0, v0).
-    w_json_parse_kv(b, wm, rt, m, fn_str, fn_num, fn_arr, fn_obj, 18, 19);
+    w_json_parse_kv(b, wm, rt, m, fn_key, fn_str, fn_num, fn_arr, fn_obj, 18, 19);
     w_i32_const(b, 1); w_local_set(b, 17); // count = 1
 
     // Small-object fast path (1-2 distinct keys buffered in locals before spilling to cap=8).
@@ -1111,7 +1151,7 @@ fn emit_json_parse_obj(wm: WasmModule&, rt: RtPlan&, m: Model&, fn_obj: i64, fn_
         w_json_skip_ws(b, 0, 1, 2);
 
         // Parse next pair into (k=22, v=23).
-        w_json_parse_kv(b, wm, rt, m, fn_str, fn_num, fn_arr, fn_obj, 22, 23);
+        w_json_parse_kv(b, wm, rt, m, fn_key, fn_str, fn_num, fn_arr, fn_obj, 22, 23);
         w_local_get(b, 22); w_i32_wrap_i64(b); w_local_set(b, 12); // kp
         // Duplicate of k0?
         w_local_get(b, 18); w_i32_wrap_i64(b); w_local_set(b, 11);
@@ -1169,7 +1209,7 @@ fn emit_json_parse_obj(wm: WasmModule&, rt: RtPlan&, m: Model&, fn_obj: i64, fn_
         w_end(b);
 
         w_json_skip_ws(b, 0, 1, 2);
-        w_json_parse_kv(b, wm, rt, m, fn_str, fn_num, fn_arr, fn_obj, 22, 23);
+        w_json_parse_kv(b, wm, rt, m, fn_key, fn_str, fn_num, fn_arr, fn_obj, 22, 23);
         w_local_get(b, 22); w_i32_wrap_i64(b); w_local_set(b, 12); // kp
         w_i32_const(b, 0); w_local_set(b, 15); // found = 0
 
@@ -1296,13 +1336,18 @@ fn emit_rt_json_parse(wm: WasmModule&, rt: RtPlan&, m: Model&) {
     let ty_parse = wm_add_type(wm, p_i32_i32[..], r_i64_i32[..]);
     let fn_hash = emit_json_str_hash(wm, rt);
     let fn_str = emit_json_parse_str(wm, rt, m, ty_parse);
+    let table = rt_align8(rt.data_end);
+    rt.data_end = table + 256;
+    let fn_key = emit_json_parse_key(wm, ty_parse, fn_str, table);
     let fn_num = emit_json_parse_num(wm, rt, m, ty_parse);
     let fn_arr = wm_reserve_func(wm, ty_parse);
     let fn_obj = wm_reserve_func(wm, ty_parse);
     emit_json_parse_arr(wm, rt, m, fn_arr, fn_obj, fn_str, fn_num);
-    emit_json_parse_obj(wm, rt, m, fn_obj, fn_arr, fn_str, fn_num, fn_hash);
+    emit_json_parse_obj(wm, rt, m, fn_obj, fn_arr, fn_str, fn_num, fn_hash, fn_key);
 
     var b: u8[>..] = [];
+    // Clear even after a previous parse threw or the guest heap moved.
+    w_i32_const(b, table); w_i32_const(b, 0); w_i32_const(b, 256); w_memory_fill(b);
     // params: 0=str_ptr, 1=pos_ptr; locals i32: 2=base, 3=p, 4=end, 5=c; local i64: 6=val
     w_local_get(b, 0); w_i32_const(b, 8); w_i32_add(b); w_local_tee(b, 2);
     w_local_get(b, 1); w_i32_load(b, 0); w_i32_add(b); w_local_set(b, 3);
