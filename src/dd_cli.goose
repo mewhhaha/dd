@@ -10,7 +10,7 @@ import platform.process;
 import platform.http;
 
 fn print_usage() {
-    write_stdout("Usage: dd [--server URL] <command> [options]\n\nCommands:\n  deploy <name> <file> [--public] [--scriptw] [--cache] [--egress-allow-host HOST] [--assets-dir DIR] [--kv-binding NAME] [--memory-binding NAME] [--service-binding NAME=TARGET] [--server-module TYPE:PATH[=FILE]] [--temporary] [--raw-source]\n  deploy-config <config.json> [--temporary] [--raw-source]\n  invoke <name> [--method M] [--path P] [--header K:V] [--body-file F]\n  list-deployments [--worker NAME]\n  inspect-deployment <id>\n  undeploy <worker>\n  rollback <worker> <deployment_id>\n  mint-token [--id ID] [--name NAME] [--worker W] [--any-worker] [--public] [--private] [--any-binding] [--max-asset-bytes N] [--max-uses N] [--expires-in-seconds S]\n  list-tokens\n  get-token <id>\n  delete-token <id>\n  auth login --token <TOKEN> | auth logout | auth status\n");
+    write_stdout("Usage: dd [--server URL] <command> [options]\n\nCommands:\n  deploy <name> <file> [--public] [--scriptw] [--cache] [--egress-allow-host HOST] [--assets-dir DIR] [--kv-binding NAME] [--memory-binding NAME] [--service-binding NAME=TARGET] [--server-module TYPE:PATH[=FILE]] [--temporary] [--raw-source]\n  deploy-config <config.json> [--temporary] [--raw-source]\n  package-deploy <name> <file> [deploy options] (print request JSON offline)\n  package-deploy-config <config.json> [deploy-config options] (print request JSON offline)\n  invoke <name> [--method M] [--path P] [--header K:V] [--body-file F]\n  list-deployments [--worker NAME]\n  inspect-deployment <id>\n  undeploy <worker>\n  rollback <worker> <deployment_id>\n  mint-token [--id ID] [--name NAME] [--worker W] [--any-worker] [--public] [--private] [--any-binding] [--max-asset-bytes N] [--max-uses N] [--expires-in-seconds S]\n  list-tokens\n  get-token <id>\n  delete-token <id>\n  auth login --token <TOKEN> | auth logout | auth status\n");
 }
 
 // Keep each server in its own atomic file so independent logins cannot
@@ -302,6 +302,25 @@ fn package_config_modules(cfg: const json::Node&, base_dir: const u8[:], allow_o
     return true;
 }
 
+fn finish_deploy(cmd: const u8[:], server: const u8[:], body: const u8[:]) {
+    if cmd == "package-deploy" || cmd == "package-deploy-config" {
+        write_stdout(body);
+        write_stdout("\n");
+        return;
+    }
+    var st: i64 = 0;
+    var rbody: u8[>..] = [];
+    var rerr: u8[>..] = [];
+    if !http_call("POST", server, "/v1/deploy", "application/json", "", body, st, rbody, rerr) {
+        write_stderr("dd "); write_stderr(cmd); write_stderr(" error: "); write_stderr(rerr[..]); write_stderr("\n");
+        process::exit(1);
+        return;
+    }
+    write_stdout(rbody[..]);
+    write_stdout("\n");
+    if st < 200 || st >= 300 { process::exit(1); }
+}
+
 fn main() {
     process::install_signals();
     let argc = arg_count();
@@ -534,17 +553,7 @@ fn main() {
         json::format_bool(body, temporary);
         body.push('}');
 
-        var st: i64 = 0;
-        var rbody: u8[>..] = [];
-        var rerr: u8[>..] = [];
-        if !http_call("POST", server[..], "/v1/deploy", "application/json", "", body[..], st, rbody, rerr) {
-            write_stderr("dd deploy error: "); write_stderr(rerr[..]); write_stderr("\n");
-            process::exit(1);
-            return;
-        }
-        write_stdout(rbody[..]);
-        write_stdout("\n");
-        if st < 200 || st >= 300 { process::exit(1); }
+        finish_deploy(cmd[..], server[..], body[..]);
         return;
     }
 
@@ -676,17 +685,7 @@ fn main() {
         json::format_bool(body, temporary);
         body.push('}');
 
-        var st: i64 = 0;
-        var rbody: u8[>..] = [];
-        var rerr: u8[>..] = [];
-        if !http_call("POST", server[..], "/v1/deploy", "application/json", "", body[..], st, rbody, rerr) {
-            write_stderr("dd deploy-config error: "); write_stderr(rerr[..]); write_stderr("\n");
-            process::exit(1);
-            return;
-        }
-        write_stdout(rbody[..]);
-        write_stdout("\n");
-        if st < 200 || st >= 300 { process::exit(1); }
+        finish_deploy(cmd[..], server[..], body[..]);
         return;
     }
 

@@ -335,6 +335,7 @@ root struct RtPlan {
     g_date_proto: i64 = -1,
     g_abuf_proto: i64 = -1,
     g_tarr_proto: i64 = -1,
+    g_tarr_first: i64 = -1,
     g_next_sym_id: i64 = -1,
     g_rng_state: i64 = -1,
     g_microtasks: i64 = -1,   // pointer to Array of pending promise microtask closures

@@ -1,6 +1,17 @@
 // Both runtimes persist the same v1 graph format. Byte conversions are
 // supplied by the embedding runtime.
 globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
+  // Only restore built-in views available in this runtime. Persist names so
+  // workers with different sets of supported constructors can share records.
+  const viewNames = ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
+    "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "Float16Array",
+    "BigInt64Array", "BigUint64Array", "DataView"];
+  const views = new Map();
+  for (const name of viewNames) {
+    const ctor = globalThis[name];
+    if (typeof ctor === "function") views.set(name, ctor);
+  }
+
   function encodeStructured(root) {
     const objs = [];
     const seen = new Map();
@@ -26,8 +37,16 @@ globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
         objs[id] = { $t: "date", v: v.getTime() };
       } else if (v instanceof RegExp) {
         objs[id] = { $t: "re", s: v.source, f: v.flags };
-      } else if (v instanceof Uint8Array) {
-        objs[id] = { $t: "u8", v: bytesToBase64(v) };
+      } else if (ArrayBuffer.isView(v)) {
+        let kind;
+        for (const name of viewNames) {
+          const ctor = views.get(name);
+          if (ctor && v instanceof ctor) { kind = name; break; }
+        }
+        if (!kind) throw new DOMException("Unsupported buffer view", "DataCloneError");
+        const buffer = walk(v.buffer);
+        objs[id] = { $t: "view", kind, buffer, offset: v.byteOffset,
+          length: kind === "DataView" ? v.byteLength : v.length };
       } else if (v instanceof ArrayBuffer) {
         objs[id] = { $t: "ab", v: bytesToBase64(new Uint8Array(v)) };
       } else if (v instanceof Map) {
@@ -63,12 +82,25 @@ globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
       const o = rawObjs[i];
       if (o.$t === "date") made[i] = new Date(o.v);
       else if (o.$t === "re") made[i] = new RegExp(o.s, o.f);
+      else if (o.$t === "view") continue;
       else if (o.$t === "u8") made[i] = base64ToBytes(o.v);
       else if (o.$t === "ab") made[i] = base64ToBytes(o.v).buffer;
       else if (o.$t === "map") made[i] = new Map();
       else if (o.$t === "set") made[i] = new Set();
       else if (o.$t === "arr") made[i] = [];
       else made[i] = {};
+    }
+    // A view can precede its buffer in the graph. Build views after all
+    // buffers exist and before wiring container entries to their children.
+    for (let i = 0; i < rawObjs.length; i++) {
+      const o = rawObjs[i];
+      if (o.$t !== "view") continue;
+      const ctor = views.get(o.kind);
+      const buffer = made[o.buffer.id];
+      if (!ctor || !(buffer instanceof ArrayBuffer)) {
+        throw new DOMException("Unsupported buffer view", "DataCloneError");
+      }
+      made[i] = new ctor(buffer, o.offset, o.length);
     }
     function rev(v) {
       if (v === null || typeof v !== "object") return v;

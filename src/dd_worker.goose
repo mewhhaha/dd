@@ -739,15 +739,11 @@ fn js_bridge(msg: const JsPacket&, reply: JsPacket&) {
         var enc: u8[>..] = [];
         let rc = state_kv_get(g_storage, w[..], b[..], k[..], val, enc);
         if rc <= 0 { reply.kind = VK_NULL; return; }
-        var b64: u8[>..] = [];
-        base64::encode(b64, val[..]);
-        var out: u8[>..] = [];
-        out.append("{\"val_b64\":");
-        json::format_string(out, b64[..]);
-        out.append(",\"enc\":");
-        json::format_string(out, enc[..]);
-        out.push('}');
-        reply.kind = VK_STR; reply.data.append(out[..]); return;
+        reply.kind = VK_STR;
+        reply.data.push('{');
+        append_kv_value_fields(reply.data, val[..], enc[..]);
+        reply.data.push('}');
+        return;
     }
     if op == 2 {
         // KV put(worker, binding, key, payload_json)

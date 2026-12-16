@@ -729,10 +729,24 @@ export default { async fetch(r) {
     assert chunks == prefix + ["\ufffd", "B", "", "\ufffdC"] + prefix + ["TypeError", "B", "", "TypeError"], chunks
 
 
-def check_storage_values(cli, directory, private, token, public):
+def check_storage_values(cli, directory, private, token, public, data_dir):
     worker = directory / "storage-values.js"
     worker.write_text("""
 export default {async fetch(r, env) {
+  if (r.url.endsWith("/list")) {
+    const kv = env.KV;
+    await kv.put("r:d", new Uint8Array([9, 255]).buffer);
+    await kv.put("r:a", "123");
+    await kv.put("r:b", {n: 1});
+    await kv.put("r:c", new Uint8Array([8, 0]));
+    await kv.put("r:0", "removed");
+    await kv.delete("r:0");
+    const rows = await kv.list({prefix: "r:"});
+    return Response.json([await kv.list({prefix: "r:", limit: 2}), rows.length,
+      rows[2].key, rows[2].value instanceof Uint8Array, Array.from(rows[2].value),
+      rows[3].key, rows[3].value instanceof ArrayBuffer, Array.from(new Uint8Array(rows[3].value)),
+      await kv.list({prefix: "missing:"})]);
+  }
   if (r.url.endsWith("/keys")) {
     const obj = {label: "hello"};
     Object.defineProperty(obj, "__proto__", {value: {n: 7}, enumerable: true});
@@ -784,6 +798,70 @@ export default {async fetch(r, env) {
     st, _, body = http_req(public, "GET", "/keys", headers)
     obj = {"label": "hello", "__proto__": {"n": 7}}
     assert st == 200 and json.loads(body) == [obj, obj, 0, True, True], (st, body)
+
+    st, _, body = http_req(public, "GET", "/list", headers)
+    assert st == 200 and json.loads(body) == [
+        [{"key": "r:a", "value": "123"}, {"key": "r:b", "value": {"n": 1}}],
+        4, "r:c", True, [8, 0], "r:d", True, [9, 255], []
+    ], (st, body)
+
+    # Hold a read snapshot while the server writes a new WAL frame to the same shard.
+    def checkpoint():
+        return http_req(int(private.rsplit(":", 1)[1]), "POST", "/v1/admin/checkpoint",
+                        {"Authorization": f"Bearer {token}"})
+
+    for shard in (data_dir / "state").glob("shard-*.db"):
+        with closing(sqlite3.connect(shard)) as db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT 1 FROM worker_kv WHERE worker='storage-values' AND key='view'")
+            if not row.fetchone():
+                continue
+            assert http_req(public, "POST", "/", headers)[0] == 200
+            st, _, body = checkpoint()
+            assert st == 503 and json.loads(body)["code"] == "storage_unavailable", (st, body)
+            db.rollback()
+            break
+    else:
+        raise AssertionError("missing storage-values shard")
+    st, _, body = checkpoint()
+    assert st == 200 and json.loads(body)["checkpoint"]["state_shards"] > 0, (st, body)
+
+
+def check_storage_views(cli, directory, private, token, public):
+    worker = directory / "views.js"
+    worker.write_text("""
+export default {async fetch(r, env) {
+  const b = new ArrayBuffer(24);
+  const i = new Int32Array(b, 4, 2);
+  const f = new Float64Array(b, 16, 1);
+  const u = new Uint8Array(b, 2, 6);
+  i[0] = -42;
+  f[0] = 2.5;
+  const x = {i, f, u, again: i, b};
+  if (typeof DataView === "function") x.v = new DataView(b, 3, 10);
+  const room = env.M.get("views");
+  await room.atomic(tx => tx.put("x", x));
+  function inspect(z) {
+    return [z.i instanceof Int32Array, z.f instanceof Float64Array, z.u instanceof Uint8Array,
+      z.i === z.again, z.i.buffer === z.b && z.f.buffer === z.b && z.u.buffer === z.b,
+      z.b !== b, z.i.byteOffset, z.i.length, z.i[0], z.f[0], z.u.byteOffset, z.u.length,
+      z.v ? [z.v instanceof DataView, z.v.buffer === z.b, z.v.byteOffset, z.v.byteLength] : null];
+  }
+  const stored = await room.read(tx => tx.get("x"));
+  return Response.json([inspect(stored), typeof structuredClone === "function" ? inspect(structuredClone(x)) : null]);
+}};
+""")
+    for name, flags in [("views", []), ("views-sw", ["--scriptw"])]:
+        run_cli(cli, private, token, ["deploy", name, str(worker), "--public", "--memory-binding", "M", *flags])
+        st, _, body = http_req(public, "GET", "/", {"Host": name + ".example.com"})
+        assert st == 200, (name, st, body)
+        stored, clone = json.loads(body)
+        expected = [True] * 6 + [4, 2, -42, 2.5, 2, 6, [True, True, 3, 10]]
+        if flags and stored[-1] is None:  # Stable Scriptw has no DataView constructor.
+            expected[-1] = None
+        assert stored == expected, (name, body)
+        if not flags or clone is not None:
+            assert clone == expected, (name, body)
 
 
 def check_config_modules(cli, directory, private, token, public):
@@ -838,11 +916,31 @@ export default {async fetch(req) {
         {"type": "ESModule", "path": "./both.js"},
     ]
     spec = {"name": "modules", "entrypoint": "app.js", "public": True, "server_modules": modules}
+    offline = f"http://127.0.0.1:{free_port()}"
+    packaged = json.loads(run_cli(cli, offline, "", [
+        "package-deploy", "modules", str(site / "app.js"), "--temporary", "--public"
+    ]).stdout)
+    assert packaged["source"] == (site / "app.js").read_text()
+    assert packaged["temporary"] and packaged["config"]["public"]
     for assets in (False, True):
         if assets:
             spec["assets_dir"] = "."
+            (site / "public.txt").write_text("public")
         config.write_text(json.dumps(spec))
-        run_cli(cli, private, token, ["deploy-config", str(config)])
+        packaged = json.loads(run_cli(cli, offline, "", [
+            "package-deploy-config", str(config), "--raw-source", "--allow-outside-config-root"
+        ]).stdout)
+        assert packaged["source"] == (site / "app.js").read_text()
+        assert len(packaged["server_modules"]) == len(modules)
+        assert base64.b64decode(packaged["server_modules"][1]["content_base64"]) == (site / "lazy.js").read_bytes()
+        assert [a["path"].lstrip("/") for a in packaged["assets"]] == (["public.txt"] if assets else [])
+        if assets:
+            st, _, body = http_req(int(private.rsplit(":", 1)[1]), "POST", "/v1/deploy",
+                                   {"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                                   json.dumps(packaged).encode())
+            assert st == 200 and json.loads(body)["ok"], (st, body)
+        else:
+            run_cli(cli, private, token, ["deploy-config", str(config)])
         for path, before in [("/", 0), ("/lazy.js", 1), ("/settings.json", 1)]:
             st, _, body = http_req(public, "GET", path, {"Host": "modules.example.com"})
             assert st == 200 and json.loads(body) == [before, 1, True, 42, "first-extra-last"], (path, st, body)
@@ -1294,7 +1392,8 @@ def main() -> None:
             print("PASS 2/10: CLI deploy/invoke + public Host routing (hello, router)")
 
             check_web_apis(args.cli, tmp_path, priv_url, admin_token, pub_port)
-            check_storage_values(args.cli, tmp_path, priv_url, admin_token, pub_port)
+            check_storage_values(args.cli, tmp_path, priv_url, admin_token, pub_port, data_dir)
+            check_storage_views(args.cli, tmp_path, priv_url, admin_token, pub_port)
             check_memory_effects(args.cli, tmp_path, priv_url, admin_token, pub_port, data_dir)
             check_writable_order(args.cli, tmp_path, priv_url, admin_token, pub_port)
             # 3. Memory + structured values (Date, Map, Set, Uint8Array, BigInt) + waitUntil KV

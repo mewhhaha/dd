@@ -716,7 +716,18 @@ fn cmp_bytes(a: const u8[:], b: const u8[:]) -> i64 {
     return 0;
 }
 
+fn append_kv_value_fields(out: u8[>..]&, value: const u8[:], encoding: const u8[:]) {
+    out.append("\"val_b64\":\"");
+    base64::encode(out, value);
+    out.append("\",\"enc\":");
+    json::format_string(out, encoding);
+}
+
 fn state_kv_list_json(st: DdStorage&, worker: const u8[:], binding: const u8[:], prefix: const u8[:], limit: i64, cursor: const u8[:], out: u8[>..]&) -> bool {
+    var lim = limit;
+    if lim <= 0 || lim > 1000 { lim = 1000; }
+    var next_key: i64[STATE_SHARDS] = [0; STATE_SHARDS];
+    var ends: i64[STATE_SHARDS] = [0; STATE_SHARDS];
     var kbuf: u8[>..] = [];
     var keys: KeySpan[>..] = [];
     var p = SqlParams {};
@@ -739,48 +750,56 @@ fn state_kv_list_json(st: DdStorage&, worker: const u8[:], binding: const u8[:],
         sqlp_reset(p);
         sqlp_text(p, worker);
         sqlp_text(p, binding);
-        if !sql_query(db, "SELECT key FROM worker_kv WHERE worker = ? AND binding = ? AND deleted = 0 ORDER BY key ASC", p, res) {
+        sqlp_text(p, prefix);
+        sqlp_text(p, cursor);
+        sqlp_i64(p, lim);
+        if !sql_query(db, "SELECT key FROM worker_kv WHERE worker = ?1 AND binding = ?2 AND deleted = 0 AND key >= ?3 AND (?4 = '' OR key > ?4) ORDER BY key LIMIT ?5", p, res) {
             return false;
         }
+        next_key[s] = keys.len;
         for r in res.row_count {
             let k = sql_cell_bytes(res, r, 0);
-            if prefix.len > 0 && !ascii_starts_with(k, prefix) { continue; }
-            if cursor.len > 0 && cmp_bytes(k, cursor) <= 0 { continue; }
+            if !ascii_starts_with(k, prefix) { break; }
             let off = kbuf.len;
             kbuf.append(k);
             keys.push(KeySpan { off: off, len: k.len });
         }
+        ends[s] = keys.len;
     }
-    // Insertion sort merged keys globally (bytewise ascending).
-    for i in 1..keys.len {
-        let cur = keys[i];
-        var j = i - 1;
-        while j >= 0 && cmp_bytes(kbuf[keys[j].off..keys[j].off + keys[j].len], kbuf[cur.off..cur.off + cur.len]) > 0 {
-            keys[j + 1] = keys[j];
-            j -= 1;
+    // Merge the ordered shard results, fetching values only for the requested page.
+    var val: u8[>..] = [];
+    var enc: u8[>..] = [];
+    var count: i64 = 0;
+    out.push('[');
+    while count < lim {
+        var best: i64 = -1;
+        var first = KeySpan {};
+        for s in STATE_SHARDS {
+            if next_key[s] >= ends[s] { continue; }
+            let span = keys[next_key[s]];
+            let candidate = kbuf[span.off..span.off + span.len];
+            if best < 0 || cmp_bytes(candidate, kbuf[first.off..first.off + first.len]) < 0 {
+                best = s;
+                first = span;
+            }
         }
-        keys[j + 1] = cur;
-    }
-    var lim = limit;
-    if lim <= 0 || lim > 1000 { lim = 1000; }
-    let has_more = keys.len > lim;
-    let take = if has_more { lim } else { keys.len };
-    out.append("{\"keys\":[");
-    for i in take {
-        if i > 0 { out.push(','); }
-        let sp = keys[i];
-        out.append("{\"name\":");
-        json::format_string(out, kbuf[sp.off..sp.off + sp.len]);
+        if best < 0 { break; }
+        next_key[best] += 1;
+        let key = kbuf[first.off..first.off + first.len];
+        val.clear();
+        enc.clear();
+        let rc = state_kv_get(st, worker, binding, key, val, enc);
+        if rc < 0 { return false; }
+        if rc == 0 { continue; }
+        if count > 0 { out.push(','); }
+        out.append("{\"key\":");
+        json::format_string(out, key);
+        out.push(',');
+        append_kv_value_fields(out, val[..], enc[..]);
         out.push('}');
+        count += 1;
     }
-    out.append("],\"list_complete\":");
-    json::format_bool(out, !has_more);
-    if has_more && take > 0 {
-        let last = keys[take - 1];
-        out.append(",\"cursor\":");
-        json::format_string(out, kbuf[last.off..last.off + last.len]);
-    }
-    out.push('}');
+    out.push(']');
     return true;
 }
 
@@ -1109,22 +1128,23 @@ fn cache_delete(st: DdStorage&, ns: const u8[:], key: const u8[:]) -> bool {
 fn storage_checkpoint_json(st: DdStorage&, out: u8[>..]&) -> bool {
     let ctrl_ok = st.control_db >= 0 && dd_db_checkpoint(st.control_db) == 0;
     let cache_ok = st.cache_db >= 0 && dd_db_checkpoint(st.cache_db) == 0;
-    var shards_ok: i64 = 0;
+    var shards: i64 = 0;
+    var all_shards_ok = true;
     for i in STATE_SHARDS {
         if st.shard_dbs[i] >= 0 {
-            if dd_db_checkpoint(st.shard_dbs[i]) == 0 {
-                shards_ok += 1;
-            }
+            shards += 1;
+            if dd_db_checkpoint(st.shard_dbs[i]) != 0 { all_shards_ok = false; }
         }
     }
+    if !ctrl_ok || !cache_ok || !all_shards_ok { return false; }
     out.append("{\"ok\":true,\"checkpoint\":{\"state_shards\":");
-    format_int(out, shards_ok);
+    format_int(out, shards);
     out.append(",\"cache\":");
     json::format_bool(out, cache_ok);
     out.append(",\"control\":");
     json::format_bool(out, ctrl_ok);
     out.append("}}");
-    return ctrl_ok && cache_ok;
+    return true;
 }
 
 fn storage_close(st: DdStorage&) {

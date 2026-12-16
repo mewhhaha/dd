@@ -299,15 +299,20 @@ fn emit_rt_init_realm(wm: WasmModule&, rt: RtPlan&, m: Model&) {
     // ArrayBuffer & TypedArrays
     w_def_ctor(b, wm, rt, m, 0, 2, "ArrayBuffer", BI_ABUF_CTOR, 1, rt.g_abuf_proto);
     w_def_builtin(b, wm, rt, m, 2, "isView", BI_ABUF_IS_VIEW, 1);
-    w_def_ctor(b, wm, rt, m, 0, 2, "Int8Array", BI_TARR_CTOR_BASE, 1, rt.g_tarr_proto);
-    w_def_ctor(b, wm, rt, m, 0, 2, "Uint8Array", BI_TARR_CTOR_BASE + 1, 1, rt.g_tarr_proto);
-    w_def_ctor(b, wm, rt, m, 0, 2, "Uint8ClampedArray", BI_TARR_CTOR_BASE + 2, 1, rt.g_tarr_proto);
-    w_def_ctor(b, wm, rt, m, 0, 2, "Int16Array", BI_TARR_CTOR_BASE + 3, 1, rt.g_tarr_proto);
-    w_def_ctor(b, wm, rt, m, 0, 2, "Uint16Array", BI_TARR_CTOR_BASE + 4, 1, rt.g_tarr_proto);
-    w_def_ctor(b, wm, rt, m, 0, 2, "Int32Array", BI_TARR_CTOR_BASE + 5, 1, rt.g_tarr_proto);
-    w_def_ctor(b, wm, rt, m, 0, 2, "Uint32Array", BI_TARR_CTOR_BASE + 6, 1, rt.g_tarr_proto);
-    w_def_ctor(b, wm, rt, m, 0, 2, "Float32Array", BI_TARR_CTOR_BASE + 7, 1, rt.g_tarr_proto);
-    w_def_ctor(b, wm, rt, m, 0, 2, "Float64Array", BI_TARR_CTOR_BASE + 8, 1, rt.g_tarr_proto);
+    // Keep common methods on TypedArray, with a distinct prototype for each element kind.
+    for i in 9 {
+        w_global_get(b, rt.g_tarr_proto); w_call(b, rt.fn_new_obj);
+        w_i32_wrap_i64(b); w_global_set(b, rt.g_tarr_first + i);
+    }
+    w_def_ctor(b, wm, rt, m, 0, 2, "Int8Array", BI_TARR_CTOR_BASE, 1, rt.g_tarr_first + 0);
+    w_def_ctor(b, wm, rt, m, 0, 2, "Uint8Array", BI_TARR_CTOR_BASE + 1, 1, rt.g_tarr_first + 1);
+    w_def_ctor(b, wm, rt, m, 0, 2, "Uint8ClampedArray", BI_TARR_CTOR_BASE + 2, 1, rt.g_tarr_first + 2);
+    w_def_ctor(b, wm, rt, m, 0, 2, "Int16Array", BI_TARR_CTOR_BASE + 3, 1, rt.g_tarr_first + 3);
+    w_def_ctor(b, wm, rt, m, 0, 2, "Uint16Array", BI_TARR_CTOR_BASE + 4, 1, rt.g_tarr_first + 4);
+    w_def_ctor(b, wm, rt, m, 0, 2, "Int32Array", BI_TARR_CTOR_BASE + 5, 1, rt.g_tarr_first + 5);
+    w_def_ctor(b, wm, rt, m, 0, 2, "Uint32Array", BI_TARR_CTOR_BASE + 6, 1, rt.g_tarr_first + 6);
+    w_def_ctor(b, wm, rt, m, 0, 2, "Float32Array", BI_TARR_CTOR_BASE + 7, 1, rt.g_tarr_first + 7);
+    w_def_ctor(b, wm, rt, m, 0, 2, "Float64Array", BI_TARR_CTOR_BASE + 8, 1, rt.g_tarr_first + 8);
 
     // Math object
     w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_i32_wrap_i64(b); w_local_set(b, 2);
@@ -2738,7 +2743,13 @@ fn emit_rt_call_builtin(wm: WasmModule&, rt: RtPlan&, m: Model&) {
             w_local_get(b, 14); w_local_get(b, 10); w_i32_store(b, 28);
             w_local_get(b, 14); w_push_static_str(b, wm, rt, m, "byteLength"); w_local_get(b, 8); w_local_get(b, 7); w_i32_mul(b); w_f64_convert_i32_u(b); w_call(b, rt.fn_box_f64); w_i32_const(b, 0); w_call(b, rt.fn_prop_def_raw);
         w_end(b);
-        w_global_get(b, rt.g_tarr_proto); w_call(b, rt.fn_new_obj); w_local_tee(b, 19); w_i32_wrap_i64(b); w_local_set(b, 9);
+        // Use the element kind here, including when subarray calls this builtin directly.
+        w_global_get(b, rt.g_tarr_first);
+        for i in 1..9 {
+            w_global_get(b, rt.g_tarr_first + i);
+            w_local_get(b, 12); w_i32_const(b, i + 1); w_i32_ne(b); w_select(b);
+        }
+        w_call(b, rt.fn_new_obj); w_local_tee(b, 19); w_i32_wrap_i64(b); w_local_set(b, 9);
         w_local_get(b, 9); w_i32_const(b, OK_TARR); w_i32_store(b, 0);
         w_local_get(b, 9); w_local_get(b, 8); w_i32_store(b, 24);
         w_local_get(b, 9); w_local_get(b, 12); w_i32_store(b, 28);

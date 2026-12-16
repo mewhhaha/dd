@@ -1076,6 +1076,8 @@ fn codegen_module_ex(m: Model&, ir: const IrModule&, dd_mode: bool, out: u8[>..]
     rt.g_date_proto = wm_add_global_i32(wm, true, 0);
     rt.g_abuf_proto = wm_add_global_i32(wm, true, 0);
     rt.g_tarr_proto = wm_add_global_i32(wm, true, 0);
+    rt.g_tarr_first = wm_add_global_i32(wm, true, 0);
+    for _ in 1..9 { let _ = wm_add_global_i32(wm, true, 0); }
     rt.g_next_sym_id = wm_add_global_i32(wm, true, 16);
     rt.g_rng_state = wm_add_global_i64(wm, true, RNG_SEED);
     rt.g_microtasks = wm_add_global_i32(wm, true, 0);

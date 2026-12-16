@@ -1586,25 +1586,28 @@
   }
 
   // --- Worker env bindings (KV, Memory, Service, Assets) ---
+  function decodeKvValue(rec, type) {
+    const bytes = base64ToBytes(rec.val_b64 || "");
+    if (type === "auto" && rec.enc === "bytes") return bytes;
+    if (type === "arrayBuffer" || (type === "auto" && rec.enc === "arrayBuffer")) return bytes.buffer;
+    if (type === "stream") {
+      return new ReadableStream({ start(c) { if (bytes.length > 0) c.enqueue(bytes); c.close(); } });
+    }
+    const text = utf8Decode(bytes);
+    if (type === "text") return text;
+    if (type === "json" || rec.enc === "json") {
+      try { return JSON.parse(text); } catch { return text; }
+    }
+    return text;
+  }
+
   function makeKvBinding(worker, binding) {
     return {
       async get(key, opts) {
         const type = typeof opts === "string" ? opts : (opts && opts.type) || "auto";
         const raw = bridge(1, worker, binding, String(key), "");
         if (!raw) return null;
-        const rec = JSON.parse(raw);
-        const bytes = base64ToBytes(rec.val_b64 || "");
-        if (type === "auto" && rec.enc === "bytes") return bytes;
-        if (type === "arrayBuffer" || (type === "auto" && rec.enc === "arrayBuffer")) return bytes.buffer;
-        if (type === "stream") {
-          return new ReadableStream({ start(c) { if (bytes.length > 0) c.enqueue(bytes); c.close(); } });
-        }
-        const text = utf8Decode(bytes);
-        if (type === "text") return text;
-        if (type === "json" || rec.enc === "json") {
-          try { return JSON.parse(text); } catch { return text; }
-        }
-        return text;
+        return decodeKvValue(JSON.parse(raw), type);
       },
       async put(key, value) {
         let enc = "text";
@@ -1633,7 +1636,8 @@
           cursor: opts && opts.cursor ? String(opts.cursor) : "",
         });
         const raw = bridge(4, worker, binding, payload, "");
-        return raw ? JSON.parse(raw) : { keys: [], list_complete: true };
+        if (!raw) throw new Error("KV list failed");
+        return JSON.parse(raw).map(row => ({ key: row.key, value: decodeKvValue(row, "auto") }));
       },
     };
   }
