@@ -1,0 +1,12 @@
+{
+  "name": "dd-bench-solid",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "vite build" },
+  "dependencies": {
+    "@solidjs/vite-plugin": "3.0.1",
+    "@solidjs/web": "2.0.5",
+    "solid-js": "2.0.5",
+    "vite": "8.4.1"
+  }
+}

@@ -53,14 +53,34 @@ def server(work, env):
             proc.wait()
 
 
+def expected_body(runtime, route, count):
+    if route.startswith("/projects/"):
+        markers = [b"Runtime valley print", b"Timer tick"]
+        if route.endswith(".rsc"):
+            markers.extend([b"Edge Goods RSC", f'"data-stm-count":{count},'.encode()])
+        else:
+            markers.extend([f'data-stm-count="{count}"'.encode(), b"</html>"])
+            if runtime == "react-router-rsc":
+                markers.append(b"__FLIGHT_DATA")
+        return markers
+    return {"/products/42": b"/products/42", "/json": EXPECTED["/json"],
+            "/read": b"a" * 32, "/increment": str(count).encode(),
+            "/api/cart": b"No prints selected"}[route]
+
+
 def fetch(client, path, headers, expected):
     client.request("GET", path, headers=headers)
     response = client.getresponse()
     body = response.read()
-    valid = expected in body if path == "/api/cart" else expected == body
+    if path.startswith("/projects/"):
+        valid = all(part in body for part in expected)
+        media = "text/x-component" if path.endswith(".rsc") else "text/html"
+        valid = valid and response.getheader("content-type", "").split(";")[0] == media
+    else:
+        valid = expected in body if path == "/api/cart" else expected == body
     if response.status != 200 or not valid:
         raise ValueError(f"{path}: HTTP {response.status}, {body[:160]!r}")
-    return response
+    return response, len(body)
 
 
 def measure(args, work, runtime, route, source, bindings):
@@ -82,47 +102,55 @@ def measure(args, work, runtime, route, source, bindings):
             for i in range(12):
                 fetch(client, f"/seed/{i}", headers, b"ok")
 
-    expected = {"/products/42": b"/products/42", "/json": EXPECTED["/json"],
-                "/read": b"a" * 32, "/api/cart": b"No prints selected"}
     samples = []
+    sizes = []
     with server(work, env) as (client, _, pid, start):
         for index in range(1 + WARMUP + args.requests):
             i = index + 1
             headers["X-Request-ID"] = str(i)
-            check = expected.get(route, str(i).encode())
+            check = expected_body(runtime, route, i)
             if i > 1:
                 time.sleep(PAUSE)
             before = time.perf_counter_ns()
-            response = fetch(client, route, headers, check)
+            response, size = fetch(client, route, headers, check)
             end = time.perf_counter_ns()
-            if route == "/api/cart":
+            if route == "/api/cart" or route.startswith("/projects/"):
                 if response.getheader("x-memory-count") != str(i):
-                    raise ValueError("unexpected cart counter")
+                    raise ValueError("unexpected storefront counter")
                 if i == 1:
                     cookie = response.getheader("set-cookie", "")
                     if not cookie.startswith("dd_storefront_session="):
-                        raise ValueError("missing cart session")
+                        raise ValueError("missing storefront session")
                     headers["Cookie"] = cookie.split(";", 1)[0]
             if i == 1:
                 first_ms = (end - before) / 1e6
                 restart_ms = (end - start) / 1e6
             elif index > WARMUP:
+                sizes.append(size)
                 samples.append((end - before) / 1e3)
         client.close()
         time.sleep(0.25)
         pss = process_tree_pss_kib(pid) / 1024
-    return dict(restart_ms=restart_ms, first_ms=first_ms, warm_p50_us=statistics.median(samples),
-                warm_p95_us=sorted(samples)[math.ceil(0.95 * len(samples)) - 1], pss_mib=pss)
+    result = dict(restart_ms=restart_ms, first_ms=first_ms, warm_p50_us=statistics.median(samples),
+                  warm_p95_us=sorted(samples)[math.ceil(0.95 * len(samples)) - 1], pss_mib=pss)
+    if route.startswith("/projects/"):
+        result["response_bytes"] = statistics.median(sizes)
+    return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rounds", type=int, default=7)
-    parser.add_argument("--requests", type=int, default=200)
-    parser.add_argument("--hono-worker", type=Path)
-    args = parser.parse_args()
-    if min(args.rounds, args.requests) < 1:
-        parser.error("counts must be positive")
+def workloads(args):
+    bindings = ["--memory-binding", "EXAMPLE_MEMORY", "--kv-binding", "STORE_DB"]
+    if args.frameworks:
+        product = "/projects/runtime"
+        router = Path("examples/vite-react-router/dist/vite-react-router/worker.js")
+        rsc = Path("examples/vite-react-router-rsc/dist/vite-react-router-rsc/worker.js")
+        solid = WORKER.parent / "solid/dist/worker.js"
+        return [
+            ("solid", product, solid, bindings),
+            ("react-router", product, router, bindings),
+            ("react-router-rsc", product, rsc, bindings),
+            ("react-router-rsc", product + ".rsc", rsc, bindings),
+        ]
     cases = [(runtime, *case) for runtime in ("default", "scriptw") for case in [
         ("/products/42", Path("examples/router.js"), []),
         ("/json", WORKER, []),
@@ -130,8 +158,21 @@ def main():
         ("/increment", WORKER.with_name("memory.js"), ["--memory-binding", "EXAMPLE_MEMORY"]),
     ]]
     if args.hono_worker:
-        cases.append(("scriptw", "/api/cart", args.hono_worker,
-                      ["--memory-binding", "EXAMPLE_MEMORY", "--kv-binding", "STORE_DB"]))
+        cases.append(("scriptw", "/api/cart", args.hono_worker, bindings))
+    return cases
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--requests", type=int, default=200)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--hono-worker", type=Path)
+    group.add_argument("--frameworks", action="store_true", help="run only the product page workers")
+    args = parser.parse_args()
+    if min(args.rounds, args.requests) < 1:
+        parser.error("counts must be positive")
+    cases = workloads(args)
     results = {}
     for i in range(args.rounds):
         offset = i % len(cases)

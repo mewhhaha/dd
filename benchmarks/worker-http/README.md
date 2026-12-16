@@ -35,6 +35,48 @@ taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py \
   --rounds 7 --requests 200 --hono-worker out/bench/store.js > out/edge.json
 ```
 
+## Framework workloads
+
+[The framework run](framework-results.json) uses the [default JavaScript VM at `b0e1612`](https://github.com/mewhhaha/dd/commit/b0e161262700bf6944916c0f7e942a90b3c648bd), which carries the Vite `AsyncLocalStorage` context across promises and timers and accepts a null GET body. Both changes are required by the production RSC build. The [edge benchmark protocol](#edge-workloads) applies here too. Each row has its own server, seven fresh deployments, and 200 measured warm requests per round. The shared machine was also running builds and tests. The individual rounds show the variation under load.
+
+| Product page | Body | Cold start | First request | Warm p50 | Warm p95 | RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Solid 2.0 SSR | 766 B | 231 ms | 163 ms | 13.0 ms | 23.0 ms | 22.1 MiB |
+| React Router framework mode | 14.4 kB | 282 ms | 205 ms | 60.7 ms | 101.3 ms | 33.2 MiB |
+| RSC document | 28.9 kB | 402 ms | 220 ms | 88.5 ms | 170.8 ms | 44.8 MiB |
+| RSC Flight payload | 17.2 kB | 298 ms | 157 ms | 30.0 ms | 48.8 ms | 39.1 MiB |
+
+All four cases load the same product from [the storefront](../../examples/vite-react-router/app/storefront.ts). Each request reads the catalog and recent orders from KV, loads the shopper’s cart, increments a durable Memory counter and waits on a 1 ms timer. The first request also populates the catalog in SQLite and creates the session. Subsequent requests reuse the cookie. The client checks the product name, timer label, content type, rendered count and `x-memory-count` on every response.
+
+- [Solid 2.0.5](solid/worker.jsx) renders a small product page with JSX and `renderToString`. It includes related products and cart state.
+- [React Router 8.5.3 framework mode](../../examples/vite-react-router/) renders the full storefront with React 19.3.0, route data and hydration scripts.
+- [React Server Components](../../examples/vite-react-router-rsc/) serves two distinct responses. `GET /projects/runtime` returns the complete document with embedded Flight data. `GET /projects/runtime.rsc` returns only the `text/x-component` payload for navigation. Each timing covers the entire response.
+
+Response size is the median uncompressed body size for warm requests. The client does not download assets, run browser JavaScript or hydrate the page. These workers produce different pages and payloads, so the timings describe the applications as deployed.
+
+Warm medians varied across the seven rounds.
+
+| Workload | Lowest warm p50 | Highest warm p50 |
+| --- | ---: | ---: |
+| Solid 2.0 SSR | 8.5 ms | 14.5 ms |
+| React Router framework mode | 30.5 ms | 76.1 ms |
+| RSC document | 54.4 ms | 130.4 ms |
+| RSC Flight payload | 16.4 ms | 47.1 ms |
+
+### Run the framework benchmark
+
+Use Node.js 24, pnpm 12 and npm. The React examples use the workspace lockfile. The benchmark keeps Solid and its Vite plugin in a separate package. Run from the repository root and adjust the CPU list for your machine.
+
+```sh
+./build.sh server cli
+pnpm --filter dd-vite-react-router-example --filter dd-vite-react-router-rsc-example install --frozen-lockfile
+pnpm --filter dd-vite-react-router-example --filter dd-vite-react-router-rsc-example build
+npm ci --prefix benchmarks/worker-http/solid --ignore-scripts
+npm run --prefix benchmarks/worker-http/solid build
+taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py \
+  --frameworks --rounds 7 --requests 200 > out/frameworks.json
+```
+
 ## Goose and released dd
 
 Each runtime serves [the same worker](worker.js). `/text` returns a constant string. `/json` parses a fixed 128-row document, sums the selected IDs and returns two integers. The Python client checks the HTTP status and exact body on every request.

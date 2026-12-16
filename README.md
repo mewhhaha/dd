@@ -24,6 +24,19 @@ For the same URL route, native Scriptw reduced warm p50 from 0.34 to 0.28 ms. Co
 
 These are medians of seven runs on a shared Linux machine with a Ryzen 7 7800X3D and local NVMe storage. Each run measured 200 paced requests over loopback HTTP/1.1 without TLS. [Compare both runtimes and reproduce the measurements](benchmarks/worker-http/README.md#edge-workloads).
 
+### Framework workloads
+
+These production builds use the default JavaScript runtime. Each request loads a product and cart, increments a durable counter, and waits on a 1 ms timer. The first request also seeds the KV catalog.
+
+| Product page | Body | Cold start | First request | Warm p50 | Warm p95 | RAM |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Solid 2.0 SSR | 766 B | 231 ms | 163 ms | 13.0 ms | 23.0 ms | 22.1 MiB |
+| React Router framework mode | 14.4 kB | 282 ms | 205 ms | 60.7 ms | 101.3 ms | 33.2 MiB |
+| RSC document | 28.9 kB | 402 ms | 220 ms | 88.5 ms | 170.8 ms | 44.8 MiB |
+| RSC Flight payload | 17.2 kB | 298 ms | 157 ms | 30.0 ms | 48.8 ms | 39.1 MiB |
+
+Solid renders a smaller page. React Router renders the full storefront. The React Server Components (RSC) document includes HTML and Flight data. The Flight row measures a separate navigation request. [See the worker code, timing ranges, and benchmark commands](benchmarks/worker-http/README.md#framework-workloads).
+
 ## Quickstart
 
 Install Python 3, Git, Clang, `pkg-config`, SQLite 3.35+, libcurl 7.85+, OpenSSL 3+, Brotli, Zstandard 1.4+ and zlib development files. On Linux x86-64, the pinned toolchain needs glibc 2.38 for `goosew` and 2.39 for `wtime-aot` when building native Scriptw support or standalone tests. On Debian Trixie or Ubuntu 24.04, install the native dependencies with the following command.
