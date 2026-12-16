@@ -659,6 +659,53 @@ export default { async fetch(r) {
     calls.push(waiting.locked, target.locked);
     return Response.json(calls);
   }
+  if (r.url.endsWith("/pressure")) {
+    const turn = () => new Promise(resolve => setTimeout(resolve, 1));
+    const steps = [];
+    const t = new TransformStream({
+      transform(n, c) {
+        steps.push(n);
+        if (n !== 0) c.enqueue(n);
+      },
+    });
+    const w = t.writable.getWriter();
+    const writes = [w.write(0), w.write(1), w.write(2)];
+    await turn();
+    const before = steps.slice();
+    const reader = t.readable.getReader();
+    const first = await reader.read();
+    await turn();
+    const after = steps.slice();
+    const reason = new Error("cancelled");
+    await reader.cancel(reason);
+    const rejected = [];
+    for (const p of [...writes, w.closed]) {
+      try { await p; } catch (e) { rejected.push(e === reason); }
+    }
+    const blocked = new TransformStream();
+    const writer = blocked.writable.getWriter();
+    const pending = writer.write(1);
+    await turn();
+    await writer.abort(reason);
+    for (const p of [pending, writer.closed, blocked.readable.getReader().read()]) {
+      try { await p; } catch (e) { rejected.push(e === reason); }
+    }
+    const ac = new AbortController();
+    const target = new TransformStream();
+    const pipe = source(1).pipeTo(target.writable, {signal: ac.signal});
+    await turn();
+    ac.abort(reason);
+    try { await pipe; } catch (e) { rejected.push(e === reason); }
+    let upstream;
+    const input = new ReadableStream({start(c) { upstream = c; c.enqueue(1); }});
+    const downstream = new TransformStream();
+    const failing = input.pipeTo(downstream.writable);
+    await turn();
+    upstream.error(reason);
+    try { await failing; } catch (e) { rejected.push(e === reason); }
+    return Response.json([before, first.value, after, steps, rejected,
+      target.writable.locked, input.locked, downstream.writable.locked]);
+  }
   if (r.url.endsWith("/transform")) {
     const t = new TransformStream({
       async start(c) {
@@ -672,8 +719,9 @@ export default { async fetch(r) {
     const reader = source("a").pipeThrough(t, {preventClose:true}).getReader();
     const events = [(await reader.read()).value, (await reader.read()).value];
     for (let i = 0; i < 50 && t.writable.locked; ++i) await Promise.resolve();
-    await source("b").pipeTo(t.writable);
+    const piping = source("b").pipeTo(t.writable);
     events.push((await reader.read()).value, (await reader.read()).value, (await reader.read()).done);
+    await piping;
     const error = new Error("startup");
     const bad = new TransformStream({
       async start() { await Promise.resolve(); throw error; },
@@ -726,14 +774,14 @@ export default { async fetch(r) {
   const writer = stream.writable.getWriter();
   const a = writer.write("a");
   const b = writer.write("b");
-  await writer.close();
-  await Promise.all([a, b, writer.closed]);
+  const closing = writer.close();
   const chunks = [];
   for (;;) {
     const row = await reader.read();
     if (row.done) break;
     chunks.push(row.value);
   }
+  await Promise.all([a, b, closing, writer.closed]);
   const bad = new WritableStream({
     write(v) { events.push(v); throw new Error("failed"); },
     close() { events.push("unexpected close"); }
@@ -750,6 +798,10 @@ export default { async fetch(r) {
     st, _, body = http_req(public, "GET", "/pipe", {"Host": "writable.example.com"})
     assert st == 200 and json.loads(body) == [
         True, "a", "b", "close", True, "cancel", True, "abort", True, False, False,
+    ], (st, body)
+    st, _, body = http_req(public, "GET", "/pressure", {"Host": "writable.example.com"})
+    assert st == 200 and json.loads(body) == [
+        [], 1, [0, 1], [0, 1], [True] * 7, False, False, False,
     ], (st, body)
     st, _, body = http_req(public, "GET", "/transform", {"Host": "writable.example.com"})
     assert st == 200 and json.loads(body) == [
@@ -1331,7 +1383,8 @@ export default {async fetch(r, env) {
   const u = new Uint8Array(b, 2, 6);
   i[0] = -42;
   f[0] = 2.5;
-  const x = {i, f, u, again: i, b};
+  const invalid = new Date(NaN);
+  const x = {i, f, u, again: i, b, invalid, same: invalid, epoch: new Date(0), valid: new Date(37)};
   if (typeof DataView === "function") x.v = new DataView(b, 3, 10);
   const room = env.M.get("views");
   await room.atomic(tx => tx.put("x", x));
@@ -1339,6 +1392,8 @@ export default {async fetch(r, env) {
     return [z.i instanceof Int32Array, z.f instanceof Float64Array, z.u instanceof Uint8Array,
       z.i === z.again, z.i.buffer === z.b && z.f.buffer === z.b && z.u.buffer === z.b,
       z.b !== b, z.i.byteOffset, z.i.length, z.i[0], z.f[0], z.u.byteOffset, z.u.length,
+      z.invalid instanceof Date, Number.isNaN(z.invalid.getTime()), z.invalid === z.same,
+      z.epoch.getTime(), z.valid.getTime(),
       z.v ? [z.v instanceof DataView, z.v.buffer === z.b, z.v.byteOffset, z.v.byteLength] : null];
   }
   const stored = await room.read(tx => tx.get("x"));
@@ -1350,7 +1405,7 @@ export default {async fetch(r, env) {
         st, _, body = http_req(public, "GET", "/", {"Host": name + ".example.com"})
         assert st == 200, (name, st, body)
         stored, clone = json.loads(body)
-        expected = [True] * 6 + [4, 2, -42, 2.5, 2, 6, [True, True, 3, 10]]
+        expected = [True] * 6 + [4, 2, -42, 2.5, 2, 6, True, True, True, 0, 37, [True, True, 3, 10]]
         if flags and stored[-1] is None:  # Stable Scriptw has no DataView constructor.
             expected[-1] = None
         assert stored == expected, (name, body)
@@ -1614,6 +1669,11 @@ export default { async fetch(req) {
   if (req.url.endsWith("/hold") || req.url.endsWith("/timeout")) {
     controller = new AbortController();
     const signal = req.url.endsWith("/timeout") ? AbortSignal.timeout(50) : controller.signal;
+    if (signal === controller.signal) {
+      // Neither kind of failing listener may prevent fetch from cancelling.
+      signal.onabort = () => { throw new Error("onabort failed"); };
+      signal.addEventListener("abort", () => { throw new Error("listener failed"); }, {once: true});
+    }
     try {
       await fetch(new Request(base + "/hold", {signal}).clone());
       return new Response("unexpected success");

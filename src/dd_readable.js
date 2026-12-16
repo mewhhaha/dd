@@ -178,17 +178,22 @@
       if (this.locked || dest.locked) throw new TypeError("Stream is locked");
       const writer = dest.getWriter();
       const reader = this.getReader();
-      reader.closed.catch(() => {});
-      // Wake a pending read even when the caller wants the source left open.
       let failure;
-      const stop = (error, aborted) => {
+      const stop = (error, origin) => {
         // The destination may fail after being handed to another pipe.
         if (failure || this._reader !== reader) return;
-        failure = { error, aborted };
+        failure = { error, origin };
+        // Wake a pending write as well as a pending read. A transform
+        // may otherwise wait indefinitely for downstream demand.
+        if (origin !== "destination" && !preventAbort) {
+          failure.abort = writer.abort(error);
+          failure.abort.catch(() => {});
+        }
         this._rejectReads(error);
       };
-      const abort = () => stop(signal.reason, true);
-      if (writer.closed) writer.closed.catch(error => stop(error, false));
+      const abort = () => stop(signal.reason, "signal");
+      reader.closed.catch(error => stop(error, "source"));
+      if (writer.closed) writer.closed.catch(error => stop(error, "destination"));
       try {
         if (signal) {
           if (signal.aborted) abort();
@@ -199,18 +204,17 @@
             const { value, done } = await reader.read();
             if (failure || done) break;
             try { await writer.write(value); }
-            catch (error) { stop(error, false); }
+            catch (error) { stop(error, "destination"); }
           }
         } catch (error) {
-          if (!failure) {
-            if (!preventAbort) await writer.abort(error);
-            throw error;
-          }
+          stop(error, "source");
         }
         if (failure) {
           const cleanup = [];
-          if (failure.aborted && !preventAbort) cleanup.push(writer.abort(failure.error));
-          if (!preventCancel) cleanup.push(reader.cancel(failure.error));
+          if (failure.abort) cleanup.push(failure.abort);
+          if (failure.origin !== "source" && !preventCancel && !this._closed && !this._errored) {
+            cleanup.push(reader.cancel(failure.error));
+          }
           await Promise.all(cleanup);
           throw failure.error;
         }

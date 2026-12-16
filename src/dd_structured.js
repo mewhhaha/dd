@@ -34,7 +34,7 @@ globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
       seen.set(v, id);
       objs.push(null);
       if (v instanceof Date) {
-        objs[id] = { $t: "date", v: v.getTime() };
+        objs[id] = { $t: "date", v: walk(v.getTime()) };
       } else if (v instanceof RegExp) {
         objs[id] = { $t: "re", s: v.source, f: v.flags };
       } else if (ArrayBuffer.isView(v)) {
@@ -80,7 +80,8 @@ globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
     const made = new Array(rawObjs.length);
     for (let i = 0; i < rawObjs.length; i++) {
       const o = rawObjs[i];
-      if (o.$t === "date") made[i] = new Date(o.v);
+      // Older v1 records stored invalid timestamps as JSON null.
+      if (o.$t === "date") made[i] = new Date(o.v === null ? NaN : rev(o.v));
       else if (o.$t === "re") made[i] = new RegExp(o.s, o.f);
       else if (o.$t === "view") continue;
       else if (o.$t === "u8") made[i] = base64ToBytes(o.v);

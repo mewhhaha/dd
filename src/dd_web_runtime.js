@@ -700,6 +700,14 @@
     stopImmediatePropagation() {}
   }
 
+  function invokeListener(target, fn, event) {
+    try { fn.call(target, event); }
+    catch (error) {
+      // Reporting a listener failure must also leave later listeners runnable.
+      try { console.error("Uncaught event listener exception", error); } catch {}
+    }
+  }
+
   class EventTarget {
     constructor() { this._listeners = new Map(); }
     addEventListener(type, fn, opts) {
@@ -722,7 +730,7 @@
       const list = (this._listeners.get(event.type) || []).slice();
       for (const item of list) {
         if (item.once) this.removeEventListener(event.type, item.fn);
-        item.fn.call(this, event);
+        invokeListener(this, item.fn, event);
       }
       return !event.defaultPrevented;
     }
@@ -753,7 +761,7 @@
       this.aborted = true;
       this.reason = reason !== undefined ? reason : new DOMException("The operation was aborted.", "AbortError");
       const ev = new Event("abort");
-      if (typeof this.onabort === "function") this.onabort(ev);
+      if (typeof this.onabort === "function") invokeListener(this, this.onabort, ev);
       this.dispatchEvent(ev);
     }
   }
@@ -886,7 +894,9 @@
       });
       // A caller can observe an operation failure without reading writer.closed.
       this._closed.catch(() => {});
+      this._abortController = new AbortController();
       this._controller = {
+        signal: this._abortController.signal,
         error: reason => {
           if (this._errored) return;
           this._errored = true;
@@ -903,9 +913,13 @@
     _queue(method, value) {
       if (this._closing) return Promise.reject(new TypeError("Stream is closing or closed"));
       if (method !== "write") this._closing = true;
-      // The queue belongs to the stream, even across a writer handoff.
-      const op = this._tail.then(async () => {
-        if (this._errored) throw this._error;
+      // Notify a blocked sink now. Its abort cleanup still follows the
+      // in-flight write, even if the notification makes that write reject.
+      const aborting = method === "abort";
+      if (aborting) this._abortController.abort(value);
+      const previous = aborting ? this._tail.catch(() => {}) : this._tail;
+      const op = previous.then(async () => {
+        if (this._errored && !aborting) throw this._error;
         const fn = this._sink[method];
         if (typeof fn === "function") {
           if (method === "write") await fn.call(this._sink, value, this._controller);
@@ -941,18 +955,38 @@
 
   class TransformStream {
     constructor(transformer = {}) {
-      let readable;
-      this.readable = new ReadableStream({ start(c) { readable = c; } });
-      let writable;
+      let readable, writable, resume, failure;
+      // Writes are serialized, so at most one transform waits for a read.
+      function wake() {
+        if (resume) resume();
+        resume = undefined;
+      }
+      function fail(reason) {
+        if (failure) return;
+        failure = { reason };
+        readable.error(reason);
+        writable.error(reason);
+        wake();
+      }
+      const output = new ReadableStream({
+        start(c) { readable = c; },
+        pull: wake,
+        cancel: fail,
+      });
+      this.readable = output;
       const ctrl = {
-        get desiredSize() { return readable.desiredSize; },
+        get desiredSize() {
+          if (output._errored) return null;
+          return output._closed ? 0 : 0 - output._queue.length;
+        },
         enqueue(chunk) { readable.enqueue(chunk); },
-        close() { readable.close(); },
-        error(reason) { readable.error(reason); writable.error(reason); },
+        close() { readable.close(); wake(); },
+        error: fail,
       };
       this.writable = new WritableStream({
         start(controller) {
           writable = controller;
+          controller.signal.addEventListener("abort", () => fail(controller.signal.reason), {once: true});
           if (typeof transformer.start === "function") {
             return Promise.resolve(transformer.start(ctrl)).catch(error => {
               ctrl.error(error);
@@ -962,6 +996,13 @@
         },
         async write(chunk) {
           try {
+            // The default readable high water mark is zero. A filter may
+            // consume several writes for one read, or enqueue several chunks.
+            while (!output._waiters.length) {
+              if (failure) throw failure.reason;
+              if (output._closeRequested) throw new TypeError("Stream is closed");
+              await new Promise(resolve => { resume = resolve; });
+            }
             if (typeof transformer.transform === "function") await transformer.transform(chunk, ctrl);
             else ctrl.enqueue(chunk);
           } catch (error) { ctrl.error(error); throw error; }
@@ -972,7 +1013,6 @@
             readable.close();
           } catch (error) { ctrl.error(error); throw error; }
         },
-        abort(e) { readable.error(e); },
       });
     }
   }
