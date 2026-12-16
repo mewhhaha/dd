@@ -16,22 +16,29 @@ void dd_guest_interrupt(int64_t lane, int64_t expired) {
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 __asm__(".pushsection .rodata\n.balign 16\ndd_guest_begin:\n"
         ".incbin \"" DD_GUEST "\"\ndd_guest_end:\n.popsection");
 extern const unsigned char dd_guest_begin[], dd_guest_end[];
-static int64_t (*dispatch)(int64_t, int64_t, uint64_t, uint64_t, void *, size_t);
+// A wtime cdylib serializes entry. Give each opted-in executor an
+// independent mapping. A handle always calls back into its own mapping.
+typedef int64_t (*Dispatch)(int64_t, int64_t, uint64_t, uint64_t, void *, size_t);
+typedef struct {
+    Dispatch dispatch;
+    int64_t guest;
+} Guest;
+static Dispatch runtimes[8];
 static void *(*host_error)(const char *);
-static pthread_once_t once = PTHREAD_ONCE_INIT;
 // Module references are acquired on the event loop and can be dropped
 // by any lane. Serialize retain/release independently of guest execution.
 static pthread_mutex_t lifetime = PTHREAD_MUTEX_INITIALIZER;
 
-static void load_guest(void) {
+static Dispatch load_guest(void) {
     int fd = memfd_create("dd-wtime", MFD_CLOEXEC);
-    if (fd < 0) return;
+    if (fd < 0) return NULL;
     size_t size = (uintptr_t)dd_guest_end - (uintptr_t)dd_guest_begin;
     for (size_t pos = 0; pos < size;) {
         ssize_t n = write(fd, dd_guest_begin + pos, size - pos);
@@ -42,10 +49,17 @@ static void load_guest(void) {
     char path[64];
     snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
     void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (lib) host_error = dlsym(lib, "wtime_error_new");
-    if (host_error) dispatch = dlsym(lib, "dd_dispatch");
+    if (lib) {
+        if (!host_error) host_error = dlsym(lib, "wtime_error_new");
+        Dispatch dispatch = dlsym(lib, "dd_dispatch");
+        // dlopen caches path names. Keep the descriptor open so another
+        // executor cannot reuse this /proc path for a different mapping.
+        if (dispatch && host_error) return dispatch;
+        dlclose(lib);
+    }
 done:
     close(fd);
+    return NULL;
 }
 
 // wtime requires a non-null function when checking an import's signature.
@@ -55,14 +69,24 @@ static void *unexpected_import(void *ctx, void *p, size_t np, void *r, size_t nr
 }
 #endif
 
-int64_t dd_guest_open(int64_t peer, uint64_t tag, Bytes wasm) {
+int64_t dd_guest_open(int64_t peer, uint64_t tag, Bytes wasm, int64_t core) {
 #ifdef DD_GUEST
-    pthread_once(&once, load_guest);
-    if (!dispatch) return 0;
+    if ((uint64_t)core >= 8) return 0;
+    Guest *parent = (Guest *)peer;
+    Guest *h = malloc(sizeof *h);
+    if (!h) return 0;
     pthread_mutex_lock(&lifetime);
-    int64_t h = dispatch(peer, 0, tag, (uintptr_t)unexpected_import, wasm.ptr, wasm.len);
+    if (!runtimes[core]) runtimes[core] = load_guest();
+    h->dispatch = runtimes[core];
+    h->guest = 0;
+    if (h->dispatch) {
+        int op = parent && parent->dispatch != h->dispatch ? 14 : 0;
+        h->guest = h->dispatch(parent ? parent->guest : 0, op, tag,
+                               (uintptr_t)unexpected_import, wasm.ptr, wasm.len);
+    }
     pthread_mutex_unlock(&lifetime);
-    return h;
+    if (h->guest) return (int64_t)h;
+    free(h);
 #endif
     return 0;
 }
@@ -70,16 +94,19 @@ int64_t dd_guest_open(int64_t peer, uint64_t tag, Bytes wasm) {
 void dd_guest_close(int64_t handle) {
 #ifdef DD_GUEST
     if (!handle) return;
+    Guest *h = (Guest *)handle;
     pthread_mutex_lock(&lifetime);
-    dispatch(handle, 1, 0, 0, NULL, 0);
+    h->dispatch(h->guest, 1, 0, 0, NULL, 0);
     pthread_mutex_unlock(&lifetime);
+    free(h);
 #endif
 }
 
 int64_t dd_guest_reset(int64_t h, int64_t lane, uint64_t fuel, uint64_t pages) {
 #ifdef DD_GUEST
     void *word = (uint64_t)lane < 8 ? (void *)&interrupts[lane] : NULL;
-    return dispatch(h, 2, fuel, pages, word, 0);
+    Guest *g = (Guest *)h;
+    return g->dispatch(g->guest, 2, fuel, pages, word, 0);
 #else
     return -1;
 #endif
@@ -87,7 +114,8 @@ int64_t dd_guest_reset(int64_t h, int64_t lane, uint64_t fuel, uint64_t pages) {
 
 int64_t dd_guest_bytes(int64_t h, int64_t op, uint64_t offset, Bytes bytes) {
 #ifdef DD_GUEST
-    return dispatch(h, op, offset, 0, bytes.ptr, bytes.len);
+    Guest *g = (Guest *)h;
+    return g->dispatch(g->guest, op, offset, 0, bytes.ptr, bytes.len);
 #else
     return -1;
 #endif
@@ -95,7 +123,8 @@ int64_t dd_guest_bytes(int64_t h, int64_t op, uint64_t offset, Bytes bytes) {
 
 int64_t dd_guest_step(int64_t h, int64_t op, uint64_t a, uint64_t b, Bytes words) {
 #ifdef DD_GUEST
-    return dispatch(h, op, a, b, words.ptr, words.len * sizeof(uint64_t));
+    Guest *g = (Guest *)h;
+    return g->dispatch(g->guest, op, a, b, words.ptr, words.len * sizeof(uint64_t));
 #else
     return -1;
 #endif

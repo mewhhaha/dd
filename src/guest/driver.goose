@@ -76,7 +76,7 @@ fn dd_engine() -> u64 {
     return eng;
 }
 
-fn dd_open(peer: u64, tag: u64, cb: u64, data: u64, len: u64) -> i64 {
+fn dd_open(peer: u64, image: u64, tag: u64, cb: u64, data: u64, len: u64) -> i64 {
     let eng = if peer != 0 { load(peer+D_ENGINE) } else { dd_engine() };
     if eng == 0 { return 0; }
     if peer != 0 { retain_engine(eng); }
@@ -94,7 +94,11 @@ fn dd_open(peer: u64, tag: u64, cb: u64, data: u64, len: u64) -> i64 {
         dd_close(h);
         return 0;
     }
-    let mod = if peer != 0 { load(peer+D_MODULE) } else { wtime_module_new(eng,data,len,0) };
+    // Only the immutable machine image crosses library boundaries. The
+    // originating template is retained under the host lifetime lock.
+    let mod = if peer != 0 { load(peer+D_MODULE) } else if image != 0 {
+        wtime_module_deserialize(eng,load(image+IMAGE),load(image+IMAGE_SIZE),0)
+    } else { wtime_module_new(eng,data,len,0) };
     if peer != 0 { retain_module(mod); }
     if mod == 0 { dd_close(h); return 0; }
     save(h+D_MODULE,mod);
@@ -139,13 +143,15 @@ fn dd_enter(h: u64, slot: u64, f: u64, words: u64, resume: u64) -> i64 {
         return 0;
     }
     if status == -3 && load(f+272) == 5 && load(f+280) == load(h+D_TAG) {
-        var header: u8[>..] = [];
-        header.resize(wwasi::CTX+152,0);
-        copy_in(f,header);
-        let parked = wwasi::fiber_park(header);
-        var payload: u8[>..] = [];
-        if !wwasi::fiber_data(parked,payload) || payload.len < 64 { return 1; }
-        copy_out(words+8,payload[8..64]);
+        // Read the seven bridge arguments in place. Apply fiber_data's
+        // full payload bounds before skipping the continuation handle.
+        let payload = load(f+488);
+        let count = load(f+496);
+        let floor = load(f+(wwasi::CTX as u64)+40);
+        let top = load(f+288);
+        if count < 8 || count > 8192 || payload < floor || payload > top ||
+            top-payload < count*8 { return 1; }
+        native_copy(words+8,payload+8,56);
         save(h+D_RESUME,guest::BRIDGE as u64);
         return 0;
     }
@@ -230,7 +236,8 @@ fn dd_start(h: u64, f: u64, name: const u8[:], np: u64, a: u64, b: u64, fuel: u6
 }
 
 export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i64 {
-    if op == guest::OPEN { return dd_open(h,a,b,data,len); }
+    if op == guest::OPEN { return dd_open(h,0,a,b,data,len); }
+    if op == guest::OPEN_IMAGE { return dd_open(0,load(h+D_MODULE),a,b,0,0); }
     if op == guest::CLOSE { dd_close(h); return 0; }
     if op == guest::RESET { return dd_reset(h,a,b,data); }
     let slot = load(load(h+D_INSTANCE)+8);

@@ -42,6 +42,8 @@ def request(port, path, *, worker=None, payload=None, method=None):
 # These distinct keys share a shard for parallel.STATE. They let us verify
 # every result independently after a grouped commit and a hard restart.
 KEYS = ["0", "29", "66", "85", "129", "146", "157", "212"]
+# parallel.ROOMS on the same shard as parallel.STATE key 0.
+ROOM_KEYS = ["57", "86", "118", "122", "126", "165", "172"]
 PARALLEL = """
 let busy = false;
 export default {
@@ -50,6 +52,15 @@ export default {
     busy = true;
     try {
       const key = req.headers.get("x-key");
+      if (req.url.endsWith("/group")) {
+        const room = env.ROOMS.get(key);
+        if (req.method === "GET") return Response.json(await room.read(tx => tx.get("owner")));
+        return Response.json(await room.atomic(tx => {
+          if (tx.get("owner")) throw new Error("duplicate mutation");
+          tx.put("owner", key);
+          return key;
+        }));
+      }
       if (req.url.endsWith("/increment")) {
         const value = await env.ROOMS.get("shared").atomic(tx => {
           const n = (tx.get("count") ?? 0) + 1;
@@ -121,6 +132,44 @@ def parallel_round(directory, public, private, method, present):
         counters = metrics(private)
         assert counters["dd_kv_group_commits"] > before, counters
         assert counters["dd_scriptw_parallel_requests"] > 1, counters
+
+
+def grouped_memory(public, private, directory, write):
+    with ExitStack() as stack:
+        def send(key, method, path):
+            client = stack.enter_context(closing(http.client.HTTPConnection(
+                "127.0.0.1", public, timeout=5)))
+            client.request(method, path, headers={"Host": "parallel.example.com",
+                                                  "X-Key": key, "X-Value": "value-0"})
+            return client
+
+        if write:
+            # Queue the snapshots behind one stalled write. This makes the
+            # independent commits arrive together even on a fast filesystem.
+            before = metrics(private)["dd_memory_group_commits"]
+            waiting = directory / "sync-waiting"
+            (directory / "hold-sync").touch()
+            writer = send("0", "GET", "/set")
+            deadline = time.monotonic() + 5
+            while not waiting.exists():
+                assert time.monotonic() < deadline, "writer did not reach sync"
+                time.sleep(0.001)
+            try:
+                clients = [send(key, "PUT", "/group") for key in ROOM_KEYS]
+                while metrics(private)["dd_memory_pending"] != len(clients):
+                    assert time.monotonic() < deadline, "snapshots did not reach the shard"
+                    time.sleep(0.001)
+            finally:
+                waiting.unlink()
+            assert json.loads(writer.getresponse().read()) == {"value": "value-0"}
+        else:
+            clients = [send(key, "GET", "/group") for key in ROOM_KEYS]
+        for key, client in zip(ROOM_KEYS, clients):
+            reply = client.getresponse()
+            body = reply.read()
+            assert reply.status == 200 and json.loads(body) == key, (key, body)
+        if write:
+            assert metrics(private)["dd_memory_group_commits"] > before
 
 
 def blocked_commit(public, directory):
@@ -313,7 +362,10 @@ export default {
                         parallel_round(directory, public_port, private_port, "PUT", True)
                         if sync_env:
                             blocked_commit(public_port, Path(directory))
+                            grouped_memory(public_port, private_port, Path(directory), True)
                     elif generation == 1:
+                        if sync_env:
+                            grouped_memory(public_port, private_port, Path(directory), False)
                         parallel_round(directory, public_port, private_port, "GET", True)
                         parallel_round(directory, public_port, private_port, "DELETE", False)
                     elif generation == 2:

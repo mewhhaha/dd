@@ -60,6 +60,37 @@ fn check_memory_revision() -> bool {
     return reply.len == 0;
 }
 
+// Exercise a stale revision and a constraint failure after a row has
+// already been written. Neither can consume a version or undo its peers.
+fn check_memory_group() -> bool {
+    let shard = state_shard_index("parallel", "ROOMS", "57");
+    let db = ensure_state_shard(store, shard);
+    if db < 0 { return false; }
+    let floor = store.shard_versions[shard];
+    if dd_db_exec(db, "CREATE TEMP TRIGGER reject_item BEFORE INSERT ON memory_meta WHEN NEW.entity_key = '118' BEGIN SELECT RAISE(ABORT, 'reject'); END", "") < 0 { return false; }
+    var job = SqlJob { db: db, token: shard, write: true, floor: floor, group_count: 4, batch: [], .. };
+    let command = "c{\"ops\":[{\"op\":\"put\",\"k\":\"n\",\"v\":\"1\"}],\"idem_key\":\"id\",\"idem_result\":\"ok\"}";
+    for entity in ["57", "86", "118", "122"] {
+        var args: u8[>..] = [];
+        args.append("ROOMS");
+        args.append(entity);
+        args.append(command);
+        add_memory_commit(job.batch, "parallel", args, 5, 5 + entity.len, if entity == "86" { 99 } else { 0 });
+    }
+    var rows: u8[>..] = [];
+    var result = MemoryResult {};
+    if dd_db_exec(db, "BEGIN IMMEDIATE", "") < 0 || !apply_memory_group(job, result, rows)
+        || dd_db_exec(db, "COMMIT", "") < 0 { return false; }
+    if result.committed != 2 || result.floor != floor + 2 || rows.len != 20
+        || get_u32_le(rows, 6) != 0xffffffff || get_u32_le(rows, 10) != 0xffffffff { return false; }
+    var params = SqlParams {};
+    var res = SqlResult {};
+    return memory_version(db, "parallel", "ROOMS", "57") == floor + 1
+        && memory_version(db, "parallel", "ROOMS", "122") == floor + 2
+        && sql_query(db, "SELECT COUNT(*) FROM memory_state WHERE worker = 'parallel'", params, res)
+        && sql_cell_i64(res, 0, 0) == 2;
+}
+
 fn benchmark() -> bool {
     if !storage_init(store, "", true) { return false; }
     if !state_kv_put(store, "worker", "STORE", "key", VALUE, "text") { return false; }
@@ -126,7 +157,7 @@ fn benchmark() -> bool {
 }
 
 fn main() {
-    let ok = benchmark() && check_memory_revision();
+    let ok = benchmark() && check_memory_revision() && check_memory_group();
     storage_close(store);
     if !ok {
         write_stderr("Storage value or version check failed\n");

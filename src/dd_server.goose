@@ -63,6 +63,15 @@ fn parse_server_args() -> bool {
         let n, valid = parse_i64_decimal(threads[..]);
         if valid && n >= 1 && n <= SCRIPTW_SLOTS { g_srv.script_threads = n; }
     }
+    var cores: u8[>..] = [];
+    if env("DD_SCRIPTW_CORES", cores) {
+        let n, valid = parse_i64_decimal(cores[..]);
+        if valid && n >= 1 && n <= SCRIPTW_SLOTS {
+            g_srv.script_threads = n;
+            script_pin = 1;
+        }
+    }
+    script_core_count = g_srv.script_threads;
     var idle: u8[>..] = [];
     if env("DD_SCRIPTW_IDLE_MS", idle) {
         let n, valid = parse_i64_decimal(idle[..]);
@@ -209,15 +218,23 @@ fn write_metrics_text(out: u8[>..]&) {
     out.append("\n# HELP dd_state_committed_commands Committed SQLite state commands.\n# TYPE dd_state_committed_commands counter\ndd_state_committed_commands ");
     format_int(out, g_storage.committed_commands);
     var pending: i64 = 0;
+    var memory_pending: i64 = 0;
     for job in g_fetch.jobs {
+        if (job.state == FETCH_WAIT || job.state == FETCH_IO) && job.op == 4 {
+            memory_pending += 1;
+        }
         if (job.state == FETCH_WAIT || job.state == FETCH_IO) && (job.op == 2 || job.op == 3) {
             pending += 1;
         }
     }
     out.append("\n# HELP dd_kv_pending_writes Scriptw mutations queued or awaiting a commit.\n# TYPE dd_kv_pending_writes gauge\ndd_kv_pending_writes ");
     format_int(out, pending);
+    out.append("\n# TYPE dd_memory_pending gauge\ndd_memory_pending ");
+    format_int(out, memory_pending);
     out.append("\n# TYPE dd_kv_group_commits counter\ndd_kv_group_commits ");
     format_int(out, g_storage.group_commits);
+    out.append("\n# TYPE dd_memory_group_commits counter\ndd_memory_group_commits ");
+    format_int(out, g_storage.memory_group_commits);
     out.append("\n# TYPE dd_scriptw_parallel_requests counter\ndd_scriptw_parallel_requests ");
     format_int(out, g_fetch.parallel_requests);
     out.append("\n# TYPE dd_scriptw_reused_results counter\ndd_scriptw_reused_results ");

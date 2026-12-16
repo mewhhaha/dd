@@ -24,6 +24,8 @@ The runner deploys the same workers to the release's default JS runtime and to G
 
 Use `--memory --pause-ms 3 --connections 1` for [single-key Memory access](memory.js). The runner seeds 96 values of 256 characters and a counter in the same entity. It measures `read` and `atomic` against the counter, checks every result and reads the final count back. The counter sorts after the initial page, so this workload measures whether a single-key lookup avoids fetching unrelated rows. Set `DD_SCRIPTW_MEMO=0` to measure the SQLite lookup on every read. Each build uses an independent entity and every request carries a unique ID.
 
+Use `--memory-groups --connections 8 --pause-ms 15 --rounds 6 --writes 4` to send 24 paced waves of [independent increments](memory-groups.js). The eight entities share a Goose shard. Each sample covers the entire wave, from sending the first request to checking the last response. CPU time is also per wave. The runner reads the final count of each entity back. The measured builds may group different numbers of writes per transaction.
+
 To measure the first Hono request after idle expiry, add `DD_SCRIPTW_IDLE_MS=150` to the environment for the cart comparison below and use `--pause-ms 300 --requests 1`. The pause gives the instance time to expire between requests. The compiled module may remain cached.
 
 The standard workload repeats identical requests. Warm Scriptw instances execute every fetch. Set `DD_SCRIPTW_IDLE_MS=0` to measure isolated snapshots with deterministic result reuse, including the computation around a write. Every write still waits for a durable commit. Use the same command with these options to separate the effects.

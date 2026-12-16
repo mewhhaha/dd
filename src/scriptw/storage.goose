@@ -50,3 +50,43 @@ fn read_local_row(row: const StorageRow&, query: const u8[:], binding_len: i64,
     reply.append(row.bytes[row.query_len..]);
     return true;
 }
+
+// Keep a small working set under the original 16 KiB KV budget.
+// One slot alone misses on every alternating read. Clear the arena as a
+// unit when full, so invalidating a deployment never retains an old index.
+struct KvEntry {
+    token: StorageToken = StorageToken {},
+    start: i64 = 0, split: i64 = 0, end: i64 = 0,
+    binding_len: i64 = 0,
+}
+struct KvRows {
+    entries: KvEntry[8] = [KvEntry {}; 8],
+    count: i64 = 0,
+    bytes: u8[>..] = [],
+}
+
+fn remember_kv(rows: KvRows&, token: StorageToken, query: const u8[:],
+    binding_len: i64, value: const u8[:]) {
+    let size = query.len + value.len;
+    if token.observer < 0 || size > 16384 { return; }
+    if rows.count == 8 || rows.bytes.len + size > 16384 {
+        rows.count = 0;
+        rows.bytes.clear();
+    }
+    let start = rows.bytes.len;
+    rows.entries[rows.count] = KvEntry { token, start, start + query.len, start + size, binding_len };
+    rows.count += 1;
+    rows.bytes.append(query);
+    rows.bytes.append(value);
+}
+
+fn read_local_kv(rows: const KvRows&, query: const u8[:], binding_len: i64, reply: u8[>..]&) -> bool {
+    for i in rows.count {
+        let row = rows.entries[rows.count - i - 1];
+        if row.binding_len != binding_len || rows.bytes[row.start..row.split] != query { continue; }
+        if sql_version(row.token.observer) != row.token.version { return false; }
+        reply.append(rows.bytes[row.split..row.end]);
+        return true;
+    }
+    return false;
+}

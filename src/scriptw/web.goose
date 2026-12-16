@@ -352,12 +352,18 @@ fn emit_messages(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, web: cons
     w_end(b);
 }
 
-// Suspend with an operation and three string slices in locals 12..14.
-// The binding is a compiler-owned static string. Local 9 receives the
-// status or byte count when the host resumes this invocation.
+// Binding bytes live in the static data segment. Emit their address and
+// size directly and unpack only the two dynamic JS arguments.
+fn web_binding(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, i: i64) {
+    let atom = m.dd_bindings[i];
+    w_i32_const(b, rt_static_str_atom(wm, rt, m, atom) + 8); w_local_set(b, 8);
+    w_i32_const(b, model_atom_bytes(m, atom).len); w_local_set(b, 9);
+}
+
 fn web_suspend(b: u8[>..]&, rt: const RtPlan&) {
     w_local_get(b, 7);
-    for i in 3 {
+    w_local_get(b, 8); w_local_get(b, 9);
+    for i in 1..3 {
         w_local_get(b, 12 + i); w_i32_wrap_i64(b); w_local_tee(b, 8);
         w_i32_const(b, 8); w_i32_add(b);
         w_local_get(b, 8); w_i32_load(b, 0);
@@ -367,9 +373,13 @@ fn web_suspend(b: u8[>..]&, rt: const RtPlan&) {
 
 fn web_reply(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
     w_local_get(b, 9); w_if(b, WT_I64);
-        w_local_get(b, 9); w_call(b, rt.fn_alloc); w_local_tee(b, 8);
+        // Fill the final Scriptw string directly, including its length.
+        w_local_get(b, 9); w_i32_const(b, 8); w_i32_add(b);
+        w_call(b, rt.fn_alloc); w_local_tee(b, 8);
+        w_local_get(b, 9); w_i32_store(b, 0);
+        w_local_get(b, 8); w_i32_const(b, 8); w_i32_add(b);
         w_local_get(b, 9); w_call(b, rt.imp_dd_bridge_read);
-        w_local_get(b, 8); w_local_get(b, 9); w_call(b, rt.fn_str_alloc);
+        w_local_get(b, 8); w_i64_extend_i32_u(b); w_i64_const(b, TAG_STR); w_i64_or(b);
     w_else(b); w_push_static_str(b, wm, rt, m, ""); w_end(b);
 }
 
@@ -380,7 +390,7 @@ fn emit_web_memory(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
     for i in m.dd_bindings.len {
         if !m.dd_memory[i] { continue; }
         w_bi_case(b, WEB_STORAGE + i * 3);
-            w_push_static_str_atom(b, wm, rt, m, m.dd_bindings[i]); w_local_set(b, 12);
+            web_binding(b, wm, rt, m, i);
             w_bi_arg(b, 0); w_call(b, rt.fn_to_str); w_local_set(b, 13);
             w_bi_arg(b, 1); w_call(b, rt.fn_to_str); w_local_set(b, 14);
             w_i32_const(b, 4); w_local_set(b, 7);
@@ -400,7 +410,7 @@ fn emit_web_kv(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
         if m.dd_memory[i] { continue; }
         w_local_get(b, 6); w_i32_const(b, i); w_i32_eq(b);
         w_if(b, WT_VOID);
-            w_push_static_str_atom(b, wm, rt, m, m.dd_bindings[i]); w_local_set(b, 12);
+            web_binding(b, wm, rt, m, i);
         w_end(b);
     }
     w_bi_arg(b, 0); w_call(b, rt.fn_to_str); w_local_set(b, 13);

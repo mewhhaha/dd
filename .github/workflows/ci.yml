@@ -49,7 +49,7 @@ jobs:
           ./build.sh scriptw-preview
           DD_SCRIPTW_NATIVE=required python3 tests/e2e.py --server out/dd_server_scriptw --scriptw-preview
       - name: Run 5-generation SIGKILL durable state crash-recovery verification
-        run: DD_SCRIPTW_NATIVE=required python3 scripts/verify-durable-state.py --server out/dd_server
+        run: DD_SCRIPTW_CORES=2 DD_SCRIPTW_NATIVE=required python3 scripts/verify-durable-state.py --server out/dd_server
       - name: Run dd-vite dev runtime transport, streaming, WebSocket, and chat tests
         run: node scripts/check-dd-dev-transport.mjs
       - name: Run runtime client and JS package checks

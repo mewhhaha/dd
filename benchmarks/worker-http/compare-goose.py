@@ -121,6 +121,27 @@ class Memory:
             raise ValueError(f"{path} expected {expected!r}, got {response.status}, {body[:160]!r}")
 
 
+class MemoryGroup:
+    """Time one wave, checking every response and the final durable counts."""
+
+    # Same shard for cart.EXAMPLE_MEMORY on Goose.
+    keys = ("81", "103", "143", "182", "214", "299", "300", "312")
+
+    def __init__(self):
+        self.counter = 0
+
+    def fetch(self, clients, method="POST"):
+        if method == "POST":
+            self.counter += 1
+        for key, client in zip(self.keys, clients):
+            client.request(method, "/group", headers={"Host": "cart.example.com", "X-Key": key})
+        for key, client in zip(self.keys, clients):
+            response = client.getresponse()
+            body = response.read()
+            if response.status != 200 or body != f"{key}:{self.counter}".encode():
+                raise ValueError(f"group {key} at {self.counter} returned {response.status}, {body[:160]!r}")
+
+
 class Cart:
     """One shopper per server. Verify that every request committed exactly once."""
 
@@ -166,13 +187,19 @@ def main():
     parser.add_argument("--distinct-keys", action="store_true",
                         help="run KV routes with one key on a separate Goose shard per connection")
     stateful = parser.add_mutually_exclusive_group()
+    stateful.add_argument("--memory-groups", action="store_true",
+                          help="pace waves of 2–8 same-shard increments and report time per wave")
     stateful.add_argument("--memory", action="store_true", help="paced single-key reads and increments in a 97-key entity")
     stateful.add_argument("--hono-worker", type=Path, help="bundled examples/vite-hono worker for a paced cart comparison")
     args = parser.parse_args()
     worker = WORKER.with_name("memory.js") if args.memory else args.hono_worker
+    if args.memory_groups:
+        worker = WORKER.with_name("memory-groups.js")
+        if not 2 <= args.connections <= len(MemoryGroup.keys):
+            parser.error("--memory-groups requires 2–8 connections")
     if worker and (args.pause_ms <= 0 or args.distinct_keys):
         parser.error("stateful comparisons require --pause-ms and its own fixed bindings")
-    if args.pause_ms < 0 or (args.pause_ms and args.connections != 1):
+    if args.pause_ms < 0 or (args.pause_ms and args.connections != 1 and not args.memory_groups):
         parser.error("paced measurements require one connection and a positive pause")
     if args.distinct_keys and (args.connections > len(KEYS) or args.writes < args.connections):
         parser.error("distinct keys require at most eight connections and at least one write per connection")
@@ -183,10 +210,15 @@ def main():
     if args.previous_goose:
         builds.append(("previous", args.previous_goose, args.cli, not args.default_runtime))
 
+    groups = {name: MemoryGroup() for name, *_ in builds} if args.memory_groups else {}
     memories = {name: Memory() for name, *_ in builds} if args.memory else {}
     carts = {name: Cart() for name, *_ in builds} if args.hono_worker else {}
 
     def run(name, clients, path, expected, count):
+        if groups:
+            for _ in range(count):
+                groups[name].fetch(clients)
+            return
         if memories:
             for _ in range(count):
                 memories[name].fetch(clients[0], path)
@@ -205,6 +237,8 @@ def main():
                      for name, _, _ in servers}
         keys = args.connections if args.distinct_keys else 1
         routes = ["/read", "/write"] if args.distinct_keys else [*EXPECTED, "/read", "/write"]
+        if groups:
+            routes = ["/group"]
         if carts:
             routes = ["/api/cart"]
         if memories:
@@ -213,11 +247,11 @@ def main():
                 for batch in range(12):
                     memories[name].fetch(conn[0], f"/seed/{batch}")
         for route in routes:
-            n = args.writes if route in ("/write", "/increment") else args.requests
+            n = args.writes if route in ("/write", "/increment", "/group") else args.requests
             samples = {name: [] for name, *_ in servers}
             durations = {name: [] for name, *_ in servers}
             for name, conn, _ in servers:
-                if carts or memories:
+                if carts or memories or groups:
                     run(name, conn, route, None, 5)
                     continue
                 run(name, conn, "/a", b"a" * 32, keys)
@@ -243,6 +277,9 @@ def main():
                     if route == "/write":
                         run(name, conn, "/read", body, keys)
                     samples[name].append((n * 1e9 / elapsed, used / n / 1000))
+            if groups:
+                for name, conn, _ in servers:
+                    groups[name].fetch(conn, "GET")
             if route == "/increment":
                 for name, conn, _ in servers:
                     memories[name].fetch(conn[0], "/point")
@@ -251,6 +288,7 @@ def main():
                 if args.pause_ms:
                     times = sorted(durations[name])
                     print(json.dumps(dict(route=route, build=name, count=len(times),
+                                          **({"wave_size": args.connections} if groups else {}),
                                           median_us=round(statistics.median(times), 2),
                                           p99_us=round(times[(99 * len(times) - 1) // 100], 2),
                                           cpu_us=round(statistics.median(costs), 2))), flush=True)

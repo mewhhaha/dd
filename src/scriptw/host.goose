@@ -1,5 +1,6 @@
-// Each lane owns its worker instance. A suspended job waits on the same inbox
-// for its storage reply. Only the server thread has access to worker bindings.
+// Native lanes on one executor share an inbox. A suspended guest retains
+// its continuation in the native handle and gives the executor back until
+// the server posts its reply. The interpreter and sync calls use private inboxes.
 import std;
 import scriptw.storage;
 import binary;
@@ -26,6 +27,7 @@ const SCRIPTW_RELEASE_READ: i64 = 8;
 const SYNC_LANE: i64 = 8;
 
 struct ScriptTask {
+    lane: i64 = 0,
     key: i64 = 0,
     status: i64 = 0,
     code_len: i64 = 0,
@@ -86,6 +88,39 @@ fn script_receive(lane: i64) -> ScriptTask {
     return m.task;
 }
 
+struct CoreInbox0 { task: ScriptTask }
+struct CoreInbox1 { task: ScriptTask }
+struct CoreInbox2 { task: ScriptTask }
+struct CoreInbox3 { task: ScriptTask }
+struct CoreInbox4 { task: ScriptTask }
+struct CoreInbox5 { task: ScriptTask }
+struct CoreInbox6 { task: ScriptTask }
+struct CoreInbox7 { task: ScriptTask }
+
+fn core_send(lane: i64, msg: const ScriptTask&) {
+    if lane == 0 { assert(qput(CoreInbox0 { copy(msg) })); return; }
+    if lane == 1 { assert(qput(CoreInbox1 { copy(msg) })); return; }
+    if lane == 2 { assert(qput(CoreInbox2 { copy(msg) })); return; }
+    if lane == 3 { assert(qput(CoreInbox3 { copy(msg) })); return; }
+    if lane == 4 { assert(qput(CoreInbox4 { copy(msg) })); return; }
+    if lane == 5 { assert(qput(CoreInbox5 { copy(msg) })); return; }
+    if lane == 6 { assert(qput(CoreInbox6 { copy(msg) })); return; }
+    if lane == 7 { assert(qput(CoreInbox7 { copy(msg) })); return; }
+    assert(false);
+}
+
+fn core_receive(lane: i64) -> ScriptTask {
+    if lane == 0 { let m = qget<CoreInbox0>(); return m.task; }
+    if lane == 1 { let m = qget<CoreInbox1>(); return m.task; }
+    if lane == 2 { let m = qget<CoreInbox2>(); return m.task; }
+    if lane == 3 { let m = qget<CoreInbox3>(); return m.task; }
+    if lane == 4 { let m = qget<CoreInbox4>(); return m.task; }
+    if lane == 5 { let m = qget<CoreInbox5>(); return m.task; }
+    if lane == 6 { let m = qget<CoreInbox6>(); return m.task; }
+    let m = qget<CoreInbox7>();
+    return m.task;
+}
+
 fn script_publish(lane: i64, op: i64, local_reads: i64, local_points: i64, transfer: StorageToken, a: const u8[:], b: const u8[:], c: const u8[:]) {
     var msg = ScriptResult { lane, op, a.len, b.len, local_reads, local_points, transfer, [] };
     msg.data.append(a);
@@ -102,14 +137,24 @@ fn script_publish(lane: i64, op: i64, local_reads: i64, local_points: i64, trans
 extern fn dd_guest_interrupt(lane: i64, expired: i64) = "dd_guest_interrupt";
 extern fn dd_guest_reset(h: i64, lane: i64, fuel: u64, pages: u64) -> i64 = "dd_guest_reset";
 extern fn dd_guest_close(handle: i64) = "dd_guest_close";
-extern fn dd_guest_open(peer: i64, tag: u64, wasm: const u8[:]) -> i64 = "dd_guest_open";
+extern fn dd_guest_open(peer: i64, tag: u64, wasm: const u8[:], core: i64) -> i64 = "dd_guest_open";
 extern fn dd_guest_read(h: i64, op: i64, pos: u64, dst: u8[:]) -> i64 = "dd_guest_bytes";
 extern fn dd_guest_write(h: i64, op: i64, pos: u64, src: const u8[:]) -> i64 = "dd_guest_bytes";
 extern fn dd_guest_step(h: i64, op: i64, a: u64, b: u64, words: u64[:]) -> i64 = "dd_guest_step";
 
 root struct ScriptIO {
+    budget: u64 = 0,
+    fuel: u64 = 0,
+    uses: i64 = 0,
+    warm: bool = false,
+    multiplex: bool = false,
+    waiting: bool = false,
+    pending_op: i64 = 0,
+    pending_binding: i64 = 0,
+    pending_end: i64 = 0,
+    pending: u8[>..] = [],
     native: i64 = 0,
-    kv: StorageRow = StorageRow {},
+    kv: KvRows = KvRows {},
     point: StorageRow = StorageRow {},
     pinned: bool = false,
     scheduled_read: bool = false,
@@ -308,7 +353,7 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
                 transfer = io.point.token;
             } else { return wrt::host_error("unexpected Memory read command"); }
             io.pinned = false;
-        } else if op == 1 && read_local_row(io.kv,buf[..],ends[0],ends[1],io.reply) {
+        } else if op == 1 && read_local_kv(io.kv,buf[..],ends[0],io.reply) {
             io.local_reads += 1;
             local = true;
         } else if first && read_local_row(io.point,buf[..],ends[0],ends[1],io.reply) {
@@ -319,6 +364,19 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
         if local {
             status = io.reply.len;
         } else {
+            if io.multiplex {
+                io.waiting = true;
+                io.pending_op = 0;
+                io.pending.clear();
+                if (op == 1 || first) && buf.len <= 16384 {
+                    io.pending_op = op;
+                    io.pending_binding = ends[0];
+                    io.pending_end = ends[1];
+                    io.pending.append(buf);
+                }
+                script_publish(lane,op,0,0,transfer,buf[..ends[0]],buf[ends[0]..ends[1]],buf[ends[1]..]);
+                return r;
+            }
             if lane != SYNC_LANE { executor::release(); }
             script_publish(lane,op,0,0,transfer,buf[..ends[0]],buf[ends[0]..ends[1]],buf[ends[1]..]);
             let reply = script_receive(lane);
@@ -327,7 +385,7 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
             if reply.key != 0 { return wrt::host_error("unexpected Scriptw reply"); }
             io.scheduled_read = lane != SYNC_LANE && reply.token.expected >= 0;
             if op == 1 {
-                remember_row(io.kv,reply.token,buf[..],ends[0],ends[1],reply.data);
+                remember_kv(io.kv,reply.token,buf[..],ends[0],reply.data);
             } else if first && reply.token.expected >= 0 {
                 remember_row(io.point,reply.token,buf[..],ends[0],ends[1],reply.data);
             }
@@ -362,9 +420,11 @@ fn script_failure(r: wrt::RunOutcome) -> wtype::Error {
 }
 
 fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data: const u8[:],
-    io: ScriptIO&, out: u8[>..]&, s: wrt::Store&, image: u32[>..]&, budget: u64&, warm: bool) -> wtype::Error {
+    io: ScriptIO&, out: u8[>..]&, s: wrt::Store&, image: u32[>..]&, budget: u64&, warm: bool, task: const ScriptTask&) -> wtype::Error {
+    let resume = io.waiting;
+    io.waiting = false;
     if executor::expired(io.deadline) { return wtype::err_new(wtype::ErrorKind.ResourceLimit, "Scriptw deadline exceeded"); }
-    var initialized = budget > 0;
+    var initialized = budget > 0 || resume;
     if !initialized {
         if io.native != 0 {
             s.fuel_remaining = eng.config.limits.fuel;
@@ -397,20 +457,36 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
                 budget = s.fuel_remaining;
             }
         }
-    } else {
+    } else if !resume {
         s.last_results.clear();
         s.fuel_remaining = budget;
     }
     if initialized {
-        let size: wtype::Value[>..] = [wtype::val_u32(data.len as! u32)];
-        let alloc = script_call(eng,s,io,"dd_alloc",size);
-        if alloc.kind != wrt::OutcomeKind.Returned { return script_failure(alloc); }
-        let ptr = wtype::val_as_u32(s.last_results[alloc.results_start]);
-        let wrote = script_write(s,io,ptr,data);
-        if !wtype::err_is_ok(wrote) { return wrote; }
-        let args: wtype::Value[>..] = [wtype::val_u32(ptr),size[0]];
-        var r = script_call(eng,s,io,"dd_fetch",args);
-        while r.kind == wrt::OutcomeKind.Suspended { r = script_resume(eng,s,io,lane,r); }
+        var r = wrt::RunOutcome {};
+        if resume {
+            io.scheduled_read = task.token.expected >= 0;
+            if io.pending_op == 1 {
+                remember_kv(io.kv,task.token,io.pending[..],io.pending_binding,task.data);
+            } else if io.pending_op == 4 && io.scheduled_read {
+                remember_row(io.point,task.token,io.pending[..],io.pending_binding,io.pending_end,task.data);
+            }
+            io.reply.append(task.data);
+            let status = if task.status == 0 { task.data.len } else { task.status };
+            r = script_native_call(s,io,guest::RESUME,status as! u32,0);
+        } else {
+            let size: wtype::Value[>..] = [wtype::val_u32(data.len as! u32)];
+            let alloc = script_call(eng,s,io,"dd_alloc",size);
+            if alloc.kind != wrt::OutcomeKind.Returned { return script_failure(alloc); }
+            let ptr = wtype::val_as_u32(s.last_results[alloc.results_start]);
+            let wrote = script_write(s,io,ptr,data);
+            if !wtype::err_is_ok(wrote) { return wrote; }
+            let args: wtype::Value[>..] = [wtype::val_u32(ptr),size[0]];
+            r = script_call(eng,s,io,"dd_fetch",args);
+        }
+        while r.kind == wrt::OutcomeKind.Suspended {
+            r = script_resume(eng,s,io,lane,r);
+            if io.waiting { return wtype::err_ok(); }
+        }
         if r.kind != wrt::OutcomeKind.Returned { return script_failure(r); }
         let packed = s.last_results[r.results_start].lo;
         if packed >> 32 != 0 && packed != 0xffffffffffffffff {
@@ -514,7 +590,7 @@ fn script_prepare(key: i64, bytes: const u8[:], err: u8[>..]&) -> bool {
         for ex in eng.pool.exports {
             if ex.kind == wtype::ExternalKind.Tag && wdec::mod_slice(eng.pool,ex.name) == "dd_bridge" {
                 tag = ex.index;
-                native = dd_guest_open(0,tag,bytes);
+                native = dd_guest_open(0,tag,bytes,0);
                 break;
             }
         }
@@ -532,7 +608,10 @@ fn script_load(msg: ScriptTask&, resident: bool) -> bool {
         script_cache.tick += 1;
         script_cache.modules[i].used = script_cache.tick;
         if resident { return true; }
-        if entry.native != 0 { msg.native = dd_guest_open(entry.native,entry.tag,""); }
+        if entry.native != 0 {
+            let core = if script_pin == 0 || msg.lane == SYNC_LANE { 0 } else { msg.lane % script_core_count };
+            msg.native = dd_guest_open(entry.native,entry.tag,"",core);
+        }
         if msg.native == 0 {
             msg.data.append(script_cache.bytes[entry.start..entry.start+entry.size]);
             msg.code_len = entry.size;
@@ -541,6 +620,119 @@ fn script_load(msg: ScriptTask&, resident: bool) -> bool {
         return true;
     }
     return false;
+}
+
+fn start_turn(io: ScriptIO&, task: const ScriptTask&, out: u8[>..]&) {
+    io.deadline = task.deadline;
+    io.local_reads = 0;
+    io.local_points = 0;
+    io.scheduled_read = false;
+    io.clock = false;
+    io.repeatable = false;
+    io.logs.clear();
+    io.errors.clear();
+    io.reply.clear();
+    out.clear();
+}
+
+fn finish_turn(lane: i64, io: ScriptIO&, out: u8[>..]&, e: wtype::Error) {
+    // A trap or deadline can interrupt the guest before finally.
+    if io.pinned {
+        release_point(io.point.token.observer);
+        io.pinned = false;
+    }
+    var op: i64 = -2;
+    if !wtype::err_is_ok(e) {
+        op = -1;
+        if out.len == 0 { wtype::format_error(out,e); }
+    } else if lane != SYNC_LANE && io.repeatable {
+        op = 5;
+    }
+    if lane != SYNC_LANE { executor::release(); }
+    script_publish(lane,op,io.local_reads,io.local_points,StorageToken {},out[..],io.logs[..],io.errors[..]);
+}
+
+fn retire_native(io: ScriptIO&) {
+    io.budget = 0;
+    io.uses = 0;
+    io.kv.count = 0;
+    io.kv.bytes.clear();
+    io.point.token = StorageToken {};
+}
+
+// The Store here is scratch space for host calls. The Wasm stack, memory
+// and globals live in the lane's own guest. Save fuel at every suspension.
+fn native_turn(eng: wrt::Engine&, store: wrt::Store&, io: ScriptIO&, task: const ScriptTask&) {
+    if task.key == SCRIPTW_EVICT {
+        dd_guest_close(io.native);
+        io.native = 0;
+        retire_native(io);
+        return;
+    }
+    executor::acquire();
+    var out: u8[>..] = [];
+    var image: u32[>..] = [];
+    if task.key > 0 {
+        if task.native != 0 { io.native = task.native; }
+        io.warm = task.warm;
+        start_turn(io,task,out);
+    } else {
+        assert(io.waiting);
+        store.fuel_remaining = io.fuel;
+    }
+    let e = script_execute(eng,wrt::ModuleHandle {},task.lane,task.data[..],io,out,store,
+        image,io.budget,io.warm,task);
+    if io.waiting {
+        io.fuel = store.fuel_remaining;
+        executor::release();
+        return;
+    }
+    finish_turn(task.lane,io,out,e);
+    io.uses += 1;
+    if io.budget == 0 || io.uses >= 1024 || !wtype::err_is_ok(e) {
+        retire_native(io);
+    }
+}
+
+extern fn posix_pin_cpu(index: i64) -> i64 = "posix_pin_cpu";
+
+thread_fn script_core(core: i64, pin: i64) {
+    if pin != 0 { let _ = posix_pin_cpu(core); }
+    var pool = wdec::Module {};
+    var eng = wrt::Engine { pool: pool, .. };
+    var cfg = wtype::config_untrusted_worker();
+    cfg.features.stack_switching = true;
+    let _init = wrt::engine_init(eng,cfg);
+    var store = wrt::Store {};
+    // Goose root owners have independent resizable fields and must be locals.
+    var lane0 = ScriptIO { multiplex: true, .. };
+    var lane1 = ScriptIO { multiplex: true, .. };
+    var lane2 = ScriptIO { multiplex: true, .. };
+    var lane3 = ScriptIO { multiplex: true, .. };
+    var lane4 = ScriptIO { multiplex: true, .. };
+    var lane5 = ScriptIO { multiplex: true, .. };
+    var lane6 = ScriptIO { multiplex: true, .. };
+    var lane7 = ScriptIO { multiplex: true, .. };
+    loop {
+        let task = core_receive(core);
+        if task.key == -1 { break; }
+        if task.lane == 0 { native_turn(eng,store,lane0,task); }
+        if task.lane == 1 { native_turn(eng,store,lane1,task); }
+        if task.lane == 2 { native_turn(eng,store,lane2,task); }
+        if task.lane == 3 { native_turn(eng,store,lane3,task); }
+        if task.lane == 4 { native_turn(eng,store,lane4,task); }
+        if task.lane == 5 { native_turn(eng,store,lane5,task); }
+        if task.lane == 6 { native_turn(eng,store,lane6,task); }
+        if task.lane == 7 { native_turn(eng,store,lane7,task); }
+    }
+    dd_guest_close(lane0.native);
+    dd_guest_close(lane1.native);
+    dd_guest_close(lane2.native);
+    dd_guest_close(lane3.native);
+    dd_guest_close(lane4.native);
+    dd_guest_close(lane5.native);
+    dd_guest_close(lane6.native);
+    dd_guest_close(lane7.native);
 }
 
 thread_fn script_thread(lane: i64) {
@@ -577,35 +769,13 @@ thread_fn script_thread(lane: i64) {
             var io = ScriptIO { native: native, .. };
             var out: u8[>..] = [];
             for _ in reuse_limit {
-                io.deadline = task.deadline;
-                io.local_reads = 0;
-                io.local_points = 0;
-                io.scheduled_read = false;
-                io.clock = false;
-                io.repeatable = false;
-                io.logs.clear();
-                io.errors.clear();
-                io.reply.clear();
-                out.clear();
+                start_turn(io,task,out);
                 let e = if native == 0 && mode[..] == "required" && wtype::err_is_ok(err) {
                     wtype::err_new(wtype::ErrorKind.Host,"Scriptw native execution unavailable")
                 } else if wtype::err_is_ok(err) {
-                    script_execute(eng,module,lane,task.data[task.code_len..],io,out,store,image,budget,task.warm)
+                    script_execute(eng,module,lane,task.data[task.code_len..],io,out,store,image,budget,task.warm,task)
                 } else { err };
-                // A trap or deadline can interrupt the guest before finally.
-                if io.pinned {
-                    release_point(io.point.token.observer);
-                    io.pinned = false;
-                }
-                var op: i64 = -2;
-                if !wtype::err_is_ok(e) {
-                    op = -1;
-                    if out.len == 0 { wtype::format_error(out,e); }
-                } else if lane != SYNC_LANE && io.repeatable {
-                    op = 5;
-                }
-                if lane != SYNC_LANE { executor::release(); }
-                script_publish(lane,op,io.local_reads,io.local_points,StorageToken {},out[..],io.logs[..],io.errors[..]);
+                finish_turn(lane,io,out,e);
                 task = script_receive(lane);
                 if task.key != key { break; }
                 if lane != SYNC_LANE { executor::acquire(); }
@@ -616,21 +786,35 @@ thread_fn script_thread(lane: i64) {
     }
 }
 
+var script_core_count: i64 = 1;
+var script_pin: i64 = 0;
+var core_threads: i64[8] = [-1; 8];
+var script_owners: i64[9] = [-1; 9];
 var script_threads: i64[9] = [-1; 9];
 var script_keys: i64[9] = [0; 9];
 
 fn dd_scriptw_submit(lane: i64, key: i64, data: const u8[:], status: i64, deadline: i64, warm: bool, token: StorageToken) -> i64 {
-    var msg = ScriptTask { key: key, status: status, warm: warm, deadline: deadline, token: token, .. };
+    var msg = ScriptTask { lane: lane, key: key, status: status, warm: warm, deadline: deadline, token: token, .. };
     if key != 0 {
         let resident = script_keys[lane] == key;
         if !script_load(msg, resident) && !resident { return SCRIPTW_COLD; }
+        if !resident {
+            script_evict(lane);
+            if msg.native != 0 && lane != SYNC_LANE {
+                script_owners[lane] = lane % script_core_count;
+            }
+        }
+        script_keys[lane] = key;
     }
-    if script_threads[lane] < 0 {
-        script_threads[lane] = thread_spawn(script_thread,lane);
-    }
-    if key != 0 { script_keys[lane] = key; }
     msg.data.append(data);
-    script_send(lane,msg);
+    let core = script_owners[lane];
+    if core >= 0 {
+        if core_threads[core] < 0 { core_threads[core] = thread_spawn(script_core,core,script_pin); }
+        core_send(core,msg);
+    } else {
+        if script_threads[lane] < 0 { script_threads[lane] = thread_spawn(script_thread,lane); }
+        script_send(lane,msg);
+    }
     return 0;
 }
 
@@ -653,18 +837,29 @@ fn dd_scriptw_step(key: i64, data: const u8[:], status: i64, a: u8[>..]&, b: u8[
 fn script_evict(lane: i64) {
     if script_keys[lane] == 0 { return; }
     script_keys[lane] = 0;
-    let evict = ScriptTask { key: SCRIPTW_EVICT, .. };
-    script_send(lane,evict);
+    let evict = ScriptTask { lane: lane, key: SCRIPTW_EVICT, .. };
+    if script_owners[lane] >= 0 {
+        core_send(script_owners[lane],evict);
+        script_owners[lane] = -1;
+    } else { script_send(lane,evict); }
 }
 
 fn script_shutdown() {
     while script_cache.modules.len > 0 { script_remove(script_cache.modules.len-1); }
+    for core in SYNC_LANE {
+        if core_threads[core] < 0 { continue; }
+        let stop = ScriptTask { key: -1, .. };
+        core_send(core,stop);
+        thread_wait(core_threads[core]);
+        core_threads[core] = -1;
+    }
     for lane in 9 {
+        script_keys[lane] = 0;
+        script_owners[lane] = -1;
         if script_threads[lane] < 0 { continue; }
         let stop = ScriptTask { key: -1, .. };
         script_send(lane,stop);
         thread_wait(script_threads[lane]);
         script_threads[lane] = -1;
-        script_keys[lane] = 0;
     }
 }

@@ -448,6 +448,12 @@ fn next_waiter(shard: i64) -> i64 {
     return first;
 }
 
+fn pending_commit(slot: i64) -> bool {
+    if slot < 0 { return false; }
+    let job = g_fetch.jobs[slot];
+    return job.op == 4 && job.expected >= 0 && pool_slot_slice(g_pending,slot)[job.key_end] == 'c';
+}
+
 // Return true only if we need a wakeup to collect this batch.
 fn start_batch(shard: i64) -> bool {
     var slot = next_waiter(shard);
@@ -457,17 +463,34 @@ fn start_batch(shard: i64) -> bool {
         let w = g_rt.workers[job.worker];
         let db = ensure_state_shard(g_storage, shard);
         if db >= 0 && memo_memory_point(slot, job, pool_slot_slice(g_pending, slot)) { return false; }
-        var data: u8[>..] = [];
-        data.append(g_rt.str_buf[w.name_off..w.name_off + w.name_len]);
-        data.append(pool_slot_slice(g_pending, slot));
-        // This invocation may previously have belonged to a grouped KV
-        // read or write. A Memory job is always the only row in its batch.
+        var request = SqlJob { db: db, token: shard, write: false, memory: true,
+            floor: g_storage.shard_versions[shard], expected: job.expected, name_len: w.name_len,
+            binding_len: job.binding_len, key_end: job.key_end, batch: [], .. };
         g_fetch.jobs[slot].position = 0;
         g_fetch.jobs[slot].state = FETCH_IO;
+        // Never delay an isolated commit. Only group already runnable
+        // callbacks, stopping at the first other operation in shard order.
+        if pending_commit(slot) && pending_commit(next_waiter(shard)) {
+            request.memory = false;
+            request.write = true;
+            var i = slot;
+            loop {
+                let part = g_fetch.jobs[i];
+                let owner = g_rt.workers[part.worker];
+                add_memory_commit(request.batch, g_rt.str_buf[owner.name_off..owner.name_off + owner.name_len],
+                    pool_slot_slice(g_pending, i), part.binding_len, part.key_end, part.expected);
+                g_fetch.jobs[i].position = request.group_count;
+                g_fetch.jobs[i].state = FETCH_IO;
+                request.group_count += 1;
+                i = next_waiter(shard);
+                if !pending_commit(i) { break; }
+            }
+        } else {
+            request.batch.append(g_rt.str_buf[w.name_off..w.name_off + w.name_len]);
+            request.batch.append(pool_slot_slice(g_pending, slot));
+        }
         start_sql_workers();
-        if db < 0 || !qput(SqlJob { db: db, token: shard, write: false, memory: true,
-            floor: g_storage.shard_versions[shard], expected: job.expected, name_len: w.name_len,
-            binding_len: job.binding_len, key_end: job.key_end, batch: copy(data) }) {
+        if db < 0 || !qput(request) {
             finish_batch(shard, false, "", MemoryResult {});
             return false;
         }
@@ -536,6 +559,30 @@ fn start_batch(shard: i64) -> bool {
     return rc == 0;
 }
 
+fn finish_memory(slot: i64, ok: bool, data: const u8[:], expected: i64) {
+    let version = if ok { expected } else { -1 };
+    g_fetch.jobs[slot].expected = version;
+    var reply: u8[>..] = [];
+    if ok {
+        reply.append(data);
+        let job = g_fetch.jobs[slot];
+        let w = g_rt.workers[job.worker];
+        let args = pool_slot_slice(g_pending, slot);
+        let kind = args[job.key_end];
+        if kind == 'p' { memo_save_point(job, args, data); }
+        if kind == 'b' || kind == 'u' || kind == 'c' {
+            scriptw_memory_reply(g_rt.str_buf[w.name_off..w.name_off + w.name_len], args[..job.binding_len],
+                args[job.binding_len..job.key_end], version, reply, false);
+        }
+        if g_rt.ws_out.len > 0 { pool_flush_ws_actions(g_pool); }
+    }
+    let size = g_pending.slots[slot].len;
+    if version < 0 { pool_slot_consume(g_pending, slot, size); }
+    else { g_pending.slots[slot].len = g_fetch.jobs[slot].key_end; }
+    if ok { submit_fetch(slot, 0, reply[..], 0); }
+    else { submit_fetch(slot, 0, "", -3); }
+}
+
 fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
     g_fetch.busy[shard] = false;
     var slots: i64[8] = [0; 8];
@@ -549,30 +596,25 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
     }
     let first = slots[0];
     if g_fetch.jobs[first].op == 4 {
-        let version = if ok { memory.expected } else { -1 };
-        g_fetch.jobs[first].expected = version;
-        var reply: u8[>..] = [];
-        if ok {
-            reply.append(data);
-            let job = g_fetch.jobs[first];
-            let w = g_rt.workers[job.worker];
-            let args = pool_slot_slice(g_pending, first);
-            let kind = args[job.key_end];
-            if kind == 'p' { memo_save_point(job, args, data); }
-            if kind == 'b' || kind == 'u' || kind == 'c' {
-                scriptw_memory_reply(g_rt.str_buf[w.name_off..w.name_off + w.name_len], args[..job.binding_len],
-                    args[job.binding_len..job.key_end], version, reply, false);
-            }
-            if g_rt.ws_out.len > 0 { pool_flush_ws_actions(g_pool); }
-        }
-        let size = g_pending.slots[first].len;
-        if version < 0 { pool_slot_consume(g_pending, first, size); }
-        else { g_pending.slots[first].len = g_fetch.jobs[first].key_end; }
         if ok {
             g_storage.shard_versions[shard] = memory.floor;
             g_storage.committed_commands += memory.committed;
-            submit_fetch(first, 0, reply[..], 0);
-        } else { submit_fetch(first, 0, "", -3); }
+            if memory.committed > 1 { g_storage.memory_group_commits += 1; }
+        }
+        var cursor: i64 = 0;
+        for i in count {
+            if count == 1 || !ok {
+                finish_memory(slots[i],ok,data,memory.expected);
+            } else {
+                let size = get_u32_le(data,cursor);
+                cursor += 4;
+                if size == 0xffffffff { finish_memory(slots[i],false,"",-1); }
+                else {
+                    finish_memory(slots[i],true,data[cursor..cursor+size],-1);
+                    cursor += size;
+                }
+            }
+        }
         return;
     }
     var res = SqlResult {};

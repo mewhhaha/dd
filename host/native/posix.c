@@ -1,5 +1,25 @@
+#define _GNU_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "bytes.h"
+#ifdef __linux__
+#include <sched.h>
+#endif
+
+// Respect the CPUs available to the process, including container cpusets.
+int64_t posix_pin_cpu(int64_t index) {
+#ifdef __linux__
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return -1;
+    for (int i = 0; i < CPU_SETSIZE; ++i) {
+        if (!CPU_ISSET(i, &allowed) || index-- != 0) continue;
+        cpu_set_t selected;
+        CPU_ZERO(&selected);
+        CPU_SET(i, &selected);
+        return sched_setaffinity(0, sizeof selected, &selected);
+    }
+#endif
+    return -1;
+}
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>

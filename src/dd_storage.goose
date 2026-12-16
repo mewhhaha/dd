@@ -162,6 +162,8 @@ root struct DdStorage {
     ready: bool = false,
     committed_commands: i64 = 0,
     group_commits: i64 = 0,
+    memory_group_commits: i64 = 0,
+    grouping_memory: bool = false,
     storage_retries: i64 = 0,
 }
 
@@ -872,11 +874,37 @@ fn state_mem_commit_nodes(
     let db = ensure_state_shard(st, idx);
     if db < 0 { return 0; }
 
+    if !st.grouping_memory && dd_db_exec(db, "BEGIN IMMEDIATE", "") < 0 { return 0; }
+    let floor = st.shard_versions[idx];
+    let rc = apply_memory_nodes(st, worker, binding, entity_key, ops, has_idem, idem_key,
+        idem_result_blob, outbox_json, replay_out, expected, idx, db);
+    if !st.grouping_memory && (rc != 1 || dd_db_exec(db, "COMMIT", "") < 0) {
+        let _ = dd_db_exec(db, "ROLLBACK", "");
+        st.shard_versions[idx] = floor;
+        return if rc == 2 { 2 } else { 0 };
+    }
+    if rc == 1 { st.committed_commands += 1; }
+    return rc;
+}
+
+// The caller owns the transaction or per-command savepoint.
+fn apply_memory_nodes(
+    st: DdStorage&,
+    worker: const u8[:],
+    binding: const u8[:],
+    entity_key: const u8[:],
+    ops: const json::Node&,
+    has_idem: bool,
+    idem_key: const u8[:],
+    idem_result_blob: const u8[:],
+    outbox_json: const u8[:],
+    replay_out: u8[>..]&,
+    expected: i64,
+    idx: i64,
+    db: i64,
+) -> i64 {
     var p = SqlParams {};
     var res = SqlResult {};
-    sqlp_reset(p);
-    if dd_db_exec(db, "BEGIN IMMEDIATE", sqlp_finish(p)) < 0 { return 0; }
-
     // Check idempotency key inside the exclusive transaction.
     if has_idem && idem_key.len > 0 {
         sqlp_reset(p);
@@ -885,14 +913,10 @@ fn state_mem_commit_nodes(
         sqlp_text(p, entity_key);
         sqlp_text(p, idem_key);
         if !sql_query(db, "SELECT result_blob FROM memory_commands WHERE worker = ? AND binding = ? AND entity_key = ? AND idempotency_key = ?", p, res) {
-            sqlp_reset(p);
-            let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
             return 0;
         }
         if res.row_count > 0 {
             replay_out.append(sql_cell_bytes(res, 0, 0));
-            sqlp_reset(p);
-            let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
             return 2;
         }
     }
@@ -900,14 +924,11 @@ fn state_mem_commit_nodes(
     // A Scriptw callback runs outside SQLite. Another process can write
     // during that interval even though dd serializes this entity locally.
     if expected >= 0 && memory_version(db, worker, binding, entity_key) != expected {
-        let _r = dd_db_exec(db, "ROLLBACK", "");
         return 0;
     }
 
     let ver = shard_bump_floor(st, idx, db);
     if ver < 0 {
-        sqlp_reset(p);
-        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
         return 0;
     }
 
@@ -937,8 +958,6 @@ fn state_mem_commit_nodes(
                     sqlp_text(p, e_s[..]);
                     sqlp_i64(p, ver);
                     if dd_db_exec(db, "INSERT INTO memory_state (worker, binding, entity_key, item_key, value, encoding, deleted, version) VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(worker, binding, entity_key, item_key) DO UPDATE SET value = excluded.value, encoding = excluded.encoding, deleted = 0, version = excluded.version", sqlp_finish(p)) < 0 {
-                        sqlp_reset(p);
-                        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
                         return 0;
                     }
                 } else if op_s == "del" {
@@ -948,8 +967,6 @@ fn state_mem_commit_nodes(
                     sqlp_text(p, entity_key);
                     sqlp_text(p, k_s);
                     if dd_db_exec(db, "DELETE FROM memory_state WHERE worker = ? AND binding = ? AND entity_key = ? AND item_key = ?", sqlp_finish(p)) < 0 {
-                        sqlp_reset(p);
-                        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
                         return 0;
                     }
                 }
@@ -965,8 +982,6 @@ fn state_mem_commit_nodes(
     sqlp_text(p, entity_key);
     sqlp_i64(p, ver);
     if dd_db_exec(db, "INSERT INTO memory_meta (worker, binding, entity_key, max_version, owner_epoch) VALUES (?, ?, ?, ?, 1) ON CONFLICT(worker, binding, entity_key) DO UPDATE SET max_version = excluded.max_version", sqlp_finish(p)) < 0 {
-        sqlp_reset(p);
-        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
         return 0;
     }
 
@@ -980,8 +995,6 @@ fn state_mem_commit_nodes(
         sqlp_blob(p, idem_result_blob);
         sqlp_i64(p, ver);
         if dd_db_exec(db, "INSERT INTO memory_commands (worker, binding, entity_key, idempotency_key, result_blob, revision) VALUES (?, ?, ?, ?, ?, ?)", sqlp_finish(p)) < 0 {
-            sqlp_reset(p);
-            let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
             return 0;
         }
     }
@@ -1025,13 +1038,6 @@ fn state_mem_commit_nodes(
         }
     }
 
-    sqlp_reset(p);
-    if dd_db_exec(db, "COMMIT", sqlp_finish(p)) < 0 {
-        sqlp_reset(p);
-        let _r = dd_db_exec(db, "ROLLBACK", sqlp_finish(p));
-        return 0;
-    }
-    st.committed_commands += 1;
     return 1;
 }
 
@@ -1286,11 +1292,59 @@ fn memory_replay(reply: u8[>..]&, data: const u8[:]) {
 
 struct SqlJob {
     db: i64, token: i64, write: bool,
-    memory: bool = false, floor: i64 = 0, expected: i64 = -1,
+    group_count: i64 = 0, memory: bool = false, floor: i64 = 0, expected: i64 = -1,
     name_len: i64 = 0, binding_len: i64 = 0, key_end: i64 = 0, batch: u8[>..],
 }
 struct MemoryResult { expected: i64 = -1, floor: i64 = 0, committed: i64 = 0 }
 struct SqlDone { token: i64, memory: MemoryResult, data: u8[>..] }
+
+// Only adjacent commits with a reserved entity enter this envelope.
+fn add_memory_commit(batch: u8[>..]&, worker: const u8[:], args: const u8[:],
+    binding_len: i64, key_end: i64, expected: i64) {
+    put_u32_le(batch,worker.len as! u32);
+    put_u32_le(batch,binding_len as! u32);
+    put_u32_le(batch,key_end as! u32);
+    put_u32_le(batch,args.len as! u32);
+    put_i64_le(batch,expected);
+    batch.append(worker);
+    batch.append(args);
+}
+
+// A stale version or a rejected mutation fails only that caller. Failure
+// of the enclosing transaction discards every result, including actions.
+fn apply_memory_group(job: const SqlJob&, result: MemoryResult&, rows: u8[>..]&) -> bool {
+    var st = DdStorage { grouping_memory: true, .. };
+    st.shard_dbs[job.token] = job.db;
+    st.shard_versions[job.token] = job.floor;
+    var off: i64 = 0;
+    for _ in job.group_count {
+        let n = get_u32_le(job.batch,off) as i64;
+        let binding = get_u32_le(job.batch,off+4) as i64;
+        let key = get_u32_le(job.batch,off+8) as i64;
+        let len = get_u32_le(job.batch,off+12) as i64;
+        var expected = get_i64_le(job.batch,off+16);
+        off += 24;
+        let worker = job.batch[off..off+n];
+        off += n;
+        let args = job.batch[off..off+len];
+        off += len;
+        let floor = st.shard_versions[job.token];
+        var reply: u8[>..] = [];
+        if dd_db_exec(job.db,"SAVEPOINT dd_item","") < 0 { return false; }
+        if memory_step(st,worker,args[..binding],args[binding..key],args[key..],expected,reply) {
+            put_u32_le(rows,reply.len as! u32);
+            rows.append(reply);
+        } else {
+            if dd_db_exec(job.db,"ROLLBACK TO dd_item","") < 0 { return false; }
+            st.shard_versions[job.token] = floor;
+            put_u32_le(rows,0xffffffff);
+        }
+        if dd_db_exec(job.db,"RELEASE dd_item","") < 0 { return false; }
+    }
+    result.floor = st.shard_versions[job.token];
+    result.committed = st.committed_commands;
+    return true;
+}
 
 // A shard remains busy until its completion is consumed by the event loop.
 // All operations in a write job are acknowledged together after COMMIT.
@@ -1314,7 +1368,8 @@ thread_fn sql_worker() {
             memory.floor = st.shard_versions[job.token];
             memory.committed = st.committed_commands;
         } else if !job.write || dd_db_exec(job.db, "BEGIN IMMEDIATE", "") >= 0 {
-            ok = db_batch(job.db, job.write, job.batch[..], rows);
+            if job.group_count > 1 { ok = apply_memory_group(job,memory,rows); }
+            else { ok = db_batch(job.db, job.write, job.batch[..], rows); }
             if job.write {
                 if ok { ok = dd_db_exec(job.db, "COMMIT", "") >= 0; }
                 if !ok { let _ = dd_db_exec(job.db, "ROLLBACK", ""); }
