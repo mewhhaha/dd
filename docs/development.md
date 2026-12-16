@@ -46,15 +46,25 @@ serving isolate before publishing each selected deployment. Startup uses the
 regular isolate budget. Deployments use lazy startup when the budget is full.
 The isolate follows the normal idle retirement policy after publication.
 
-Server precedence is `--server`, `DD_SERVER`, config `base_url`, then the local
-default. `base_url` is not secret; deploy tokens should live in env vars or the
-OS credential store:
+The CLI selects the server from `--server`, then `DD_SERVER`, then `base_url`
+in the current directory's `dd.json`, then the local default. Each saved
+login belongs to one server URL. Surrounding whitespace and trailing slashes
+are ignored. The scheme, port and base path are part of the URL.
 
 ```bash
-./out/dd auth login
+./out/dd auth login --token "$DEPLOY_TOKEN"
 ./out/dd auth status
 ./out/dd auth logout
 ```
+
+The CLI saves each login in a separate plaintext file under `~/.config/dd/`.
+Logout removes only the selected server's login. If you used the old
+`auth.json`, log in again for each server. DD ignores that file because it
+doesn't identify a server.
+
+`DD_TOKEN`, `DD_PRIVATE_TOKEN` and `PRIVATE_BEARER_TOKEN` override saved
+logins in that order. They apply to any selected server, including for
+`auth status`. Unset them when switching between saved logins.
 
 Runtime fields at the top level of `dd.json` replace the corresponding nested
 `config` fields in both CLI packaging and Vite. For example, top-level
@@ -261,8 +271,8 @@ for listing, reading, and deleting the token. Omit expiry for a long-lived
 repository token. For local use, store the returned token with:
 
 ```bash
-./out/dd --server https://your-dd-app.fly.dev auth login
-./out/dd deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd --server https://your-dd-app.fly.dev auth login --token "$DEPLOY_TOKEN"
+./out/dd --server https://your-dd-app.fly.dev deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
 Revoke with:

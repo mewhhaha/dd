@@ -5,6 +5,7 @@ import os;
 import json;
 import base64;
 import dd_common;
+import dd_crypto;
 import platform.process;
 import platform.http;
 
@@ -12,15 +13,21 @@ fn print_usage() {
     write_stdout("Usage: dd [--server URL] <command> [options]\n\nCommands:\n  deploy <name> <file> [--public] [--scriptw] [--cache] [--egress-allow-host HOST] [--assets-dir DIR] [--kv-binding NAME] [--memory-binding NAME] [--service-binding NAME=TARGET] [--server-module TYPE:PATH[=FILE]] [--temporary] [--raw-source]\n  deploy-config <config.json> [--temporary] [--raw-source]\n  invoke <name> [--method M] [--path P] [--header K:V] [--body-file F]\n  list-deployments [--worker NAME]\n  inspect-deployment <id>\n  undeploy <worker>\n  rollback <worker> <deployment_id>\n  mint-token [--id ID] [--name NAME] [--worker W] [--any-worker] [--public] [--private] [--any-binding] [--max-uses N] [--expires-in-seconds S]\n  list-tokens\n  get-token <id>\n  delete-token <id>\n  auth login --token <TOKEN> | auth logout | auth status\n");
 }
 
-fn auth_file_path(out: u8[>..]&) -> bool {
-    var home: u8[>..] = [];
-    if !env("HOME", home) || home.len == 0 { return false; }
-    out.append(home[..]);
-    out.append("/.config/dd/auth.json");
+// Keep each server in its own atomic file so independent logins cannot
+// overwrite one another. The old auth.json has no verifiable server.
+fn auth_file_path(server: const u8[:], create: bool, out: u8[>..]&) -> bool {
+    if server.len == 0 || !env("HOME", out) || out.len == 0 { return false; }
+    out.append("/.config");
+    if create && !make_dir(out[..]) { return false; }
+    out.append("/dd");
+    if create && !make_dir(out[..]) { return false; }
+    out.append("/auth-");
+    sha256_hex(server, out);
+    out.append(".json");
     return true;
 }
 
-fn resolve_auth_token(out: u8[>..]&) -> bool {
+fn resolve_auth_token(server: const u8[:], out: u8[>..]&) -> bool {
     var tmp: u8[>..] = [];
     if env("DD_TOKEN", tmp) && ascii_trim(tmp[..]).len > 0 { out.append(ascii_trim(tmp[..])); return true; }
     tmp.clear();
@@ -28,13 +35,17 @@ fn resolve_auth_token(out: u8[>..]&) -> bool {
     tmp.clear();
     if env("PRIVATE_BEARER_TOKEN", tmp) && ascii_trim(tmp[..]).len > 0 { out.append(ascii_trim(tmp[..])); return true; }
     var path: u8[>..] = [];
-    if !auth_file_path(path) { return false; }
+    if !auth_file_path(server, false, path) { return false; }
     var raw: u8[>..] = [];
     if !read_file(path[..], raw) { return false; }
     var doc: json::Node[>..] = [];
     var dec: u8[>..] = [];
     let root, err = json::parse(raw[..], doc, dec);
     if err.len > 0 || !root { return false; }
+    let sn = json::member(root, "server");
+    guard sn else { return false; }
+    let saved_server, valid = json::as_string(sn);
+    if !valid || saved_server != server { return false; }
     let tn = json::member(root, "token");
     guard tn else { return false; }
     let s, ok = json::as_string(tn);
@@ -42,18 +53,20 @@ fn resolve_auth_token(out: u8[>..]&) -> bool {
     return false;
 }
 
+fn normalized_server(raw: const u8[:]) -> const u8[:] {
+    var s = ascii_trim(raw);
+    while s.len > 0 && s[s.len - 1] == '/' { s = s[..s.len - 1]; }
+    return s;
+}
+
 fn resolve_server_url(explicit: const u8[:], out: u8[>..]&) {
     if explicit.len > 0 {
-        var s = explicit;
-        while s.len > 0 && s[s.len - 1] == '/' { s = s[..s.len - 1]; }
-        out.append(s);
+        out.append(normalized_server(explicit));
         return;
     }
     var env_s: u8[>..] = [];
     if env("DD_SERVER", env_s) && ascii_trim(env_s[..]).len > 0 {
-        var s = ascii_trim(env_s[..]);
-        while s.len > 0 && s[s.len - 1] == '/' { s = s[..s.len - 1]; }
-        out.append(s);
+        out.append(normalized_server(env_s[..]));
         return;
     }
     // Check dd.json in current directory for base_url.
@@ -67,9 +80,7 @@ fn resolve_server_url(explicit: const u8[:], out: u8[>..]&) {
             if bn {
                 let s, ok = json::as_string(bn);
                 if ok && ascii_trim(s).len > 0 {
-                    var t = ascii_trim(s);
-                    while t.len > 0 && t[t.len - 1] == '/' { t = t[..t.len - 1]; }
-                    out.append(t);
+                    out.append(normalized_server(s));
                     return;
                 }
             }
@@ -80,8 +91,8 @@ fn resolve_server_url(explicit: const u8[:], out: u8[>..]&) {
 
 fn http_call(
     method: const u8[:],
-    url: const u8[:],
-    token: const u8[:],
+    server: const u8[:],
+    endpoint: const u8[:],
     content_type: const u8[:],
     extra_headers: const u8[:],
     body: const u8[:],
@@ -89,11 +100,16 @@ fn http_call(
     out_body: u8[>..]&,
     out_err: u8[>..]&,
 ) -> bool {
+    // Resolve only after command-specific --server overrides are final.
+    var url: u8[>..] = [];
+    url.append(server);
+    url.append(endpoint);
+    var token: u8[>..] = [];
     var req = client::Request { timeout_ms: 60000 };
-    if token.len > 0 {
+    if resolve_auth_token(server, token) {
         var auth: u8[>..] = [];
         auth.append("Bearer ");
-        auth.append(token);
+        auth.append(token[..]);
         client::header(req, "authorization", auth[..]);
     }
     if content_type.len > 0 { client::header(req, "content-type", content_type); }
@@ -107,7 +123,7 @@ fn http_call(
         pos = nl + 1;
     }
     var res = client::Response {};
-    if !client::send(req, method, url, body, res) {
+    if !client::send(req, method, url[..], body, res) {
         out_err.append(res.error[..]);
         return false;
     }
@@ -263,23 +279,25 @@ fn main() {
     arg(cmd_idx, cmd);
     var server: u8[>..] = [];
     resolve_server_url(explicit_server[..], server);
-    var token: u8[>..] = [];
-    let _has_tok = resolve_auth_token(token);
 
     // --- auth subcommand ---
     if cmd[..] == "auth" {
         if cmd_idx + 1 >= argc { write_stderr("dd auth: expected login|logout|status\n"); process::exit(2); return; }
         var sub: u8[>..] = [];
         arg(cmd_idx + 1, sub);
-        var apath: u8[>..] = [];
-        if !auth_file_path(apath) { write_stderr("dd auth: HOME not set\n"); process::exit(1); return; }
         if sub[..] == "status" {
-            if token.len > 0 { write_stdout("authenticated\n"); }
+            var token: u8[>..] = [];
+            if resolve_auth_token(server[..], token) { write_stdout("authenticated\n"); }
             else { write_stdout("not authenticated\n"); }
             return;
         }
+        var apath: u8[>..] = [];
         if sub[..] == "logout" {
-            let _rm = delete_file(apath[..]);
+            if !auth_file_path(server[..], false, apath) || (file_exists(apath[..]) && !delete_file(apath[..])) {
+                write_stderr("dd auth logout: failed to remove saved login\n");
+                process::exit(1);
+                return;
+            }
             write_stdout("logged out\n");
             return;
         }
@@ -292,15 +310,15 @@ fn main() {
                 else if ascii_starts_with(f[..], "--token=") { new_tok.append(f[8..]); }
                 j += 1;
             }
-            if new_tok.len == 0 { write_stderr("dd auth login: --token required\n"); process::exit(2); return; }
-            var dir: u8[>..] = []; dir_of(apath[..], dir);
-            let _mk = make_dir(dir[..]);
+            if ascii_trim(new_tok[..]).len == 0 { write_stderr("dd auth login: --token required\n"); process::exit(2); return; }
             var doc: u8[>..] = [];
-            doc.append("{\"token\":");
-            json::format_string(doc, new_tok[..]);
+            doc.append("{\"server\":");
+            json::format_string(doc, server[..]);
+            doc.append(",\"token\":");
+            json::format_string(doc, ascii_trim(new_tok[..]));
             doc.append("}\n");
-            if !write_file_atomic(apath[..], doc[..]) {
-                write_stderr("dd auth login: failed to write auth.json\n");
+            if !auth_file_path(server[..], true, apath) || !write_file_atomic(apath[..], doc[..]) {
+                write_stderr("dd auth login: failed to save server login\n");
                 process::exit(1);
                 return;
             }
@@ -401,7 +419,8 @@ fn main() {
             } else if fl[..] == "--trace-path" && j + 1 < argc {
                 j += 1; trace_path.clear(); arg(j, trace_path);
             } else if fl[..] == "--server" && j + 1 < argc {
-                j += 1; server.clear(); arg(j, server);
+                j += 1; explicit_server.clear(); arg(j, explicit_server);
+                server.clear(); resolve_server_url(explicit_server[..], server);
             } else {
                 write_stderr("unknown flag: "); write_stderr(fl[..]); write_stderr("\n");
                 process::exit(2);
@@ -472,13 +491,10 @@ fn main() {
         json::format_bool(body, temporary);
         body.push('}');
 
-        var url: u8[>..] = [];
-        url.append(server[..]);
-        url.append("/v1/deploy");
         var st: i64 = 0;
         var rbody: u8[>..] = [];
         var rerr: u8[>..] = [];
-        if !http_call("POST", url[..], token[..], "application/json", "", body[..], st, rbody, rerr) {
+        if !http_call("POST", server[..], "/v1/deploy", "application/json", "", body[..], st, rbody, rerr) {
             write_stderr("dd deploy error: "); write_stderr(rerr[..]); write_stderr("\n");
             process::exit(1);
             return;
@@ -498,7 +514,10 @@ fn main() {
         while j < argc {
             var fl: u8[>..] = []; arg(j, fl);
             if fl[..] == "--temporary" { temporary = true; }
-            else if fl[..] == "--server" && j + 1 < argc { j += 1; server.clear(); arg(j, server); }
+            else if fl[..] == "--server" && j + 1 < argc {
+                j += 1; explicit_server.clear(); arg(j, explicit_server);
+                server.clear(); resolve_server_url(explicit_server[..], server);
+            }
             j += 1;
         }
         var raw_cfg: u8[>..] = [];
@@ -621,13 +640,10 @@ fn main() {
         json::format_bool(body, temporary);
         body.push('}');
 
-        var url: u8[>..] = [];
-        url.append(server[..]);
-        url.append("/v1/deploy");
         var st: i64 = 0;
         var rbody: u8[>..] = [];
         var rerr: u8[>..] = [];
-        if !http_call("POST", url[..], token[..], "application/json", "", body[..], st, rbody, rerr) {
+        if !http_call("POST", server[..], "/v1/deploy", "application/json", "", body[..], st, rbody, rerr) {
             write_stderr("dd deploy-config error: "); write_stderr(rerr[..]); write_stderr("\n");
             process::exit(1);
             return;
@@ -658,16 +674,15 @@ fn main() {
             }
             j += 1;
         }
-        var url: u8[>..] = [];
-        url.append(server[..]);
-        url.append("/v1/invoke/");
-        url.append(wname[..]);
-        if path.len == 0 || path[0] != '/' { url.push('/'); }
-        url.append(path[..]);
+        var endpoint: u8[>..] = [];
+        endpoint.append("/v1/invoke/");
+        endpoint.append(wname[..]);
+        if path.len == 0 || path[0] != '/' { endpoint.push('/'); }
+        endpoint.append(path[..]);
         var st: i64 = 0;
         var rbody: u8[>..] = [];
         var rerr: u8[>..] = [];
-        if !http_call(method[..], url[..], token[..], "", extra_hdrs[..], req_body[..], st, rbody, rerr) {
+        if !http_call(method[..], server[..], endpoint[..], "", extra_hdrs[..], req_body[..], st, rbody, rerr) {
             write_stderr("dd invoke error: "); write_stderr(rerr[..]); write_stderr("\n");
             process::exit(1);
             return;
@@ -679,20 +694,19 @@ fn main() {
 
     // --- list-deployments ---
     if cmd[..] == "list-deployments" {
-        var url: u8[>..] = [];
-        url.append(server[..]);
-        url.append("/v1/admin/deployments");
+        var endpoint: u8[>..] = [];
+        endpoint.append("/v1/admin/deployments");
         var j = cmd_idx + 1;
         while j < argc {
             var fl: u8[>..] = []; arg(j, fl);
             if fl[..] == "--worker" && j + 1 < argc {
                 j += 1; var w: u8[>..] = []; arg(j, w);
-                url.append("?worker="); url.append(w[..]);
+                endpoint.append("?worker="); endpoint.append(w[..]);
             }
             j += 1;
         }
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
-        if !http_call("GET", url[..], token[..], "", "", "", st, rbody, rerr) {
+        if !http_call("GET", server[..], endpoint[..], "", "", "", st, rbody, rerr) {
             write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
@@ -704,10 +718,10 @@ fn main() {
     if cmd[..] == "inspect-deployment" {
         if cmd_idx + 1 >= argc { write_stderr("usage: dd inspect-deployment <id>\n"); process::exit(2); return; }
         var id: u8[>..] = []; arg(cmd_idx + 1, id);
-        var url: u8[>..] = [];
-        url.append(server[..]); url.append("/v1/admin/deployment?id="); url.append(id[..]);
+        var endpoint: u8[>..] = [];
+        endpoint.append("/v1/admin/deployment?id="); endpoint.append(id[..]);
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
-        if !http_call("GET", url[..], token[..], "", "", "", st, rbody, rerr) {
+        if !http_call("GET", server[..], endpoint[..], "", "", "", st, rbody, rerr) {
             write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
@@ -721,9 +735,8 @@ fn main() {
         var w: u8[>..] = []; arg(cmd_idx + 1, w);
         var body: u8[>..] = [];
         body.append("{\"worker\":"); json::format_string(body, w[..]); body.push('}');
-        var url: u8[>..] = []; url.append(server[..]); url.append("/v1/admin/undeploy");
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
-        if !http_call("POST", url[..], token[..], "application/json", "", body[..], st, rbody, rerr) {
+        if !http_call("POST", server[..], "/v1/admin/undeploy", "application/json", "", body[..], st, rbody, rerr) {
             write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
@@ -739,9 +752,8 @@ fn main() {
         var body: u8[>..] = [];
         body.append("{\"worker\":"); json::format_string(body, w[..]);
         body.append(",\"deployment_id\":"); json::format_string(body, did[..]); body.push('}');
-        var url: u8[>..] = []; url.append(server[..]); url.append("/v1/admin/rollback");
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
-        if !http_call("POST", url[..], token[..], "application/json", "", body[..], st, rbody, rerr) {
+        if !http_call("POST", server[..], "/v1/admin/rollback", "application/json", "", body[..], st, rbody, rerr) {
             write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
@@ -790,9 +802,8 @@ fn main() {
         body.append(",\"allow_private\":"); json::format_bool(body, allow_priv);
         body.append(",\"allow_any_bindings\":"); json::format_bool(body, any_bind);
         body.append("}}");
-        var url: u8[>..] = []; url.append(server[..]); url.append("/v1/admin/tokens");
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
-        if !http_call("POST", url[..], token[..], "application/json", "", body[..], st, rbody, rerr) {
+        if !http_call("POST", server[..], "/v1/admin/tokens", "application/json", "", body[..], st, rbody, rerr) {
             write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
@@ -801,9 +812,8 @@ fn main() {
     }
 
     if cmd[..] == "list-tokens" {
-        var url: u8[>..] = []; url.append(server[..]); url.append("/v1/admin/tokens");
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
-        if !http_call("GET", url[..], token[..], "", "", "", st, rbody, rerr) {
+        if !http_call("GET", server[..], "/v1/admin/tokens", "", "", "", st, rbody, rerr) {
             write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");
@@ -814,10 +824,10 @@ fn main() {
     if cmd[..] == "get-token" || cmd[..] == "delete-token" {
         if cmd_idx + 1 >= argc { write_stderr("missing token id\n"); process::exit(2); return; }
         var id: u8[>..] = []; arg(cmd_idx + 1, id);
-        var url: u8[>..] = []; url.append(server[..]); url.append("/v1/admin/tokens/"); url.append(id[..]);
+        var endpoint: u8[>..] = []; endpoint.append("/v1/admin/tokens/"); endpoint.append(id[..]);
         let method: const u8[:] = if cmd[..] == "delete-token" { "DELETE" } else { "GET" };
         var st: i64 = 0; var rbody: u8[>..] = []; var rerr: u8[>..] = [];
-        if !http_call(method, url[..], token[..], "", "", "", st, rbody, rerr) {
+        if !http_call(method, server[..], endpoint[..], "", "", "", st, rbody, rerr) {
             write_stderr(rerr[..]); write_stderr("\n"); process::exit(1); return;
         }
         write_stdout(rbody[..]); write_stdout("\n");

@@ -259,6 +259,45 @@ def run_cli(
     return proc
 
 
+def check_cli_logins(cli_bin: str, project: Path, server: str, admin: str):
+    project.mkdir()
+    cli = str((ROOT / cli_bin).resolve())
+    env = dict(os.environ, HOME=str(project))
+    for key in ("DD_SERVER", "DD_TOKEN", "DD_PRIVATE_TOKEN", "PRIVATE_BEARER_TOKEN"):
+        env.pop(key, None)
+
+    def run(*args, **overrides):
+        result = subprocess.run([cli, *args], cwd=project, env={**env, **overrides},
+                                text=True, capture_output=True, timeout=10)
+        assert result.returncode == 0, (args[0], result.stderr)
+        return result.stdout.strip()
+
+    other = "https://other.invalid/dd"
+    (project / "dd.json").write_text(json.dumps({
+        "base_url": other, "name": "login-test", "entrypoint": "worker.js",
+    }))
+    (project / "worker.js").write_text('export default {fetch(){return new Response("ok")}}')
+    run("--server", server + "/", "auth", "login", "--token", admin)
+    assert run("auth", "status") == "not authenticated"
+    assert run("auth", "status", DD_SERVER=server) == "authenticated"
+    assert run("--server", server + "/other", "auth", "status") == "not authenticated"
+
+    run("auth", "login", "--token", "other-local-fixture")
+    assert run("--server", other + "/", "auth", "status") == "authenticated"
+    # Both deployment forms accept a server override after the command.
+    run("deploy", "login-test", "worker.js", "--server", server + "/")
+    run("deploy-config", "dd.json", "--server", server)
+    run("auth", "logout", DD_SERVER=server)
+    assert run("auth", "status") == "authenticated"
+    assert run("--server", server, "auth", "status") == "not authenticated"
+    run("list-deployments", DD_SERVER=server, DD_TOKEN=admin)
+    run("auth", "logout")
+    # Old builds stored a token without its server. Never infer its owner.
+    (project / ".config/dd/auth.json").write_text('{"token":"unscoped-fixture"}')
+    assert run("auth", "status") == "not authenticated"
+    assert run("--server", server, "auth", "status") == "not authenticated"
+
+
 def leb_u32(n: int) -> bytes:
     out = bytearray()
     while True:
@@ -758,6 +797,7 @@ def main() -> None:
                 priv_port, "POST", "/v1/deploy", {"content-type": "application/json"}, b"{}"
             )
             assert st == 401, f"expected 401 unauthorized, got {st}"
+            check_cli_logins(args.cli, tmp_path / "cli-home", priv_url, admin_token)
             print("PASS 1/10: healthz, readyz, metrics, auth enforcement")
 
             # 2. Deploy & invoke hello.js + router.js via CLI
