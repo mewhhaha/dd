@@ -186,7 +186,32 @@ fn dd_drive(h: u64, slot: u64, f: u64, words: u64, initial: i64) -> i64 {
         }
         return 1;
     }
-    return with_fibers(slot+FIBERS,eng,drive);
+    // A KV or Memory call can yield and resume with the same set of
+    // fibers. Reuse the slot's private mapping when the new image fits.
+    // The pinned wtime allocator maps and unmaps on each replacement.
+    let ptr = slot+FIBERS;
+    let image = load(ptr);
+    if image == 0 { return empty_fibers(drive); }
+    fn persist(fs: wwasi::FiberStore&) -> i64 {
+        let status = drive(fs);
+        var bytes: u8[>..] = [];
+        fiber_bytes(fs,bytes);
+        var dst = image;
+        if bytes.len as u64 > load(image) {
+            dst = alloc(bytes.len as u64);
+            release(image);
+            save(ptr,dst);
+            if dst == 0 {
+                read_stack_pool(eng,fs.pool);
+                wwasi::release_fibers(fs);
+                write_stack_pool(eng,fs.pool);
+                return 12;
+            }
+        }
+        copy_out(dst,bytes);
+        return status;
+    }
+    return read_fibers(image,persist);
 }
 
 fn dd_start(h: u64, f: u64, name: const u8[:], np: u64, a: u64, b: u64, fuel: u64) -> bool {

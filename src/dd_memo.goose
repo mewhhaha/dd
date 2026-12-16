@@ -118,6 +118,7 @@ fn memo_memory_point(slot: i64, job: FetchJob, query: const u8[:]) -> bool {
         if data[..row.query_len] == query {
             g_memo.point_hits += 1;
             g_fetch.jobs[slot].expected = row.revision;
+            g_fetch.jobs[slot].external_version = version;
             g_pending.slots[slot].len = job.key_end;
             submit_fetch(slot, 0, data[row.query_len..], 0);
             return true;

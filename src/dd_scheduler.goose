@@ -46,6 +46,7 @@ struct FetchJob {
     position: i64 = 0,
     same_read: bool = false,
     write_db: i64 = -1,
+    memory_db: i64 = -1,
     read_only: bool = false,
     expected: i64 = -1, // Memory snapshot version while the callback owns this entity
     binding_len: i64 = 0,
@@ -63,6 +64,7 @@ root struct FetchQueue {
     input_bytes: i64 = 0,
     parallel_requests: i64 = 0,
     local_reads: i64 = 0,
+    local_points: i64 = 0,
 }
 
 var g_fetch = FetchQueue {};
@@ -71,7 +73,9 @@ var g_pending = ConnPool {};
 fn init_fetches() {
     g_fetch.fd = tcp::completion_fd();
     executor::init(g_srv.script_threads);
-    qlimit<ScriptResult>(SCRIPTW_SLOTS);
+    // Each lane can have one unacknowledged read release followed by
+    // one ordinary message. A new read requires a reply from this loop.
+    qlimit<ScriptResult>(2 * SCRIPTW_SLOTS);
     memo_init();
     for _ in SCRIPTW_SLOTS {
         g_fetch.jobs.push(FetchJob {});
@@ -147,6 +151,7 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
         finish_fetch(slot, job, op, result, logs, errors);
     }
     pool_slot_consume(g_pending, slot, g_pending.slots[slot].len);
+    end_memory(slot);
     // Keep only the owner so replacement or undeploy can release the slot.
     g_fetch.jobs[slot] = FetchJob { worker: job.worker, .. };
     if g_srv.script_idle_ms > 0 && (op == -1 || executor::expired(job.deadline)) {
@@ -165,6 +170,14 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
     }
 }
 
+fn end_memory(slot: i64) {
+    let db = g_fetch.jobs[slot].memory_db;
+    if db >= 0 {
+        sql_memory_pending(db, -1);
+        g_fetch.jobs[slot].memory_db = -1;
+    }
+}
+
 fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
     g_fetch.jobs[slot].state = FETCH_JS;
     let job = g_fetch.jobs[slot];
@@ -174,21 +187,25 @@ fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
         sql_pending_write(job.write_db, -1);
         g_fetch.jobs[slot].write_db = -1;
     }
+    if job.expected < 0 { end_memory(slot); }
     // Warm workers never memoize a full HTTP response. Only give them a
     // version token after an authorized, successful, disk-backed read.
-    var observer: i64 = -1;
-    if module_key == 0 && status == 0 && job.op == 1 && job.external_version >= 0 &&
+    var token = StorageToken {};
+    if job.op == 4 && job.read_only { token.expected = job.expected; }
+    let read = job.op == 1 || token.expected >= 0;
+    if module_key == 0 && status == 0 && read && job.external_version >= 0 &&
         g_srv.script_idle_ms > 0 && !g_storage.memory_mode {
-        observer = sql_observer(g_storage.shard_dbs[job.shard]);
+        token.observer = sql_observer(g_storage.shard_dbs[job.shard]);
+        token.version = job.external_version;
     }
-    var rc = dd_scriptw_submit(slot, module_key, input, status, job.deadline, g_srv.script_idle_ms > 0, observer, job.external_version);
+    var rc = dd_scriptw_submit(slot, module_key, input, status, job.deadline, g_srv.script_idle_ms > 0, token);
     if rc == SCRIPTW_COLD {
         var err: u8[>..] = [];
         if !scriptw_rebuild(g_fetch.jobs[slot].worker, err) {
             complete_fetch(slot, -1, err[..], "", "");
             return;
         }
-        rc = dd_scriptw_submit(slot, module_key, input, status, job.deadline, g_srv.script_idle_ms > 0, observer, job.external_version);
+        rc = dd_scriptw_submit(slot, module_key, input, status, job.deadline, g_srv.script_idle_ms > 0, token);
     }
     if rc != 0 {
         complete_fetch(slot, -1, "Scriptw worker unavailable", "", "");
@@ -295,7 +312,16 @@ fn stream_write(slot: i64, op: i64, data: const u8[:]) {
     } else { submit_fetch(slot, 0, "", 0); }
 }
 
-fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8[:]) {
+fn handle_bridge(slot: i64, op: i64, transfer: StorageToken, a: const u8[:], b: const u8[:], c: const u8[:]) {
+    if op == SCRIPTW_RELEASE_READ {
+        // Only this lane's own read can be released. The lane is already
+        // running, so do not enqueue a reply or change its execution state.
+        assert(g_fetch.jobs[slot].read_only && g_fetch.jobs[slot].expected >= 0);
+        pool_slot_consume(g_pending, slot, g_pending.slots[slot].len);
+        g_fetch.jobs[slot].expected = -1;
+        end_memory(slot);
+        return;
+    }
     if op < 0 || op == 5 { complete_fetch(slot, op, a, b, c); return; }
     if op == SCRIPTW_STREAM_START || op == SCRIPTW_STREAM_CHUNK {
         stream_write(slot, op, a);
@@ -362,6 +388,18 @@ fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8
         submit_fetch(slot, 0, row[job.key_end..], 0);
         return;
     }
+    // Register before making the job visible or dropping a lane pin.
+    // Keep it registered across all operations until release or failure.
+    if op == 4 && job.memory_db < 0 && g_srv.script_idle_ms > 0 && g_memo.enabled && !g_storage.memory_mode {
+        job.memory_db = ensure_state_shard(g_storage, job.shard);
+        if job.memory_db < 0 { submit_fetch(slot, 0, "", -3); return; }
+        if transfer.observer >= 0 {
+            assert(transfer.observer == job.memory_db);
+            job.expected = transfer.expected;
+            job.read_only = true;
+        }
+        sql_memory_pending(job.memory_db, 1);
+    }
     if (op == 2 || op == 3) && g_srv.script_idle_ms > 0 && g_memo.enabled && !g_storage.memory_mode {
         job.write_db = ensure_state_shard(g_storage, job.shard);
         if job.write_db < 0 { submit_fetch(slot, 0, "", -3); return; }
@@ -386,6 +424,7 @@ fn handle_bridge(slot: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8
 // pass waiting snapshots without holding a SQLite transaction or CPU permit.
 fn memory_blocked(slot: i64, job: FetchJob) -> bool {
     if job.op != 4 || job.expected >= 0 { return false; }
+    if job.memory_db >= 0 && sql_memory_pinned(job.memory_db) != 0 { return true; }
     for i in SCRIPTW_SLOTS {
         let other = g_fetch.jobs[i];
         if other.expected >= 0 && other.worker == job.worker && other.shard == job.shard &&
@@ -421,6 +460,9 @@ fn start_batch(shard: i64) -> bool {
         var data: u8[>..] = [];
         data.append(g_rt.str_buf[w.name_off..w.name_off + w.name_len]);
         data.append(pool_slot_slice(g_pending, slot));
+        // This invocation may previously have belonged to a grouped KV
+        // read or write. A Memory job is always the only row in its batch.
+        g_fetch.jobs[slot].position = 0;
         g_fetch.jobs[slot].state = FETCH_IO;
         start_sql_workers();
         if db < 0 || !qput(SqlJob { db: db, token: shard, write: false, memory: true,
@@ -645,9 +687,11 @@ fn pump_fetches() {
         let reply, ok = qpoll<ScriptResult>();
         if ok {
             g_fetch.local_reads += reply.local_reads;
+            g_fetch.local_points += reply.local_points;
             let end = reply.first + reply.second;
-            handle_bridge(reply.lane, reply.op, reply.data[..reply.first],
+            handle_bridge(reply.lane, reply.op, reply.transfer, reply.data[..reply.first],
                 reply.data[reply.first..end], reply.data[end..]);
+            if reply.transfer.observer >= 0 { let _ = sql_memory_unpin(reply.transfer.observer); }
             continue;
         }
         a.clear();

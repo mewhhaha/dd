@@ -721,6 +721,15 @@ export default {
     if (path === "/point") {
       return Response.json(await m.get("pages").read(tx => tx.get("row-7")));
     }
+    if (path === "/follow") {
+      const pages = m.get("pages");
+      const pair = await pages.read(tx => [tx.get("row-7"), tx.get("row-5")]);
+      const list = await pages.read(tx => [tx.get("row-7"), tx.list({ prefix: "row-" }).size]);
+      try {
+        await pages.read(tx => { tx.get("row-7"); throw new Error("cancel"); });
+      } catch (e) { if (e.message !== "cancel") throw e; }
+      return Response.json([pair, list, await pages.atomic(tx => tx.get("row-7"))]);
+    }
     if (path === "/json-keys") {
       const text = await request.text();
       let rows;
@@ -810,6 +819,12 @@ export default {
             assert state("/point") == b"70"
             if os.environ.get("DD_SCRIPTW_MEMO") != "0":
                 assert scriptw_metric(b"dd_scriptw_memory_point_hits") == points + 1
+            # The first key can be local. Additional keys and lists must
+            # inherit its revision, and throwing must release the reader.
+            local = scriptw_metric(b"dd_scriptw_local_memory_reads")
+            assert json.loads(state("/follow")) == [[70, 5], [70, 8], 70]
+            if warm_workers and os.environ.get("DD_SCRIPTW_MEMO") != "0":
+                assert scriptw_metric(b"dd_scriptw_local_memory_reads") > local
             # The next point read must observe a commit outside the scheduler.
             for shard in (data_dir / "state").glob("shard-*.db"):
                 db = sqlite3.connect(shard)

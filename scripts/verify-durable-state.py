@@ -50,12 +50,28 @@ export default {
     busy = true;
     try {
       const key = req.headers.get("x-key");
+      if (req.url.endsWith("/increment")) {
+        const value = await env.ROOMS.get("shared").atomic(tx => {
+          const n = (tx.get("count") ?? 0) + 1;
+          tx.put("count", n);
+          return n;
+        });
+        return Response.json({ value });
+      }
+      if (req.url.endsWith("/point")) {
+        return Response.json({ value: await env.ROOMS.get("shared").read(tx => tx.get("count")) });
+      }
       if (req.url.endsWith("/set")) {
         const value = req.headers.get("x-value");
         await env.STATE.put(key, value);
         return Response.json({ value });
       }
-      if (req.method === "PUT") await env.STATE.put(key, await req.text());
+      if (req.method === "PUT") {
+        await env.STATE.put(key, await req.text());
+        // Every lane leaves the KV batch with its own position. Switch
+        // directly to a Memory lookup and warm the same key on all lanes.
+        await env.ROOMS.get("shared").read(tx => tx.get("count"));
+      }
       if (req.method === "DELETE") await env.STATE.delete(key);
       return Response.json({ key, value: await env.STATE.get(key) });
     } finally { busy = false; }
@@ -110,19 +126,36 @@ def parallel_round(directory, public, private, method, present):
 def blocked_commit(public, directory):
     # For parallel.STATE, key 1 is on another shard than key 0. Warm both.
     with ExitStack() as stack:
-        def send(key, value=None):
+        def send(key, value=None, path="/"):
             client = stack.enter_context(closing(http.client.HTTPConnection(
                 "127.0.0.1", public, timeout=5)))
             headers = {"Host": "parallel.example.com", "X-Key": key}
             if value is not None:
                 headers["X-Value"] = value
-            client.request("GET", "/set" if value is not None else "/", headers=headers)
+            client.request("GET", "/set" if value is not None else path, headers=headers)
             return client
 
         def check(client, expected):
             response = client.getresponse()
             body = response.read()
             assert response.status == 200 and json.loads(body)["value"] == expected, body
+
+        # A writer stalled in fsync must keep another warm lane from
+        # returning its previously cached miss.
+        waiting = directory / "sync-waiting"
+        (directory / "hold-sync").touch()
+        writer = send("0", path="/increment")
+        deadline = time.monotonic() + 5
+        while not waiting.exists():
+            assert time.monotonic() < deadline, "Memory commit did not reach sync"
+            time.sleep(0.001)
+        try:
+            reader = send("0", path="/point")
+            assert not select.select([reader.sock], [], [], 0.05)[0]
+        finally:
+            waiting.unlink()
+        check(writer, 1)
+        check(reader, 1)
 
         # Repeat a write and then overwrite it. The repeated request
         # must commit again before it can return its earlier result.
@@ -132,7 +165,6 @@ def blocked_commit(public, directory):
         check(send("1", "other"), "other")
         for _ in range(2):
             check(send("0"), "value-0")
-        waiting = directory / "sync-waiting"
         (directory / "hold-sync").touch()
         writer = send("0", "committing")
         deadline = time.monotonic() + 5
@@ -274,7 +306,8 @@ export default {
                         request(private_port, "/v1/deploy", payload={
                             "name": "parallel", "source": PARALLEL,
                             "config": {"public": True, "runtime": "scriptw",
-                                       "bindings": [{"type": "kv", "binding": "STATE"}]},
+                                       "bindings": [{"type": "kv", "binding": "STATE"},
+                                                    {"type": "memory", "binding": "ROOMS"}]},
                         })
                         parallel_round(directory, public_port, private_port, "GET", False)
                         parallel_round(directory, public_port, private_port, "PUT", True)

@@ -21,6 +21,7 @@ typedef struct {
     sqlite3 *observer;
     sqlite3_stmt *version;
     atomic_int pending_writes;
+    atomic_int memory_users;
 } Database;
 
 void dd_db_close(int64_t id) {
@@ -45,6 +46,7 @@ int64_t sql_open(Bytes path) {
     Database *db = calloc(1, sizeof *db);
     if (!db) { free(file); return -1; }
     atomic_init(&db->pending_writes, 0);
+    atomic_init(&db->memory_users, 0);
     int rc = sqlite3_open_v2(file, &db->conn,
         SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL);
     free(file);
@@ -77,6 +79,31 @@ int64_t sql_observer(int64_t id) {
 void sql_pending_write(int64_t id, int64_t delta) {
     Database *db = (Database *)(intptr_t)id;
     atomic_fetch_add(&db->pending_writes, (int)delta);
+}
+
+// Bit zero reserves the shard for one local Memory read. Each queued or
+// active scheduler callback adds two, preventing a new reader from passing
+// a waiting writer. Only the scheduler tests the bit after registering.
+void sql_memory_pending(int64_t id, int64_t delta) {
+    Database *db = (Database *)(intptr_t)id;
+    atomic_fetch_add(&db->memory_users, 2 * (int)delta);
+}
+
+int64_t sql_memory_pinned(int64_t id) {
+    Database *db = (Database *)(intptr_t)id;
+    return atomic_load(&db->memory_users) & 1;
+}
+
+int64_t sql_memory_try_pin(int64_t id) {
+    Database *db = (Database *)(intptr_t)id;
+    int idle = 0;
+    return atomic_compare_exchange_strong(&db->memory_users, &idle, 1);
+}
+
+// A waiting scheduler may need a wakeup when a lane releases its pin.
+int64_t sql_memory_unpin(int64_t id) {
+    Database *db = (Database *)(intptr_t)id;
+    return atomic_fetch_sub(&db->memory_users, 1) > 1;
 }
 
 // A busy observer is a cache miss. Never wait for another lane or touch

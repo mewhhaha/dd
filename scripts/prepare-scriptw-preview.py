@@ -40,7 +40,7 @@ def main(archive, revision):
                       path.read_text(), flags=re.MULTILINE)
         path.write_text("namespace sw;\n" + code)
 
-    shared = [source / "scriptw" / name for name in ("host.goose", "http.goose", "web.goose")]
+    shared = [source / "scriptw" / name for name in ("host.goose", "storage.goose", "http.goose", "web.goose")]
     for path in [*preview.glob("*.goose"), *shared]:
         shutil.copyfile(path, compiler / path.name)
     for path in source.iterdir():

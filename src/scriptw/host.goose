@@ -1,7 +1,7 @@
 // Each lane owns its worker instance. A suspended job waits on the same inbox
 // for its storage reply. Only the server thread has access to worker bindings.
 import std;
-import sqlite.host;
+import scriptw.storage;
 import binary;
 import guest.abi;
 import dd_crypto;
@@ -21,6 +21,8 @@ const SCRIPTW_COLD: i64 = -5;
 const SCRIPTW_EVICT: i64 = -2;
 const SCRIPTW_STREAM_START: i64 = 6;
 const SCRIPTW_STREAM_CHUNK: i64 = 7;
+// Internal queue message, outside the guest operation range.
+const SCRIPTW_RELEASE_READ: i64 = 8;
 const SYNC_LANE: i64 = 8;
 
 struct ScriptTask {
@@ -28,8 +30,7 @@ struct ScriptTask {
     status: i64 = 0,
     code_len: i64 = 0,
     native: i64 = 0,
-    observer: i64 = -1,
-    revision: i64 = -1,
+    token: StorageToken = StorageToken {},
     warm: bool = false,
     deadline: i64 = 0,
     data: u8[>..] = [],
@@ -41,6 +42,8 @@ struct ScriptResult {
     first: i64,
     second: i64,
     local_reads: i64,
+    local_points: i64,
+    transfer: StorageToken,
     data: u8[>..],
 }
 
@@ -83,8 +86,8 @@ fn script_receive(lane: i64) -> ScriptTask {
     return m.task;
 }
 
-fn script_publish(lane: i64, op: i64, local_reads: i64, a: const u8[:], b: const u8[:], c: const u8[:]) {
-    var msg = ScriptResult { lane, op, a.len, b.len, local_reads, [] };
+fn script_publish(lane: i64, op: i64, local_reads: i64, local_points: i64, transfer: StorageToken, a: const u8[:], b: const u8[:], c: const u8[:]) {
+    var msg = ScriptResult { lane, op, a.len, b.len, local_reads, local_points, transfer, [] };
     msg.data.append(a);
     msg.data.append(b);
     msg.data.append(c);
@@ -106,13 +109,12 @@ extern fn dd_guest_step(h: i64, op: i64, a: u64, b: u64, words: u64[:]) -> i64 =
 
 root struct ScriptIO {
     native: i64 = 0,
-    // One previously authorized KV result, scoped to this deployment.
-    observer: i64 = -1,
-    revision: i64 = -1,
-    binding_len: i64 = 0,
-    key_end: i64 = 0,
-    row: u8[>..] = [],
+    kv: StorageRow = StorageRow {},
+    point: StorageRow = StorageRow {},
+    pinned: bool = false,
+    scheduled_read: bool = false,
     local_reads: i64 = 0,
+    local_points: i64 = 0,
     reply: u8[>..] = [],
     logs: u8[>..] = [],
     errors: u8[>..] = [],
@@ -281,28 +283,53 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
             }
         }
         if executor::expired(io.deadline) { return wrt::host_error("Scriptw deadline exceeded"); }
-        // A hit resumes the continuation without either scheduler hop.
-        // Match both boundaries, then check freshness at the actual get.
-        if op == 1 && io.observer >= 0 && ends[0] == io.binding_len && ends[1] == io.key_end &&
-            buf[..ends[1]] == io.row[..io.key_end] && sql_version(io.observer) == io.revision {
+        let memory = op == 4 && buf.len > ends[1];
+        let first = memory && buf[ends[1]] == 'p';
+        var transfer = StorageToken {};
+        var local = false;
+        if io.scheduled_read && memory && buf[ends[1]..] == "a" {
+            // Ordered before the next request or final response on this lane.
+            // There is no database work or result to wait for on release.
+            io.scheduled_read = false;
+            script_publish(lane,SCRIPTW_RELEASE_READ,0,0,transfer,"","","");
+            local = true;
+        } else if io.pinned {
+            // The guest cannot supply a revision. Only a follow-up for this
+            // exact entity may transfer the pin to the scheduler.
+            if !memory || ends[0] != io.point.binding_len || ends[1] != io.point.key_end ||
+                buf[..ends[1]] != io.point.bytes[..ends[1]] {
+                return wrt::host_error("unexpected operation during Memory read");
+            }
+            let kind = buf[ends[1]];
+            if kind == 'a' {
+                release_point(io.point.token.observer);
+                local = true;
+            } else if kind == 'g' || kind == 'l' {
+                transfer = io.point.token;
+            } else { return wrt::host_error("unexpected Memory read command"); }
+            io.pinned = false;
+        } else if op == 1 && read_local_row(io.kv,buf[..],ends[0],ends[1],io.reply) {
             io.local_reads += 1;
-            io.reply.append(io.row[io.key_end..]);
+            local = true;
+        } else if first && read_local_row(io.point,buf[..],ends[0],ends[1],io.reply) {
+            io.local_points += 1;
+            io.pinned = true;
+            local = true;
+        }
+        if local {
             status = io.reply.len;
         } else {
             if lane != SYNC_LANE { executor::release(); }
-            script_publish(lane,op,0,buf[..ends[0]],buf[ends[0]..ends[1]],buf[ends[1]..]);
+            script_publish(lane,op,0,0,transfer,buf[..ends[0]],buf[ends[0]..ends[1]],buf[ends[1]..]);
             let reply = script_receive(lane);
             if lane != SYNC_LANE { executor::acquire(); }
             if executor::expired(io.deadline) { return wrt::host_error("Scriptw deadline exceeded"); }
             if reply.key != 0 { return wrt::host_error("unexpected Scriptw reply"); }
-            if op == 1 && reply.observer >= 0 && ends[1] + reply.data.len <= 16384 {
-                io.observer = reply.observer;
-                io.revision = reply.revision;
-                io.binding_len = ends[0];
-                io.key_end = ends[1];
-                io.row.clear();
-                io.row.append(buf[..ends[1]]);
-                io.row.append(reply.data);
+            io.scheduled_read = lane != SYNC_LANE && reply.token.expected >= 0;
+            if op == 1 {
+                remember_row(io.kv,reply.token,buf[..],ends[0],ends[1],reply.data);
+            } else if first && reply.token.expected >= 0 {
+                remember_row(io.point,reply.token,buf[..],ends[0],ends[1],reply.data);
             }
             io.reply.append(reply.data);
             status = if reply.status == 0 { reply.data.len } else { reply.status };
@@ -552,6 +579,8 @@ thread_fn script_thread(lane: i64) {
             for _ in reuse_limit {
                 io.deadline = task.deadline;
                 io.local_reads = 0;
+                io.local_points = 0;
+                io.scheduled_read = false;
                 io.clock = false;
                 io.repeatable = false;
                 io.logs.clear();
@@ -563,6 +592,11 @@ thread_fn script_thread(lane: i64) {
                 } else if wtype::err_is_ok(err) {
                     script_execute(eng,module,lane,task.data[task.code_len..],io,out,store,image,budget,task.warm)
                 } else { err };
+                // A trap or deadline can interrupt the guest before finally.
+                if io.pinned {
+                    release_point(io.point.token.observer);
+                    io.pinned = false;
+                }
                 var op: i64 = -2;
                 if !wtype::err_is_ok(e) {
                     op = -1;
@@ -571,7 +605,7 @@ thread_fn script_thread(lane: i64) {
                     op = 5;
                 }
                 if lane != SYNC_LANE { executor::release(); }
-                script_publish(lane,op,io.local_reads,out[..],io.logs[..],io.errors[..]);
+                script_publish(lane,op,io.local_reads,io.local_points,StorageToken {},out[..],io.logs[..],io.errors[..]);
                 task = script_receive(lane);
                 if task.key != key { break; }
                 if lane != SYNC_LANE { executor::acquire(); }
@@ -585,8 +619,8 @@ thread_fn script_thread(lane: i64) {
 var script_threads: i64[9] = [-1; 9];
 var script_keys: i64[9] = [0; 9];
 
-fn dd_scriptw_submit(lane: i64, key: i64, data: const u8[:], status: i64, deadline: i64, warm: bool, observer: i64, revision: i64) -> i64 {
-    var msg = ScriptTask { key: key, status: status, warm: warm, deadline: deadline, observer: observer, revision: revision, .. };
+fn dd_scriptw_submit(lane: i64, key: i64, data: const u8[:], status: i64, deadline: i64, warm: bool, token: StorageToken) -> i64 {
+    var msg = ScriptTask { key: key, status: status, warm: warm, deadline: deadline, token: token, .. };
     if key != 0 {
         let resident = script_keys[lane] == key;
         if !script_load(msg, resident) && !resident { return SCRIPTW_COLD; }
@@ -607,7 +641,7 @@ fn script_unpack(msg: const ScriptResult&, a: u8[>..]&, b: u8[>..]&, c: u8[>..]&
 }
 
 fn dd_scriptw_step(key: i64, data: const u8[:], status: i64, a: u8[>..]&, b: u8[>..]&, c: u8[>..]&) -> i64 {
-    let rc = dd_scriptw_submit(SYNC_LANE,key,data,status,0,false,-1,-1);
+    let rc = dd_scriptw_submit(SYNC_LANE,key,data,status,0,false,StorageToken {});
     if rc != 0 { return rc; }
     let reply = qget<SyncResult>();
     script_unpack(reply.message,a,b,c);
