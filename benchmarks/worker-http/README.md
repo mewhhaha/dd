@@ -1,8 +1,43 @@
 # Worker HTTP benchmark
 
-Each runtime serves [the same worker](worker.js). `/text` returns a constant string. `/json` parses a fixed 128-row document, sums the selected IDs and returns two integers. The Python client checks the HTTP status and exact body on every request.
+## Edge workloads
+
+[The edge benchmark](edge.py) measures a server restart, the first request after readiness, warm latency, and resident memory. Each case runs alone with one deployed worker. The [December 16 run](edge-results.json) used [dd at `ca6dff2`](https://github.com/mewhhaha/dd/commit/ca6dff2f2a5a09cafd2ce8e27f53ab5fccdcbeae) on Linux x86-64, a Ryzen 7 7800X3D, and an ext4 filesystem on local NVMe. Other CPU-intensive jobs shared the host, so scheduling delays are part of these results.
+
+| Workload | Cold start | First request | Warm p50 | Warm p95 | RAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Route a URL | 40 ms | 0.85 ms | 0.34 ms | 1.73 ms | 12.3 MiB |
+| Filter 128 JSON rows | 46 ms | 0.98 ms | 0.43 ms | 2.17 ms | 12.3 MiB |
+| Read a hot KV key | 54 ms | 2.24 ms | 0.34 ms | 2.00 ms | 12.9 MiB |
+| Increment a durable counter | 46 ms | 7.56 ms | 3.04 ms | 7.02 ms | 29.9 MiB |
+| Route a URL (Scriptw) | 421 ms | 19.73 ms | 0.28 ms | 1.96 ms | 130.0 MiB |
+| Filter 128 JSON rows (Scriptw) | 503 ms | 18.27 ms | 0.30 ms | 1.92 ms | 129.6 MiB |
+| Read a hot KV key (Scriptw) | 435 ms | 11.87 ms | 0.23 ms | 1.74 ms | 129.4 MiB |
+| Increment a durable counter (Scriptw) | 514 ms | 34.48 ms | 2.72 ms | 6.34 ms | 136.0 MiB |
+| Render a Hono cart (Scriptw) | 842 ms | 175.10 ms | 4.90 ms | 10.57 ms | 174.0 MiB |
+
+The [router](../../examples/router.js) parses the URL and returns the path. [JSON](worker.js) parses 128 rows, sums the selected IDs, and serializes the result. [KV](kv.js) reads one hot 32-byte value. [Memory](memory.js) atomically increments a counter in an entity with 96 other keys. [Hono](../../examples/vite-hono/src/worker.ts) renders an empty cart for one shopper, reads KV and Memory, and overlaps a 1 ms timer with a durable counter increment. The client checks every response and verifies each increment.
+
+- **Cold start** includes launching `dd_server`, restoring the existing deployment, polling `/readyz` at 1 ms intervals, and receiving the first full response. Deployment and seeding happen in a separate process before timing. The OS file cache stays warm. Scriptw recompiles the deployment on restart.
+- **First request** is the part of the cold start after readiness, including the new TCP connection. The first Hono request creates the session. Later requests reuse the cookie.
+- **Warm p50 and p95** are the median and 95th percentile of 200 sequential requests after the first request and 10 warmups. Each request carries a distinct ID. The client waits 3 ms between requests, outside the timer. Times include Python client overhead and loopback HTTP/1.1 on one persistent connection. The front cache is off.
+- **RAM** is Linux proportional set size (PSS) from `smaps_rollup` for the server and its children 250 ms after the client disconnects. It includes the runtime and storage. It measures neither peak usage nor the additional cost of another worker.
+
+The table reports the median of each metric across seven rounds. Each round rotates the order of cases and starts with fresh databases under `out/`. The server uses its default settings except that Scriptw deployments require native execution.
+
+### Reproduce the run
+
+Run from the repository root on Linux x86-64. Choose CPUs available on your machine. The recorded run used Python 3.14.10, Bun 1.4.5 and Hono 4.13.23. To include the Hono row, install the workspace dependencies with `pnpm install --frozen-lockfile` and follow the [cart bundling steps](#stateful-hono-cart) through the creation of `out/bench/store.js`. Otherwise omit `--hono-worker out/bench/store.js`.
+
+```sh
+./build.sh server cli
+taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py \
+  --rounds 7 --requests 200 --hono-worker out/bench/store.js > out/edge.json
+```
 
 ## Goose and released dd
+
+Each runtime serves [the same worker](worker.js). `/text` returns a constant string. `/json` parses a fixed 128-row document, sums the selected IDs and returns two integers. The Python client checks the HTTP status and exact body on every request.
 
 On Linux, build the Goose server and CLI and supply matching server and CLI binaries from the [dd v0.1.18 release](https://github.com/mewhhaha/dd/releases/tag/v0.1.18). Choose a directory on the filesystem you want to measure. The default temporary directory may be on tmpfs.
 
