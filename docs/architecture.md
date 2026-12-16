@@ -28,6 +28,16 @@ For standalone tests, `goosew --target wasm-direct --wasm-bundled-host --wasm-me
 - In `dd_dev_runtime`, full-duplex incremental chunked streaming (`http_parse_headers` + per-connection byte-streaming chunk decoder + `Transfer-Encoding: chunked` streaming responses) delivers request chunks to `request.body` before upload EOF and cancels worker `ReadableStream`s immediately on client disconnect or abort.
 - RFC 6455 WebSocket handshake (`SHA-1` + `258EAFA5-E914-47DA-95CA-C5AB0DC85B11`), masked client frame unmasking, text/binary/ping/pong/close handling, and durable socket wake dispatch.
 
+#### Response compression
+
+The [HTTP policy](../src/http_encoding.goose) selects a representation for each worker response delivered by `dd_server`, including direct Scriptw calls, the default VM, Wasm, front-cache hits and static assets. The front cache keeps the original bytes. Development transport, service calls inside the runtime, WebSocket frames and administrative responses bypass the encoder.
+
+- The client’s [Accept-Encoding weights](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.3) take priority. Ties prefer `br`, `zstd`, `gzip`, then `deflate`. A wildcard applies only to unlisted codings. Missing and empty fields select identity. If the client rules out identity and no supported variant is acceptable, the server returns 406. The worker retains control of an existing `Content-Encoding`.
+- Text except `text/event-stream`, JSON, XML, structured JSON and XML types including SVG, JavaScript and Wasm are eligible. The server skips requests with `Range`, status 206, responses with a range or digest header, bodyless statuses and requests or responses with `Cache-Control: no-transform`. Set `DD_COMPRESSION=0` to disable automatic encoding.
+- Eligible representations vary on `Accept-Encoding`. Encoded responses use a weak validator for a worker's strong ETag, drop byte-range advertising and compute the length from the encoded bytes. HEAD sends headers only. Buffered responses normally need at least 1,024 input bytes and savings of more than 32 bytes. When identity is forbidden, an acceptable coding can still be used below these thresholds.
+- [Two Goose threads](../src/dd_encoding.goose) start on demand. Up to 16 buffered jobs and active streams combined can reserve capacity. Buffered jobs share a 16 MiB input budget including response headers. If capacity runs out, DD serves identity when allowed or returns 503. Workers return complete wire bytes to the event loop, which verifies the connection generation before writing and preserves pipeline order.
+- Direct Scriptw streams negotiate before sending headers, without a size threshold. The guest waits while the encoder flushes one application chunk and the socket drains. Only then can it supply the next chunk. The final job emits the codec trailer before the HTTP terminator. A failed stream closes the connection without a successful terminator.
+
 ### 2. Storage & durability (`src/dd_storage.goose`, `src/sqlite/host.goose`)
 - Uses SQLite in WAL mode for disk databases with a 500 ms busy timeout, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, and 8-attempt bounded backoff retries on busy/locked conflicts.
 - `control.db`: persists deployments, active worker pointers, temporary expiration metadata, and scoped deploy tokens (SHA-256 hashed secrets).
@@ -143,6 +153,7 @@ The server, development runtime and CLI import only the modules they use. The pl
 | Concern | Goose interface and responsibilities | Native implementation |
 | --- | --- | --- |
 | Process and TCP | `src/platform/process.goose`, `tcp.goose` handle exit, signals, address parsing, connection IDs and poll sets | `host/native/posix.c` calls POSIX socket, poll and signal functions. The same adapter signals background completions |
+| Response compression | `src/http_encoding.goose` selects variants and `src/dd_encoding.goose` schedules buffered and streaming work | `host/native/encoding.c` owns the Brotli, Zstandard and zlib encoder handles |
 | Outbound HTTP | `src/platform/http.goose` validates requests, sets redirect limits and selects headers for the decoded response | `host/native/curl.c` reuses a libcurl connection pool for synchronous HTTP and HTTPS |
 | WebCrypto | `src/platform/crypto.goose` decodes byte strings, validates parameters and allocates results | `host/native/crypto.c` uses OpenSSL for digests, HMAC, AES-GCM, PBKDF2 and HKDF |
 | Local SQL | `src/sqlite/host.goose` binds parameters, decodes rows, retries lock conflicts and performs batches. `dd_storage.goose` owns schemas and version floors | `host/native/sqlite.c` calls SQLite and caches prepared statements |

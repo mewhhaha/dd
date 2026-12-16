@@ -25,7 +25,7 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev pkg-config
+      - run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev pkg-config
       - name: Build and verify storage
         run: |
           ./build.sh server cli storage-bench

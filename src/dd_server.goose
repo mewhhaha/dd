@@ -11,6 +11,7 @@ import dd_storage;
 import dd_worker;
 import dd_conn;
 import dd_scheduler;
+import dd_encoding;
 import platform.process;
 import platform.tcp;
 
@@ -58,6 +59,8 @@ fn parse_server_args() -> bool {
     env_or("PUBLIC_BASE_DOMAIN", DEFAULT_PUBLIC_BASE_DOMAIN, g_srv.public_base_domain);
     env_or("DD_DATA_DIR", "data", g_srv.data_dir);
 
+    var compression: u8[>..] = [];
+    if env("DD_COMPRESSION", compression) && compression[..] == "0" { g_encoding.enabled = false; }
     var threads: u8[>..] = [];
     if env("DD_SCRIPTW_THREADS", threads) {
         let n, valid = parse_i64_decimal(threads[..]);
@@ -572,11 +575,7 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
         var ahdrs: u8[>..] = [];
         var abody: u8[>..] = [];
         if rt_lookup_asset(worker_idx, req_path, ast, ahdrs, abody) {
-            var resp: u8[>..] = [];
-            http_write_response(ast, "", ahdrs[..], abody[..], is_head, req.keep_alive, resp);
-            pool_queue_write(g_pool, cidx, resp[..]);
-            if !req.keep_alive { g_pool.conns[cidx].close_after_write = true; }
-            pool_flush_write(g_pool, cidx);
+            send_worker_response(cidx, req, ast, ahdrs[..], abody[..]);
             return;
         }
     }
@@ -616,11 +615,7 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
                 var cbody: u8[>..] = [];
                 let bn = json::member(croot, "body_b64");
                 if bn { let s, ok = json::as_string(bn); if ok && s.len > 0 { let _d = base64::decode(cbody, s); } }
-                var resp: u8[>..] = [];
-                http_write_response(cst, "", chdrs[..], cbody[..], is_head, req.keep_alive, resp);
-                pool_queue_write(g_pool, cidx, resp[..]);
-                if !req.keep_alive { g_pool.conns[cidx].close_after_write = true; }
-                pool_flush_write(g_pool, cidx);
+                send_worker_response(cidx, req, cst, chdrs[..], cbody[..]);
                 return;
             }
         }
@@ -703,10 +698,7 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
         }
     }
 
-    var resp: u8[>..] = [];
-    http_write_response(st, "", hdrs[..], body[..], is_head, req.keep_alive, resp);
-    if !req.keep_alive { g_pool.conns[cidx].close_after_write = true; }
-    pool_send_response(g_pool, cidx, resp[..]);
+    send_worker_response(cidx, req, st, hdrs[..], body[..]);
     pool_flush_ws_actions(g_pool);
 }
 
@@ -1170,6 +1162,7 @@ fn main() {
 
     // Graceful shutdown: checkpoint SQLite stores and close listeners.
     drain_fetches();
+    stop_encodings();
     var cp_out: u8[>..] = [];
     let _cp = storage_checkpoint_json(g_storage, cp_out);
     tcp::close(g_srv.public_listener);

@@ -5,6 +5,8 @@ import dd_memo;
 import runtime.executor;
 import dd_common;
 import dd_http;
+import http_encoding;
+import dd_encoding;
 import dd_conn;
 import dd_worker;
 import dd_storage;
@@ -20,11 +22,16 @@ const FETCH_WAIT: i64 = 2;
 const FETCH_IO: i64 = 3;
 const FETCH_TIMER: i64 = 4;
 const FETCH_WRITE: i64 = 5;
+const FETCH_ENCODING: i64 = 6;
 
 struct FetchJob {
     worker: i64 = -1,
     conn: i64 = -1,
     stream_handle: i64 = -1,
+    encoding: EncodingChoice = EncodingChoice {},
+    codec: i64 = 0,
+    encoder: i64 = 0,
+    refused: i64 = 0,
     head: bool = false,
     keep: bool = false,
     state: i64 = FETCH_FREE,
@@ -92,17 +99,32 @@ fn finish_fetch(slot: i64, job: FetchJob, op: i64, result: const u8[:], logs: co
         if logs.len > 0 { rt_record_console("log", logs); }
         if errors.len > 0 { rt_record_console("error", errors); }
     }
+    if job.refused > 0 {
+        var wire: u8[>..] = [];
+        http_write_response(job.refused, "", "vary: Accept-Encoding\n", "", job.head, job.keep, wire);
+        if !job.keep { g_pool.conns[job.conn].close_after_write = true; }
+        pool_send_response(g_pool, job.conn, wire[..]);
+        return;
+    }
     if job.stream_handle >= 0 {
         // Headers are already visible. A failed stream is an incomplete
         // response, never a second status line or a successful chunk end.
-        if g_pool.conns[job.conn].handle != job.stream_handle { return; }
-        if (op != -2 && op != 5) || executor::expired(job.deadline) {
-            pool_close_conn(g_pool, job.conn);
+        let live = g_pool.conns[job.conn].handle == job.stream_handle;
+        if !live || (op != -2 && op != 5) || executor::expired(job.deadline) {
+            if job.codec > 0 {
+                encoder_drop(job.encoder);
+                g_encoding.reserved -= 1;
+            }
+            if live { pool_close_conn(g_pool, job.conn); }
+            return;
+        }
+        if !job.keep { g_pool.conns[job.conn].close_after_write = true; }
+        if job.codec > 0 {
+            queue_stream_encoding(ENCODE_END, job, "");
             return;
         }
         var end: u8[>..] = [];
         http_write_chunk_end(end);
-        if !job.keep { g_pool.conns[job.conn].close_after_write = true; }
         pool_send_response(g_pool, job.conn, end[..]);
         return;
     }
@@ -118,11 +140,13 @@ fn finish_fetch(slot: i64, job: FetchJob, op: i64, result: const u8[:], logs: co
         return;
     }
     var response: u8[>..] = [];
-    http_write_response(status, "", headers[..], result[offset..], job.head, job.keep, response);
-    if op == 5 && job.can_memoize && status == 200 {
+    if !job.keep { g_pool.conns[job.conn].close_after_write = true; }
+    if prepare_buffered(job.conn, job.encoding, status, headers[..], result[offset..], job.head, job.keep, response) {
+        return;
+    }
+    if op == 5 && job.can_memoize && status == 200 && !job.encoding.required {
         memo_save(job, pool_slot_slice(g_pending, SCRIPTW_SLOTS + slot), headers[..], response[..]);
     }
-    if !job.keep { g_pool.conns[job.conn].close_after_write = true; }
     pool_send_response(g_pool, job.conn, response[..]);
 }
 
@@ -164,6 +188,7 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
     pool_slot_consume(g_pending, scratch, g_pending.slots[scratch].len);
     let conn = g_pool.conns[job.conn];
     if job.stream_handle >= 0 && conn.handle != job.stream_handle { return; }
+    if conn.encoding_pending { return; }
     g_pool.conns[job.conn].fetch_pending = false;
     if conn.active && !conn.close_after_write && g_pool.slots[conn.in_slot].len > 0 {
         defer_fetch(job.conn);
@@ -260,6 +285,7 @@ fn queue_fetch(cidx: i64, worker: i64, url: const u8[:], req: const HttpRequest&
     }
     let can_memoize = repeated && input.len <= MEMO_INPUT && memo_eligible(req, req.consumed);
     let slot = admit_fetch(cidx, worker, head, req.keep_alive, input.len);
+    g_fetch.jobs[slot].encoding = encoding_request(req);
     if can_memoize {
         let raw = pool_slot_slice(g_pool, g_pool.conns[cidx].in_slot);
         g_fetch.jobs[slot].can_memoize = true;
@@ -276,7 +302,7 @@ fn queue_fetch(cidx: i64, worker: i64, url: const u8[:], req: const HttpRequest&
 fn stream_write(slot: i64, op: i64, data: const u8[:]) {
     var job = g_fetch.jobs[slot];
     let conn = g_pool.conns[job.conn];
-    if !conn.active || job.head || executor::expired(job.deadline) ||
+    if !conn.active || job.head || job.refused > 0 || executor::expired(job.deadline) ||
         (job.stream_handle >= 0 && job.stream_handle != conn.handle) ||
         (op == SCRIPTW_STREAM_START) != (job.stream_handle < 0) {
         submit_fetch(slot, 0, "", -3);
@@ -291,6 +317,14 @@ fn stream_write(slot: i64, op: i64, data: const u8[:]) {
             submit_fetch(slot, 0, "", -3);
             return;
         }
+        var vary = false;
+        let codec = choose_encoding(job.encoding, status, headers[..], vary);
+        if codec > 0 && reserve_encoding() { job.codec = codec; }
+        if codec < 0 || (codec > 0 && job.codec == 0 && job.encoding.required) {
+            g_fetch.jobs[slot].refused = if codec < 0 || !g_encoding.enabled { 406 } else { 503 };
+            submit_fetch(slot, 0, "", -3);
+            return;
+        }
         job.can_memoize = false;
         job.stream_handle = conn.handle;
         // A half-closed client can still receive the complete response.
@@ -298,12 +332,26 @@ fn stream_write(slot: i64, op: i64, data: const u8[:]) {
             job.keep = false;
             g_pool.conns[job.conn].close_after_write = false;
         }
-        http_write_chunked_head(status, headers[..], job.keep, wire);
+        var fields: u8[>..] = [];
+        encoding_headers(headers[..], job.codec, vary, fields);
+        http_write_chunked_head(status, fields[..], job.keep, wire);
     } else if data.len > 0 {
+        if job.codec > 0 {
+            g_fetch.jobs[slot].state = FETCH_ENCODING;
+            g_fetch.jobs[slot].encoder = 0;
+            queue_stream_encoding(slot, job, data);
+            return;
+        }
         http_write_chunk(data, wire);
     }
     g_fetch.jobs[slot] = job;
-    if wire.len > 0 { pool_send_response(g_pool, job.conn, wire[..]); }
+    send_stream_wire(slot, wire[..]);
+}
+
+fn send_stream_wire(slot: i64, wire: const u8[:]) {
+    let job = g_fetch.jobs[slot];
+    let conn = g_pool.conns[job.conn];
+    if wire.len > 0 { pool_send_response(g_pool, job.conn, wire); }
     if !g_pool.conns[job.conn].active {
         submit_fetch(slot, 0, "", -3);
     } else if g_pool.slots[conn.out_slot].len > 0 {
@@ -723,6 +771,7 @@ fn expire_idle_fetches() {
 }
 
 fn pump_fetches() {
+    pump_encodings();
     expire_idle_fetches();
     var a: u8[>..] = [];
     while g_fetch.active > 0 {

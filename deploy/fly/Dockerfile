@@ -3,7 +3,7 @@ FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af6
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends build-essential ca-certificates clang curl \
-    libcurl4-openssl-dev libsqlite3-dev libssl-dev pkg-config python3 \
+    libcurl4-openssl-dev libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev libssl-dev pkg-config python3 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace
@@ -17,7 +17,7 @@ RUN --mount=type=cache,target=/workspace/toolchain \
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates libcurl4t64 libssl3t64 libsqlite3-0 \
+  && apt-get install -y --no-install-recommends ca-certificates libcurl4t64 libssl3t64 libsqlite3-0 libbrotli1 libzstd1 zlib1g \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

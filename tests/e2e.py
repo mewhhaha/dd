@@ -17,6 +17,8 @@ Exercises `out/dd_server` and `out/dd` CLI across:
 
 import argparse
 import base64
+import ctypes
+import ctypes.util
 import gzip
 import hashlib
 import hmac
@@ -33,6 +35,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -62,6 +65,76 @@ def http_req(
         return resp.status, hdrs, data
     finally:
         conn.close()
+
+
+def decode_variant(coding, data, size):
+    if coding == "gzip":
+        return gzip.decompress(data)
+    if coding == "deflate":
+        return zlib.decompress(data)
+    # Use the decoders installed with the native development packages.
+    output = ctypes.create_string_buffer(size)
+    if coding == "br":
+        decode = ctypes.CDLL(ctypes.util.find_library("brotlidec")).BrotliDecoderDecompress
+        n = ctypes.c_size_t(size)
+        assert decode(ctypes.c_size_t(len(data)), data, ctypes.byref(n), output) == 1
+        assert n.value == size
+    else:
+        assert coding == "zstd"
+        decode = ctypes.CDLL(ctypes.util.find_library("zstd")).ZSTD_decompress
+        decode.restype = ctypes.c_size_t
+        assert decode(output, ctypes.c_size_t(size), data, ctypes.c_size_t(len(data))) == size
+    return output.raw
+
+
+def check_encodings(port):
+    host = {"Host": "encoded.example.com"}
+    original = b"response text " * 2048
+
+    def get(accept, path="/", **extra):
+        return http_req(port, "GET", path, {**host, "Accept-Encoding": accept, **extra})
+
+    for i, (accept, codec) in enumerate([
+        ("gzip;q=0.25, BR;q=1", "br"), ("br;q=0, gzip", "gzip"),
+        ("deflate", "deflate"), ("br;q=0, *;q=0.75", "zstd"),
+    ]):
+        status, headers, data = get(accept)
+        assert status == 200 and headers.get("content-encoding") == codec, headers
+        assert int(headers["content-length"]) == len(data) < len(original)
+        assert headers["vary"].lower() == "origin, accept-encoding"
+        assert headers["etag"] == 'W/"source"'
+        if i:
+            assert headers["x-dd-cache"] == "HIT"
+        assert decode_variant(codec, data, len(original)) == original
+    for accept in ("identity", "br;q=0", "gzip;q=0.5, identity", "br;q=1.5", ""):
+        status, headers, body = get(accept)
+        assert status == 200 and body == original and "content-encoding" not in headers
+        assert headers["etag"] == '"source"' and headers["vary"].lower() == "origin, accept-encoding"
+    assert get("*;q=0")[0] == 406
+    assert get("br", **{"Cache-Control": "no-transform"})[2] == original
+    assert get("br", Range="bytes=0-8")[2] == original
+    for path in ("/no-transform", "/event", "/binary", "/partial", "/encoded"):
+        status, headers, body = get("gzip", path)
+        assert body == original and headers.get("content-encoding") == ("custom" if path == "/encoded" else None)
+    assert get("br", "/small")[2] == b"short"
+    status, headers, body = get("gzip, identity;q=0", "/small")
+    assert status == 200 and gzip.decompress(body) == b"short"
+    status, headers, body = http_req(port, "HEAD", "/", {**host, "Accept-Encoding": "gzip"})
+    assert status == 200 and not body and headers["content-encoding"] == "gzip"
+    assert int(headers["content-length"]) == len(get("gzip")[2])
+
+    # The second response must not overtake an asynchronous compression job.
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+        sock.sendall(b"GET / HTTP/1.1\r\nHost: encoded.example.com\r\nAccept-Encoding: gzip\r\n\r\n"
+                     b"GET /small HTTP/1.1\r\nHost: encoded.example.com\r\nConnection: close\r\n\r\n")
+        sock.shutdown(socket.SHUT_WR)
+        with sock.makefile("rb") as wire:
+            for expected in [original, b"short"]:
+                assert wire.readline().startswith(b"HTTP/1.1 200 ")
+                fields = http.client.parse_headers(wire)
+                data = wire.read(int(fields["Content-Length"]))
+                assert (gzip.decompress(data) if fields.get("Content-Encoding") else data) == expected
+            assert not wire.read(1)
 
 
 def check_websocket(pub_port: int, worker: str) -> None:
@@ -570,6 +643,23 @@ export default {
                 pub_port, "GET", "/greet", {"Host": "cache-vary.example.com", "Accept-Language": "fr"}
             )
             assert fr == b"salut" and es == b"hola" and fr2 == b"salut", (fr, es, fr2)
+            encoded = tmp_path / "encoded.js"
+            encoded.write_text(r"""
+export default {
+  fetch(req) {
+    const headers = { "Content-Type": "text/plain", "Vary": "Origin", "ETag": '"source"',
+                      "Cache-Control": "public, max-age=60" };
+    if (req.url.endsWith("/small")) return new Response("short");
+    if (req.url.endsWith("/no-transform")) headers["Cache-Control"] = "public, NO-TRANSFORM";
+    if (req.url.endsWith("/event")) headers["Content-Type"] = "text/event-stream; charset=utf-8";
+    if (req.url.endsWith("/binary")) headers["Content-Type"] = "image/png";
+    if (req.url.endsWith("/encoded")) headers["Content-Encoding"] = "custom";
+    return new Response("response text ".repeat(2048), { headers, status: req.url.endsWith("/partial") ? 206 : 200 });
+  }
+};
+""")
+            run_cli(args.cli, priv_url, admin_token, ["deploy", "encoded", str(encoded), "--public", "--cache"])
+            check_encodings(pub_port)
             print("PASS 4/10: Cache API + Vary header negotiation")
 
             # 5. Static assets + `_headers` + worker route
@@ -1091,6 +1181,10 @@ export default {
             payload = ("α\x00\n\\\"猫" * 2048).encode()
             st, hdrs, body = http_req(pub_port, "POST", "/echo", {"Host": "compiled-router.example.com"}, payload)
             assert st == 200 and hdrs["content-type"] == "text/plain" and body == payload, (st, hdrs, len(body))
+            st, fields, compressed = http_req(pub_port, "POST", "/echo", {
+                "Host": "compiled-router.example.com", "Accept-Encoding": "gzip"
+            }, payload)
+            assert st == 200 and fields["content-encoding"] == "gzip" and gzip.decompress(compressed) == payload
 
             # The compiler supplies the web constructors and KV methods.
             # Exercise them across an async boundary, including two bindings
@@ -1124,7 +1218,7 @@ export default {
             controller.close();
           }, 150);
         }
-      }), { headers: { "X-Stream": "yes", "Content-Length": "1" } });
+      }), { headers: { "X-Stream": "yes", "Content-Length": "1", "Content-Type": "text/plain" } });
     }
     if (req.url.endsWith("/broken")) {
       return new Response(new ReadableStream({
@@ -1132,7 +1226,7 @@ export default {
           controller.enqueue(new TextEncoder().encode("partial"));
           setTimeout(() => controller.error(new Error("broken")), 10);
         }
-      }));
+      }), { headers: { "Content-Type": "text/plain" } });
     }
     if (req.url.endsWith("/reject")) {
       ctx.waitUntil(Promise.reject(new Error("task failed")));
@@ -1175,6 +1269,15 @@ export default {
                 st, _, body = http_req(pub_port, "POST", "/form", {**api_host, "Content-Type": content_type}, payload)
                 assert st == 200 and json.loads(body) == [pairs, [v for k, v in pairs], True, True], (st, body)
             with closing(http.client.HTTPConnection("127.0.0.1", pub_port, timeout=15)) as conn:
+                conn.request("GET", "/stream", headers={**api_host, "Accept-Encoding": "gzip"})
+                response = conn.getresponse()
+                assert response.chunked and response.getheader("Content-Encoding") == "gzip"
+                assert response.getheader("Content-Length") is None
+                decoder = zlib.decompressobj(31)
+                assert decoder.decompress(response.read1(1024)) == b"first\n"
+                first = time.monotonic()
+                assert decoder.decompress(response.read()) == "second 猫\n".encode() and decoder.eof
+                assert time.monotonic() - first > 0.03, "compressor held the first chunk"
                 conn.request("GET", "/stream", headers=api_host)
                 response = conn.getresponse()
                 assert response.status == 200 and response.chunked and response.getheader("X-Stream") == "yes"
@@ -1195,6 +1298,17 @@ export default {
                     pass
                 else:
                     raise AssertionError("an errored stream must not send a successful terminator")
+            with closing(http.client.HTTPConnection("127.0.0.1", pub_port, timeout=15)) as conn:
+                conn.request("GET", "/broken", headers={**api_host, "Accept-Encoding": "gzip"})
+                response = conn.getresponse()
+                decoder = zlib.decompressobj(31)
+                assert decoder.decompress(response.read1(1024)) == b"partial" and not decoder.eof
+                try:
+                    response.read()
+                except http.client.IncompleteRead:
+                    pass
+                else:
+                    raise AssertionError("an errored stream must not finish the gzip frame")
             for path, error in [("/reject", "task failed"), ("/pending", "did not settle")]:
                 st, _, body = http_req(pub_port, "GET", path, api_host)
                 assert st == 500 and error in json.loads(body)["error"], (st, body)

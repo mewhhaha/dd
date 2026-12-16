@@ -50,7 +50,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev pkg-config
       - run: ./build.sh dev
       - name: Smoke binary
         shell: bash
@@ -86,7 +86,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev pkg-config
       - name: Build Linux platform binaries
         run: |
           ./build.sh server cli

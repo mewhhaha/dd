@@ -360,6 +360,7 @@ fn http_status_reason(status: i64) -> const u8[:] {
         403 => { return "Forbidden"; },
         404 => { return "Not Found"; },
         405 => { return "Method Not Allowed"; },
+        406 => { return "Not Acceptable"; },
         409 => { return "Conflict"; },
         413 => { return "Payload Too Large"; },
         429 => { return "Too Many Requests"; },

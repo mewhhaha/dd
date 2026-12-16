@@ -16,15 +16,15 @@ Public requests reach workers by hostname (`<worker>.<base-domain>`), and worker
   - `src/dd_http.goose`, `src/dd_conn.goose`, `src/dd_crypto.goose`, `src/dd_common.goose` — Pure-Goose HTTP/1.1 parser/serializer, incremental chunked streaming, RFC 6455 WebSocket framing, SHA-256/HMAC-SHA256/SHA-1, and DeployConfig validation.
   - `src/dd_test.goose` — Standalone Goose unit test suite compiled directly via `goosew` + `wtime-aot --backend x64` into a statically linked zero-libc native ELF (`out/dd_test`).
 - **Platform and host** — [Runtime boundaries](docs/architecture.md#4-platform-and-host-boundaries) separate Goose application code from each native dependency.
-  - `src/platform/` handles socket readiness, process control, outbound HTTP requests and WebCrypto argument handling. Small C adapters in `host/native/` call POSIX, libcurl and OpenSSL.
+  - `src/platform/` handles socket readiness, process control, outbound HTTP requests and WebCrypto argument handling. Small C adapters in `host/native/` call POSIX, libcurl, OpenSSL and the compression libraries.
   - Goose owns the event loop, execution permits, deadlines, typed queues, Scriptw execution and SQLite transactions. The SQLite adapter in `host/native/sqlite.c` owns the connection and prepared statement handles.
 
 ## Quickstart
 
-Install Python 3, Clang, `pkg-config`, SQLite 3.35+, libcurl 7.85+ and OpenSSL 3+ development files. On Linux x86-64, the pinned toolchain needs glibc 2.38 for `goosew` and 2.39 for `wtime-aot` when building native Scriptw support or standalone tests. On Debian Trixie or Ubuntu 24.04, install the native dependencies with the following command.
+Install Python 3, Clang, `pkg-config`, SQLite 3.35+, libcurl 7.85+, OpenSSL 3+, Brotli, Zstandard 1.4+ and zlib development files. On Linux x86-64, the pinned toolchain needs glibc 2.38 for `goosew` and 2.39 for `wtime-aot` when building native Scriptw support or standalone tests. On Debian Trixie or Ubuntu 24.04, install the native dependencies with the following command.
 
 ```sh
-sudo apt-get install build-essential python3 clang curl pkg-config libsqlite3-dev libcurl4-openssl-dev libssl-dev ca-certificates
+sudo apt-get install build-essential python3 clang curl pkg-config libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev libcurl4-openssl-dev libssl-dev ca-certificates
 ```
 
 Build all targets (fetches pinned `goosew` and `wtime-aot` automatically into `toolchain/` on first run):
@@ -50,6 +50,12 @@ curl -H 'Host: hello.example.com' http://127.0.0.1:8080/
 ```
 
 For a pure Wasm worker, pass its `.wasm` file to the same command (`./out/dd deploy hello worker.wasm --public`).
+
+### HTTP response compression
+
+`dd_server` automatically negotiates Brotli (`br`), Zstandard (`zstd`), gzip and deflate for worker responses and static assets. It normally compresses text, JSON, XML, SVG and Wasm bodies of at least 1 KiB when the result saves space. Direct Scriptw streams flush after each chunk. Server-sent events, range responses and already encoded bodies pass through unchanged.
+
+Return `Cache-Control: no-transform` to skip compression for a response. Set `DD_COMPRESSION=0` to turn it off for the server. See [negotiation and backpressure](docs/architecture.md#response-compression) for ordering, limits and overload behavior.
 
 ### Run a JavaScript worker with Scriptw
 

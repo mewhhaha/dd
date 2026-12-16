@@ -14,6 +14,11 @@ cc = shlex.split(os.environ.get("CC", "clang"))
 version = sp.check_output([*cc, "--version"])
 flags = ["-pthread", "-fwrapv", "-fno-strict-aliasing", "-w", "-O0" if os.environ.get("DD_FAST") == "1" else "-O2"]
 packages = ["sqlite3 >= 3.35", "libcurl >= 7.85", "libcrypto >= 3.0"]
+adapters = sorted(Path("host/native").glob("*.c"))
+if Path(source).name == "dd_server.goose":
+    packages.extend(["libbrotlienc", "libzstd >= 1.4", "zlib"])
+else:
+    adapters.remove(Path("host/native/encoding.c"))
 libraries = shlex.split(sp.check_output(["pkg-config", "--cflags", "--libs", *packages], text=True))
 cache = Path("out/native") / Path(output).name
 cache.mkdir(parents=True, exist_ok=True)
@@ -54,7 +59,7 @@ with tempfile.TemporaryDirectory(dir=cache) as tmp:
         binary = Path(dest) / "binary"
         guest = os.environ.get("DD_GUEST_LIB")
         embed = [f'-DDD_GUEST="{guest}"', "-ldl"] if guest else []
-        sp.run([*cc, "-O2", "-pthread", *embed, *objects, *sorted(Path("host/native").glob("*.c")),
+        sp.run([*cc, "-O2", "-pthread", *embed, *objects, *adapters,
                 "-lm", *libraries, "-o", binary], check=True)
         binary.replace(output)
     for old in cache.glob("*.o"):
