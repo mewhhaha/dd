@@ -13,16 +13,17 @@ struct WsSessionRec {
     entity_len: i64 = 0,
 }
 
-fn ws_matches(s: WsSessionRec, buf: const u8[:], worker: const u8[:], binding: const u8[:], entity: const u8[:]) -> bool {
-    return s.open && buf[s.worker_off..s.worker_off + s.worker_len] == worker
+fn ws_owned_by(s: WsSessionRec, buf: const u8[:], worker: const u8[:], binding: const u8[:], entity: const u8[:]) -> bool {
+    return buf[s.worker_off..s.worker_off + s.worker_len] == worker
         && buf[s.binding_off..s.binding_off + s.binding_len] == binding
         && buf[s.entity_off..s.entity_off + s.entity_len] == entity;
 }
 
 fn ws_target(sessions: const WsSessionRec[:], buf: const u8[:], worker: const u8[:],
-    binding: const u8[:], entity: const u8[:], handle: const u8[:]) -> i64 {
+    binding: const u8[:], entity: const u8[:], handle: const u8[:], pending: i64 = -1) -> i64 {
     for s, i in sessions {
-        if buf[s.id_off..s.id_off + s.id_len] == handle && ws_matches(s, buf, worker, binding, entity) {
+        if !s.open && i != pending { continue; }
+        if buf[s.id_off..s.id_off + s.id_len] == handle && ws_owned_by(s, buf, worker, binding, entity) {
             return i;
         }
     }

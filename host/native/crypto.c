@@ -49,9 +49,9 @@ uint8_t evp_hkdf(int64_t id, Bytes key, Bytes salt, Bytes info, Bytes out) {
     return ok;
 }
 
-uint8_t evp_gcm(int64_t encrypt, Bytes key, Bytes iv, Bytes aad, Bytes data, Bytes out) {
-    if (iv.len != 12 || aad.len > INT_MAX || data.len > INT_MAX ||
-        (encrypt ? out.len != data.len + 16 : data.len != out.len + 16)) return 0;
+uint8_t evp_gcm(int64_t encrypt, int64_t tag_bytes, Bytes key, Bytes iv, Bytes aad, Bytes data, Bytes out) {
+    if (tag_bytes < 4 || tag_bytes > 16 || iv.len != 12 || aad.len > INT_MAX || data.len > INT_MAX ||
+        (encrypt ? out.len != data.len + tag_bytes : data.len != out.len + tag_bytes)) return 0;
     const EVP_CIPHER *cipher = key.len == 16 ? EVP_aes_128_gcm() :
                                key.len == 32 ? EVP_aes_256_gcm() : NULL;
     if (!cipher) return 0;
@@ -63,9 +63,9 @@ uint8_t evp_gcm(int64_t encrypt, Bytes key, Bytes iv, Bytes aad, Bytes data, Byt
         EVP_CipherInit_ex(ctx, cipher, NULL, key.ptr, iv.ptr, encrypt != 0) == 1 &&
         EVP_CipherUpdate(ctx, NULL, &n, aad.ptr, aad.len) == 1 &&
         EVP_CipherUpdate(ctx, out.ptr, &n, data.ptr, len) == 1 && n == len &&
-        (encrypt || EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, data.ptr + len) == 1) &&
+        (encrypt || EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, (int)tag_bytes, data.ptr + len) == 1) &&
         EVP_CipherFinal_ex(ctx, tail, &n) == 1 && n == 0 &&
-        (!encrypt || EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, out.ptr + len) == 1);
+        (!encrypt || EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, (int)tag_bytes, out.ptr + len) == 1);
     EVP_CIPHER_CTX_free(ctx);
     if (!ok) OPENSSL_cleanse(out.ptr, out.len);
     return ok;

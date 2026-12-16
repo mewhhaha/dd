@@ -208,15 +208,8 @@ fn dev_handle_worker_http(cidx: i64, worker_idx: i64, req: const HttpRequest&) {
         return;
     }
     if st == 101 && is_ws && ws_handle.len > 0 {
-        var hs: u8[>..] = [];
-        if ws_write_handshake_response(req, hs) {
-            g_dev_pool.conns[cidx].mode = CONN_WS;
-            pool_queue_write(g_dev_pool, cidx, hs[..]);
-            pool_flush_write(g_dev_pool, cidx);
-            pool_flush_ws_actions(g_dev_pool);
-            return;
-        }
-        ws_detach(conn_h);
+        if !pool_finish_script_upgrade(g_dev_pool, cidx, req) { pool_close_conn(g_dev_pool, cidx); }
+        return;
     }
     var resp: u8[>..] = [];
     http_write_response(st, "", hdrs[..], body[..], is_head, req.keep_alive, resp);

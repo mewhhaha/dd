@@ -814,16 +814,9 @@ fn execute_worker_http(cidx: i64, worker_idx: i64, full_url: const u8[:], req: c
 
     // 4. WebSocket 101 upgrade?
     if st == 101 && is_ws && ws_handle.len > 0 {
-        var hs: u8[>..] = [];
-        if !ws_write_handshake_response(req, hs) {
-            ws_detach(conn_h);
+        if !pool_finish_script_upgrade(g_pool, cidx, req) {
             send_error(cidx, ERR_BAD_REQUEST, "invalid websocket upgrade request", is_head, false);
-            return;
         }
-        g_pool.conns[cidx].mode = CONN_WS;
-        pool_queue_write(g_pool, cidx, hs[..]);
-        pool_flush_write(g_pool, cidx);
-        pool_flush_ws_actions(g_pool);
         return;
     }
 

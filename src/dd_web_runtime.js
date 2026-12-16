@@ -1202,19 +1202,21 @@
     }
     clone() {
       if (this.bodyUsed) throw new TypeError("Cannot clone a Response whose body has been used");
-      if (this._bodyStream) {
-        const [s1, s2] = this._bodyStream.tee();
-        this._bodyStream = s1;
-        const r = new Response(null, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url });
-        r._bodyStream = s2;
-        return r;
-      }
-      return new Response(this._bodyBytes ? this._bodyBytes.slice() : null, {
+      const init = {
         status: this.status,
         statusText: this.statusText,
         headers: this.headers,
         url: this.url,
-      });
+        redirected: this.redirected,
+      };
+      if (this._bodyStream) {
+        const [s1, s2] = this._bodyStream.tee();
+        this._bodyStream = s1;
+        const r = new Response(null, init);
+        r._bodyStream = s2;
+        return r;
+      }
+      return new Response(this._bodyBytes ? this._bodyBytes.slice() : null, init);
     }
     static json(data, init = {}) {
       const headers = new Headers(init.headers);
@@ -1261,6 +1263,17 @@
   function packSlice(b) {
     const u8 = toUint8Array(b);
     return concatBytes([u32le(u8.length), u8]);
+  }
+
+  function gcmPayload(algorithm, key, data) {
+    const requested = algorithm.tagLength;
+    const bits = requested === undefined ? 128 : Number(requested);
+    if (![32, 64, 96, 104, 112, 120, 128].includes(bits)) {
+      throw new DOMException("Invalid AES-GCM tag length", "OperationError");
+    }
+    const iv = toUint8Array(algorithm.iv);
+    const aad = algorithm.additionalData ? toUint8Array(algorithm.additionalData) : new Uint8Array(0);
+    return concatBytes([u32le(bits / 8), packSlice(key._raw), packSlice(iv), packSlice(aad), toUint8Array(data)]);
   }
 
   class CryptoKey {
@@ -1316,9 +1329,7 @@
     async encrypt(algorithm, key, data) {
       const name = (typeof algorithm === "string" ? algorithm : algorithm.name).toUpperCase();
       if (name !== "AES-GCM") throw new DOMException("Unsupported encrypt algorithm: " + name, "NotSupportedError");
-      const iv = toUint8Array(algorithm.iv);
-      const aad = algorithm.additionalData ? toUint8Array(algorithm.additionalData) : new Uint8Array(0);
-      const payload = concatBytes([packSlice(key._raw), packSlice(iv), packSlice(aad), toUint8Array(data)]);
+      const payload = gcmPayload(algorithm, key, data);
       const resB64 = bridge(13, 6, bytesToBase64(payload), "", "");
       if (!resB64) throw new DOMException("AES-GCM encrypt failed", "OperationError");
       return base64ToBytes(resB64).buffer;
@@ -1326,9 +1337,7 @@
     async decrypt(algorithm, key, data) {
       const name = (typeof algorithm === "string" ? algorithm : algorithm.name).toUpperCase();
       if (name !== "AES-GCM") throw new DOMException("Unsupported decrypt algorithm: " + name, "NotSupportedError");
-      const iv = toUint8Array(algorithm.iv);
-      const aad = algorithm.additionalData ? toUint8Array(algorithm.additionalData) : new Uint8Array(0);
-      const payload = concatBytes([packSlice(key._raw), packSlice(iv), packSlice(aad), toUint8Array(data)]);
+      const payload = gcmPayload(algorithm, key, data);
       const resB64 = bridge(13, 7, bytesToBase64(payload), "", "");
       if (resB64 === null) throw new DOMException("AES-GCM decrypt failed", "OperationError");
       return base64ToBytes(resB64).buffer;
@@ -1545,7 +1554,7 @@
       }
       const empty = NULL_BODY_STATUSES.has(res.status) || method === "HEAD";
       return new Response(empty ? null : base64ToBytes(res.body_b64 || ""), {
-        status: res.status, headers: res.headers, url: res.url || url.href,
+        status: res.status, headers: res.headers, url: res.url || url.href, redirected: hop > 0,
       });
     }
   };

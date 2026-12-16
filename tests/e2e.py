@@ -153,7 +153,8 @@ def open_websocket(pub_port: int, worker: str, path="/ws") -> socket.socket:
         ws_sock.sendall(hs)
         resp_hdr = b""
         while b"\r\n\r\n" not in resp_hdr:
-            part = ws_sock.recv(4096)
+            # The first frame may share a TCP write with the handshake.
+            part = ws_sock.recv(1)
             assert part, resp_hdr
             resp_hdr += part
         assert b"101 Switching Protocols" in resp_hdr, resp_hdr
@@ -254,6 +255,8 @@ def check_outbound(port: int) -> None:
             assert json.loads(body) == {
                 "status": 200, "body": "decoded", "first": None, "final": "yes",
                 "encoding": None, "length": None, "manual": 302, "location": "/final",
+                "url": url.replace("/start", "/final"), "followed": True, "cloned": True,
+                "manualRedirect": False, "directRedirect": False,
             }, body
         finally:
             origin.shutdown()
@@ -846,7 +849,17 @@ export default {async fetch(r) {
 def check_web_apis(cli, directory, private, token, public):
     urls = directory / "url-params.js"
     urls.write_text("""
-export default { fetch() {
+export default { async fetch(r) {
+  if (r.url.endsWith("/stream-error")) {
+    const failure = new Error("producer failed");
+    const reader = new ReadableStream({start(c) {
+      c.enqueue("discard");
+      c.error(failure);
+    }}).getReader();
+    reader.closed.catch(() => {});
+    try { return new Response((await reader.read()).value); }
+    catch (e) { return new Response(e === failure ? "rejected" : "wrong error"); }
+  }
   const url = new URL("https://old.test/?stale=1");
   const params = url.searchParams;
   url.href = "https://example.test/next?a=1#hash";
@@ -863,6 +876,8 @@ export default { fetch() {
         assert st == 200 and json.loads(body) == [
             ["?a=2", "https://example.test/next?a=2#hash", "2"], True, "https://example.test/next?b=3&c=4#hash"
         ], (name, st, body)
+        st, _, body = http_req(public, "GET", "/stream-error", {"Host": name + ".example.com"})
+        assert (st, body) == (200, b"rejected"), (name, st, body)
 
     worker = directory / "web-values.js"
     worker.write_text("""
@@ -1834,6 +1849,16 @@ export default {
     const memory = m.get(m.idFromName("vite-hono"));
     const path = new URL(request.url).pathname;
     if (path === "/ws") return memory.atomic(tx => tx.accept(request).response);
+    if (path === "/welcome" || path === "/decline") {
+      return memory.atomic(tx => {
+        const accepted = tx.accept(request);
+        tx.sockets.send(accepted.handle, "hello");
+        tx.sockets.send(accepted.handle, new Uint8Array([0, 255]));
+        tx.sockets.close(accepted.handle, 1000, "done");
+        tx.sockets.send(accepted.handle, "after close");
+        return path === "/welcome" ? accepted.response : new Response("declined", {status: 403});
+      });
+    }
     if (path === "/abort") {
       try {
         await memory.atomic(tx => { tx.put("requests", -1); throw new Error("abort"); });
@@ -2479,7 +2504,10 @@ export default {
       const endpoint = request.headers.get("x-endpoint");
       const result = await fetch(endpoint);
       const manual = await fetch(endpoint, { redirect: "manual" });
+      const direct = await fetch(result.url);
       return Response.json({
+        url: result.url, followed: result.redirected, cloned: result.clone().redirected,
+        manualRedirect: manual.redirected, directRedirect: direct.redirected,
         status: result.status, body: await result.text(),
         first: result.headers.get("x-first"), final: result.headers.get("x-final"),
         encoding: result.headers.get("content-encoding"), length: result.headers.get("content-length"),
@@ -2491,6 +2519,24 @@ export default {
     const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("abc")));
     const hex = bytes => Array.from(new Uint8Array(bytes)).map(b => b.toString(16).padStart(2, "0")).join("");
     const digestHex = hex(digest);
+    if (url.pathname === "/tags") {
+      const key = await crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", false, ["encrypt", "decrypt"]);
+      const input = new Uint8Array([0, 1, 2, 255]);
+      const rows = [];
+      for (const tagLength of [32, 64, 96, 104, 112, 120, 128, 48]) {
+        const alg = {name: "AES-GCM", iv: new Uint8Array(12), additionalData: new Uint8Array([9, 8, 7]), tagLength};
+        try {
+          const ct = new Uint8Array(await crypto.subtle.encrypt(alg, key, input));
+          const pt = await crypto.subtle.decrypt(alg, key, ct);
+          const encrypted = hex(ct);
+          ct[ct.length - 1] ^= 1;
+          let error = "";
+          try { await crypto.subtle.decrypt(alg, key, ct); } catch (e) { error = e.name; }
+          rows.push([encrypted, hex(pt), error]);
+        } catch (e) { rows.push(e.name); }
+      }
+      return Response.json(rows);
+    }
     const salt = enc.encode("salt");
     const pk = await crypto.subtle.importKey("raw", enc.encode("secret"), "PBKDF2", false, ["deriveBits"]);
     const hk = await crypto.subtle.importKey("raw", enc.encode("secret"), "HKDF", false, ["deriveBits"]);
@@ -2549,9 +2595,25 @@ export default {
             assert cv["pbkdf"] == hashlib.pbkdf2_hmac("sha256", b"secret", b"salt", 2).hex(), cv
             prk = hmac.digest(b"salt", b"secret", "sha256")
             assert cv["hkdf"] == hmac.digest(prk, b"info\x01", "sha256").hex(), cv
+            st, _, body = http_req(pub_port, "GET", "/tags", {"Host": "cws.example.com"})
+            # Node createCipheriv("aes-128-gcm") with zero key and IV, AAD 090807 and plaintext 000102ff.
+            vector = "0389d83115e9b7d5df22baa4b190bdc1f2de9b64"
+            rows = [[vector[:8 + bits // 4], "000102ff", "OperationError"]
+                    for bits in (32, 64, 96, 104, 112, 120, 128)]
+            assert st == 200 and json.loads(body) == rows + ["OperationError"], (st, body)
             check_outbound(pub_port)
             check_fragment_errors(pub_port)
 
+            st, _, body = http_req(pub_port, "GET", "/decline", {
+                "Host": "stateful.example.com", "Upgrade": "websocket", "Connection": "Upgrade",
+                "Sec-WebSocket-Key": "MDEyMzQ1Njc4OWFiY2RlZg==", "Sec-WebSocket-Version": "13",
+            })
+            assert (st, body) == (403, b"declined"), (st, body)
+            with open_websocket(pub_port, "stateful", "/welcome") as sock:
+                assert ws_recv_frame(sock) == (1, b"hello")
+                assert ws_recv_frame(sock) == (2, b"\x00\xff")
+                assert ws_recv_frame(sock) == (8, struct.pack("!H", 1000) + b"done")
+                assert sock.recv(1) == b""
             check_websocket(pub_port, "stateful")
             print("PASS 8/10: WebCrypto, outbound redirects and gzip, RFC 6455 WebSockets")
 

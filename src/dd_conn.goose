@@ -263,6 +263,23 @@ fn pool_flush_write(p: ConnPool&, idx: i64) {
     }
 }
 
+fn pool_finish_script_upgrade(p: ConnPool&, idx: i64, req: const HttpRequest&) -> bool {
+    var hs: u8[>..] = [];
+    if !ws_write_handshake_response(req, hs) {
+        ws_detach(p.conns[idx].handle);
+        g_rt.script_frames.clear();
+        return false;
+    }
+    p.conns[idx].mode = CONN_WS;
+    pool_queue_write(p, idx, hs[..]);
+    pool_queue_write(p, idx, g_rt.script_frames[..]);
+    g_rt.script_frames.clear();
+    p.conns[idx].close_after_write = g_rt.script_close;
+    pool_flush_write(p, idx);
+    pool_flush_ws_actions(p);
+    return true;
+}
+
 fn pool_flush_ws_actions(p: ConnPool&) {
     for i in g_rt.ws_out.len {
         let act = g_rt.ws_out[i];
@@ -270,9 +287,7 @@ fn pool_flush_ws_actions(p: ConnPool&) {
         if cidx < 0 { continue; }
         let data = g_rt.ws_out_buf[act.data_off..act.data_off + act.data_len];
         var frame: u8[>..] = [];
-        if act.kind == 1 { ws_encode_frame(WS_OP_TEXT, data, frame); }
-        else if act.kind == 2 { ws_encode_frame(WS_OP_BINARY, data, frame); }
-        else if act.kind == 3 { ws_encode_close(act.code, data, frame); }
+        ws_encode_action(act, data, frame);
         let upgrade = p.conns[cidx].upgrade;
         if upgrade >= 0 {
             pool_slot_append(p, upgrade, frame[..]);

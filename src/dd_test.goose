@@ -252,6 +252,8 @@ fn test_socket_scope() {
     check_eq_i64(ws_target(sessions[..], buf, "chat", "ROOM", "blue", "other"), -1, "unknown socket");
     sessions[0].open = false;
     check_eq_i64(ws_target(sessions[..], buf, "chat", "ROOM", "blue", "id"), -1, "closed socket");
+    check_eq_i64(ws_target(sessions[..], buf, "chat", "ROOM", "blue", "id", 0), 0, "pending socket owner");
+    check_eq_i64(ws_target(sessions[..], buf, "chat", "ROOM", "red", "id", 0), -1, "pending socket entity isolation");
 }
 
 fn main() {

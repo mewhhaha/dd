@@ -84,6 +84,7 @@
     }
     _error(e) {
       if (this._closed || this._errored) return;
+      this._queue.length = 0;
       this._errored = true;
       this._errorVal = e;
       while (this._waiters.length > 0) {

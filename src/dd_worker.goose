@@ -110,6 +110,10 @@ root struct DdRuntime {
     ws_reclaim: bool = false,
     ws_pending_conn: i64 = -1,
     script_accept: i64 = -1,
+    // Scriptw upgrades run synchronously. These frames belong only to the
+    // pending handle and are sent with the validated handshake.
+    script_frames: u8[>..] = [],
+    script_close: bool = false,
     ws_out_buf: u8[>..] = [],
     ws_out: WsOutAction[>..] = [],
     // Console capture
@@ -574,7 +578,7 @@ fn ws_list(worker: const u8[:], binding: const u8[:], entity: const u8[:], out: 
     out.push('[');
     var first = true;
     for s in g_rt.ws_sessions {
-        if !ws_matches(s, g_rt.ws_buf[..], worker, binding, entity) { continue; }
+        if !s.open || !ws_owned_by(s, g_rt.ws_buf[..], worker, binding, entity) { continue; }
         if !first { out.push(','); }
         first = false;
         json::format_string(out, g_rt.ws_buf[s.id_off..s.id_off + s.id_len]);
@@ -608,6 +612,12 @@ fn scriptw_memory_reply(worker: const u8[:], binding: const u8[:], entity: const
     reply.append("{}");
 }
 
+fn ws_encode_action(act: WsOutAction, data: const u8[:], frame: u8[>..]&) {
+    if act.kind == 1 { ws_encode_frame(WS_OP_TEXT, data, frame); }
+    else if act.kind == 2 { ws_encode_frame(WS_OP_BINARY, data, frame); }
+    else if act.kind == 3 { ws_encode_close(act.code, data, frame); }
+}
+
 // Both runtimes publish socket actions only after a fresh Memory commit.
 // The scope comes from the transaction, never from an individual action.
 fn ws_apply_actions(worker: const u8[:], binding: const u8[:], entity: const u8[:],
@@ -625,7 +635,8 @@ fn ws_apply_actions(worker: const u8[:], binding: const u8[:], entity: const u8[
                 var sid: u8[>..] = [];
                 g_rt.script_accept = ws_register(g_rt.ws_pending_conn, worker, binding, entity, false, sid);
             } else if kind == "text" || kind == "binary" || kind == "close" {
-                let i = ws_target(g_rt.ws_sessions[..], g_rt.ws_buf[..], worker, binding, entity, handle);
+                let pending = if upgrade && !g_rt.script_close { g_rt.script_accept } else { -1 };
+                let i = ws_target(g_rt.ws_sessions[..], g_rt.ws_buf[..], worker, binding, entity, handle, pending);
                 if i >= 0 {
                     let s = g_rt.ws_sessions[i];
                     var code: i64 = 1000;
@@ -634,10 +645,17 @@ fn ws_apply_actions(worker: const u8[:], binding: const u8[:], entity: const u8[
                     let off = g_rt.ws_out_buf.len;
                     if kind == "binary" { let _ = base64::decode(g_rt.ws_out_buf, data); }
                     else { g_rt.ws_out_buf.append(data); }
-                    if kind == "close" { g_rt.ws_sessions[i].open = false; }
-                    g_rt.ws_out.push(WsOutAction { conn_handle: s.conn_handle,
+                    let action = WsOutAction { conn_handle: s.conn_handle,
                         kind: if kind == "close" { 3 } else if kind == "binary" { 2 } else { 1 },
-                        code: code, data_off: off, data_len: g_rt.ws_out_buf.len - off });
+                        code: code, data_off: off, data_len: g_rt.ws_out_buf.len - off };
+                    if i == pending {
+                        ws_encode_action(action, g_rt.ws_out_buf[off..], g_rt.script_frames);
+                        g_rt.ws_out_buf.resize(off, 0);
+                        if kind == "close" { g_rt.script_close = true; }
+                    } else {
+                        if kind == "close" { g_rt.ws_sessions[i].open = false; }
+                        g_rt.ws_out.push(action);
+                    }
                 }
             }
         }
@@ -1710,6 +1728,8 @@ fn rt_invoke_fetch(
     if w.scriptw {
         g_rt.ws_pending_conn = -1;
         g_rt.script_accept = -1;
+        g_rt.script_frames.clear();
+        g_rt.script_close = false;
         var input: u8[>..] = [];
         var output: u8[>..] = [];
         if !scriptw_request(req, method, full_url, input) { err_out.append("invalid request header"); return false; }
@@ -1722,10 +1742,11 @@ fn rt_invoke_fetch(
         if accepted >= 0 {
             if valid && out_status == 101 {
                 let session = g_rt.ws_sessions[accepted];
-                g_rt.ws_sessions[accepted].open = true;
+                g_rt.ws_sessions[accepted].open = !g_rt.script_close;
                 out_ws_handle.append(g_rt.ws_buf[session.id_off..session.id_off + session.id_len]);
             } else {
                 ws_detach(conn_handle);
+                g_rt.script_frames.clear();
             }
         }
         if ok && !valid { err_out.append("invalid Scriptw response"); }
