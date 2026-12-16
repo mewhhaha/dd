@@ -9,6 +9,7 @@ import base64;
 import dd_common;
 import dd_crypto;
 import dd_http;
+import dd_sessions;
 
 var g_passed: i64 = 0;
 var g_failed: i64 = 0;
@@ -238,7 +239,23 @@ fn test_http() {
     check_eq_str(ws_out[2..7], "World", "ws encode payload");
 }
 
+fn test_socket_scope() {
+    let buf = "chatROOMblueid";
+    var sessions: WsSessionRec[>..] = [WsSessionRec {
+        open: true, id_off: 12, id_len: 2, worker_off: 0, worker_len: 4, binding_off: 4, binding_len: 4,
+        entity_off: 8, entity_len: 4, ..
+    }];
+    check_eq_i64(ws_target(sessions[..], buf, "chat", "ROOM", "blue", "id"), 0, "socket owner");
+    check_eq_i64(ws_target(sessions[..], buf, "other", "ROOM", "blue", "id"), -1, "socket worker isolation");
+    check_eq_i64(ws_target(sessions[..], buf, "chat", "TEAM", "blue", "id"), -1, "socket binding isolation");
+    check_eq_i64(ws_target(sessions[..], buf, "chat", "ROOM", "red", "id"), -1, "socket entity isolation");
+    check_eq_i64(ws_target(sessions[..], buf, "chat", "ROOM", "blue", "other"), -1, "unknown socket");
+    sessions[0].open = false;
+    check_eq_i64(ws_target(sessions[..], buf, "chat", "ROOM", "blue", "id"), -1, "closed socket");
+}
+
 fn main() {
+    test_socket_scope();
     test_crypto();
     test_common();
     test_http();

@@ -251,6 +251,8 @@ struct JsSlot {
     loading_until: i64 = 0,
     instance: i64 = 0,
     transfers: i64 = 0,
+    name_off: i64 = 0,
+    name_len: i64 = 0,
     rules_off: i64 = 0,
     rules_len: i64 = 0,
 }
@@ -326,7 +328,7 @@ fn js_trim() {
     }
 }
 
-fn js_reserve(realm: i64, off: i64, len: i64) -> i64 {
+fn js_reserve(w: WorkerEntry) -> i64 {
     var slot: i64 = -1;
     for lane, i in js_slots {
         if lane.realm < 0 { slot = i; break; }
@@ -337,8 +339,8 @@ fn js_reserve(realm: i64, off: i64, len: i64) -> i64 {
     if js_slots[slot].realm > 0 { js_evict(slot); js_evictions += 1; }
     js_instance += 1;
     js_slots[slot] = JsSlot { thread: thread_spawn(js_thread, slot, g_rt.dev_mode, js_limit),
-        realm: realm, loading_until: clock_ns() + 30000000000, instance: js_instance,
-        rules_off: off, rules_len: len, .. };
+        realm: w.realm, loading_until: clock_ns() + 30000000000, instance: js_instance,
+        name_off: w.name_off, name_len: w.name_len, rules_off: w.rules_off, rules_len: w.rules_len, .. };
     return slot;
 }
 
@@ -350,7 +352,7 @@ fn js_load_packet(w: WorkerEntry) -> JsPacket {
 }
 
 fn js_begin_load(w: WorkerEntry) -> i64 {
-    let slot = js_reserve(w.realm, w.rules_off, w.rules_len);
+    let slot = js_reserve(w);
     if slot < 0 { return -1; }
     let msg = js_load_packet(w);
     js_post(slot, msg);

@@ -16,6 +16,7 @@ import es_typed;
 import es_wasm_run;
 import dd_common;
 import dd_wasm;
+import wtime.decode.reader;
 import wtime.runtime.engine;
 import wtime.runtime.store;
 import wtime.runtime.exec;
@@ -23,6 +24,7 @@ import wtime.types.types;
 import wtime.types.error;
 import dd_crypto;
 import dd_http;
+import dd_sessions;
 import dd_storage;
 import platform.http;
 import dd_outbound;
@@ -76,19 +78,6 @@ struct StreamOutAction {
     kind: i64 = 0, // 1 = resp_meta (JSON), 2 = resp_chunk (raw bytes), 3 = resp_done, 4 = resp_error (text)
     data_off: i64 = 0,
     data_len: i64 = 0,
-}
-
-struct WsSessionRec {
-    open: bool = false,
-    id_off: i64 = 0,
-    id_len: i64 = 0,
-    conn_handle: i64 = -1,
-    worker_off: i64 = 0,
-    worker_len: i64 = 0,
-    binding_off: i64 = 0,
-    binding_len: i64 = 0,
-    entity_off: i64 = 0,
-    entity_len: i64 = 0,
 }
 
 struct WsOutAction {
@@ -259,7 +248,7 @@ fn host_init(es: Es&) {
     let _t13 = def_fn(es, tb, "move", 1504, 2);
     let _t14 = def_fn(es, tb, "classOf", 1505, 1);
     let _t15 = def_fn(es, tb, "utf8Encode", 2010, 2);
-    let _t16 = def_fn(es, tb, "utf8Decode", 2011, 3);
+    let _t16 = def_fn(es, tb, "utf8Decode", 2011, 4);
     let _t17 = def_fn(es, tb, "bytesToBase64", 2012, 3);
     let _t18 = def_fn(es, tb, "base64ToBytes", 2013, 2);
     put_prop(es, es.global, atom(es, "__dd_typed"), v_obj(tb), PF_HIDDEN);
@@ -514,17 +503,11 @@ fn ws_register(conn: i64, w: const u8[:], b: const u8[:], ent: const u8[:], open
     return g_rt.ws_sessions.len - 1;
 }
 
-fn ws_matches(s: WsSessionRec, worker: const u8[:], binding: const u8[:], entity: const u8[:]) -> bool {
-    return s.open && g_rt.ws_buf[s.worker_off..s.worker_off + s.worker_len] == worker
-        && g_rt.ws_buf[s.binding_off..s.binding_off + s.binding_len] == binding
-        && g_rt.ws_buf[s.entity_off..s.entity_off + s.entity_len] == entity;
-}
-
 fn ws_list(worker: const u8[:], binding: const u8[:], entity: const u8[:], out: u8[>..]&) {
     out.push('[');
     var first = true;
     for s in g_rt.ws_sessions {
-        if !ws_matches(s, worker, binding, entity) { continue; }
+        if !ws_matches(s, g_rt.ws_buf[..], worker, binding, entity) { continue; }
         if !first { out.push(','); }
         first = false;
         json::format_string(out, g_rt.ws_buf[s.id_off..s.id_off + s.id_len]);
@@ -553,7 +536,16 @@ fn scriptw_memory_reply(worker: const u8[:], binding: const u8[:], entity: const
     var dec: u8[>..] = [];
     let root, err = json::parse(reply[..], doc, dec);
     if err.len > 0 || !root { return; }
-    var act .= root.first;
+    ws_apply_actions(worker, binding, entity, root, upgrade);
+    reply.clear();
+    reply.append("{}");
+}
+
+// Both runtimes publish socket actions only after a fresh Memory commit.
+// The scope comes from the transaction, never from an individual action.
+fn ws_apply_actions(worker: const u8[:], binding: const u8[:], entity: const u8[:],
+    actions: const json::Node&, upgrade: bool) {
+    var act .= actions.first;
     while act {
         let kn = json::member(act, "kind");
         let hn = json::member(act, "handle");
@@ -565,10 +557,10 @@ fn scriptw_memory_reply(worker: const u8[:], binding: const u8[:], entity: const
             if kind == "accept" && upgrade && g_rt.script_accept < 0 {
                 var sid: u8[>..] = [];
                 g_rt.script_accept = ws_register(g_rt.ws_pending_conn, worker, binding, entity, false, sid);
-            } else {
-                for i in g_rt.ws_sessions.len {
+            } else if kind == "text" || kind == "binary" || kind == "close" {
+                let i = ws_target(g_rt.ws_sessions[..], g_rt.ws_buf[..], worker, binding, entity, handle);
+                if i >= 0 {
                     let s = g_rt.ws_sessions[i];
-                    if !ws_matches(s, worker, binding, entity) || g_rt.ws_buf[s.id_off..s.id_off+s.id_len] != handle { continue; }
                     var code: i64 = 1000;
                     let cn = json::member(act, "code");
                     if cn { let c, ok = json::as_i64(cn); if ok && c >= 1000 && c < 5000 { code = c; } }
@@ -579,14 +571,11 @@ fn scriptw_memory_reply(worker: const u8[:], binding: const u8[:], entity: const
                     g_rt.ws_out.push(WsOutAction { conn_handle: s.conn_handle,
                         kind: if kind == "close" { 3 } else if kind == "binary" { 2 } else { 1 },
                         code: code, data_off: off, data_len: g_rt.ws_out_buf.len - off });
-                    break;
                 }
             }
         }
         act .= act.next;
     }
-    reply.clear();
-    reply.append("{}");
 }
 
 // --- Native host bridge called by JS `dd_web_runtime.js` ---
@@ -613,7 +602,7 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         return v_obj(o), true;
     }
     if id == 2011 {
-        // $.utf8Decode(ab, off, len) -> string
+        // $.utf8Decode(ab, off, len, validate) -> string or null for malformed input
         let a0 = arg(es, ab, argc, 0);
         let a1 = arg(es, ab, argc, 1);
         let a2 = arg(es, ab, argc, 2);
@@ -625,6 +614,10 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         if off < 0 { off = 0; }
         if n < 0 { n = 0; }
         if off + n > blen { n = blen - off; if n < 0 { n = 0; } }
+        let validate = arg(es, ab, argc, 3);
+        if truthy(es, validate) && !wdec::is_valid_utf8(es.bytes[base + off..base + off + n]) {
+            return v_null(), true;
+        }
         var tmp: u8[>..] = [];
         tmp.append(es.bytes[base + off..base + off + n]);
         return fresh_text_result(es, str_new(es, tmp[..])), true;
@@ -729,6 +722,14 @@ fn js_bridge(msg: const JsPacket&, reply: JsPacket&) {
     let field2 = msg.data[msg.first..msg.second];
     let field3 = msg.data[msg.second..msg.third];
     let field4 = msg.data[msg.third..];
+    if (op >= 5 && op <= 7) || op == 16 || op == 28 {
+        let lane = js_slots[msg.slot];
+        let worker = if op == 28 { field2 } else { field1 };
+        if worker != g_rt.str_buf[lane.name_off..lane.name_off + lane.name_len] {
+            reply.kind = VK_NULL;
+            return;
+        }
+    }
     if op == 1 {
         // KV get(worker, binding, key)
         let w = field1;
@@ -855,6 +856,10 @@ fn js_bridge(msg: const JsPacket&, reply: JsPacket&) {
 
         var replay: u8[>..] = [];
         let st = state_mem_commit_nodes(g_storage, w[..], b[..], e[..], ops, idem_key.len > 0, idem_key[..], idem_res[..], json::member(root, "outbox"), replay, expected);
+        if st == 1 {
+            let actions = json::member(root, "actions");
+            if actions && json_is_arr(actions) { ws_apply_actions(w, b, e, actions, false); }
+        }
         var out: u8[>..] = [];
         out.append("{\"status\":");
         format_int(out, st);
@@ -1001,47 +1006,8 @@ fn js_bridge(msg: const JsPacket&, reply: JsPacket&) {
         return;
     }
     if op == 16 {
-        // WebSocket op(sub, a2, a3, a4)
-        let sub = field1;
-        if sub[..] == "list" {
-            let w = field2;
-            let b = field3;
-            let ent = field4;
-            var out: u8[>..] = [];
-            ws_list(w[..], b[..], ent[..], out);
-            reply.kind = VK_STR; reply.data.append(out[..]); return;
-        }
-        if sub[..] == "send_text" || sub[..] == "send_bin" || sub[..] == "close" {
-            let hid = field2;
-            let d3 = field3;
-            let d4 = field4;
-            for i in g_rt.ws_sessions.len {
-                let s = g_rt.ws_sessions[i];
-                if !s.open { continue; }
-                if g_rt.ws_buf[s.id_off..s.id_off + s.id_len] == hid[..] {
-                    if sub[..] == "close" {
-                        let code, ok_c = parse_i64_decimal(d3[..]);
-                        let ccode = if ok_c { code } else { 1000 };
-                        let off = g_rt.ws_out_buf.len;
-                        g_rt.ws_out_buf.append(d4[..]);
-                        g_rt.ws_out.push(WsOutAction { conn_handle: s.conn_handle, kind: 3, code: ccode, data_off: off, data_len: d4.len });
-                        g_rt.ws_sessions[i].open = false;
-                    } else if sub[..] == "send_bin" {
-                        var raw: u8[>..] = [];
-                        let _ok = base64::decode(raw, d3[..]);
-                        let off = g_rt.ws_out_buf.len;
-                        g_rt.ws_out_buf.append(raw[..]);
-                        g_rt.ws_out.push(WsOutAction { conn_handle: s.conn_handle, kind: 2, code: 0, data_off: off, data_len: raw.len });
-                    } else {
-                        let off = g_rt.ws_out_buf.len;
-                        g_rt.ws_out_buf.append(d3[..]);
-                        g_rt.ws_out.push(WsOutAction { conn_handle: s.conn_handle, kind: 1, code: 0, data_off: off, data_len: d3.len });
-                    }
-                    break;
-                }
-            }
-            return;
-        }
+        ws_list(field1, field2, field3, reply.data);
+        reply.kind = VK_STR;
         return;
     }
     if op == 17 {

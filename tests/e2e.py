@@ -667,6 +667,48 @@ export default {async fetch(r, env) {
             raise AssertionError(f"no outbox entries for {name}")
 
 
+def check_web_apis(cli, directory, private, token, public):
+    worker = directory / "web-values.js"
+    worker.write_text("""
+export default { async fetch(r) {
+  const base = new URL("https://example.test/account/callback?code=123#old");
+  const urls = [new URL("", base).href, new URL("  ", base.href).href, new URL("next", base).href];
+  const cached = [];
+  for (const status of [200, 204, 205, 304]) {
+    const key = r.url + status;
+    await caches.default.put(key, new Response(status === 200 ? "" : null, {status}));
+    const hit = await caches.default.match(key);
+    cached.push([hit.status, hit.body === null]);
+  }
+  const chunks = [];
+  for (const fatal of [false, true]) {
+    const d = new TextDecoder("utf-8", {fatal});
+    const more = a => d.decode(new Uint8Array(a), {stream: true});
+    const prefix = new Uint8Array([0xef, 0xbb]);
+    chunks.push(d.decode(prefix, {stream: true}));
+    prefix.fill(0);
+    chunks.push(more([0xbf, 65, 0xe2]), more([]), more([0x82, 0xac, 0xf0, 0x9f]));
+    chunks.push(more([0x98, 0x80]), more([0xef, 0xbb, 0xbf]), d.decode());
+    chunks.push(more([0xe2, 0x82]));
+    try { chunks.push(d.decode()); } catch (e) { chunks.push(e.name); }
+    chunks.push(d.decode(new Uint8Array([0xef, 0xbb, 0xbf, 66])));
+    chunks.push(more([0xe2, 0x82]));
+    try { chunks.push(more([67])); } catch (e) { chunks.push(e.name); }
+  }
+  return Response.json([urls, cached, chunks]);
+}};
+""")
+    run_cli(cli, private, token, ["deploy", "web-values", str(worker), "--public", "--cache"])
+    st, _, body = http_req(public, "GET", "/", {"Host": "web-values.example.com"})
+    assert st == 200, (st, body)
+    urls, cached, chunks = json.loads(body)
+    base = "https://example.test/account/callback?code=123"
+    assert urls == [base, base, "https://example.test/account/next"], urls
+    assert cached == [[200, False], [204, True], [205, True], [304, True]], cached
+    prefix = ["", "A", "", "€", "😀", "\ufeff", "", ""]
+    assert chunks == prefix + ["\ufffd", "B", "", "\ufffdC"] + prefix + ["TypeError", "B", "", "TypeError"], chunks
+
+
 def check_storage_values(cli, directory, private, token, public):
     worker = directory / "storage-values.js"
     worker.write_text("""
@@ -972,6 +1014,11 @@ export default {
     if (e.data === "closed") {
       return e.stub.atomic(tx => tx.sockets.send(e.handle, tx.get("closed")));
     }
+    if (e.data === "broadcast") {
+      return e.stub.atomic(tx => {
+        for (const handle of tx.sockets.list()) tx.sockets.send(handle, "room only");
+      });
+    }
     if (e.data === "hold") await fetch("ORIGIN/wait");
     if (e.data === "hang") await new Promise(() => {});
     await e.stub.atomic(tx => {
@@ -985,6 +1032,9 @@ export default {
             with open_websocket(public, "rooms", "/a") as first, \
                     open_websocket(public, "rooms", "/a") as second, \
                     open_websocket(public, "rooms", "/b") as other:
+                first.sendall(ws_encode_client_frame(1, b"broadcast"))
+                assert ws_recv_frame(first) == (1, b"room only")
+                assert ws_recv_frame(second) == (1, b"room only")
                 first.sendall(ws_encode_client_frame(1, b"hold"))
                 assert entered.wait(3)
                 second.sendall(ws_encode_client_frame(1, b"next"))
@@ -1183,6 +1233,7 @@ def main() -> None:
             assert st == 404, st
             print("PASS 2/10: CLI deploy/invoke + public Host routing (hello, router)")
 
+            check_web_apis(args.cli, tmp_path, priv_url, admin_token, pub_port)
             check_storage_values(args.cli, tmp_path, priv_url, admin_token, pub_port)
             check_memory_effects(args.cli, tmp_path, priv_url, admin_token, pub_port, data_dir)
             check_writable_order(args.cli, tmp_path, priv_url, admin_token, pub_port)

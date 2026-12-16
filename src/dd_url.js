@@ -130,7 +130,9 @@
       let b = base !== undefined ? (base instanceof URL ? base : new URL(base)) : null;
       if (schemeEnd(s) < 0) {
         if (!b) throw new TypeError("Invalid URL: " + s);
-        if (s.startsWith("//")) {
+        if (s === "") {
+          s = b.href.split("#")[0];
+        } else if (s.startsWith("//")) {
           s = b.protocol + s;
         } else if (s.startsWith("/")) {
           s = b.origin + s;

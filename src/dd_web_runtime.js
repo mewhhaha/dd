@@ -450,17 +450,39 @@
     return new Uint8Array(out);
   }
 
-  function utf8Decode(bytes, fatal = false) {
+  function utf8Width(lead) {
+    return lead < 0xc2 || lead > 0xf4 ? 0 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+  }
+
+  function utf8Continuation(lead, byte) {
+    // The first continuation rules out overlong forms, surrogates and scalars above U+10FFFF.
+    const min = lead === 0xe0 ? 0xa0 : lead === 0xf0 ? 0x90 : 0x80;
+    const max = lead === 0xed ? 0x9f : lead === 0xf4 ? 0x8f : 0xbf;
+    return byte >= min && byte <= max;
+  }
+
+  // Inspect only the last possible partial scalar. Invalid input must be
+  // reported immediately, even when the caller will supply another chunk.
+  function utf8CompleteLength(bytes) {
+    const n = bytes.length;
+    if (!n || bytes[n - 1] < 0x80) return n;
+    let i = n - 1;
+    while (i > 0 && n - i < 4 && (bytes[i] & 0xc0) === 0x80) i--;
+    if (utf8Width(bytes[i]) <= n - i) return n;
+    return i + 1 === n || utf8Continuation(bytes[i], bytes[i + 1]) ? i : n;
+  }
+
+  function utf8Decode(bytes, decoder = null) {
     const u8 = toUint8Array(bytes);
-    const len = u8.length;
-    if (len === 0) return "";
-    if (!fatal && $ && $.utf8Decode) return $.utf8Decode(u8.buffer, u8.byteOffset, u8.byteLength);
-    // Fast path for pure ASCII (zero per-char string allocations).
-    let ascii = true;
-    for (let k = 0; k < len; k++) {
-      if (u8[k] >= 0x80) { ascii = false; break; }
+    if (!u8.length) return "";
+    const fatal = decoder && decoder.fatal;
+    if ($ && $.utf8Decode) {
+      // Let Goose validate and decode whole chunks. Only malformed input
+      // needs the replacement rules below when the native bridge is present.
+      const text = $.utf8Decode(u8.buffer, u8.byteOffset, u8.byteLength, !!decoder);
+      if (text !== null) return text;
+      if (fatal) throw new TypeError("Invalid UTF-8 sequence");
     }
-    if (ascii) return asciiBytesToString(u8);
     const parts = [];
     const chunk = [];
     const flush = () => {
@@ -470,37 +492,26 @@
       }
     };
     let i = 0;
-    while (i < len) {
-      const b0 = u8[i++];
-      if (b0 < 0x80) {
-        chunk.push(b0);
-      } else if ((b0 & 0xe0) === 0xc0 && i < len) {
-        const b1 = u8[i++];
-        const cp = ((b0 & 0x1f) << 6) | (b1 & 0x3f);
-        if ((b1 & 0xc0) !== 0x80 || cp < 0x80) {
+    while (i < u8.length) {
+      const start = i;
+      const lead = u8[i++];
+      if (lead < 0x80) {
+        chunk.push(lead);
+      } else {
+        const width = utf8Width(lead);
+        let cp = lead & (0x7f >> width);
+        while (i < start + width && i < u8.length && utf8Continuation(i === start + 1 ? lead : 0, u8[i])) {
+          cp = (cp << 6) | (u8[i++] & 63);
+        }
+        if (i !== start + width) {
           if (fatal) throw new TypeError("Invalid UTF-8 sequence");
           chunk.push(0xfffd);
-        } else chunk.push(cp);
-      } else if ((b0 & 0xf0) === 0xe0 && i + 1 < len) {
-        const b1 = u8[i++], b2 = u8[i++];
-        const cp = ((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f);
-        if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || cp < 0x800) {
-          if (fatal) throw new TypeError("Invalid UTF-8 sequence");
-          chunk.push(0xfffd);
-        } else chunk.push(cp);
-      } else if ((b0 & 0xf8) === 0xf0 && i + 2 < len) {
-        const b1 = u8[i++], b2 = u8[i++], b3 = u8[i++];
-        const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
-        if ((b1 & 0xc0) !== 0x80 || (b2 & 0xc0) !== 0x80 || (b3 & 0xc0) !== 0x80 || cp < 0x10000 || cp > 0x10ffff) {
-          if (fatal) throw new TypeError("Invalid UTF-8 sequence");
-          chunk.push(0xfffd);
+        } else if (cp < 0x10000) {
+          chunk.push(cp);
         } else {
           const adj = cp - 0x10000;
           chunk.push(0xd800 | (adj >> 10), 0xdc00 | (adj & 0x3ff));
         }
-      } else {
-        if (fatal) throw new TypeError("Invalid UTF-8 sequence");
-        chunk.push(0xfffd);
       }
       if (chunk.length >= 4096) flush();
     }
@@ -585,13 +596,25 @@
       this.encoding = String(label || "utf-8").trim().toLowerCase();
       this.fatal = !!options.fatal;
       this.ignoreBOM = !!options.ignoreBOM;
+      this._pending = null;
+      this._started = false;
     }
-    decode(input = new Uint8Array(0)) {
+    decode(input = new Uint8Array(0), options = {}) {
+      const stream = !!options.stream;
       let bytes = toUint8Array(input);
-      if (!this.ignoreBOM && bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
-        bytes = bytes.subarray(3);
+      const pending = this._pending;
+      if (pending) bytes = concatBytes([pending, bytes]);
+      const started = this._started;
+      this._pending = null;
+      this._started = false;
+      const end = stream ? utf8CompleteLength(bytes) : bytes.length;
+      const text = utf8Decode(end === bytes.length ? bytes : bytes.subarray(0, end), this);
+      if (stream) {
+        this._started = started || text.length > 0;
+        // Copy at most three bytes so callers can reuse the input buffer.
+        if (end < bytes.length) this._pending = bytes.slice(end);
       }
-      return utf8Decode(bytes, this.fatal);
+      return !started && !this.ignoreBOM && text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
     }
   }
   G.TextEncoder = TextEncoder;
@@ -1333,7 +1356,7 @@
       const storedReqHeaders = hdrObj.__req_vary || null;
       if (vary && !varyMatches(vary, storedReqHeaders, req.headers)) return undefined;
       const pairs = hdrObj.pairs || (Array.isArray(hdrObj) ? hdrObj : []);
-      const bodyBytes = method === "HEAD" ? null : base64ToBytes(rec.body_b64 || "");
+      const bodyBytes = method === "HEAD" || NULL_BODY_STATUSES.has(rec.status) ? null : base64ToBytes(rec.body_b64 || "");
       return new Response(bodyBytes, { status: rec.status || 200, headers: pairs });
     }
     async put(request, response) {
@@ -1747,24 +1770,23 @@
                 if (!alive) throw new Error("memory transaction handle has expired");
                 const isBin = data instanceof ArrayBuffer || ArrayBuffer.isView(data);
                 socketActions.push({
-                  action: "send",
+                  kind: isBin ? "binary" : "text",
                   handle: String(handle),
-                  binary: isBin,
                   data: isBin ? bytesToBase64(toUint8Array(data)) : String(data),
                 });
               },
               close(handle, code = 1000, reason = "") {
                 if (!alive) throw new Error("memory transaction handle has expired");
                 socketActions.push({
-                  action: "close",
+                  kind: "close",
                   handle: String(handle),
                   code: Number(code),
-                  reason: String(reason),
+                  data: String(reason),
                 });
               },
               list() {
                 if (!alive) throw new Error("memory transaction handle has expired");
-                const raw = bridge(16, "list", worker, binding, entityKey);
+                const raw = bridge(16, worker, binding, entityKey, "");
                 return raw ? JSON.parse(raw) : [];
               },
             },
@@ -1791,6 +1813,7 @@
           const commitPayload = JSON.stringify({
             version: snapshot.version,
             ops,
+            actions: socketActions,
             idem_key: idemKey,
             idem_result: resultBlob,
             outbox,
@@ -1807,13 +1830,6 @@
           }
           if (commitRes.status !== 1) {
             throw new Error("memory.atomic commit failed");
-          }
-          for (const act of socketActions) {
-            if (act.action === "send") {
-              bridge(16, act.binary ? "send_bin" : "send_text", act.handle, act.data, "");
-            } else if (act.action === "close") {
-              bridge(16, "close", act.handle, String(act.code), act.reason);
-            }
           }
           return result;
         },
