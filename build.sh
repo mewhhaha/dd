@@ -114,27 +114,50 @@ resolve_wtime_aot() {
 
 prepare_wtime() {
   # Bootstrap the Goose AOT compiler from the same commit as src/wtime.
-  rev=194877f38255c3f9fe77a64e1525d79a1fa168e6
-  archive="$ROOT/toolchain/wtime-$rev.tar.gz"
-  stage="$ROOT/out/wtime-$rev"
+  if [[ -n "$WTIME_SRC" ]]; then return; fi
+  local rev=b7bbde582cb0343fb404662cf60cf46708744858
+  local archive="$ROOT/toolchain/wtime-$rev.tar.gz"
+  WTIME_SRC="$ROOT/out/wtime-$rev"
   fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
-    591aeec84c6938563222ae03f39f51448d1a22e236a02a3d689e9fac057cba03
-  mkdir -p "$stage"
-  tar -xzf "$archive" -C "$stage" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
+    f87b98eaee971505eb8068b0c09de28feec996050d3394bff3360b1635346512
+  mkdir -p "$WTIME_SRC"
+  tar -xzf "$archive" -C "$WTIME_SRC" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
+}
+
+prepare_scriptw() {
+  local rev=cb962733e4f40def15579b6a2e6d3d95ac45300f
+  local archive="$ROOT/toolchain/scriptw-$rev.tar.gz"
+  fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
+    836c4efae609a4bff5a58fbf4290801073ee5f4162d8fee6ea07c93d68f19892
+  python3 scripts/prepare-scriptw.py "$archive" "$rev"
+  SCRIPTW_SRC="out/scriptw-$rev"
 }
 
 build_native() {
-  local guest="" rev archive stage
+  local guest="" source="$1"
+  if [[ "$2" == dd_server || "$2" == dd_dev_runtime ]]; then
+    if [[ -z "$SCRIPTW_SRC" ]]; then prepare_scriptw; fi
+    source="$SCRIPTW_SRC/${1##*/}"
+  fi
   if [[ "$OS/$ARCH" == Linux/x86_64 && "$2" =~ ^dd_(server|dev_runtime) && "${DD_BUILD_NATIVE_GUEST:-1}" != 0 ]]; then
     prepare_wtime
-    python3 scripts/build-guest.py "$stage" "$GOOSEW_BIN" "$(resolve_wtime_aot)"
-    guest="$stage/dd-guest.so"
+    python3 scripts/build-guest.py "$WTIME_SRC" "$GOOSEW_BIN" "$(resolve_wtime_aot)"
+    guest="$WTIME_SRC/dd-guest.so"
   fi
-  DD_GUEST_LIB="$guest" python3 scripts/build-native.py "$GOOSEW_BIN" "$1" "$ROOT/out/$2"
+  DD_GUEST_LIB="$guest" python3 scripts/build-native.py "$GOOSEW_BIN" "$source" "$ROOT/out/$2"
 }
 
 build_standalone_test() {
-  local output="${1:-dd_test}"
+  local output="${1:-dd_test}" aot
+  aot="$(resolve_wtime_aot)"
+  # The upstream bootstrap produces a Linux host executable. Keep the
+  # release compiler available for comparison and on other hosts.
+  if [[ "$output" == dd_test_wtime || ( "$OS/$ARCH" == Linux/x86_64 && "$output" == dd_test ) ]]; then
+    prepare_wtime
+    python3 "$WTIME_SRC/scripts/build.py" --target wtime-aot --backend "$WTIME_BACKEND" \
+      --goosew "$GOOSEW_BIN" --wtime-aot "$aot"
+    aot="$WTIME_SRC/build/wtime-aot"
+  fi
   "$GOOSEW_BIN" "$ROOT/src/dd_test.goose" \
     --target wasm-direct \
     --wasm-bundled-host \
@@ -143,7 +166,7 @@ build_standalone_test() {
     --cache-dir "$ROOT/out/goose-cache" \
     -O2 \
     -o "$ROOT/out/dd_test.wasm"
-  "$WTIME_AOT_BIN" "$ROOT/out/dd_test.wasm" --backend "$WTIME_BACKEND" -o "$ROOT/out/$output"
+  "$aot" "$ROOT/out/dd_test.wasm" --backend "$WTIME_BACKEND" -o "$ROOT/out/$output"
 }
 
 TARGETS=("$@")
@@ -152,12 +175,12 @@ if [[ ${#TARGETS[@]} -eq 0 ]]; then
 fi
 
 GOOSEW_BIN="$(resolve_goosew)"
-WTIME_AOT_BIN=""
+WTIME_SRC=""
+SCRIPTW_SRC=""
 
 for target in "${TARGETS[@]}"; do
   case "$target" in
     all)
-      WTIME_AOT_BIN="$(resolve_wtime_aot)"
       build_native src/dd_server.goose dd_server
       build_native src/dd_dev_runtime.goose dd_dev_runtime
       build_native src/dd_cli.goose dd
@@ -166,21 +189,16 @@ for target in "${TARGETS[@]}"; do
     server)
       build_native src/dd_server.goose dd_server
       ;;
+    test-bootstrap)
+      build_standalone_test dd_test_bootstrap
+      ;;
     wtime-preview)
-      prepare_wtime
-      python3 "$stage/scripts/build.py" --target wtime-aot --backend "$WTIME_BACKEND" \
-        --goosew "$GOOSEW_BIN" --wtime-aot "$(resolve_wtime_aot)"
-      WTIME_AOT_BIN="$stage/build/wtime-aot"
       build_standalone_test dd_test_wtime
       ;;
     scriptw-preview)
-      # Pin the tested head of Scriptw PR #57. Never build a moving branch.
-      rev=980518196ccb4dea6aeabf3b1b9537aad70f8d49
-      archive="$ROOT/toolchain/scriptw-$rev.tar.gz"
-      fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
-        d8fa19a8dfdc4fd1b7f94f4939e62038956507b73406924423c99b5227523958
-      python3 scripts/prepare-scriptw-preview.py "$archive" "$rev"
-      build_native out/scriptw-preview/dd_server.goose dd_server_scriptw
+      # Compatibility for callers of the old preview target.
+      build_native src/dd_server.goose dd_server
+      ln -sf dd_server out/dd_server_scriptw
       build_native src/dd_cli.goose dd
       ;;
     dev)
@@ -193,11 +211,10 @@ for target in "${TARGETS[@]}"; do
       build_native src/dd_storage_bench.goose dd_storage_bench
       ;;
     test)
-      WTIME_AOT_BIN="$(resolve_wtime_aot)"
       build_standalone_test
       ;;
     *)
-      echo "unknown target: $target (expected: all, server, scriptw-preview, wtime-preview, dev, cli, test, storage-bench)" >&2
+      echo "unknown target: $target (expected: all, server, scriptw-preview, wtime-preview, dev, cli, test, test-bootstrap, storage-bench)" >&2
       exit 1
       ;;
   esac

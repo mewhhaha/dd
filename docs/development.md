@@ -409,7 +409,7 @@ curl -H "host: hello.example.com" http://127.0.0.1:8080/
 
 ## Contributor checks
 
-Run `just check` for the standalone suite, storage and version checks, HTTP integration, crash recovery and development transport tests. `just test-scriptw-preview` also tests the pinned upstream Scriptw compiler. See [the HTTP benchmark](../benchmarks/worker-http/README.md) for release comparisons.
+Run `just check` for the standalone suite, storage and version checks, HTTP integration, crash recovery and development transport tests. The HTTP suite covers the pinned Scriptw compiler, including Unicode, private fields and generators. See [the HTTP benchmark](../benchmarks/worker-http/README.md) for release comparisons.
 
 ## Fly helpers
 

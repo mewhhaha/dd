@@ -40,10 +40,10 @@ To isolate storage, run `./build.sh storage-bench && ./out/dd_storage_bench`. Th
 
 ## Stateful Hono cart
 
-Use the preview compiler and the repository’s installed Hono dependency. The following commands use Bun to bundle the existing TypeScript storefront. The last step spells the default export as an expression, which dd’s single-module loader requires.
+Use the regular server and the repository’s installed Hono dependency. The following commands use Bun to bundle the existing TypeScript storefront. The last step spells the default export as an expression, which dd’s single-module loader requires.
 
 ```sh
-./build.sh scriptw-preview
+./build.sh server cli
 mkdir -p out/bench
 bun build examples/vite-hono/src/worker.ts --target browser --format esm --outfile out/bench/bundle.js
 python3 - <<'PYTHON'
@@ -55,7 +55,7 @@ Path("out/bench/store.js").write_text(prefix + "export default worker_default;\n
 PYTHON
 DD_SCRIPTW_NATIVE=required python3 -B benchmarks/worker-http/compare-goose.py \
   --baseline-server /path/to/dd-server-linux-x64 --baseline-cli /path/to/dd-cli-linux-x64 \
-  --server out/dd_server_scriptw --hono-worker out/bench/store.js --directory "$PWD/out/bench" \
+  --server out/dd_server --hono-worker out/bench/store.js --directory "$PWD/out/bench" \
   --pause-ms 3 --connections 1 --rounds 5 --requests 20
 ```
 

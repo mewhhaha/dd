@@ -1,4 +1,4 @@
-"""Assemble the preview compiler under out/, separate from vendored Scriptw."""
+"""Assemble DD's worker compiler from the verified Scriptw archive and local adapters."""
 
 import re
 import shutil
@@ -10,8 +10,8 @@ from pathlib import Path
 
 def main(archive, revision):
     source = Path("src")
-    preview = source / "scriptw/preview"
-    stage = Path("out/scriptw-preview")
+    adapters = source / "scriptw"
+    stage = Path("out") / f"scriptw-{revision}"
     compiler = stage / "scriptw"
     compiler.mkdir(parents=True, exist_ok=True)
     # Copy only compiler sources. Worker imports must never resolve against
@@ -32,7 +32,7 @@ def main(archive, revision):
                 continue
             path.write_bytes(tar.extractfile(member).read())
 
-    subprocess.run(["git", "apply", f"--directory={compiler}", preview / "upstream.patch"], check=True)
+    subprocess.run(["git", "apply", f"--directory={compiler}", adapters / "upstream.patch"], check=True)
     for path in sources:
         # The CLI puts everything in one namespace. Isolate that namespace
         # and qualify local imports without changing stdlib import paths.
@@ -40,8 +40,7 @@ def main(archive, revision):
                       path.read_text(), flags=re.MULTILINE)
         path.write_text("namespace sw;\n" + code)
 
-    shared = [source / "scriptw" / name for name in ("host.goose", "storage.goose", "http.goose", "web.goose")]
-    for path in [*preview.glob("*.goose"), *shared]:
+    for path in adapters.glob("*.goose"):
         shutil.copyfile(path, compiler / path.name)
     for path in source.iterdir():
         if path.name == "scriptw":

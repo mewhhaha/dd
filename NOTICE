@@ -7,19 +7,13 @@ This repository includes adapted components from the following projects:
   Adapted from `mewhhaha/kitesurf-goose` / `mewhhaha/goose-surf`
   License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
 
-- Scriptw compiler and JavaScript runtime (src/scriptw/)
-  https://github.com/mewhhaha/scriptw/pull/57
-  90ca82430e7414e32ac68b79a6e4260ddfc4ddc7
+- Scriptw compiler and JavaScript runtime (assembled by scripts/prepare-scriptw.py)
+  https://github.com/mewhhaha/scriptw/commit/cb962733e4f40def15579b6a2e6d3d95ac45300f
   MIT license in src/scriptw/LICENSE
-
-- Optional Scriptw preview (./build.sh scriptw-preview)
-  https://github.com/mewhhaha/scriptw/pull/57
-  980518196ccb4dea6aeabf3b1b9537aad70f8d49
-  The build preserves LICENSE and THIRD-PARTY-NOTICES.md under
-  out/scriptw-preview/scriptw/ alongside the adapted compiler.
+  Additional notices in src/scriptw/THIRD-PARTY-NOTICES.md
 
 - wtime decoder, validator and interpreter (src/wtime/), native compiler
   and embedding library (Linux x86-64 builds)
   https://github.com/mewhhaha/wtime/pull/7
-  194877f38255c3f9fe77a64e1525d79a1fa168e6
+  b7bbde582cb0343fb404662cf60cf46708744858
   MIT license in src/wtime/LICENSE-MIT

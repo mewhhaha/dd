@@ -1,6 +1,6 @@
 namespace guest;
 
-// Allow one additional MiB for the preview compiler's tables and web modules.
+// Allow one additional MiB for the Scriptw compiler's tables and web modules.
 const SNAPSHOT_LIMIT: u64 = 3 << 20;
 
 // Private ABI between the threaded host and the embedded Goose wtime library.
