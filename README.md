@@ -8,7 +8,7 @@ Use [KV](examples/wait-until-kv.js) for lookups, [Memory](examples/memory.js) fo
 
 ## Edge workloads
 
-We ran the same worker bundles on `dd` and [Cloudflare’s workerd](https://github.com/cloudflare/workerd) on a shared Ryzen 7 7800X3D Linux host. Both served one local HTTP client. The Hono cart uses [Scriptw](#run-a-javascript-worker-with-scriptw) on `dd`. All other rows use the default JavaScript runtime on `dd`.
+We ran the same worker bundles on `dd` and [Cloudflare’s workerd](https://github.com/cloudflare/workerd) on a shared Ryzen 7 7800X3D Linux host. Both served one local HTTP client. The [Hono cart rerun](benchmarks/worker-http/README.md#hono-with-persistent-artifacts) uses [Scriptw](#run-a-javascript-worker-with-scriptw) with compiled code saved at deployment. All other rows use the default JavaScript runtime on `dd`.
 
 | Workload | dd cold | workerd cold | dd warm | workerd warm | dd RAM | workerd RAM |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -16,7 +16,7 @@ We ran the same worker bundles on `dd` and [Cloudflare’s workerd](https://gith
 | Filter 128 JSON rows | 22 ms | 34 ms | 0.43 ms | 0.31 ms | 15.2 MiB | 67.3 MiB |
 | Read a hot KV key | 22 ms | 33 ms | 0.35 ms | 0.39 ms | 16.0 MiB | 70.1 MiB |
 | Increment a durable counter | 27 ms | 39 ms | 2.13 ms | 1.79 ms | 25.7 MiB | 68.9 MiB |
-| Render a Hono cart | 445 ms | 52 ms | 2.81 ms | 2.43 ms | 176.6 MiB | 76.2 MiB |
+| Render a Hono cart | 293 ms | 81 ms | 4.39 ms | 2.52 ms | 64.6 MiB | 76.3 MiB |
 
 **Cold** measures process launch through the first complete response. **Warm** is median latency on a persistent connection. **RAM** is proportional set size (PSS) for the whole server, sampled 250 ms after traffic stopped.
 
@@ -138,7 +138,9 @@ Scriptw uses [Goose code](src/scriptw/web.goose) to emit the worker’s `Request
 
 Use `await request.arrayBuffer()` to read binary data. Both `Request` and `Response` support `formData()` for URL-encoded and multipart text fields. Multipart file uploads are unsupported. For direct HTTP requests without the front cache, return a `Response` with a `ReadableStream` of byte chunks. Use `new TextEncoder().encode(text)` to turn a string into a chunk. A slow reader pauses the next pull until the previous chunk drains.
 
-At deployment, Scriptw compiles JavaScript to Wasm. Goose wtime validates the module and runs its initializer before publication. Each fetch has a 10 million fuel budget including any initialization, and each instance has a 64 MiB linear memory limit. The worker suspends for KV and Memory operations so Goose can check the binding and perform the operation.
+At deployment, dd starts a short-lived compiler process to turn JavaScript into Wasm and, on supported hosts, native code. The server runs the initializer before publishing the worker. On restart or after module eviction, dd [loads the saved code](docs/architecture.md#scriptw-artifacts) from `scriptw-artifacts/` under its data directory. Treat this directory as trusted executable code. You can delete it while the server is stopped and dd will rebuild it from saved deployments.
+
+Each fetch has a 10 million fuel budget including any initialization, and each instance has a 64 MiB linear memory limit. The worker suspends for KV and Memory operations so Goose can check the binding and perform the operation.
 
 Direct Scriptw HTTP requests without the front cache [reuse warm instances](docs/architecture.md#wasm-and-scriptw) by default. A lazily built router can serve many requests. **Module globals can be shared across users.** Keep request data inside the handler and use KV or Memory for persistent state. Concurrent requests can land on separate instances. Each fetch gets fresh bindings, context, timers and a new `waitUntil` queue.
 

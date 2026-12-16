@@ -305,6 +305,10 @@ fn write_metrics_text(out: u8[>..]&) {
     format_int(out, g_fetch.local_points);
     out.append("\n# TYPE dd_scriptw_native_module_loads counter\ndd_scriptw_native_module_loads ");
     format_int(out, script_cache.native_loads);
+    out.append("\n# TYPE dd_scriptw_artifact_hits counter\ndd_scriptw_artifact_hits ");
+    format_int(out, script_cache.artifact_hits);
+    out.append("\n# TYPE dd_scriptw_compilations counter\ndd_scriptw_compilations ");
+    format_int(out, script_cache.compilations);
     out.append("\n# TYPE dd_scriptw_cached_modules gauge\ndd_scriptw_cached_modules ");
     format_int(out, script_cache.modules.len);
     out.push('\n');
@@ -1328,6 +1332,7 @@ fn accept_all(listener: i64, role: i64) {
 }
 
 fn main() {
+    if scriptw_compiler_main() { return; }
     process::install_signals();
     if !parse_server_args() { return; }
     if !rt_init(g_srv.data_dir[..], false, false) {

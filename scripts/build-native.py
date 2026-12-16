@@ -59,6 +59,15 @@ with tempfile.TemporaryDirectory(dir=cache) as tmp:
         binary = Path(dest) / "binary"
         guest = os.environ.get("DD_GUEST_LIB")
         embed = [f'-DDD_GUEST="{guest}"', "-ldl"] if guest else []
+        # Include the translated compiler, embedded helpers, host ABI and
+        # actual native guest image in the persistent module cache key.
+        abi = sha256(program.read_bytes())
+        abi.update(version + repr(flags).encode())
+        for path in adapters:
+            abi.update(sha256(path.read_bytes()).digest())
+        if guest:
+            abi.update(sha256(Path(guest).read_bytes()).digest())
+        embed.append(f'-DDD_ARTIFACT_ID="{abi.hexdigest()}"')
         sp.run([*cc, "-O2", "-pthread", *embed, *objects, *adapters,
                 "-lm", *libraries, "-o", binary], check=True)
         binary.replace(output)

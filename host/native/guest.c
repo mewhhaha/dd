@@ -69,7 +69,7 @@ static void *unexpected_import(void *ctx, void *p, size_t np, void *r, size_t nr
 }
 #endif
 
-int64_t dd_guest_open(int64_t peer, uint64_t tag, Bytes wasm, int64_t core) {
+int64_t dd_guest_open(int64_t peer, uint64_t tag, Bytes wasm, int64_t core, int64_t image) {
 #ifdef DD_GUEST
     if ((uint64_t)core >= 8) return 0;
     Guest *parent = (Guest *)peer;
@@ -80,7 +80,7 @@ int64_t dd_guest_open(int64_t peer, uint64_t tag, Bytes wasm, int64_t core) {
     h->dispatch = runtimes[core];
     h->guest = 0;
     if (h->dispatch) {
-        int op = parent && parent->dispatch != h->dispatch ? 14 : 0;
+        int op = image || (parent && parent->dispatch != h->dispatch) ? 14 : 0;
         h->guest = h->dispatch(parent ? parent->guest : 0, op, tag,
                                (uintptr_t)unexpected_import, wasm.ptr, wasm.len);
     }

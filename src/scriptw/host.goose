@@ -137,7 +137,7 @@ fn script_publish(lane: i64, op: i64, local_reads: i64, local_points: i64, trans
 extern fn dd_guest_interrupt(lane: i64, expired: i64) = "dd_guest_interrupt";
 extern fn dd_guest_reset(h: i64, lane: i64, fuel: u64, pages: u64) -> i64 = "dd_guest_reset";
 extern fn dd_guest_close(handle: i64) = "dd_guest_close";
-extern fn dd_guest_open(peer: i64, tag: u64, wasm: const u8[:], core: i64) -> i64 = "dd_guest_open";
+extern fn dd_guest_open(peer: i64, tag: u64, wasm: const u8[:], core: i64, image: i64) -> i64 = "dd_guest_open";
 extern fn dd_guest_read(h: i64, op: i64, pos: u64, dst: u8[:]) -> i64 = "dd_guest_bytes";
 extern fn dd_guest_write(h: i64, op: i64, pos: u64, src: const u8[:]) -> i64 = "dd_guest_bytes";
 extern fn dd_guest_step(h: i64, op: i64, a: u64, b: u64, words: u64[:]) -> i64 = "dd_guest_step";
@@ -538,6 +538,9 @@ struct ScriptModule {
 root struct ScriptCache {
     tick: i64 = 0,
     native_loads: i64 = 0,
+    artifact_hits: i64 = 0,
+    compilations: i64 = 0,
+    artifact_dir: u8[>..] = [],
     modules: ScriptModule[>..] = [],
     bytes: u8[>..] = [],
 }
@@ -565,15 +568,7 @@ fn script_forget(key: i64) {
     }
 }
 
-fn script_prepare(key: i64, bytes: const u8[:], err: u8[>..]&) -> bool {
-    var pool = wdec::Module {};
-    var eng = wrt::Engine { pool: pool, .. };
-    var cfg = wtype::config_untrusted_worker();
-    cfg.features.stack_switching = true;
-    let _init = wrt::engine_init(eng,cfg);
-    let module, e = wrt::engine_compile_module(eng,bytes);
-    if !wtype::err_is_ok(e) { wtype::format_error(err,e); return false; }
-    if bytes.len > SCRIPT_CODE_LIMIT { err.append("Scriptw module too large"); return false; }
+fn script_publish(key: i64, bytes: const u8[:], native: i64, tag: u64) {
     while script_cache.modules.len >= SCRIPT_MODULES || script_cache.bytes.len + bytes.len > SCRIPT_CODE_LIMIT {
         var oldest: i64 = 0;
         for i in script_cache.modules.len {
@@ -581,24 +576,9 @@ fn script_prepare(key: i64, bytes: const u8[:], err: u8[>..]&) -> bool {
         }
         script_remove(oldest);
     }
-    var mode: u8[>..] = [];
-    let _mode = env("DD_SCRIPTW_NATIVE",mode);
-    var native: i64 = 0;
-    var tag: u64 = 0;
-    if mode[..] != "0" && !eng.modules[0].has_start &&
-        eng.modules[0].memories_len == 1 && eng.modules[0].imported_tags == 0 {
-        for ex in eng.pool.exports {
-            if ex.kind == wtype::ExternalKind.Tag && wdec::mod_slice(eng.pool,ex.name) == "dd_bridge" {
-                tag = ex.index;
-                native = dd_guest_open(0,tag,bytes,0);
-                break;
-            }
-        }
-    }
     script_cache.tick += 1;
     script_cache.modules.push(ScriptModule { key, script_cache.tick, script_cache.bytes.len, bytes.len, native, tag });
     script_cache.bytes.append(bytes);
-    return true;
 }
 
 fn script_load(msg: ScriptTask&, resident: bool) -> bool {
@@ -610,7 +590,7 @@ fn script_load(msg: ScriptTask&, resident: bool) -> bool {
         if resident { return true; }
         if entry.native != 0 {
             let core = if script_pin == 0 || msg.lane == SYNC_LANE { 0 } else { msg.lane % script_core_count };
-            msg.native = dd_guest_open(entry.native,entry.tag,"",core);
+            msg.native = dd_guest_open(entry.native,entry.tag,"",core,0);
         }
         if msg.native == 0 {
             msg.data.append(script_cache.bytes[entry.start..entry.start+entry.size]);

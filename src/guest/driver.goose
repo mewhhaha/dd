@@ -76,7 +76,7 @@ fn dd_engine() -> u64 {
     return eng;
 }
 
-fn dd_open(peer: u64, image: u64, tag: u64, cb: u64, data: u64, len: u64) -> i64 {
+fn dd_open(peer: u64, image: bool, tag: u64, cb: u64, data: u64, len: u64) -> i64 {
     let eng = if peer != 0 { load(peer+D_ENGINE) } else { dd_engine() };
     if eng == 0 { return 0; }
     if peer != 0 { retain_engine(eng); }
@@ -96,8 +96,8 @@ fn dd_open(peer: u64, image: u64, tag: u64, cb: u64, data: u64, len: u64) -> i64
     }
     // Only the immutable machine image crosses library boundaries. The
     // originating template is retained under the host lifetime lock.
-    let mod = if peer != 0 { load(peer+D_MODULE) } else if image != 0 {
-        wtime_module_deserialize(eng,load(image+IMAGE),load(image+IMAGE_SIZE),0)
+    let mod = if peer != 0 { load(peer+D_MODULE) } else if image {
+        wtime_module_deserialize(eng,data,len,0)
     } else { wtime_module_new(eng,data,len,0) };
     if peer != 0 { retain_module(mod); }
     if mod == 0 { dd_close(h); return 0; }
@@ -236,8 +236,22 @@ fn dd_start(h: u64, f: u64, name: const u8[:], np: u64, a: u64, b: u64, fuel: u6
 }
 
 export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i64 {
-    if op == guest::OPEN { return dd_open(h,0,a,b,data,len); }
-    if op == guest::OPEN_IMAGE { return dd_open(0,load(h+D_MODULE),a,b,0,0); }
+    if op == guest::OPEN { return dd_open(h,false,a,b,data,len); }
+    if op == guest::OPEN_IMAGE {
+        if h == 0 { return dd_open(0,true,a,b,data,len); }
+        let mod = load(h+D_MODULE);
+        return dd_open(0,true,a,b,load(mod+IMAGE),load(mod+IMAGE_SIZE));
+    }
+    // The compiler process exports only immutable module bytes. Never
+    // persist a Store, live worker heap or process-local handle.
+    if op == guest::COPY_IMAGE {
+        let mod = load(h+D_MODULE);
+        let size = load(mod+IMAGE_SIZE);
+        if len == 0 { return size as i64; }
+        if len != size { return -1; }
+        native_copy(data,load(mod+IMAGE),size);
+        return 0;
+    }
     if op == guest::CLOSE { dd_close(h); return 0; }
     if op == guest::RESET { return dd_reset(h,a,b,data); }
     let slot = load(load(h+D_INSTANCE)+8);

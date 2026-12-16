@@ -3248,9 +3248,13 @@ export default {
             proc.terminate()
             proc.wait(timeout=5)
             proc = start_server(data_dir)
-            # Startup recompiles every active Scriptw deployment before
-            # listening, including Unicode and Intl support.
+            # A fresh process must restore compiled code but create new
+            # stores, including for the stateful workers checked below.
             wait_ready(proc, 60)
+            builds = b"dd_scriptw_compilations"
+            restores = b"dd_scriptw_artifact_hits"
+            assert scriptw_metric(builds) == 0
+            assert scriptw_metric(restores) > 0
             assert state("/once") == b"9" and state("/inc") == b"10"
             assert json.loads(state("/read")) == ["tea", 255, "blue", True]
             st, _, body = http_req(pub_port, "POST", "/after", compiled_host, b"fourth")
@@ -3281,8 +3285,35 @@ export default {
             assert 0 < scriptw_metric(b"dd_scriptw_cached_modules") <= 8
             if os.environ.get("DD_SCRIPTW_NATIVE") == "required":
                 assert scriptw_metric(b"dd_scriptw_native_module_loads") > 0
+            before = scriptw_metric(restores)
+            compiled_count = scriptw_metric(builds)
             st, _, body = http_req(pub_port, "POST", "/evicted", compiled_host, b"fifth")
             assert st == 201 and json.loads(body)["old"] == "fourth!", (st, body)
+            assert scriptw_metric(restores) == before + 1 and scriptw_metric(builds) == compiled_count
+
+            # Reuse code across deployments without sharing globals. A
+            # binding change with identical JS must select another artifact.
+            deploy_copy = ["deploy", "copy", str(changing), "--scriptw", "--public"]
+            run_cli(args.cli, priv_url, admin_token, deploy_copy)
+            visit("copy", 16, 1)
+            assert scriptw_metric(builds) == compiled_count
+            cache_dir = data_dir / "scriptw-artifacts"
+            old_files = set(cache_dir.iterdir())
+            deploy_bound = deploy_copy + ["--kv-binding", "STORE"]
+            run_cli(args.cli, priv_url, admin_token, deploy_bound)
+            assert scriptw_metric(builds) == compiled_count + 1
+            artifact, = set(cache_dir.iterdir()) - old_files
+            # Corrupt the payload without changing the filename or length.
+            # The next deployment repairs it, and the repaired copy loads.
+            with artifact.open("r+b") as f:
+                f.seek(-33, 2)
+                last = f.read(1)
+                f.seek(-33, 2)
+                f.write(bytes([last[0] ^ 1]))
+            for _ in range(2):
+                run_cli(args.cli, priv_url, admin_token, deploy_bound)
+                visit("copy", 16, 1)
+                assert scriptw_metric(builds) == compiled_count + 2
             run_cli(args.cli, priv_url, admin_token,
                     ["deploy", "report", "examples/scriptw-preview.js", "--scriptw", "--public"])
             # The worker creates a new report for each request.

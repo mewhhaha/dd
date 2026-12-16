@@ -14,13 +14,8 @@ import wtime.runtime.engine;
 import wtime.runtime.store;
 import wtime.runtime.exec;
 import scriptw.host;
-import scriptw.compiler;
-import scriptw.model;
+import dd_artifact;
 
-const READABLE_JS: const u8[:] = embed_file("dd_readable.js");
-const STRUCTURED_JS: const u8[:] = embed_file("dd_structured.js");
-const MEMORY_JS: const u8[:] = embed_file("dd_scriptw_memory.js");
-const URL_JS: const u8[:] = embed_file("dd_url.js");
 var g_pool_wasm = wdec::Module {};
 var g_wtime = wrt::Engine { pool: g_pool_wasm, .. };
 
@@ -88,38 +83,6 @@ fn wasm_compile(bytes: const u8[:], err: u8[>..]&) -> wrt::ModuleHandle {
     let id, e = wrt::engine_compile_module(g_wtime, bytes);
     if !wtype::err_is_ok(e) { wtype::format_error(err, e); return wrt::ModuleHandle {}; }
     return id;
-}
-
-fn scriptw_compile(key: i64, source: const u8[:], bindings: const u8[:], err: u8[>..]&) -> bool {
-    var bytes: u8[>..] = [];
-    var model = sw::Model {};
-    sw::model_init(model);
-    // Binding names are compiler data. They never enter the JS source.
-    var pos: i64 = 0;
-    var memory = false;
-    while pos < bindings.len {
-        model.dd_memory.push(bindings[pos] == 1);
-        if bindings[pos] == 1 { memory = true; }
-        pos += 1;
-        let n: i64 = get_u32_le(bindings, pos);
-        pos += 4;
-        let name = sw::model_intern(model, bindings[pos..pos + n]);
-        model.dd_bindings.push(name);
-        pos += n;
-    }
-    model.src.append(URL_JS);
-    model.src.append(embed_file("dd_scriptw_timers.js"));
-    model.src.append(READABLE_JS);
-    model.src.append(embed_file("dd_scriptw_body.js"));
-    if memory {
-        model.src.append(STRUCTURED_JS);
-        model.src.append(MEMORY_JS);
-    }
-    model.src.push('\n');
-    model.source_start = model.src.len;
-    model.src.append(source);
-    if !sw::compile_dd_worker_js(model, bytes, err) { return false; }
-    return script_prepare(key,bytes[..],err);
 }
 
 const DD_LOG: u32 = 1;
@@ -223,11 +186,10 @@ fn wasm_copy_out(s: const wrt::Store&, mem: u32, packed: u64, out: u8[>..]&, err
     return true;
 }
 
-// Only the bounded host cache retains generated modules. After eviction,
-// compile from the same source and binding names used at deployment.
+// A module evicted from the bounded host cache can be restored from disk.
 fn scriptw_rebuild(worker: i64, err: u8[>..]&) -> bool {
     let w = g_rt.workers[worker];
-    return scriptw_compile(w.scriptw_id, g_rt.str_buf[w.code_off..w.code_off + w.code_len],
+    return scriptw_prepare(w.scriptw_id, g_rt.str_buf[w.code_off..w.code_off + w.code_len],
         g_rt.str_buf[w.bindings_off..w.bindings_off + w.bindings_len], err);
 }
 
