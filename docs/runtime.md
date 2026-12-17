@@ -12,17 +12,11 @@ Start with the [quickstart](../README.md#quickstart). Run these commands from th
 
 ## JavaScript workers and WebSockets
 
-The default runtime keeps up to eight warm JavaScript workers. Each has a separate Goose thread, heap and garbage collector. Under pressure, the least recently used idle worker gives up its slot. A cold request reruns module initialization. Keep durable state in Memory or KV.
+Scriptw compiles JavaScript entries in development and production. Keep the server data directory private. The `scriptw-artifacts/` cache contains code and constants. Old `js-bytecode/` files are no longer read.
 
-On disk, dd saves compiled JavaScript under `js-bytecode/` in the data directory. Workers reuse the same on-disk copy of the built-in runtime code. Entry modules of at least 16 KiB can also reuse bytecode on restart or after eviction. A missing or damaged file triggers recompilation. In-memory servers skip this cache.
-
-Keep the directory private to the server account. The cache can contain worker source and constants. It has no automatic eviction. You can delete it while the server is stopped or omit it from backups.
-
-- `DD_JS_ISOLATES` sets the number of resident JavaScript workers from 1 to 8. The default is 8.
-- `DD_JS_HEAP_MB` sets the estimated heap budget per worker from 8 to 2048 MiB. The default is 128 MiB. Native allocations and queue storage are separate.
 - `DD_WS_WAKE_TIMEOUT_MS` sets the WebSocket callback deadline from 1 to 86400000 ms, including time queued. The default is 30000 ms.
 
-The server delivers WebSocket events in order for each Memory entity. Different rooms can make progress while a handler awaits I/O. If a callback times out, DD closes the affected socket and discards the affected JavaScript isolate. Other requests sharing that isolate can fail. The next request can reload it. See [scheduling and memory accounting](architecture.md#default-javascript-runtime) for limits and metrics.
+The server delivers WebSocket events in order for each Memory entity. Different rooms can make progress while a handler awaits I/O. If a callback times out, dd closes the affected socket and retires its instance. See [scheduling and durable commits](architecture.md#scheduling-and-durable-kv-commits) for limits and metrics.
 
 ## Maintenance drain
 
@@ -39,11 +33,11 @@ Return `Cache-Control: no-transform` to skip compression for a response. Set `DD
 ## Run a JavaScript worker with Scriptw
 
 ```sh
-./out/dd deploy router examples/router.js --scriptw --public
+./out/dd deploy router examples/router.js --public
 curl -H 'Host: router.example.com' --data 'hello' http://127.0.0.1:8080/echo
 ```
 
-The equivalent deployment setting is `"config": { "runtime": "scriptw" }`. This experimental option accepts a JavaScript entry with a default object export and a `fetch` method. Declare its private dependencies in [`server_modules`](development.md#private-server-modules). It supports text, JSON, byte buffers, form fields, streaming HTTP responses, headers, URL parsing, async handlers, text KV, transactional Memory and WebSocket rooms. Use `--memory-binding EXAMPLE_MEMORY` or declare `{"type":"memory","binding":"EXAMPLE_MEMORY"}` in the configuration’s bindings array.
+Export a default object with a `fetch` method. The legacy `--scriptw` flag and `"runtime": "scriptw"` setting are optional. Declare its private dependencies in [`server_modules`](development.md#private-server-modules). It supports text, JSON, byte buffers, form fields, streaming HTTP responses, headers, URL parsing, async handlers, structured KV, transactional Memory and WebSocket rooms. Use `--memory-binding EXAMPLE_MEMORY` or declare `{"type":"memory","binding":"EXAMPLE_MEMORY"}` in the configuration’s bindings array.
 
 A Memory stub supports `read` and `atomic`. Keep the callback synchronous and await the returned promise. dd persists structured values in SQLite and orders updates to the same entity. The following worker increments a durable counter.
 
@@ -66,7 +60,7 @@ export default {
 
 Scriptw uses [Goose code](../src/scriptw/web.goose) to emit the worker’s `Request`, `Response`, `Headers`, `waitUntil` and storage methods as Wasm. It shares the [URL implementation](../src/dd_url.js) and [readable streams](../src/dd_readable.js) with the default runtime.
 
-Use `await request.arrayBuffer()` to read binary data. Both `Request` and `Response` support `formData()` for URL-encoded and multipart text fields. Multipart file uploads are unsupported. For direct HTTP requests without the front cache, return a `Response` with a `ReadableStream` of byte chunks. Use `new TextEncoder().encode(text)` to turn a string into a chunk. A slow reader pauses the next pull until the previous chunk drains.
+Use `await request.arrayBuffer()` to read binary data. Both `Request` and `Response` support `formData()` for URL-encoded and multipart text fields. File parts are available through `File`. For direct HTTP requests without the front cache, return a `Response` with a `ReadableStream` of byte chunks. Use `new TextEncoder().encode(text)` to turn a string into a chunk. A slow reader pauses the next pull until the previous chunk drains.
 
 At deployment, dd starts a short-lived compiler process to turn JavaScript into Wasm and, on supported hosts, native code. The server runs the initializer before publishing the worker. On restart or after module eviction, dd [loads the saved code](architecture.md#scriptw-artifacts) from `scriptw-artifacts/` under its data directory. Treat this directory as trusted executable code. You can delete it while the server is stopped and dd will rebuild it from saved deployments.
 
@@ -78,19 +72,19 @@ DD keeps up to eight instances and releases them after 60 seconds of inactivity.
 
 Compiled code can outlive an idle instance. The server caches up to eight deployments and 24 MiB of Wasm bytes, plus their native code when available. Starting a new instance from cached code still runs the module initializer with fresh memory. A restart clears the cache.
 
-On Linux x86-64, dd runs Scriptw workers as native code through the embedded Goose wtime compiler. Workers can suspend and resume during storage calls. Other platforms use the interpreter. Set `DD_SCRIPTW_NATIVE=0` to select the interpreter or `DD_SCRIPTW_NATIVE=required` to fail if native execution is unavailable. The default JavaScript VM and direct Wasm workers keep their existing execution paths.
+On Linux x86-64, dd runs Scriptw workers as native code through the embedded Goose wtime compiler. Workers can suspend and resume during storage calls. A native compilation or load failure rejects the worker. On other platforms wtime interprets the compiled Wasm. Standalone Wasm uploads also use the Wasm interpreter.
 
 For direct HTTP requests without the front cache, dd can run up to eight Scriptw requests concurrently. While one SQLite shard commits, other shards can serve requests. Ready KV writes or independent Memory commits on the same shard can share a disk sync. Native executors run another ready request while a guest waits for SQLite or a timer. `DD_SCRIPTW_THREADS` limits simultaneous tasks to 1–8 (default 1). For CPU-heavy work on Linux x86-64, `DD_SCRIPTW_CORES=2` overrides that limit and gives each executor its own wtime library. This costs more memory and can slow storage-heavy workloads. The optional `DD_SCRIPTW_TIMEOUT_MS` sets a deadline for scheduled fetches. A timed-out transaction may already have committed. See [scheduling and durability](architecture.md#scheduling-and-durable-kv-commits) for ordering and limits.
 
-Scriptw supports `crypto.randomUUID()`, `setTimeout` and `clearTimeout`. Pending fetch and `waitUntil` promises can wait on timers during scheduled requests. Positive delays require a scheduled fetch. A synchronous service call, WebSocket callback or front-cache invocation cannot sleep. Without a configured deadline, cumulative timer waits are limited to 30 seconds per fetch.
+Workers can use WebCrypto, timers and `queueMicrotask`. Scriptw settles `waitUntil` promises before finishing the response. Without a configured deadline, cumulative timer waits are limited to 30 seconds per fetch.
 
 Warm workers run every fetch, including byte-identical GETs. In isolated mode, dd can reuse a deterministic Scriptw result for byte-identical public GET requests. A KV read requires the same shard version and an idle shard. A repeated put or delete still takes a new version and waits for a full-sync commit. Set `DD_SCRIPTW_MEMO=0` to disable both [result and row reuse](architecture.md#scriptw-result-reuse). The private metric `dd_scriptw_reused_results` counts reused responses and mutation plans. The [storage bridge](../src/scriptw/storage.goose) lets a warm worker reuse one KV row and one Memory lookup after checking for queued writes and SQLite commits. The private counters `dd_scriptw_local_kv_reads` and `dd_scriptw_local_memory_reads` record reads that skipped a scheduler round trip. `dd_scriptw_memory_point_hits` also includes hits in the scheduler’s per-shard cache.
 
-Use the default JavaScript runtime for `CompiledWasm` imports, outbound fetch, service clients and the Cache API. Scriptw buffers incoming bodies and requires a buffered response for service calls and the front cache. Default workers can call Scriptw workers through service bindings. A failed Scriptw compilation rejects the deployment and leaves the active version in place.
+Production buffers incoming bodies. Direct HTTP responses can stream. Service calls buffer the response and support one hop to a compiled worker or a standalone Wasm worker. Deploy Wasm dependencies as separate workers and call them over service bindings. A `CompiledWasm` import inside a JavaScript graph is rejected. A failed compilation leaves the active deployment in place.
 
 ### Unicode and number formatting
 
-The server and dev runtime use [Scriptw v0.2.0-preview.2](https://github.com/mewhhaha/scriptw/commit/1238f96f6676a2a218ba57d2a5a98d9e6079c61b) for `--scriptw` deployments. The default JavaScript runtime remains the Goose ES VM. The example below uses private fields, generators, Unicode normalization and `Intl.NumberFormat`.
+The server and dev runtime use the same [verified compiler sources](../NOTICE). The example below uses private fields, generators, Unicode normalization and `Intl.NumberFormat`.
 
 ```sh
 ./build.sh server cli
@@ -103,7 +97,7 @@ In another terminal, deploy a worker that groups equivalent Unicode names and fo
 
 ```sh
 export DD_PRIVATE_TOKEN=local-dev
-./out/dd --server http://127.0.0.1:8083 deploy report examples/scriptw-preview.js --scriptw --public
+./out/dd --server http://127.0.0.1:8083 deploy report examples/scriptw-preview.js --public
 curl -H 'Host: report.example.com' --data '[["café",12000],["cafe\u0301",345]]' http://127.0.0.1:8082/
 # [["café","12,345"]]
 ```

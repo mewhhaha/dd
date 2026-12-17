@@ -12,7 +12,7 @@ const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const require = createRequire(join(repoRoot, "packages/dd-vite/package.json"));
 const { createServer } = await import(require.resolve("vite"));
 const root = await mkdtemp(join(tmpdir(), "dd-vite-reload-"));
-const binary = process.env.DD_DEV_RUNTIME_BIN ?? join(repoRoot, "target/debug/dd_dev_runtime");
+const binary = process.env.DD_DEV_RUNTIME_BIN ?? join(repoRoot, "out/dd_dev_runtime");
 
 async function exerciseReload({ mode, factory = false }) {
   const label = `${mode ?? "default"}-${factory}`;

@@ -174,7 +174,6 @@ def main():
     parser.add_argument("--server", type=Path, default=Path("out/dd_server"))
     parser.add_argument("--cli", type=Path, default=Path("out/dd"))
     parser.add_argument("--previous-goose", type=Path)
-    parser.add_argument("--default-runtime", action="store_true", help="use ordinary JavaScript on both builds")
     parser.add_argument("--pause-ms", type=float, default=0,
                         help="pause between individual requests and report latency instead of throughput")
     parser.add_argument("--directory", type=Path, help="parent directory for fresh databases")
@@ -206,9 +205,9 @@ def main():
     if min(args.rounds, args.requests, args.writes, args.connections) < 1:
         parser.error("counts must be positive")
     builds = [("release", args.baseline_server, args.baseline_cli, False),
-              ("goose", args.server, args.cli, not args.default_runtime)]
+              ("goose", args.server, args.cli, False)]
     if args.previous_goose:
-        builds.append(("previous", args.previous_goose, args.cli, not args.default_runtime))
+        builds.append(("previous", args.previous_goose, args.cli, True))
 
     groups = {name: MemoryGroup() for name, *_ in builds} if args.memory_groups else {}
     memories = {name: Memory() for name, *_ in builds} if args.memory else {}

@@ -13,7 +13,7 @@ const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const require = createRequire(join(repoRoot, "packages/dd-vite/package.json"));
 const { createServer } = await import(require.resolve("vite"));
 const root = await mkdtemp(join(tmpdir(), "dd-vite-lifecycle-"));
-const binary = process.env.DD_DEV_RUNTIME_BIN ?? join(repoRoot, "target/debug/dd_dev_runtime");
+const binary = process.env.DD_DEV_RUNTIME_BIN ?? join(repoRoot, "out/dd_dev_runtime");
 const wrapper = join(root, "native-runtime");
 const pids = new Set();
 let server;
@@ -123,7 +123,7 @@ try {
 
   const failedPidFile = join(root, "failed.pid");
   server = await startEnvironment("", failedPidFile);
-  await assert.rejects(server.environments.review.dispatchFetch(new Request("https://fixture.test/")), /name must not be empty/i);
+  await assert.rejects(server.environments.review.dispatchFetch(new Request("https://fixture.test/")), /invalid worker name/i);
   const failedPid = Number(await readFile(failedPidFile, "utf8"));
   pids.add(failedPid);
   await server.close();
@@ -238,7 +238,7 @@ try {
   pids.add(sharedPid);
   await first.close();
   assert.equal(await (await sibling.fetch("https://fixture.test/")).text(), "sibling");
-  await assert.rejects(createWorkerTestRuntime({ runtime: sharedRuntime, name: "", source: "export default {};" }), /name must not be empty/i);
+  await assert.rejects(createWorkerTestRuntime({ runtime: sharedRuntime, name: "", source: "export default {};" }), /invalid worker name/i);
   server = await startEnvironment("shared-environment", sharedPidFile, sharedRuntime);
   assert.equal(await (await server.environments.review.dispatchFetch(new Request("https://fixture.test/"))).text(), "ok");
   await server.close();

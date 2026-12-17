@@ -1236,13 +1236,6 @@ fn memory_items(db: i64, worker: const u8[:], binding: const u8[:], entity: cons
     reply.push(']');
     if partial {
         reply.append(",\"partial\":true");
-        // The default VM echoes this token on each lookup. No host lease
-        // or database transaction remains open while user code runs.
-        if kind == 'd' {
-            reply.append(",\"version\":\"");
-            format_int(reply, expected);
-            reply.push('"');
-        }
     }
     reply.push('}');
     if kind == 'r' && !partial { expected = -1; }
@@ -1312,7 +1305,10 @@ fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity
         let actions = json::member(root, "actions");
         let socket_effect = actions && actions.first;
         let rc = state_mem_commit_nodes(st, worker, binding, entity, ops, k.len > 0, k, v, json::member(root, "outbox"), socket_effect, replay, version);
-        if rc <= 0 { return false; }
+        // A version mismatch is reported before any mutation. Preserve it
+        // across the guest boundary without classifying IO errors as retries.
+        if rc == -1 { reply.append("{\"conflict\":true}"); return true; }
+        if rc == 0 { return false; }
         if rc == 2 { memory_replay(reply, replay[..]); return true; }
         // Only a freshly committed transaction can publish socket actions.
         if actions && actions.first { json_serialize_node(actions, reply); }

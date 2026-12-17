@@ -46,11 +46,6 @@ export DD_SERVER=http://127.0.0.1:8081
 }
 ```
 
-Set `DD_RUNTIME_PREWARM_WORKERS=worker-a,worker-b` on the server to start one
-serving isolate before publishing each selected deployment. Startup uses the
-regular isolate budget. Deployments use lazy startup when the budget is full.
-The isolate follows the normal idle retirement policy after publication.
-
 The CLI selects the server from `--server`, then `DD_SERVER`, then `base_url`
 in the current directory's `dd.json`, then the local default. Each saved
 login belongs to one server URL. Surrounding whitespace and trailing slashes
@@ -76,9 +71,11 @@ Runtime fields at the top level of `dd.json` replace the corresponding nested
 `bindings: []` clears nested bindings. An explicit Vite plugin `config` replaces
 the resolved project runtime configuration.
 
-The default JavaScript worker uses the Goose ES VM with `src/dd_web_runtime.js`. For JavaScript workers, `--scriptw` selects the optional Scriptw compiler and Goose wtime runtime. Linux x86-64 uses native execution by default. See [runtime architecture](architecture.md) for the execution and database boundaries.
+Scriptw compiles every JavaScript worker and its private modules to Wasm at deployment. Browser assets remain ordinary files.
 
 ## Build targets and tests
+
+Run `just update-compilers` with the GitHub CLI installed to refresh the verified Scriptw main revision, wtime Goose branch and latest stable wtime-aot bootstrap binary, then run the test suites. Use `python3 scripts/update-compilers.py --check` to check for drift. Scheduled CI builds try the newest revisions daily. Regular builds use the recorded revisions and SHA-256 digests in `build.sh`. Commit the updated pins and notices after validating any adapter changes.
 
 `./build.sh` downloads pinned tools. It emits C for the threaded programs, compiles independent units in parallel, and reuses unchanged objects under `out/native/` in separate fast and optimized directories. The resulting binaries run directly. Run a normal build after using `DD_FAST=1` to restore optimization.
 
@@ -88,17 +85,16 @@ DD_FAST=1 ./build.sh server  # quick build without C optimization
 ./build.sh dev         # rebuild only dd_dev_runtime
 ./build.sh cli         # rebuild only dd CLI
 ./build.sh test        # rebuild standalone zero-libc out/dd_test
-./build.sh vm-bench storage-bench  # build the VM and storage probes
+./build.sh storage-bench  # build the storage probe
 
 ./out/dd_test                                                # standalone Goose unit tests
-./out/dd_vm_bench                                            # timers and request collection
 ./out/dd_storage_bench                                       # storage checks and timings
 python3 tests/e2e.py                                         # 10-suite server + CLI E2E tests
 python3 scripts/verify-durable-state.py --server out/dd_server # 5-gen SIGKILL crash recovery
 node scripts/check-dd-dev-transport.mjs                      # dd-vite dev runtime + streaming + WS + chat
 ```
 
-The server embeds the decoder, validator and interpreter from [Goose wtime](https://github.com/mewhhaha/wtime/commit/b7bbde582cb0343fb404662cf60cf46708744858) at `b7bbde5`. Linux x86-64 builds also include its native guest library. Use `DD_BUILD_NATIVE_GUEST=0 ./build.sh server` to omit the library.
+The server embeds the decoder, validator and interpreter from the [pinned wtime revision](../NOTICE). Linux x86-64 builds also include its native guest library. Use `DD_BUILD_NATIVE_GUEST=0 ./build.sh server` to omit the library.
 
 On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, which builds `out/dd_test`. Other hosts use the release compiler directly. Run `./build.sh test-bootstrap && ./out/dd_test_bootstrap` to check the release compiler separately.
 
@@ -195,8 +191,7 @@ up the dd-backed `rsc` environment and runnable `ssr` child environment expected
 by `@vitejs/plugin-rsc`.
 
 The plugin uses Vite's Environment API and lets frameworks merge their SSR
-environments. A development module runner loads Vite-transformed modules inside
-the native isolate and invalidates them on hot updates.
+environments. On a hot update the plugin bundles the changed worker and redeploys it to the native runtime.
 
 During `vite build`, the plugin also writes a deployment config into Vite's
 output directory:
@@ -227,12 +222,6 @@ config keys are rejected against `schema/dd.schema.json`. The plugin
 also writes `_headers` in the client output directory with an immutable cache policy for Vite's
 fingerprinted build assets, such as `/assets/*`.
 
-Omit `config.runtime` to use the default JS VM. Set `"config": { "runtime": "scriptw" }`
-in `dd.json` to select Scriptw. A plugin `config` replaces the project settings,
-so include the runtime there when overriding the project.
-
-To select Scriptw only for deployment, pass `deploymentConfig: { runtime: "scriptw" }`
-to the Vite plugin. This keeps the Vite development server on its usual runtime.
 The plugin writes the entry, private JavaScript chunks and a manifest. Deploy
 the generated `dd.deploy.json` with `dd deploy-config` so dd receives all three.
 Scriptw compiles the worker at deployment. The browser continues to receive
@@ -259,8 +248,7 @@ File paths are relative to the source config directory. Vite stages the private
 files into `dist/<entry-worker>/server-modules/` and rewrites the generated
 config, so the worker output can be moved without retaining the source tree.
 
-Scriptw accepts `ESModule`, `Json`, `Text` and `Data`. The default JavaScript VM
-also accepts `CompiledWasm`. Resolve modules with relative specifiers such as
+Scriptw accepts `ESModule`, `Json`, `Text` and `Data`. Resolve modules with relative specifiers such as
 `await import("./lib/report.js")`. A dynamically selected module must be in the
 manifest. Scriptw compiles its initializer at deployment and runs it once per
 instance on first import. Static dependencies of the worker entry cannot use
@@ -365,11 +353,7 @@ That writes the binary into the matching `packages/dd-runtime-*/bin` directory.
 
 ### Development runtime options
 
-The client starts `dd_dev_runtime --stdio`. For the default JS VM,
-`createDdRuntime({ maxCallStackDepth: 128 })` adds `--max-call-stack-depth=128`.
-Vite accepts the same setting through `dd({ runtimeOptions: { maxCallStackDepth: 128 } })`.
-The limit counts active JavaScript frames including runtime code. It accepts
-integers from 16 to 2000 and defaults to 2000. Omit it for Scriptw workers.
+The client starts `dd_dev_runtime --stdio`. A streaming upload is read on demand in this local process, so a stalled upload can delay other dev requests.
 
 Use `onConsole` for worker logs. The native runtime rejects inspector,
 code generation and wtime tuning flags. Run `out/dd_dev_runtime --help` for

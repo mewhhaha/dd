@@ -46,9 +46,8 @@ App requests to the Vite dev server are invoked through the native runtime by
 default, so `localhost:5173/anything` behaves like the eventual deployed worker.
 Vite's own HMR, module, and source requests bypass the worker so the dev client
 keeps working. In dev, each dd worker is a first-class Vite environment. The
-runtime deploys a small dev runner that fetches Vite-transformed modules on
-demand, so no Vite module graph is embedded into the worker source. On hot
-updates the plugin clears the runner cache and reloads the worker entry.
+plugin bundles worker code on changes and redeploys it to the local Scriptw
+compiler. Browser code remains in Vite’s client graph.
 
 The default export is the Vite plugin factory, so you can name it whatever fits
 your config. The named `ddVitePlugin` export remains available. If the package
@@ -74,7 +73,7 @@ test helper, or an environment leaves that runtime available to other workers.
 Hot reload considers the entry and auxiliary workers. The default reloads their
 code on file changes; `reloadOnHotUpdate: "entry"` limits file-backed workers to
 their entry files, and `false` disables code reload. Source factories are called
-again on reload, including when other workers use the Vite module runner.
+again on reload.
 
 ```js
 import { defineConfig } from "vite";
@@ -87,9 +86,7 @@ export default defineConfig({
 });
 ```
 
-Use `runtimeOptions.onConsole` for worker logs. The default JS runtime accepts
-`runtimeOptions.maxCallStackDepth` (16–2000 frames, default 2000). Omit this
-option for Scriptw. The native runtime does not provide a DevTools inspector.
+Use `runtimeOptions.onConsole` for worker logs. Compile-time errors are reported during deployment. The native runtime does not provide a DevTools inspector.
 
 Advanced integrations can set `mount` to place the worker behind a subpath.
 Options such as `name`, `entry`, `config`, `viteEnvironment`, and

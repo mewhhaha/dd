@@ -26,10 +26,9 @@ test-dev:
 
 # Run all Goose, host, end-to-end, crash-recovery, and dev-runtime checks.
 test:
-  ./build.sh all storage-bench vm-bench
+  ./build.sh all storage-bench
   ./out/dd_test
   ./out/dd_storage_bench
-  ./out/dd_vm_bench
   python3 tests/e2e.py
   python3 scripts/verify-durable-state.py --server out/dd_server
   node scripts/check-dd-dev-transport.mjs
@@ -37,10 +36,10 @@ test:
 # Contributor check path.
 check:
   bash scripts/check_public_memory_naming.sh
-  node --check src/dd_web_runtime.js
   node --check src/dd_readable.js
   node --check src/dd_platform.js
   node --check src/dd_scriptw_body.js
+  node --check src/dd_scriptw_platform.js
   node --check src/dd_structured.js
   node --check src/dd_scriptw_memory.js
   node --check src/dd_scriptw_timers.js
@@ -73,7 +72,7 @@ cli *args:
   ./build.sh cli
   ./out/dd {{args}}
 
-# Exercise the pinned upstream Goose compiler with the full HTTP and KV suite.
-test-scriptw-preview:
-  ./build.sh scriptw-preview
-  python3 tests/e2e.py --server out/dd_server_scriptw --scriptw-preview
+# Refresh pinned toolchains and test the complete worker platform.
+update-compilers:
+  python3 scripts/update-compilers.py
+  just test

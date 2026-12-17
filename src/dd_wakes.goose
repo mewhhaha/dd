@@ -5,7 +5,6 @@ import os;
 import dd_common;
 import dd_worker;
 import dd_sessions;
-import dd_isolates;
 
 struct Wake {
     id: i64,
@@ -15,7 +14,6 @@ struct Wake {
     deadline: i64,
     started: bool = false,
     script: i64 = -1,
-    slot: i64 = -1,
 }
 var wakes: Wake[>..] = [];
 var wake_data: u8[>..] = [];
@@ -55,7 +53,6 @@ fn enqueue_wake(session: i64, data: const u8[:], closing: bool) {
 fn wake_done(id: i64, error: const u8[:]) {
     for job, i in wakes {
         if job.id != id { continue; }
-        if job.slot >= 0 { js_slots[job.slot].pins -= 1; }
         if error.len > 0 {
             let s = g_rt.ws_sessions[job.session];
             record_worker_console(g_rt.ws_buf[s.worker_off..s.worker_off+s.worker_len], "error", error);
@@ -78,7 +75,7 @@ fn wake_compact() {
         at += job.len;
         n += 1;
     }
-    wakes.resize(n, Wake { 0, 0, 0, 0, 0, false, -1, -1 });
+    wakes.resize(n, Wake { 0, 0, 0, 0, 0, false, -1 });
     wake_data.resize(at, 0);
 }
 
@@ -120,8 +117,7 @@ fn pump_wakes() {
         if job.id == 0 { continue; }
         if job.script >= 0 && job.started { continue; }
         if now >= job.deadline {
-            if job.slot >= 0 { js_abort(job.slot, "WebSocket wake deadline exceeded"); }
-            else { wake_done(job.id, "WebSocket wake deadline exceeded"); }
+            wake_done(job.id, "WebSocket wake deadline exceeded");
             continue;
         }
         if job.started { continue; }
@@ -133,12 +129,9 @@ fn pump_wakes() {
         if blocked { continue; }
         let s = g_rt.ws_sessions[job.session];
         let worker = g_rt.ws_buf[s.worker_off..s.worker_off+s.worker_len];
-        let binding = g_rt.ws_buf[s.binding_off..s.binding_off+s.binding_len];
-        let entity = g_rt.ws_buf[s.entity_off..s.entity_off+s.entity_len];
         let idx = rt_find_worker(worker);
         if idx < 0 { wake_done(job.id, "worker unavailable"); continue; }
         let w = g_rt.workers[idx];
-        let event = wake_data[job.off..job.off+job.len];
         if w.scriptw {
             if !g_rt.dev_mode { wakes[i].script = idx; continue; }
             var input: u8[>..] = [];
@@ -147,17 +140,7 @@ fn pump_wakes() {
             var err: u8[>..] = [];
             let _ok = rt_run_wasm(idx, input[..], output, err);
             wake_done(job.id, err[..]);
-            continue;
-        }
-        if w.is_wasm { wake_done(job.id, "worker has no wake handler"); continue; }
-        let slot = js_acquire(idx);
-        if !js_room(slot, event.len) { continue; }
-        wakes[i].started = true;
-        wakes[i].slot = slot;
-        js_slots[slot].pins += 1;
-        var msg = JsPacket { kind: JS_WAKE, id: job.id, .. };
-        js_pack(msg, worker, binding, entity, event);
-        js_post(slot, msg);
+        } else { wake_done(job.id, "worker has no wake handler"); }
     }
     wake_compact();
     reclaim_sessions();

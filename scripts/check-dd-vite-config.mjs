@@ -310,7 +310,7 @@ try {
       return new Response(message);
     } };
   `);
-  const scriptw = { ...partialConfig, entrypoint: "src/graph.ts", name: "scriptw", config: { runtime: "scriptw" } };
+  const scriptw = { ...partialConfig, entrypoint: "src/graph.ts", name: "scriptw" };
   await buildApp({
     root, configFile: false, logLevel: "silent",
     build: { outDir: "scriptw-build", rollupOptions: { input: join(root, "src/client.ts") } },
@@ -323,7 +323,7 @@ try {
       "package-deploy-config", scriptwPath, "--allow-outside-config-root",
     ]);
     const request = JSON.parse(stdout);
-    assert.equal(request.config.runtime, "scriptw");
+    assert.equal(request.config.runtime, undefined);
     assert.equal(request.server_modules.length, 1);
     const [chunk] = request.server_modules;
     assert.equal(chunk.type, "ESModule");

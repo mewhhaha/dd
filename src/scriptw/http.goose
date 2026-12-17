@@ -29,13 +29,18 @@ fn http_read_field(b: u8[>..]&, rt: const RtPlan&) {
 // emit_worker_fetch, with 4 = request, 5 = headers, 8 = field, 9 = pairs.
 fn emit_http_request(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm&) {
     w_local_get(b, 1); w_i32_const(b, 13); w_i32_ge_u(b); http_require(b);
-    w_local_get(b, 0); w_i32_load8_u(b, 0); w_local_tee(b, 3); w_i32_const(b, 1); w_i32_le_u(b); http_require(b);
+    w_local_get(b, 0); w_i32_load8_u(b, 0); w_local_tee(b, 3); w_i32_const(b, 2); w_i32_le_u(b); http_require(b);
     w_local_get(b, 0); w_local_get(b, 1); w_i32_add(b); w_local_set(b, 1);
     w_local_get(b, 0); w_i32_const(b, 1); w_i32_add(b); w_local_set(b, 0);
     w_global_get(b, web.request); w_call(b, rt.fn_new_obj); w_local_set(b, 4);
     for i in 3 {
         http_read_field(b, rt); w_local_set(b, 8);
-        let key = if i == 0 { "method" } else if i == 1 { "url" } else { "body" };
+        let key = if i == 0 { "method" } else if i == 1 { "url" } else { "_body" };
+        if i == 2 {
+            w_local_get(b, 3); w_i32_eqz(b);
+            w_local_get(b, 8); w_i32_wrap_i64(b); w_i32_load(b, 0); w_i32_eqz(b); w_i32_and(b);
+            w_if(b, WT_VOID); w_i64_const(b, JS_NULL); w_local_set(b, 8); w_end(b);
+        }
         web_field(b, wm, rt, m, 4, key, 8);
     }
     w_i32_const(b, 8); w_call(b, rt.fn_new_arr); w_local_set(b, 9);
@@ -49,6 +54,11 @@ fn emit_http_request(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, web: 
     w_global_get(b, web.headers); w_call(b, rt.fn_new_obj); w_local_set(b, 5);
     web_field(b, wm, rt, m, 5, "pairs", 9);
     web_field(b, wm, rt, m, 4, "headers", 5);
+    w_local_get(b, 3); w_i32_const(b, 2); w_i32_eq(b);
+    w_if(b, WT_VOID);
+        web_helper(b, wm, rt, m, "__dd_upload", 2, 4, -1); w_drop(b);
+        w_i32_const(b, 0); w_local_set(b, 3);
+    w_end(b);
 }
 
 // Check array tags and backing lengths even if a handler mutates Headers.pairs.

@@ -6,23 +6,22 @@
 +import adapter;
  import ast;
  import generator;
-@@ -2003,4 +2004,6 @@
+@@ -2913,4 +2914,6 @@
      }
 
 +    rt.g_dd_context = wm_add_global_i64(wm, true, JS_UNDEF);
 +    dd_imports(wm, rt);
      // 3. Register JS exception tag.
      rt.tag_js_exn = wm_add_tag(wm, rt.ty_exn_tag);
-@@ -3454,5 +3456,6 @@
-     // Include program literals in the immutable key range.
-     emit_rt_prop_find_own(wm, rt, m);
+@@ -3738,4 +3741,5 @@
+     if loader >= 0 { load_error = TAG_STR | rt_static_str(wm, rt, m, "Module chunk was not loaded"); }
      cg_emit_start(wm, rt, m, ir, embedded);
 +    dd_exports(wm, rt, m, ir, ty_i32_i32_i64, ty_i32_i64);
      emit_gc(wm, rt);
 
 --- a/lower.goose
 +++ b/lower.goose
-@@ -3263,9 +3263,14 @@
+@@ -3304,9 +3304,14 @@
      if s.kind == STMT_EXPORT_DEFAULT {
          if (s.flags & SF_EXPORT_STMT) != 0 {
 -            low_stmt(lc, m, a, r, ir, ctx, s.a);
@@ -35,7 +34,8 @@
          } else {
              low_expr(lc, m, a, r, ir, ctx, s.a);
 -            ir_emit(ir, IR_POP, 0, 0, 0);
-         }
+-        }
++        }
 +        ir_emit(ir, IR_GLOBAL_SET, model_intern(m, "__dd_handler"), 0, 0);
          return;
      }
@@ -46,142 +46,16 @@
      atom_buckets: i64[>..] = [],
 +    source_start: i64 = 0,
 +    dd_bindings: i64[>..] = [],
-+    dd_memory: bool[>..] = [],
++    dd_kind: u8[>..] = [],
      diags: Diagnostic[>..] = [],
      diag_bytes: u8[>..] = [],
-@@ -296,5 +298,5 @@
+@@ -296,5 +299,5 @@
      var col: i64 = 1;
      let limit = min(pos, m.src.len);
 -    var i: i64 = 0;
 +    var i: i64 = if pos >= m.source_start { m.source_start } else { 0 };
      while i < limit {
          let c = m.src[i];
---- a/rt_builtins.goose
-+++ b/rt_builtins.goose
-@@ -2,4 +2,5 @@
- import std;
- import model;
-+import web;
- import rt_foreign;
- import rt_utf8;
-@@ -1450,4 +1451,5 @@
-
-     // Global functions & values
-+    web_install(b, wm, rt, m);
-     w_def_builtin(b, wm, rt, m, 0, "print", BI_PRINT, 1);
-     w_def_builtin(b, wm, rt, m, 0, "isNaN", BI_IS_NAN, 1);
-@@ -2618,5 +2620,6 @@
-         w_if(b, WT_VOID); w_builtin_tail(b, json); w_end(b);
-     }
-     if rt.utf8 { emit_utf8_methods(b, wm, rt, m); }
-+    web_dispatch(b, rt);
-     foreign_dispatch(b, wm, rt, m);
-     if rt.extended_globals {
-@@ -2276,7 +2276,8 @@
-     w_else(b); w_local_get(b, 10); w_i32_load(b, 28); w_end(b);
-     w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
--    w_i32_const(b, 2); w_call(b, rt.fn_new_arr);
-+    w_i32_const(b, 3); w_call(b, rt.fn_new_arr);
-     w_local_get(b, 17); w_call(b, rt.fn_arr_push);
-     w_local_get(b, 1); w_call(b, rt.fn_arr_push);
-+    w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
-     w_call(b, rt.fn_arr_push); w_drop(b);
-     w_local_get(b, 15); w_return(b);
---- a/rt_calendar.goose
-+++ b/rt_calendar.goose
-@@ -358,5 +358,5 @@
-     let dangi = rt.data_end + bytes.len; calendar_dangi(bytes);
-     let bases: i64[2] = [chinese, dangi];
--    wm_add_data(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
-+    wm_add_lookup_table(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
-     var b: u8[>..] = [];
-     emit_pingqi(wm, rt);
---- a/rt_layout.goose
-+++ b/rt_layout.goose
-@@ -984,4 +984,9 @@
-
-     // Tag.
-+    g_dd_context: i64 = -1,
-+    tag_dd_bridge: i64 = -1,
-+    imp_dd_bridge_read: i64 = -1,
-+    fn_web: i64 = -1,
-+    fn_worker_fetch: i64 = -1,
-     tag_js_exn: i64 = -1,
-
---- a/rt_locale.goose
-+++ b/rt_locale.goose
-@@ -64,8 +64,8 @@
-         w_local_get(b, 1); w_i32_const(b, k); w_i32_eq(b);
-         w_if(b, WT_VOID); w_i32_const(b, offset); w_local_set(b, 2); w_end(b);
--        if !rt.intl_globals { wm_add_data(wm, offset, bytes[index[k]..end]); }
-+        if !rt.intl_globals { wm_add_lookup_table(wm, offset, bytes[index[k]..end]); }
-         offset += end - index[k];
-     }
--    if rt.intl_globals { wm_add_data(wm, start, bytes[..]); }
-+    if rt.intl_globals { wm_add_lookup_table(wm, start, bytes[..]); }
-     rt.data_end = rt_align8(offset);
-     loc_expand(b, rt);
---- a/rt_segmenter.goose
-+++ b/rt_segmenter.goose
-@@ -20,5 +20,5 @@
-     var data: u8[>..] = [];
-     let base = rt.data_end;
--    break_data_bytes(data); wm_add_data(wm, base, data[..]); rt.data_end = rt_align8(base + data.len);
-+    break_data_bytes(data); wm_add_lookup_table(wm, base, data[..]); rt.data_end = rt_align8(base + data.len);
-     var b: u8[>..] = [];
-     let offsets: i64[3] = [BREAK_TABLE_0,BREAK_TABLE_1,BREAK_TABLE_2];
---- a/rt_timezone.goose
-+++ b/rt_timezone.goose
-@@ -200,5 +200,5 @@
-     zone_data(bytes);
-     let base = rt.data_end;
--    wm_add_data(wm, base, bytes[..]); rt.data_end = rt_align8(base + bytes.len);
-+    wm_add_lookup_table(wm, base, bytes[..]); rt.data_end = rt_align8(base + bytes.len);
-     emit_zone_table(wm, rt, base); emit_zone_names(wm, rt, base); emit_zone_query(wm, rt, base); emit_zone_wall(wm, rt);
- }
---- a/rt_unicode.goose
-+++ b/rt_unicode.goose
-@@ -83,5 +83,5 @@
-         rt.uc_pairs = rt.data_end + bytes.len; unicode_pairs(bytes);
-     }
--    wm_add_data(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
-+    wm_add_lookup_table(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
-     emit_unicode_lookup(wm, rt); emit_case_context(wm, rt);
-     if normalize { emit_uc_compose(wm, rt); emit_normalize(wm, rt, m); }
---- a/wasm_enc.goose
-+++ b/wasm_enc.goose
-@@ -31,4 +31,5 @@
- const DESC_MEM: u8 = 0x02;
- const DESC_GLOBAL: u8 = 0x03;
-+const DESC_TAG: u8 = 0x04;
-
- fn wb_u32(out: u8[>..]&, val: i64) {
-@@ -93,4 +94,5 @@
- fn w_if(b: u8[>..]&, bt: u8) { b.push(0x04); b.push(bt); }
- fn w_else(b: u8[>..]&) { b.push(0x05); }
-+fn w_suspend(b: u8[>..]&, tag_idx: i64) { b.push(0xE2); wb_u32(b, tag_idx); }
- fn w_throw(b: u8[>..]&, tag_idx: i64) { b.push(0x08); wb_u32(b, tag_idx); }
- fn w_end(b: u8[>..]&) { b.push(0x0B); }
-@@ -288,4 +290,5 @@
-     data_bytes: u8[>..] = [],
-     data_segs: WasmDataSeg[>..] = [],
-+    lookup_tables: WasmDataSeg[>..] = [],
-     // Memory initial pages.
-     shared: bool = false,
-@@ -385,4 +388,13 @@
- }
-
-+// Only mark static, read-only compiler tables that cannot be exposed
-+// as writable JavaScript values. All other data participates in reset.
-+fn wm_add_lookup_table(wm: WasmModule&, offset: i64, bytes: const u8[:]) {
-+    wm_add_data(wm, offset, bytes);
-+    if bytes.len >= 4096 {
-+        wm.lookup_tables.push(WasmDataSeg { offset: offset, len: bytes.len });
-+    }
-+}
-+
- fn wm_emit(wm: const WasmModule&, out: u8[>..]&) {
-     // Magic + version 1.
 --- a/modules.goose
 +++ b/modules.goose
 @@ -2,5 +2,5 @@
@@ -191,46 +65,46 @@
 +import manifest;
  import json;
  import model;
-@@ -194,5 +194,5 @@
+@@ -266,5 +266,5 @@
  }
 
--fn module_collect(m: Model&, a: Ast&, owner: i64, expr_start: i64) {
-+fn module_collect(m: Model&, a: Ast&, owner: i64, expr_start: i64, files: const WorkerManifest&) {
+-fn module_collect(m: Model&, a: Ast&, owner: i64, expr_start: i64, decl_start: i64) {
++fn module_collect(m: Model&, a: Ast&, owner: i64, expr_start: i64, decl_start: i64, files: const WorkerManifest&) {
      let unit = a.units[owner];
      for i in unit.count {
-@@ -253,4 +253,11 @@
-         }
+@@ -331,7 +331,8 @@
      }
-+    if computed_js && unit.path >= 0 {
+     if computed_js && unit.path >= 0 {
+-        for file in a.additional_modules {
+-            let spec = module_relative(m, unit.path, file);
+-            let _target = module_request(m, a, owner, spec, MODULE_JS);
 +        // Runtime-computed imports can select only declared private files.
 +        for f in files.files {
-+            let spec = relative_spec(m, unit.path, f.path);
++            let spec = module_relative(m, unit.path, f.path);
 +            let _target = module_request(m, a, owner, spec, f.format_id);
-+        }
-+    }
-     if computed {
-         // A computed specifier may originate in a getter, parameter or
-@@ -302,5 +309,5 @@
+         }
+     }
+@@ -381,5 +382,5 @@
  }
 
 -fn discover_modules(m: Model&, a: Ast&, source_name: const u8[:]) {
 +fn discover_modules(m: Model&, a: Ast&, source_name: const u8[:], files: const WorkerManifest&) {
      var needed = a.is_module || a.entry_unit > 0;
      if !needed {
-@@ -320,10 +327,10 @@
+@@ -399,10 +400,10 @@
          a.funcs.push(FuncNode { body_stmt: body, flags: FN_STRICT, source_end: m.src.len });
          a.units.push(ModuleUnit { has_await: a.entry_await, path: entry, first: a.root_start, count: a.root_len, fid: a.funcs.len });
--        module_collect(m, a, 1, 0);
-+        module_collect(m, a, 1, 0, files);
+-        module_collect(m, a, 1, 0, 0);
++        module_collect(m, a, 1, 0, 0, files);
          owner = 2;
      } else {
          a.units.push(ModuleUnit { path: if a.entry_unit == 0 { entry } else { -1 }, first: a.root_start, count: a.root_len });
          if a.entry_unit > 0 { a.units.push(ModuleUnit { path: entry }); }
--        module_collect(m, a, 0, 0);
-+        module_collect(m, a, 0, 0, files);
+-        module_collect(m, a, 0, 0, 0);
++        module_collect(m, a, 0, 0, 0, files);
      }
      if m.has_error { return; }
-@@ -334,5 +341,7 @@
+@@ -413,5 +414,7 @@
          let virtual_source = fmt == MODULE_SOURCE && path >= 0 && path == a.binary_source;
          let host = fmt == MODULE_JS && module_builtin(m, path);
 -        if path < 0 || (!host && !virtual_source && !read_file(model_atom_bytes(m, path), source)) {
@@ -239,13 +113,52 @@
 +        } else if path < 0 || (!host && !virtual_source && !manifest_read(files, path, fmt, source)) {
              a.units[owner].failure = 5;
              owner += 1;
-@@ -373,5 +382,5 @@
+@@ -452,5 +455,5 @@
              a.units[owner].count = a.root_len;
              a.is_module = module;
--            module_collect(m, a, owner, first);
-+            module_collect(m, a, owner, first, files);
+-            module_collect(m, a, owner, first, start.decls);
++            module_collect(m, a, owner, first, start.decls, files);
          }
          if m.has_error {
+--- a/rt_builtins.goose
++++ b/rt_builtins.goose
+@@ -2,4 +2,5 @@
+ import std;
+ import model;
++import web;
+ import rt_foreign;
+ import rt_utf8;
+@@ -1483,4 +1484,5 @@
+
+     // Global functions & values
++    web_install(b, wm, rt, m);
+     w_def_builtin(b, wm, rt, m, 0, "print", BI_PRINT, 1);
+     w_def_builtin(b, wm, rt, m, 0, "isNaN", BI_IS_NAN, 1);
+@@ -2281,7 +2283,8 @@
+     w_else(b); w_local_get(b, 10); w_i32_load(b, 28); w_end(b);
+     w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
+-    w_i32_const(b, 2); w_call(b, rt.fn_new_arr);
++    w_i32_const(b, 3); w_call(b, rt.fn_new_arr);
+     w_local_get(b, 17); w_call(b, rt.fn_arr_push);
+     w_local_get(b, 1); w_call(b, rt.fn_arr_push);
++    w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
+     w_call(b, rt.fn_arr_push); w_drop(b);
+     w_local_get(b, 15); w_return(b);
+@@ -2624,4 +2627,5 @@
+     }
+     if rt.utf8 { emit_utf8_methods(b, wm, rt, m); }
++    web_dispatch(b, rt);
+     foreign_dispatch(b, wm, rt, m);
+     if rt.extended_globals {
+--- a/rt_calendar.goose
++++ b/rt_calendar.goose
+@@ -358,5 +358,5 @@
+     let dangi = rt.data_end + bytes.len; calendar_dangi(bytes);
+     let bases: i64[2] = [chinese, dangi];
+-    wm_add_data(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
++    wm_add_lookup_table(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
+     var b: u8[>..] = [];
+     emit_pingqi(wm, rt);
 --- a/rt_extra.goose
 +++ b/rt_extra.goose
 @@ -1884,8 +1884,9 @@
@@ -318,3 +231,83 @@
 +        wm_set_func_body(wm, rt.fn_promise_drain, 10, 8, 0, b[..]);
      }
      // rt_await(v: i64) -> i64: drains microtasks; if Promise, returns fulfilled value or throws rejection!
+--- a/rt_layout.goose
++++ b/rt_layout.goose
+@@ -1033,4 +1033,9 @@
+
+     // Tag.
++    g_dd_context: i64 = -1,
++    tag_dd_bridge: i64 = -1,
++    imp_dd_bridge_read: i64 = -1,
++    fn_web: i64 = -1,
++    fn_worker_fetch: i64 = -1,
+     tag_js_exn: i64 = -1,
+
+--- a/rt_locale.goose
++++ b/rt_locale.goose
+@@ -64,8 +64,8 @@
+         w_local_get(b, 1); w_i32_const(b, k); w_i32_eq(b);
+         w_if(b, WT_VOID); w_i32_const(b, offset); w_local_set(b, 2); w_end(b);
+-        if !rt.intl_globals { wm_add_data(wm, offset, bytes[index[k]..end]); }
++        if !rt.intl_globals { wm_add_lookup_table(wm, offset, bytes[index[k]..end]); }
+         offset += end - index[k];
+     }
+-    if rt.intl_globals { wm_add_data(wm, start, bytes[..]); }
++    if rt.intl_globals { wm_add_lookup_table(wm, start, bytes[..]); }
+     rt.data_end = rt_align8(offset);
+     loc_expand(b, rt);
+--- a/rt_segmenter.goose
++++ b/rt_segmenter.goose
+@@ -20,5 +20,5 @@
+     var data: u8[>..] = [];
+     let base = rt.data_end;
+-    break_data_bytes(data); wm_add_data(wm, base, data[..]); rt.data_end = rt_align8(base + data.len);
++    break_data_bytes(data); wm_add_lookup_table(wm, base, data[..]); rt.data_end = rt_align8(base + data.len);
+     var b: u8[>..] = [];
+     let offsets: i64[3] = [BREAK_TABLE_0,BREAK_TABLE_1,BREAK_TABLE_2];
+--- a/rt_timezone.goose
++++ b/rt_timezone.goose
+@@ -200,5 +200,5 @@
+     zone_data(bytes);
+     let base = rt.data_end;
+-    wm_add_data(wm, base, bytes[..]); rt.data_end = rt_align8(base + bytes.len);
++    wm_add_lookup_table(wm, base, bytes[..]); rt.data_end = rt_align8(base + bytes.len);
+     emit_zone_table(wm, rt, base); emit_zone_names(wm, rt, base); emit_zone_query(wm, rt, base); emit_zone_wall(wm, rt);
+ }
+--- a/rt_unicode.goose
++++ b/rt_unicode.goose
+@@ -83,5 +83,5 @@
+         rt.uc_pairs = rt.data_end + bytes.len; unicode_pairs(bytes);
+     }
+-    wm_add_data(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
++    wm_add_lookup_table(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
+     emit_unicode_lookup(wm, rt); emit_case_context(wm, rt);
+     if normalize { emit_uc_compose(wm, rt); emit_normalize(wm, rt, m); }
+--- a/wasm_enc.goose
++++ b/wasm_enc.goose
+@@ -102,4 +102,5 @@
+ fn w_if(b: u8[>..]&, bt: u8) { b.push(0x04); b.push(bt); }
+ fn w_else(b: u8[>..]&) { b.push(0x05); }
++fn w_suspend(b: u8[>..]&, tag_idx: i64) { b.push(0xE2); wb_u32(b, tag_idx); }
+ fn w_throw(b: u8[>..]&, tag_idx: i64) { b.push(0x08); wb_u32(b, tag_idx); }
+ fn w_end(b: u8[>..]&) { b.push(0x0B); }
+@@ -302,4 +303,5 @@
+     data_bytes: u8[>..] = [],
+     data_segs: WasmDataSeg[>..] = [],
++    lookup_tables: WasmDataSeg[>..] = [],
+     // Memory initial pages.
+     shared: bool = false,
+@@ -423,4 +425,13 @@
+ }
+
++// Only mark static, read-only compiler tables that cannot be exposed
++// as writable JavaScript values. All other data participates in reset.
++fn wm_add_lookup_table(wm: WasmModule&, offset: i64, bytes: const u8[:]) {
++    wm_add_data(wm, offset, bytes);
++    if bytes.len >= 4096 {
++        wm.lookup_tables.push(WasmDataSeg { offset: offset, len: bytes.len });
++    }
++}
++
+ fn wm_emit(wm: const WasmModule&, out: u8[>..]&) {
+     // Magic + version 1.

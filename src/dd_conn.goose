@@ -9,12 +9,10 @@ import dd_common;
 import dd_crypto;
 import dd_http;
 import dd_worker;
-import dd_isolates;
 import platform.tcp;
 
 const CONN_HTTP: i64 = 0;
 const CONN_WS: i64 = 1;
-const CONN_STREAM: i64 = 2;
 const WS_MESSAGE_LIMIT: i64 = 1048576;
 
 struct ConnEntry {
@@ -27,18 +25,8 @@ struct ConnEntry {
     encoding_pending: bool = false,
     fetch_deferred: bool = false,
     eof: bool = false,
-    stream_id: i64 = 0,
-    upgrade: i64 = -1,
-    upgrade_close: bool = false,
     ws_fragments: i64 = -1,
     ws_opcode: i64 = 0,
-    stream_req_chunked: bool = false,
-    stream_req_done: bool = false,
-    stream_chunk_state: i64 = 0, // 0 = size line, 1 = chunk data, 2 = trailing CRLF, 3 = final CRLF/trailers
-    stream_chunk_rem: i64 = 0,
-    stream_resp_started: bool = false,
-    stream_keep_alive: bool = true,
-    stream_is_head: bool = false,
     // Read buffer stored in per-connection slot or flat arena:
     // Because Goose disallows indexing arrays of variable structs, we store
     // fixed-capacity or dynamic pools via compact slab indices!
@@ -158,66 +146,19 @@ fn pool_find_by_handle(p: const ConnPool&, handle: i64) -> i64 {
 
 // Keep the handshake and any early frames together until fetch returns
 // the accepted handle. A failed upgrade must never write partial frames.
-fn pool_begin_upgrade(p: ConnPool&, idx: i64, req: const HttpRequest&) -> bool {
-    var wire: u8[>..] = [];
-    if !ws_write_handshake_response(req, wire) { return false; }
-    let slot = pool_alloc_slot(p, 256);
-    pool_slot_append(p, slot, wire[..]);
-    p.conns[idx].upgrade = slot;
-    return true;
-}
-
-fn pool_discard_upgrade(p: ConnPool&, idx: i64) {
-    let c = p.conns[idx];
-    if c.upgrade < 0 { return; }
-    pool_free_slot(p, c.upgrade);
-    p.conns[idx].upgrade = -1;
-    p.conns[idx].upgrade_close = false;
-    ws_detach(c.handle);
-    // The isolate can still send an accept after the client disconnects.
-    for stream, i in js_live {
-        if stream.id == c.stream_id { js_live[i].upgrade = -1; }
-    }
-}
-
-fn pool_finish_upgrade(p: ConnPool&, idx: i64, handle: const u8[:]) {
-    let c = p.conns[idx];
-    var accepted = false;
-    for s in g_rt.ws_sessions {
-        if s.conn_handle == c.handle && g_rt.ws_buf[s.id_off..s.id_off+s.id_len] == handle { accepted = true; break; }
-    }
-    if !accepted || c.upgrade < 0 { pool_close_conn(p, idx); return; }
-    var wire: u8[>..] = [];
-    wire.append(pool_slot_slice(p, c.upgrade));
-    pool_free_slot(p, c.upgrade);
-    p.conns[idx].upgrade = -1;
-    p.conns[idx].stream_id = 0;
-    p.conns[idx].mode = CONN_WS;
-    p.conns[idx].close_after_write = c.upgrade_close;
-    pool_queue_write(p, idx, wire[..]);
-    pool_flush_write(p, idx);
-    if p.conns[idx].active && p.slots[c.in_slot].len > 0 { pool_pump_ws_frames(p, idx); }
-}
-
 fn pool_close_conn(p: ConnPool&, idx: i64) {
     if idx < 0 || idx >= p.conns.len { return; }
     if !p.conns[idx].active { return; }
     let h = p.conns[idx].handle;
-    pool_discard_upgrade(p, idx);
     let was_ws = p.conns[idx].mode == CONN_WS;
-    let old_sid = p.conns[idx].stream_id;
     tcp::close(h);
     pool_free_slot(p, p.conns[idx].ws_fragments);
     pool_free_slot(p, p.conns[idx].in_slot);
     pool_free_slot(p, p.conns[idx].out_slot);
     p.conns[idx].active = false;
     p.conns[idx].handle = -1;
-    p.conns[idx].stream_id = 0;
     p.conns[idx].in_slot = -1;
     p.conns[idx].out_slot = -1;
-    if old_sid > 0 && g_rt.streams.contains(old_sid) {
-        g_rt.cancelled_streams.push(old_sid);
-    }
     if was_ws {
         rt_invoke_ws_wake(h, "socketclose", false, "", 1006, "");
         ws_detach(h);
@@ -288,12 +229,6 @@ fn pool_flush_ws_actions(p: ConnPool&) {
         let data = g_rt.ws_out_buf[act.data_off..act.data_off + act.data_len];
         var frame: u8[>..] = [];
         ws_encode_action(act, data, frame);
-        let upgrade = p.conns[cidx].upgrade;
-        if upgrade >= 0 {
-            pool_slot_append(p, upgrade, frame[..]);
-            if act.kind == 3 { p.conns[cidx].upgrade_close = true; }
-            continue;
-        }
         if p.conns[cidx].mode != CONN_WS { continue; }
         pool_queue_write(p, cidx, frame[..]);
         if act.kind == 3 { p.conns[cidx].close_after_write = true; }
@@ -301,129 +236,6 @@ fn pool_flush_ws_actions(p: ConnPool&) {
     }
     g_rt.ws_out.clear();
     g_rt.ws_out_buf.clear();
-}
-
-fn pool_find_by_stream(p: const ConnPool&, stream_id: i64) -> i64 {
-    if stream_id <= 0 { return -1; }
-    for i in p.conns.len {
-        if p.conns[i].active && p.conns[i].stream_id == stream_id { return i; }
-    }
-    return -1;
-}
-
-fn pool_flush_stream_actions(p: ConnPool&) {
-    var i: i64 = 0;
-    while i < g_rt.stream_out.len {
-        let act = g_rt.stream_out[i];
-        i += 1;
-        let cidx = pool_find_by_stream(p, act.stream_id);
-        if cidx < 0 { continue; }
-        let payload = g_rt.stream_out_buf[act.data_off..act.data_off + act.data_len];
-        if act.kind == 1 {
-            // Response metadata JSON
-            var doc: json::Node[>..] = [];
-            var dec: u8[>..] = [];
-            let root, err = json::parse(payload, doc, dec);
-            if err.len > 0 || !root { continue; }
-            var status: i64 = 200;
-            let stn = json::member(root, "status");
-            if stn { let n, ok = json::as_i64(stn); if ok { status = n; } }
-            if status == 101 {
-                let hn = json::member(root, "ws_handle");
-                if hn {
-                    let handle, valid = json::as_string(hn);
-                    if valid { pool_finish_upgrade(p, cidx, handle); continue; }
-                }
-                pool_close_conn(p, cidx);
-                continue;
-            }
-            pool_discard_upgrade(p, cidx);
-            var streaming = false;
-            let smn = json::member(root, "streaming");
-            if smn { let b, ok = json::as_bool(smn); if ok { streaming = b; } }
-            var hdrs: u8[>..] = [];
-            let hdn = json::member(root, "headers");
-            if hdn {
-                var cur .= hdn.first;
-                while cur {
-                    let f0 .= cur.first;
-                    if f0 {
-                        let k, _ok0 = json::as_string(f0);
-                        let f1 .= f0.next;
-                        if f1 {
-                            let v, _ok1 = json::as_string(f1);
-                            hdrs.append(k);
-                            hdrs.append(": ");
-                            hdrs.append(v);
-                            hdrs.push('\n');
-                        }
-                    }
-                    cur .= cur.next;
-                }
-            }
-            let keep = p.conns[cidx].stream_keep_alive;
-            let is_head = p.conns[cidx].stream_is_head;
-            p.conns[cidx].stream_resp_started = true;
-            if streaming {
-                var head_wire: u8[>..] = [];
-                http_write_chunked_head(status, hdrs[..], keep, head_wire);
-                pool_queue_write(p, cidx, head_wire[..]);
-                pool_flush_write(p, cidx);
-            } else {
-                var body: u8[>..] = [];
-                let bn = json::member(root, "body_b64");
-                if bn {
-                    let sb64, okb = json::as_string(bn);
-                    if okb && sb64.len > 0 { let _d = base64::decode(body, sb64); }
-                }
-                var resp_wire: u8[>..] = [];
-                http_write_response(status, "", hdrs[..], body[..], is_head, keep, resp_wire);
-                p.conns[cidx].stream_id = 0;
-                p.conns[cidx].mode = CONN_HTTP;
-                pool_queue_write(p, cidx, resp_wire[..]);
-                if !keep { p.conns[cidx].close_after_write = true; }
-                pool_flush_write(p, cidx);
-            }
-        } else if act.kind == 2 {
-            // Response chunk
-            var chunk_wire: u8[>..] = [];
-            http_write_chunk(payload, chunk_wire);
-            pool_queue_write(p, cidx, chunk_wire[..]);
-            pool_flush_write(p, cidx);
-        } else if act.kind == 3 {
-            // Response stream EOF
-            var end_wire: u8[>..] = [];
-            http_write_chunk_end(end_wire);
-            let keep = p.conns[cidx].stream_keep_alive;
-            p.conns[cidx].stream_id = 0;
-            p.conns[cidx].mode = CONN_HTTP;
-            pool_queue_write(p, cidx, end_wire[..]);
-            if !keep { p.conns[cidx].close_after_write = true; }
-            pool_flush_write(p, cidx);
-        } else if act.kind == 4 {
-            // Error
-            pool_discard_upgrade(p, cidx);
-            let keep = p.conns[cidx].stream_keep_alive;
-            let is_head = p.conns[cidx].stream_is_head;
-            let started = p.conns[cidx].stream_resp_started;
-            p.conns[cidx].stream_id = 0;
-            p.conns[cidx].mode = CONN_HTTP;
-            if !started {
-                var ebody: u8[>..] = [];
-                write_error_json(ERR_RUNTIME, payload, "", ebody);
-                var eresp: u8[>..] = [];
-                http_write_response(500, "application/json", "", ebody[..], is_head, keep, eresp);
-                pool_queue_write(p, cidx, eresp[..]);
-                if !keep { p.conns[cidx].close_after_write = true; }
-                pool_flush_write(p, cidx);
-            } else {
-                p.conns[cidx].close_after_write = true;
-                pool_flush_write(p, cidx);
-            }
-        }
-    }
-    g_rt.stream_out.clear();
-    g_rt.stream_out_buf.clear();
 }
 
 fn pool_ws_error(p: ConnPool&, idx: i64, code: i64, reason: const u8[:]) {

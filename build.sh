@@ -12,7 +12,7 @@ WTIME_BACKEND=x64
 if [[ "$ARCH" == arm64 || "$ARCH" == aarch64 ]]; then WTIME_BACKEND=aarch64; fi
 
 GOOSE_VERSION="v2026.6-2"
-WTIME_VERSION="v0.14.0"
+WTIME_VERSION="v0.15.0"
 
 fetch_verified() {
   local url="$1" dest="$2" sha256="$3"
@@ -76,23 +76,23 @@ resolve_wtime_aot() {
     echo "$WTIME_AOT"
     return
   fi
-  if [[ -x "$ROOT/toolchain/wtime/wtime-aot" ]]; then
-    echo "$ROOT/toolchain/wtime/wtime-aot"
+  if [[ -x "$ROOT/toolchain/wtime-$WTIME_VERSION/wtime-aot" ]]; then
+    echo "$ROOT/toolchain/wtime-$WTIME_VERSION/wtime-aot"
     return
   fi
   local asset sha
   case "$OS/$ARCH" in
     Linux/x86_64)
       asset="wtime-aot-${WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-      sha="a644f9a08e5052436e789c1bdd5c9bfed0be24699f2f9012e5482bda67516e44"
+      sha="0ec7ba886a77eda9b63fe5234d31266fb504539a07a48f9455d504d1df58d38e"
       ;;
     Linux/aarch64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
-      sha="741af692e0219bc354944af3a26daca39199201cb365bd8a4bd1bc33c47d122d"
+      sha="80b0601622141cdff93407ef781b5e0873bf115a96f7a3824861bee4072a7341"
       ;;
     Darwin/arm64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-apple-darwin.tar.gz"
-      sha="fbf69ca87a4a8170e76904948acd640a95755d0f2c1641812618de35732f0f97"
+      sha="0b39bba2362753a33c6007819507263e59f6812c3b9da79b781357861e3d0b17"
       ;;
     *)
       if command -v wtime-aot >/dev/null 2>&1; then
@@ -107,35 +107,36 @@ resolve_wtime_aot() {
     "https://github.com/mewhhaha/wtime/releases/download/${WTIME_VERSION}/${asset}" \
     "$ROOT/toolchain/${asset}" \
     "$sha"
-  mkdir -p "$ROOT/toolchain/wtime"
-  tar -xf "$ROOT/toolchain/${asset}" -C "$ROOT/toolchain/wtime"
-  echo "$ROOT/toolchain/wtime/wtime-aot"
+  mkdir -p "$ROOT/toolchain/wtime-$WTIME_VERSION"
+  tar -xf "$ROOT/toolchain/${asset}" -C "$ROOT/toolchain/wtime-$WTIME_VERSION"
+  echo "$ROOT/toolchain/wtime-$WTIME_VERSION/wtime-aot"
 }
 
 prepare_wtime() {
-  # Bootstrap the Goose AOT compiler from the same commit as src/wtime.
+  # Bootstrap the Goose AOT compiler from the same commit as the embedded Wasm runtime.
   if [[ -n "$WTIME_SRC" ]]; then return; fi
-  local rev=b7bbde582cb0343fb404662cf60cf46708744858
+  local rev=f2077cf4edec1cab0d88c4f9563487ac3a44ee24
   local archive="$ROOT/toolchain/wtime-$rev.tar.gz"
   WTIME_SRC="$ROOT/out/wtime-$rev"
   fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
-    f87b98eaee971505eb8068b0c09de28feec996050d3394bff3360b1635346512
+    51186803ed7a88cc89307d1c756883452868766fe01c4cfd326a4ae428334f2d
   mkdir -p "$WTIME_SRC"
   tar -xzf "$archive" -C "$WTIME_SRC" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
 }
 
 prepare_scriptw() {
-  local rev=1238f96f6676a2a218ba57d2a5a98d9e6079c61b
+  local rev=f2b8277bc853ba859908706412715f9bd5f8f11d
   local archive="$ROOT/toolchain/scriptw-$rev.tar.gz"
   fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
-    b3fa862f4aecf02f848d65fb012d3a5190316fdfb4e96aa3a4ca9f1e31716400
-  python3 scripts/prepare-scriptw.py "$archive" "$rev"
+    57a1b14c0d02dc15b3a592c3b0a2a136adae52225ca2662eb2027fb6aed2fc61
+  prepare_wtime
+  python3 scripts/prepare-scriptw.py "$archive" "$rev" "$WTIME_SRC/src"
   SCRIPTW_SRC="out/scriptw-$rev"
 }
 
 build_native() {
   local guest="" source="$1"
-  if [[ "$2" == dd_server || "$2" == dd_dev_runtime || "$2" == dd_vm_bench ]]; then
+  if [[ "$2" == dd_server || "$2" == dd_dev_runtime ]]; then
     if [[ -z "$SCRIPTW_SRC" ]]; then prepare_scriptw; fi
     source="$SCRIPTW_SRC/${1##*/}"
   fi
@@ -207,9 +208,6 @@ for target in "${TARGETS[@]}"; do
     cli)
       build_native src/dd_cli.goose dd
       ;;
-    vm-bench)
-      build_native src/dd_vm_bench.goose dd_vm_bench
-      ;;
     storage-bench)
       build_native src/dd_storage_bench.goose dd_storage_bench
       ;;
@@ -217,7 +215,7 @@ for target in "${TARGETS[@]}"; do
       build_standalone_test
       ;;
     *)
-      echo "unknown target: $target (expected: all, server, scriptw-preview, wtime-preview, dev, cli, test, test-bootstrap, storage-bench, vm-bench)" >&2
+      echo "unknown target: $target (expected: all, server, scriptw-preview, wtime-preview, dev, cli, test, test-bootstrap, storage-bench)" >&2
       exit 1
       ;;
   esac

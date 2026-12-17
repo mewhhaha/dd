@@ -19,7 +19,6 @@ dependencies = ["sqlite3 >= 3.35", "libcurl >= 7.85", "libcrypto >= 3.0"]
 targets = {
     "dd_cli": (["posix", "curl"], ["libcurl >= 7.85"]),
     "dd_storage_bench": (["posix", "sqlite"], ["sqlite3 >= 3.35"]),
-    "dd_vm_bench": (runtime, dependencies),
     "dd_dev_runtime": (runtime, dependencies),
     "dd_server": ([*runtime, "encoding"], [*dependencies, "libbrotlienc", "libzstd >= 1.4", "zlib"]),
 }

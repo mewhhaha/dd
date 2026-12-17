@@ -116,9 +116,9 @@ fn compile_worker_ast(m: Model&, a: Ast&, out_wasm: u8[>..]&, out_err: u8[>..]&)
         return false;
     }
     var ir = IrModule {};
-    lower_program(m, a, r, ir);
+    lower_program(m, a, r, ir, false);
     if m.has_error { model_format_diags(m, out_err); return false; }
     optimize_ir(m, ir, false, false);
-    codegen_module(m, ir, out_wasm, false, false, false);
+    codegen_module(m, ir, out_wasm, false, false, false, "");
     return true;
 }

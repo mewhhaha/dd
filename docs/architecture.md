@@ -9,8 +9,7 @@ flowchart LR
   Loop -->|shard batch| Pool[Goose SQLite workers]
   Pool -->|full sync| DB[SQLite]
   Pool -->|completion| Loop
-  Loop -->|one pull at a time| JS[Default JS isolate pool]
-  JS -->|outbound request| Transfers[Goose HTTP workers]
+  Loop -->|outbound request| Transfers[Goose HTTP workers]
   Transfers -->|completion| Loop
   Loop -->|ready sockets| TCP[POSIX poll]
 ```
@@ -19,7 +18,7 @@ flowchart LR
 
 `build.sh` uses `goosew --target c` for `dd_server`, `dd_dev_runtime`, `dd` and `dd_storage_bench`. The native backend supports Goose threads and typed channels. [The build helper](../scripts/build-native.py) compiles the emitted runtime and program units separately, hashes their preprocessed source and compiler settings, and links the objects with the C adapters.
 
-On Linux x86-64, [the guest build](../scripts/build-guest.py) adds dd’s [Goose driver](../src/guest/driver.goose) to the pinned wtime embedding library. It uses `goosew` and `wtime-aot` to build the library and its private linker. The server and dev runtime embed the resulting ELF image. The first Scriptw deployment loads it using `memfd_create` and `/proc/self/fd`. Hosts without those facilities can use the interpreter. No compiler or separate shared object needs to be installed at runtime.
+On Linux x86-64, [the guest build](../scripts/build-guest.py) adds dd’s [Goose driver](../src/guest/driver.goose) to the pinned wtime embedding library. It uses `goosew` and `wtime-aot` to build the library and its private linker. The server and dev runtime embed the resulting ELF image. The first Scriptw deployment loads it using `memfd_create` and `/proc/self/fd`. Native builds require those facilities. No compiler or separate shared object needs to be installed at runtime.
 
 For standalone tests, `goosew --target wasm-direct --wasm-bundled-host --wasm-memory64` emits `dd_test.wasm` and `wtime-aot` produces a zero-libc executable. On Linux x86-64 the build bootstraps Goose wtime-aot from the pinned release. CI also compiles and runs the same tests directly with the release.
 
@@ -35,13 +34,13 @@ For standalone tests, `goosew --target wasm-direct --wasm-bundled-host --wasm-me
 
 #### Response compression
 
-The [HTTP policy](../src/http_encoding.goose) selects a representation for each worker response delivered by `dd_server`, including direct Scriptw calls, the default VM, Wasm, front-cache hits and static assets. The front cache keeps the original bytes. Development transport, service calls inside the runtime, WebSocket frames and administrative responses bypass the encoder.
+The [HTTP policy](../src/http_encoding.goose) selects a representation for each worker response delivered by `dd_server`, including direct Scriptw calls, Wasm, front-cache hits and static assets. The front cache keeps the original bytes. Development transport, service calls inside the runtime, WebSocket frames and administrative responses bypass the encoder.
 
 - The client’s [Accept-Encoding weights](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.3) take priority. Ties prefer `br`, `zstd`, `gzip`, then `deflate`. A wildcard applies only to unlisted codings. Missing and empty fields select identity. If the client rules out identity and no supported variant is acceptable, the server returns 406. The worker retains control of an existing `Content-Encoding`.
 - Text except `text/event-stream`, JSON, XML, structured JSON and XML types including SVG, JavaScript and Wasm are eligible. The server skips requests with `Range`, status 206, responses with a range or digest header, bodyless statuses and requests or responses with `Cache-Control: no-transform`. Set `DD_COMPRESSION=0` to disable automatic encoding.
 - Eligible representations vary on `Accept-Encoding`. Encoded responses use a weak validator for a worker's strong ETag, drop byte-range advertising and compute the length from the encoded bytes. HEAD sends headers only. Buffered responses normally need at least 1,024 input bytes and savings of more than 32 bytes. When identity is forbidden, an acceptable coding can still be used below these thresholds.
 - [Two Goose threads](../src/dd_encoding.goose) start on demand. Up to 16 buffered jobs and active streams combined can reserve capacity. Buffered jobs share a 16 MiB input budget including response headers. If capacity runs out, DD serves identity when allowed or returns 503. Workers return complete wire bytes to the event loop, which verifies the connection generation before writing and preserves pipeline order.
-- Direct default JavaScript and Scriptw streams negotiate before sending headers, without a size threshold. The guest waits while the encoder flushes one application chunk and the socket drains. Only then can it supply the next chunk. The final job emits the codec trailer before the HTTP terminator. A failed stream closes the connection without a successful terminator.
+- Direct worker streams negotiate before sending headers, without a size threshold. The guest waits while the encoder flushes one application chunk and the socket drains. Only then can it supply the next chunk. The final job emits the codec trailer before the HTTP terminator. A failed stream closes the connection without a successful terminator.
 
 ### 2. Storage & durability (`src/dd_storage.goose`, `src/sqlite/host.goose`)
 - Uses SQLite in WAL mode for disk databases with a 500 ms busy timeout, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, and 8-attempt bounded backoff retries on busy/locked conflicts.
@@ -51,7 +50,7 @@ The [HTTP policy](../src/http_encoding.goose) selects a representation for each 
   - KV implements write-last semantics with monotonic versions and TTL expiration.
   - Keyed Memory implements atomic transactions (`atomic` / `read`), structured value persistence (`Date`, `Map`, `Set`, `RegExp`, `BigInt`, `Uint8Array`, `ArrayBuffer`, cyclic graphs), idempotency key replay, and outbox/socket effect persistence.
   - In both runtimes, `tx.emit(kind, payload)` stages a structured payload in the same SQLite transaction as the state changes. The outbox records the entity revision and the effect's position within the transaction. Replaying a command returns the saved result without adding effects. The outbox persists pending records. Delivery to external consumers is outside this implementation.
-  - The default JavaScript VM reads the entity version and values in one SQLite statement. A failed snapshot read rejects before invoking the callback. A concurrent change before commit rejects `atomic` with `error.name === "MemoryConflictError"`. DD never reruns a callback automatically. Applications can retry the operation if their callback is safe to repeat.
+
 - `cache.db`: persists Cache API entries with Vary header metadata and expiration timestamps.
 
 ### 3. Worker execution
@@ -62,17 +61,18 @@ Both `/readyz` endpoints return 503 when restoration fails. The private admin st
 
 #### Wasm and Scriptw
 
-`src/dd_wasm.goose` embeds the Goose interpreter from [wtime #7](https://github.com/mewhhaha/wtime/pull/7) and the Goose compiler from [Scriptw v0.2.0-preview.2](https://github.com/mewhhaha/scriptw/releases/tag/v0.2.0-preview.2). [NOTICE](../NOTICE) records the source revisions and licenses.
+The [worker adapter](../src/dd_wasm.goose) uses the [verified Scriptw and wtime revisions](../NOTICE).
 
 - Direct and service requests to Wasm workers share the same interpreter and response handling. A pure Wasm module exports `memory`, optionally `dd_alloc(i32) -> i32`, and either `dd_handle(i32, i32) -> i64` or `dd_fetch(i32, i32) -> i64`. The low 32 bits of the return value hold the response pointer and the high 32 bits hold its length.
 - Each Wasm request gets a fresh store. A worker retains the module index and its pool identity. Before compiling another module, dd resets the pool if it holds 16 modules, 500,000 instructions or 16 MiB of module bytes. The next request for an evicted worker recompiles from its saved binary, even if a different worker has reused the index.
-- The embedded sources under `src/wtime/` follow the imports of upstream `runtime.exec`, with internal imports qualified by `wtime.`. In `runtime/exec.goose`, dd dispatches local variable operations, i32 constants, addition and subtraction directly for fuel-metered workers. Each still goes through the instruction fuel and operand stack checks.
-- For `config.runtime = "scriptw"`, dd compiles the worker with `dd_url.js`, the shared JavaScript implementation of `URL` and `URLSearchParams`. Scriptw lowers the default export to a handler. The initializer checks that the handler has a callable `fetch` method.
+- The [build](../scripts/prepare-scriptw.py) stages the decoder, validator and runtime from the same upstream archive as the native compiler. The [local patch](../src/wtime/upstream.patch) lets the portable runtime keep snapshots in dense memory.
+- For JavaScript entries, dd compiles the worker with `dd_url.js`, the shared JavaScript implementation of `URL` and `URLSearchParams`. Scriptw lowers the default export to a handler. The initializer checks that the handler has a callable `fetch` method.
 - [The Goose web adapter](../src/scriptw/web.goose) emits Wasm for `Request`, `Response`, `Headers`, buffered body methods, KV, Memory, UUID generation and `waitUntil`. The compiler interns binding names as data and assigns each KV method a binding index and operation. Extracting a method preserves its binding. The worker suspends at the host bridge. Goose verifies the binding name and type for every storage operation. The adapter runs queued promise jobs and checks the handler result and background tasks before writing the response. A rejection or unresolved promise fails the request.
-- Linux x86-64 builds run validated Scriptw output through wtime’s native Store ABI 5 by default. Lanes running the same deployment can share the compiled module. Each lane owns its own store, memory and stacks. A native compile or loader failure can fall back to interpretation before execution starts. A guest trap fails the current request without replaying effects. `DD_SCRIPTW_NATIVE=required` disables fallback and `DD_SCRIPTW_NATIVE=0` selects interpretation.
+- Linux x86-64 builds run validated Scriptw output through wtime’s native Store ABI 5 by default. Lanes running the same deployment can share the compiled module. Each lane owns its own store, memory and stacks. Compilation and loading must succeed before execution. A trap terminates the current request without replaying effects.
 - The driver intercepts the exported `dd_bridge` tag and returns its seven arguments to the Goose thread. Ordinary Wasm stack switches stay inside wtime. During a storage or timer wait the native frame retains the stack, remaining fuel and any nested fiber chain. When wtime saves the fiber chain, the driver reuses the store's private mapping if the serialized state still fits. The driver resumes with the reply status and handles the guest’s `bridge_read` import through the same bounds-checked host interface as the interpreter. wtime serializes entry within each embedding library. No call holds that lock while waiting for SQLite.
 - The event loop keeps a least recently used cache keyed by deployment ID. The cache holds up to eight modules with a combined 24 MiB of Wasm bytes. Native code uses additional memory. A native template retains the engine and module without creating an instance. A lane takes its own reference, so removing the template cannot invalidate a running fetch. The interpreter decodes cached Wasm into its own engine. On a miss in both the lane and the cache, dd checks the [disk cache](#scriptw-artifacts) before recompiling. The private metrics `dd_scriptw_cached_modules` and `dd_scriptw_native_module_loads` report the current cache size and cumulative native loads, including initialization.
 - For direct HTTP without the front cache, dd retains the JavaScript heap and globals after successful fetches. The scheduler prefers the most recently used idle instance of the same deployment, then an empty slot, then the least recently used idle slot. Suspended requests keep their slots. A replacement gets a new deployment ID and the scheduler releases obsolete instances. `DD_SCRIPTW_IDLE_MS` accepts 0 to 86,400,000 ms and defaults to 60,000. The event loop checks expiry before admission and during polling.
+- A caught exception can leave one 64 KiB allocator slab in a native store. The [driver](../src/guest/driver.goose) retains that slab only for reuse by the same warm instance. A second slab or a live fiber prevents reuse. Snapshot restoration requires an empty exception arena.
 - Each fetch has fresh fuel, deadlines, request and binding objects, context and task list. The adapter drains awaited tasks and discards leftover timers. Globals can hold data across users of the same deployment, so keep request data local. Use Memory or KV for shared durable state. Retire an instance on execution failure, deadline expiry, unsafe continuation state or linear memory above 32 MiB. This leaves at least half the 64 MiB limit free when another fetch starts. Native stores also check for retained exception pages and live fiber handles. Stores retire after at most 64 interpreted or 1,024 native requests.
 - With `DD_SCRIPTW_IDLE_MS=0` or on the synchronous path, eligible instances restore up to 3 MiB of dense memory, numeric globals and remaining fuel from a snapshot taken after initialization. Clock reads or logs at initialization, random state changes, live continuations, traps or errors force fresh initialization. The native driver discards extra pages before restoring the image. The interpreter discards a grown store.
 - [The HTTP adapter](../src/scriptw/http.goose) decodes both direct and service calls into a `Request`. A leading zero precedes length-prefixed method, URL, body and alternating header names and values. Responses start with status and header count, then pairs of strings and the remaining body bytes. Counts and lengths use little-endian u32. Both sides check lengths and Goose validates returned headers before writing HTTP. For service calls, `scriptw_service` converts the ES runtime’s JSON and base64 envelope to the same binary frame and converts the reply back.
@@ -103,7 +103,7 @@ Before allocating the next input, the adapter checks for 1 MiB of allocations si
 
 #### Scriptw request bodies and response streams
 
-The [body methods](../src/dd_scriptw_body.js) consume buffered request or response bytes once. The Wasm adapter checks the ArrayBuffer brand and byte range before copying. Typed array views retain their byte offset and length. Both runtimes share the [readable stream queue, controller and reader](../src/dd_readable.js).
+The [body methods](../src/dd_scriptw_body.js) consume buffered request or response bytes once. The Wasm adapter checks the ArrayBuffer brand and byte range before copying. Typed array views retain their byte offset and length. The guest includes the [readable stream queue, controller and reader](../src/dd_readable.js).
 
 For direct HTTP requests without the front cache, Scriptw suspends with a header frame before pulling a stream. The event loop validates the status and headers, removes any supplied length and transfer encoding, and writes chunked HTTP/1.1. Each subsequent suspension carries the byte range of one chunk. Empty chunks carry no wire data. A short write parks the guest and releases its execution permit until the socket drains. A pending write times out after 30 seconds or at the fetch deadline, whichever comes first. The connection handle includes its generation so a late completion cannot write to a reused connection.
 
@@ -113,7 +113,7 @@ Only a successful completion writes the terminating chunk. If a reader fails or 
 
 [The Memory adapter](../src/dd_scriptw_memory.js) gets an entity snapshot through a binding-specific Wasm method. The scheduler grants one writer at a time per worker, binding and entity. The first storage operation acquires the reservation. An idempotency key forces acquisition before the callback so a replay skips it. No SQLite transaction stays open across the callback. The callback reads a private view and stages puts and deletes. Returning a promise or throwing aborts the transaction. Traps, errors and expiry release the reservation when the invocation ends. The guest cannot supply a worker name or choose a snapshot version.
 
-SQLite workers use the same Memory tables, [structured value codec](../src/dd_structured.js), idempotency records, transaction and version floor as the default VM. The commit checks the entity version again under `BEGIN IMMEDIATE`. A conflicting external write rejects the transaction. The host never reruns a callback automatically. A callback with no mutations, socket actions or idempotency key releases its reservation without a durable commit. Memory operations bypass HTTP result reuse.
+SQLite workers use the Memory tables, [structured value codec](../src/dd_structured.js), idempotency records, transaction and version floor. The commit checks the entity version again under `BEGIN IMMEDIATE`. A conflicting external write rejects the transaction with `MemoryConflictError`. The host never reruns a callback automatically. A callback with no mutations, socket actions or idempotency key releases its reservation without a durable commit. Memory operations bypass HTTP result reuse.
 
 When a callback starts with `get` or `delete`, one SQLite statement reads the entity revision and the requested key. A read-only lookup returns the encoded bytes directly. A zero-length reply means the row is absent. Other operations start with up to four values of at most 4 KiB each. Additional keys or larger values make that page partial.
 
@@ -166,42 +166,11 @@ Background tasks publish their results to bounded queues and signal a shared pip
 
 First use of a shard still opens the database and restores its floor on the server thread. CPU work on that thread can delay polling. Deployments, checkpoints, shutdown and synchronous handlers that need shared storage wait for active fetches. Scriptw front-cache workers and Scriptw service targets retain synchronous dispatch.
 
-#### Default JavaScript runtime
+#### Host operations
 
-[The isolate pool](../src/dd_isolates.goose) assigns one Goose thread to each warm deployment. Each thread constructs its own VM, native prototypes, module graph, timers, job queue and garbage collector. Threads share a process. A process crash still affects every worker. Up to eight isolates can run concurrently. A single isolate runs one JavaScript turn at a time.
+The [platform adapter](../src/dd_scriptw_platform.js) compiles into the guest. The host resolves bindings and egress policy from the active deployment. [Outbound transfers](../src/dd_outbound.goose) run on a bounded thread pool. The event loop resumes the owning lane and cancels outstanding transfers on a reset or deadline. A service call enters a separate synchronous store. The callee cannot chain another service call.
 
-[The bytecode cache](../src/dd_bytecode.goose) saves the compiled Web API prelude and the first large module in a fresh isolate. Each entry contains bytecode, constants, string metadata, function templates and source positions. The prelude key identifies the server build. The module key also covers the source and the initial string tables because the compiler uses absolute indices. Dependencies compile normally. The loader checks the key, SHA-256 checksum and section boundaries before installing an image. The private directory is trusted in the same way as the Scriptw artifact directory.
-
-Each isolate runs the prelude and module initializers on a fresh heap. [The interpreter](../src/es_vm.goose) counts ordinary function calls and tries [specialized execution](../src/es_tier.goose) after 16 calls. When a function cannot use a fast path for its entire body, frequently executed variable loads can still pack the scope depth and slot number into one opcode. The VM runs consecutive loads together and charges each instruction against the turn budget. The original operands stay in place so jumps, loop optimizations and stack traces keep their offsets. This specialization stays local to the isolate.
-
-The interpreter also combines a local assignment with a discarded result and a comparison with its conditional jump. When both sides of a `typeof` comparison are known strings, it compares the type name directly to the interned literal. Each shortcut stops at the next heap or execution budget checkpoint.
-
-[Typed array constructors, getters and copies](../src/es_typed.goose) run in Goose. The constructors use the subclass prototype and track the backing buffer when the caller omits a length on a resizable buffer. Matching layouts use an overlap-safe byte copy. Conversions between different layouts snapshot the source when the byte ranges overlap. An array-like source can execute JavaScript while reading or converting each element, so the runtime checks the destination again before each write.
-
-The socket poll timeout accounts for the earliest pending timer on an idle JavaScript isolate. A running isolate sends its next deadline when it completes a turn. Module validation and the development server use the same deadline calculation.
-
-The event loop owns sockets, host policy and SQLite connections. Queues carry copied bytes, IDs and numbers. JavaScript service calls serialize the request, start a separate task in the target VM and deliver the result to the original promise. The host checks a unique instance ID before delivering a network completion. An old completion cannot enter a replacement heap. A synchronous host operation can wait for an outstanding SQLite batch to finish.
-
-Deployment waits for validation. When all slots are occupied, the least recently used idle isolate can be evicted. Active streams, service calls, wake callbacks and outbound transfers hold their slots. A request to an evicted deployment waits for module initialization in the new VM. Requests that need a slot when all slots are busy can fail. A WebSocket connection alone does not pin the heap. Store room data in Memory.
-
-[Production HTTP](../src/dd_js_http.goose) schedules both ordinary fetches and default JavaScript WebSocket upgrades. The server buffers the handshake and any early frames until the handler returns the accepted handle. Production request bodies and outbound HTTP responses are buffered.
-
-For a streamed response, the socket loop grants one pull after the previous write has passed through compression and drained from the socket. That pull also acknowledges the previous write. The development transport still acknowledges each message because it has no pull loop. Concurrent readers of a tee share one upstream pull.
-
-The [response bridge](../src/dd_web_runtime.js) can combine up to 16 adjacent byte views already in the stream queue into one write of up to 32 KiB. It sends a larger chunk on its own and never waits for more bytes to fill a batch. The isolate copies the exact byte range into the host queue. Empty chunks keep the stream open and only a separate end marker finishes it.
-
-[Wake scheduling](../src/dd_wakes.goose) orders events by worker, binding and entity across connections. The queue holds at most 64 events per room, 512 in total and 16 MiB of serialized events. Overload closes the sending socket with code 1013. A failed or expired callback closes its socket with 1011. A default JavaScript wake timeout discards the isolate and rejects late host calls. Other in-flight requests in that isolate can fail. DD leaves committed transactions intact and does not replay the event. The development transport uses the asynchronous default JavaScript path. Scriptw wake events in development still use the synchronous adapter.
-
-Each VM turn gets ten million work units, including microtasks and optimized loops. A pending production fetch has 30 seconds to produce response headers. A stream can continue after that. The work budget cannot interrupt a native function in progress.
-
-The VM checks an estimate of heap use periodically during execution, before allocating JavaScript ArrayBuffers and at turn boundaries. It accounts for object, element, property, environment, text, byte, code and map storage. It can discard an over-budget isolate. Allocator capacity, native memory and transient copies can exceed the estimate. Use process-level limits when a hard memory ceiling is required.
-
-The private `/metrics` endpoint exposes `dd_js_heap_bytes` and cumulative `dd_js_gc_nanoseconds` per resident worker. These gauges reset on replacement. `dd_js_evictions_total` counts slot replacements under pressure. `dd_ws_pending` includes queued and running callbacks.
-
-[Outbound transfers](../src/dd_outbound.goose) use four threads with at most 16 requests queued or running. The host checks the destination parsed by libcurl before every transfer. Automatic redirects are disabled in libcurl so each redirect passes through the same check. A completion carries the initiating instance and request ID back to the event loop.
-
-- Supports ES multi-module graphs (`ESModule`, `Json`, `Text`, `Data`, `CompiledWasm`), service bindings to JS, Scriptw and pure Wasm workers, static assets with `_headers` glob rules, `ctx.waitUntil`, WebCrypto (`src/platform/crypto.goose`), and native AOT-accelerated UTF-8/Base64/TypedArray linear buffer ops.
-- `dd_dev_runtime` implements the `--stdio` NDJSON control protocol and per-worker loopback `127.0.0.1:0` HTTP/WebSocket listeners expected by `packages/dd-vite`, preserving listener ports across hot redeploys and reporting live `DdRuntimeWorkerStats`.
+[WebSocket wakes](../src/dd_wakes.goose) preserve order per room. Independent rooms use the same execution slots as direct HTTP requests. Upgrades transfer connection ownership synchronously after outstanding SQLite batches return.
 
 ### 4. Platform and host boundaries
 

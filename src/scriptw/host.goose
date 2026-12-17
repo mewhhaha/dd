@@ -146,6 +146,7 @@ fn script_publish(lane: i64, op: i64, local_reads: i64, local_points: i64, trans
     }
 }
 
+extern fn dd_guest_enabled() -> bool = "dd_guest_enabled";
 extern fn dd_guest_interrupt(lane: i64, expired: i64) = "dd_guest_interrupt";
 extern fn dd_guest_reset(h: i64, lane: i64, fuel: u64, pages: u64) -> i64 = "dd_guest_reset";
 extern fn dd_guest_close(handle: i64) = "dd_guest_close";
@@ -315,7 +316,7 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
     }
     let pos = r.results_start;
     let op = wtype::val_as_u32(s.last_results[pos]);
-    if op > SCRIPTW_STREAM_CHUNK { return wrt::host_error("invalid Scriptw operation"); }
+    if op == SCRIPTW_RELEASE_READ || op > 17 { return wrt::host_error("invalid Scriptw operation"); }
     io.reply.clear();
     var status: i64 = 0;
     if op == 5 {
@@ -681,7 +682,7 @@ fn native_turn(eng: wrt::Engine&, store: wrt::Store&, io: ScriptIO&, task: const
     }
     finish_turn(task.lane,io,out,e);
     io.uses += 1;
-    if io.budget == 0 || io.uses >= 1024 || !wtype::err_is_ok(e) {
+    if io.budget == 0 || io.uses >= 4096 || !wtype::err_is_ok(e) {
         retire_native(io);
     }
 }
@@ -727,8 +728,6 @@ thread_fn script_core(core: i64, pin: i64) {
 }
 
 thread_fn script_thread(lane: i64) {
-    var mode: u8[>..] = [];
-    let _mode = env("DD_SCRIPTW_NATIVE",mode);
     var task = script_receive(lane);
     loop {
         if task.key == SCRIPTW_EVICT { task = script_receive(lane); }
@@ -755,12 +754,12 @@ thread_fn script_thread(lane: i64) {
             // Native restoration additionally checks for live fiber handles
             // and exception pages. Avoid rebuilding its large Store frame
             // at the interpreter's much shorter retirement interval.
-            let reuse_limit = if native != 0 { 1024 } else { 64 };
+            let reuse_limit = if native != 0 { 4096 } else { 64 };
             var io = ScriptIO { native: native, .. };
             var out: u8[>..] = [];
             for _ in reuse_limit {
                 start_turn(io,task,out);
-                let e = if native == 0 && mode[..] == "required" && wtype::err_is_ok(err) {
+                let e = if native == 0 && dd_guest_enabled() && wtype::err_is_ok(err) {
                     wtype::err_new(wtype::ErrorKind.Host,"Scriptw native execution unavailable")
                 } else if wtype::err_is_ok(err) {
                     script_execute(eng,module,lane,task.data[task.code_len..],io,out,store,image,budget,task.warm,task)
@@ -814,9 +813,14 @@ fn script_unpack(msg: const ScriptResult&, a: u8[>..]&, b: u8[>..]&, c: u8[>..]&
     c.append(msg.data[msg.first+msg.second..]);
 }
 
-fn dd_scriptw_step(key: i64, data: const u8[:], status: i64, a: u8[>..]&, b: u8[>..]&, c: u8[>..]&) -> i64 {
-    let rc = dd_scriptw_submit(SYNC_LANE,key,data,status,0,false,StorageToken {});
+fn dd_scriptw_step(lane: i64, key: i64, data: const u8[:], status: i64, warm: bool, a: u8[>..]&, b: u8[>..]&, c: u8[>..]&) -> i64 {
+    let rc = dd_scriptw_submit(lane,key,data,status,0,warm,StorageToken {});
     if rc != 0 { return rc; }
+    if lane != SYNC_LANE {
+        let event = qget<ScriptResult>();
+        script_unpack(event,a,b,c);
+        return event.op;
+    }
     let reply = qget<SyncResult>();
     script_unpack(reply.message,a,b,c);
     return reply.message.op;

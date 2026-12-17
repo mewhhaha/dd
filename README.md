@@ -1,6 +1,6 @@
 # dd
 
-**Run JavaScript and WebAssembly workers on a single server you control.** Deploy a `fetch` handler and give it a hostname. One `dd_server` process handles HTTP, WebSockets and durable storage in SQLite.
+**Run workers as WebAssembly on a single server you control.** Scriptw compiles worker JavaScript to Wasm at deployment. On Linux x86-64, wtime compiles that Wasm to native code ahead of time. Deploy a `fetch` handler and give it a hostname. One `dd_server` process handles HTTP, WebSockets and durable storage in SQLite.
 
 [Quickstart](#quickstart) · [Examples](examples/) · [Benchmarks](#benchmarks) · [Runtime settings](docs/runtime.md) · [Development](docs/development.md)
 
@@ -48,45 +48,43 @@ curl -X POST -H 'Host: counter.example.com' 'http://127.0.0.1:8080/inc?user=ada'
 ## Workers and storage
 
 - Use [KV](examples/wait-until-kv.js) for lookups, [Memory](examples/memory.js) for atomic updates and [WebSockets](examples/chat-worker/) for live rooms. Service bindings let workers call each other.
-- The default JavaScript runtime supports ES modules, outbound fetch and the Cache API. To allow outbound requests to a host, add `--egress-allow-host api.example.com` at deployment.
-- Deploy a WebAssembly worker with `./out/dd deploy hello worker.wasm --public`. To compile a JavaScript worker and its private modules to Wasm, try [Scriptw](docs/runtime.md#run-a-javascript-worker-with-scriptw) with `--scriptw`.
+- Workers support ES modules, outbound fetch and the Cache API. To allow outbound requests to a host, add `--egress-allow-host api.example.com` at deployment.
+- Deploy a WebAssembly worker with `./out/dd deploy hello worker.wasm --public`. [JavaScript entries and their private modules](docs/runtime.md#run-a-javascript-worker-with-scriptw) compile automatically. Vite keeps browser JavaScript in the public asset directory.
 - For local development, see the [Vite and Vitest guide](docs/development.md#vite-and-vitest-worker-development). For production, see [deployment settings, resource limits and maintenance](docs/runtime.md).
 
 ## Benchmarks
 
-The charts below predate the latest JavaScript VM changes. See the [follow-up measurements](benchmarks/worker-http/README.md#default-javascript-vm-improvements) for the effect on startup, memory and warm requests.
+We ran nine workers on dd and [Cloudflare’s workerd](https://github.com/cloudflare/workerd) on a shared Ryzen 7 7800X3D Linux host. Both servers received the same worker bundles and private modules. Each chart shows the median of three paired rounds with 60 warm requests per round. Lower is better.
 
-We ran identical worker bundles on dd and [Cloudflare’s workerd](https://github.com/cloudflare/workerd) on a shared Ryzen 7 7800X3D Linux host. Each server used local SQLite and one local HTTP client. The results are medians across six paired rounds, with 100 warm requests per round.
-
-**Lower is better** in all six charts. Cold start includes process launch through the first complete response. Warm latency is the median on a persistent connection. Memory is the server’s proportional set size (PSS) 250 ms after disconnect.
+Cold start covers process launch through the first complete response after deployment. Warm latency is the median on a persistent connection. Memory is the server’s proportional set size (PSS) 250 ms after disconnect.
 
 ### Edge workloads
 
-dd started faster on the four small workers. The [Hono cart](benchmarks/worker-http/README.md#hono-with-persistent-artifacts) used Scriptw with a saved compiled artifact and took longer to start. All other dd workloads used the default JavaScript runtime.
+A hot KV read took 0.14 ms on dd and 0.34 ms on workerd. The two servers were close on durable increments. Workerd started faster on all five workloads.
 
-![Cold starts for five edge workloads. URL routing took 25 ms on dd and 32 ms on workerd.](benchmarks/worker-http/charts/edge-cold.svg)
+![Edge cold starts in milliseconds](benchmarks/worker-http/charts/edge-cold.svg)
 
-![Warm edge latency. A hot KV read took 0.35 ms on dd and 0.39 ms on workerd.](benchmarks/worker-http/charts/edge-warm.svg)
+![Warm edge request latency in milliseconds](benchmarks/worker-http/charts/edge-warm.svg)
 
-![Edge memory use. dd used less memory on all five workloads.](benchmarks/worker-http/charts/edge-memory.svg)
+![Edge server memory in MiB](benchmarks/worker-http/charts/edge-memory.svg)
 
 ### Framework workloads
 
-On the four product page workloads, dd used **58–73% less memory** and its warm requests took **3.8–5.3 times as long** as workerd’s. Each request loads a product and cart, increments a durable counter and waits on a 1 ms timer. The React Server Components (RSC) document includes HTML and Flight data. The Flight request measures a separate navigation.
+React rendering remains the largest gap. The warm RSC document took 35.2 ms on dd and 4.2 ms on workerd. The Flight payload alone took 8.4 ms and 3.0 ms.
 
-![Cold starts for Solid, React Router and two RSC workloads. Workerd started faster on all four.](benchmarks/worker-http/charts/framework-cold.svg)
+![Framework cold starts in milliseconds](benchmarks/worker-http/charts/framework-cold.svg)
 
-![Warm framework latency. The RSC document took 63.7 ms on dd and 13.9 ms on workerd.](benchmarks/worker-http/charts/framework-warm.svg)
+![Warm framework request latency in milliseconds](benchmarks/worker-http/charts/framework-warm.svg)
 
-![Framework memory use. The Solid page used 21.4 MiB on dd and 79.9 MiB on workerd.](benchmarks/worker-http/charts/framework-memory.svg)
+![Framework server memory in MiB](benchmarks/worker-http/charts/framework-memory.svg)
 
-The runs include host contention and exclude TLS, internet latency and browser rendering. See the [benchmark report](benchmarks/worker-http/README.md#paired-runs-with-workerd) for raw results, p95 latency, CPU time, storage differences and reproduction steps.
+The runs include host contention and exclude TLS, internet latency and browser rendering. See the [benchmark report](benchmarks/worker-http/README.md#scriptw-aot) for commands, raw results and limitations.
 
 ## Architecture
 
 `dd` is written in [Goose](https://github.com/mewhhaha/goose-to-wasm). The [server](src/dd_server.goose) routes requests by hostname and exposes a private control API for the [CLI](src/dd_cli.goose). The [development runtime](src/dd_dev_runtime.goose) runs workers locally for Vite and Vitest.
 
-- The [default JavaScript runtime](src/dd_worker.goose) runs ES modules and provides [Web APIs](src/dd_web_runtime.js). [Goose wtime](src/dd_wasm.goose) runs WebAssembly workers. The optional [Scriptw compiler](https://github.com/mewhhaha/scriptw) compiles JavaScript and [private server modules](docs/development.md#private-server-modules) to WebAssembly.
+- [Scriptw](src/scriptw/) compiles the worker and its Web APIs into one Wasm module. [wtime](src/dd_wasm.goose) runs the module. Each warm instance has its own memory and globals. No V8 process is required.
 - The [storage layer](src/dd_storage.goose) keeps deployments in `control.db`, the Cache API in `cache.db`, and KV and Memory in 32 SQLite shards. KV versions remain monotonic across restarts.
 - The [architecture guide](docs/architecture.md) covers HTTP and WebSocket handling, worker scheduling, durability, and the native libraries used by the Goose runtime.
 

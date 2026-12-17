@@ -10,9 +10,10 @@ import dd_crypto;
 import dd_http;
 import dd_storage;
 import dd_worker;
-import dd_isolates;
 import dd_outbound;
 import dd_conn;
+import dd_wakes;
+import runtime.executor;
 import platform.process;
 import platform.tcp;
 
@@ -130,10 +131,6 @@ fn dev_handle_command(line: const u8[:]) {
             dev_reply_err(id_s, ERR_BAD_REQUEST, cfg_err[..]);
             return;
         }
-        if js_stack_depth > 0 && json::member(cfg_n, "runtime") {
-            dev_reply_err(id_s, ERR_BAD_REQUEST, "--max-call-stack-depth requires the default JS runtime. Omit the option for Scriptw.");
-            return;
-        }
         var cfg_json: u8[>..] = [];
         if cfg_n { json_serialize_node(cfg_n, cfg_json); } else { cfg_json.append("{}"); }
 
@@ -205,8 +202,31 @@ fn dev_handle_worker_http(cidx: i64, worker_idx: i64, req: const HttpRequest&) {
     var ws_handle: u8[>..] = [];
     var err_msg: u8[>..] = [];
     let conn_h = g_dev_pool.conns[cidx].handle;
+    g_rt.dev_socket = conn_h;
+    g_rt.dev_keep = req.keep_alive;
+    g_rt.dev_streaming = false;
     let ok = rt_invoke_fetch(worker_idx, req.method[..], full_url[..], req, conn_h, st, hdrs, body, ws_handle, err_msg);
     dev_flush_console_events();
+    g_rt.dev_socket = -1;
+    if g_rt.dev_upload {
+        // A handler may return without consuming the request. Close after
+        // its response so unread bytes cannot become another request.
+        g_rt.dev_upload = false;
+        g_rt.dev_input.clear();
+        g_dev_pool.conns[cidx].close_after_write = true;
+    } else if g_rt.dev_input.len > 0 {
+        pool_slot_append(g_dev_pool, g_dev_pool.conns[cidx].in_slot, g_rt.dev_input[..]);
+        g_rt.dev_input.clear();
+    }
+    if g_rt.dev_streaming {
+        if !ok { pool_close_conn(g_dev_pool, cidx); return; }
+        var end: u8[>..] = [];
+        http_write_chunk_end(end);
+        if !req.keep_alive { g_dev_pool.conns[cidx].close_after_write = true; }
+        pool_queue_write(g_dev_pool, cidx, end[..]);
+        pool_flush_write(g_dev_pool, cidx);
+        return;
+    }
     if !ok {
         var ebody: u8[>..] = [];
         write_error_json(ERR_RUNTIME, err_msg[..], "", ebody);
@@ -229,90 +249,11 @@ fn dev_handle_worker_http(cidx: i64, worker_idx: i64, req: const HttpRequest&) {
     pool_flush_ws_actions(g_dev_pool);
 }
 
-fn dev_pump_stream_req(cidx: i64) {
-    if !g_dev_pool.conns[cidx].active || g_dev_pool.conns[cidx].mode != CONN_STREAM { return; }
-    if g_dev_pool.conns[cidx].stream_req_done { return; }
-    let sid = g_dev_pool.conns[cidx].stream_id;
-    let ins = g_dev_pool.conns[cidx].in_slot;
-    if g_dev_pool.conns[cidx].stream_req_chunked {
-        loop {
-            if !g_dev_pool.conns[cidx].active || g_dev_pool.conns[cidx].mode != CONN_STREAM { break; }
-            let raw_len = g_dev_pool.slots[ins].len;
-            if raw_len == 0 { break; }
-            let st = g_dev_pool.conns[cidx].stream_chunk_state;
-            if st == 0 {
-                let raw = pool_slot_slice(g_dev_pool, ins);
-                let crlf = find_sub(raw, "\r\n", 0);
-                if crlf < 0 {
-                    if raw.len > 1024 { pool_close_conn(g_dev_pool, cidx); }
-                    break;
-                }
-                var size_slice = raw[..crlf];
-                let semi = find_byte(size_slice, ';', 0);
-                if semi >= 0 { size_slice = size_slice[..semi]; }
-                let chunk_size_u, ok_hex = parse_hex_u64(size_slice);
-                if !ok_hex { pool_close_conn(g_dev_pool, cidx); break; }
-                let chunk_size: i64 = chunk_size_u as! i64;
-                if chunk_size < 0 || chunk_size > 67108864 { pool_close_conn(g_dev_pool, cidx); break; }
-                pool_slot_consume(g_dev_pool, ins, crlf + 2);
-                if chunk_size == 0 {
-                    g_dev_pool.conns[cidx].stream_chunk_state = 3;
-                } else {
-                    g_dev_pool.conns[cidx].stream_chunk_rem = chunk_size;
-                    g_dev_pool.conns[cidx].stream_chunk_state = 1;
-                }
-            } else if st == 1 {
-                let rem = g_dev_pool.conns[cidx].stream_chunk_rem;
-                let take = if raw_len < rem { raw_len } else { rem };
-                var piece: u8[>..] = [];
-                let raw = pool_slot_slice(g_dev_pool, ins);
-                piece.append(raw[..take]);
-                pool_slot_consume(g_dev_pool, ins, take);
-                g_dev_pool.conns[cidx].stream_chunk_rem = rem - take;
-                if g_dev_pool.conns[cidx].stream_chunk_rem == 0 {
-                    g_dev_pool.conns[cidx].stream_chunk_state = 2;
-                }
-                rt_stream_req_chunk(sid, piece[..]);
-                pool_flush_stream_actions(g_dev_pool);
-            pool_flush_ws_actions(g_dev_pool);
-                dev_flush_console_events();
-            } else if st == 2 {
-                if raw_len < 2 { break; }
-                let raw = pool_slot_slice(g_dev_pool, ins);
-                if raw[0] != '\r' || raw[1] != '\n' { pool_close_conn(g_dev_pool, cidx); break; }
-                pool_slot_consume(g_dev_pool, ins, 2);
-                g_dev_pool.conns[cidx].stream_chunk_state = 0;
-            } else if st == 3 {
-                if raw_len < 2 { break; }
-                let raw = pool_slot_slice(g_dev_pool, ins);
-                if raw[0] == '\r' && raw[1] == '\n' {
-                    pool_slot_consume(g_dev_pool, ins, 2);
-                } else {
-                    let trail_end = find_sub(raw, "\r\n\r\n", 0);
-                    if trail_end < 0 { break; }
-                    pool_slot_consume(g_dev_pool, ins, trail_end + 4);
-                }
-                g_dev_pool.conns[cidx].stream_req_done = true;
-                g_dev_pool.conns[cidx].stream_chunk_state = 0;
-                rt_stream_req_eof(sid);
-                pool_flush_stream_actions(g_dev_pool);
-            pool_flush_ws_actions(g_dev_pool);
-                dev_flush_console_events();
-                break;
-            }
-        }
-    }
-}
-
 fn dev_process_conn(cidx: i64) {
     if !g_dev_pool.conns[cidx].active { return; }
     if g_dev_pool.conns[cidx].mode == CONN_WS {
         pool_pump_ws_frames(g_dev_pool, cidx);
         dev_flush_console_events();
-        return;
-    }
-    if g_dev_pool.conns[cidx].mode == CONN_STREAM {
-        dev_pump_stream_req(cidx);
         return;
     }
     var req = HttpRequest {};
@@ -332,73 +273,16 @@ fn dev_process_conn(cidx: i64) {
         }
         let widx = g_dev_pool.conns[cidx].role - 100;
         let valid_w = widx >= 0 && widx < g_rt.workers.len && g_rt.workers[widx].active;
-        let is_ws = http_is_websocket_upgrade(req);
-        if valid_w && !g_rt.workers[widx].is_wasm {
-            if is_ws && g_dev_pool.conns[cidx].upgrade < 0 && !pool_begin_upgrade(g_dev_pool, cidx, req) {
-                pool_close_conn(g_dev_pool, cidx);
-                return;
-            }
-            // Full-duplex streaming path for JS workers in dev mode!
-            var full_url: u8[>..] = [];
-            if !http_req_header(req, "x-dd-dev-request-url", full_url) || ascii_trim(full_url[..]).len == 0 {
-                full_url.clear();
-                full_url.append("http://127.0.0.1:");
-                format_int(full_url, g_rt.workers[widx].listener_port);
-                full_url.append(req.target[..]);
-            }
-            if req.is_chunked {
-                // Consume headers only; stream chunks incrementally BEFORE EOF!
-                pool_slot_consume(g_dev_pool, g_dev_pool.conns[cidx].in_slot, req.consumed);
-                let conn_h = g_dev_pool.conns[cidx].handle;
-                let sid = rt_start_stream_fetch(widx, req.method[..], full_url[..], req, true, conn_h);
-                g_dev_pool.conns[cidx].mode = CONN_STREAM;
-                g_dev_pool.conns[cidx].stream_id = sid;
-                g_dev_pool.conns[cidx].stream_req_chunked = true;
-                g_dev_pool.conns[cidx].stream_req_done = false;
-                g_dev_pool.conns[cidx].stream_chunk_state = 0;
-                g_dev_pool.conns[cidx].stream_chunk_rem = 0;
-                g_dev_pool.conns[cidx].stream_resp_started = false;
-                g_dev_pool.conns[cidx].stream_keep_alive = req.keep_alive;
-                g_dev_pool.conns[cidx].stream_is_head = req.method[..] == "HEAD";
-                pool_flush_stream_actions(g_dev_pool);
-            pool_flush_ws_actions(g_dev_pool);
-                dev_flush_console_events();
-                dev_pump_stream_req(cidx);
-                break;
-            }
-            // Non-chunked: wait for full Content-Length body if any, then start streaming-capable fetch
-            if req.content_length > 0 {
-                if req.content_length > 67108864 {
-                    var eresp: u8[>..] = [];
-                    http_write_response(413, "text/plain", "", "request body too large", false, false, eresp);
-                    pool_queue_write(g_dev_pool, cidx, eresp[..]);
-                    g_dev_pool.conns[cidx].close_after_write = true;
-                    pool_flush_write(g_dev_pool, cidx);
-                    break;
-                }
-                if req.consumed + req.content_length > raw_len { break; }
-                let s_body = pool_slot_slice(g_dev_pool, g_dev_pool.conns[cidx].in_slot);
-                req.body.append(s_body[req.consumed..req.consumed + req.content_length]);
-                pool_slot_consume(g_dev_pool, g_dev_pool.conns[cidx].in_slot, req.consumed + req.content_length);
-            } else {
-                pool_slot_consume(g_dev_pool, g_dev_pool.conns[cidx].in_slot, req.consumed);
-            }
-            let conn_h = g_dev_pool.conns[cidx].handle;
-            let sid = rt_start_stream_fetch(widx, req.method[..], full_url[..], req, false, conn_h);
-            g_dev_pool.conns[cidx].mode = CONN_STREAM;
-            g_dev_pool.conns[cidx].stream_id = sid;
-            g_dev_pool.conns[cidx].stream_req_chunked = false;
-            g_dev_pool.conns[cidx].stream_req_done = true;
-            g_dev_pool.conns[cidx].stream_resp_started = false;
-            g_dev_pool.conns[cidx].stream_keep_alive = req.keep_alive;
-            g_dev_pool.conns[cidx].stream_is_head = req.method[..] == "HEAD";
-            pool_flush_stream_actions(g_dev_pool);
-            pool_flush_ws_actions(g_dev_pool);
-            dev_flush_console_events();
-            if g_dev_pool.conns[cidx].mode == CONN_STREAM { break; }
+        if valid_w && req.is_chunked && g_rt.workers[widx].scriptw && !http_is_websocket_upgrade(req) {
+            g_rt.dev_upload = true;
+            g_rt.dev_received = 0;
+            let slot = g_dev_pool.conns[cidx].in_slot;
+            g_rt.dev_input.append(pool_slot_slice(g_dev_pool, slot)[req.consumed..]);
+            pool_slot_consume(g_dev_pool, slot, raw_len);
+            dev_handle_worker_http(cidx, widx, req);
+            if g_dev_pool.conns[cidx].close_after_write { break; }
             continue;
         }
-        // WebSocket upgrades, pure-Wasm workers, or missing workers use synchronous buffered path.
         let rc = http_parse_request(pool_slot_slice(g_dev_pool, g_dev_pool.conns[cidx].in_slot), 67108864, req);
         if rc == 0 { break; }
         if rc < 0 {
@@ -465,24 +349,14 @@ fn main() {
     for i in 1..argc {
         var a: u8[>..] = [];
         arg(i, a);
-        let usage = "Usage: dd_dev_runtime --stdio [--max-call-stack-depth=16..2000 (default JS only)]\n";
+        let usage = "Usage: dd_dev_runtime --stdio\n";
         if a[..] == "--help" || a[..] == "-h" { write_stderr(usage); return; }
         if a[..] == "--stdio" { continue; }
-        let prefix = "--max-call-stack-depth=";
-        if ascii_starts_with(a[..], prefix) && js_stack_depth == 0 {
-            let digits = a[prefix.len..];
-            var valid = digits.len > 0 && digits.len <= 4;
-            for digit in digits { if digit < '0' || digit > '9' { valid = false; } }
-            if valid {
-                let depth, ok = parse_i64_decimal(digits);
-                if ok && depth >= 16 && depth <= 2000 { js_stack_depth = depth; continue; }
-            }
-        }
-        write_stderr("Invalid or unsupported dd_dev_runtime option: ");
         write_stderr(a[..]); write_stderr("\n"); write_stderr(usage);
         process::exit(2);
         return;
     }
+    executor::init(1);
     if !rt_init("", true, true) {
         write_stderr("dd_dev_runtime: failed to initialize runtime\n");
         process::exit(1);
@@ -502,9 +376,7 @@ fn main() {
             if w.active && w.listener_handle >= 0 { tcp::watch(poll, w.listener_handle, false); }
         }
         pool_watch(g_dev_pool, poll);
-        let poll_ms: i64 = if g_rt.active_streams > 0 || js_pending() { 5 } else { 100 };
-        let n = tcp::wait(poll, js_timer_wait(poll_ms));
-        if process::interrupted() { break; }
+        let n = tcp::wait(poll, 100);
         if n < 0 { write_stderr("poll failed\n"); break; }
         for i in poll.handles.len {
             let flags = tcp::ready(poll, i);
@@ -567,12 +439,9 @@ fn main() {
                 }
             }
         }
-        if g_rt.active_streams > 0 || js_pending() {
-            rt_tick_streams();
-            pool_flush_stream_actions(g_dev_pool);
-            pool_flush_ws_actions(g_dev_pool);
-            dev_flush_console_events();
-        }
+        pump_wakes();
+        pool_flush_ws_actions(g_dev_pool);
+        dev_flush_console_events();
     }
 
     for i in g_rt.workers.len {
@@ -580,7 +449,6 @@ fn main() {
             tcp::close(g_rt.workers[i].listener_handle);
         }
     }
-    js_shutdown();
     stop_transfers();
     script_shutdown();
     storage_close(g_storage);

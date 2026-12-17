@@ -4,10 +4,10 @@
 <rect width="100%" height="100%" rx="14" fill="#F7F9FD"/>
 <g font-family="Arial, Helvetica, sans-serif" fill="#14233D">
 <text x="24" y="37" text-anchor="start" font-size="23" font-weight="700">Server memory (MiB)</text>
-<rect x="662" y="22" width="16" height="16" rx="4" fill="#176BFF"/>
-<text x="686" y="36" text-anchor="start" font-size="17" font-weight="700">dd</text>
-<rect x="742" y="22" width="16" height="16" rx="4" fill="#FF663D"/>
-<text x="766" y="36" text-anchor="start" font-size="17" font-weight="700">workerd</text>
+<rect x="646" y="22" width="16" height="16" rx="4" fill="#176BFF"/>
+<text x="670" y="36" text-anchor="start" font-size="17" font-weight="700">dd</text>
+<rect x="748" y="22" width="16" height="16" rx="4" fill="#FF663D"/>
+<text x="772" y="36" text-anchor="start" font-size="17" font-weight="700">workerd</text>
 <text x="206" y="69" text-anchor="middle" font-size="14" font-weight="400">0</text>
 <path d="M206 78V310" stroke="#D8E1EF"/>
 <text x="322" y="69" text-anchor="middle" font-size="14" font-weight="400">30</text>
@@ -21,23 +21,23 @@
 <text x="786" y="69" text-anchor="middle" font-size="14" font-weight="400">150</text>
 <path d="M786 78V310" stroke="#D8E1EF"/>
 <text x="24" y="110" text-anchor="start" font-size="16" font-weight="600">Solid 2.0 SSR</text>
-<rect x="206" y="87" width="82.86" height="15" rx="4" fill="#176BFF"/>
-<text x="298" y="100" text-anchor="start" font-size="16" font-weight="700">21.4</text>
-<rect x="206" y="107" width="309.07" height="15" rx="4" fill="#FF663D"/>
-<text x="524" y="120" text-anchor="start" font-size="16" font-weight="700">79.9</text>
+<rect x="206" y="87" width="325.76" height="15" rx="4" fill="#176BFF"/>
+<text x="541" y="100" text-anchor="start" font-size="16" font-weight="700">84.2</text>
+<rect x="206" y="107" width="302.43" height="15" rx="4" fill="#FF663D"/>
+<text x="517" y="120" text-anchor="start" font-size="16" font-weight="700">78.2</text>
 <text x="24" y="168" text-anchor="start" font-size="16" font-weight="600">React Router</text>
-<rect x="206" y="145" width="128.57" height="15" rx="4" fill="#176BFF"/>
-<text x="344" y="158" text-anchor="start" font-size="16" font-weight="700">33.2</text>
-<rect x="206" y="165" width="386.41" height="15" rx="4" fill="#FF663D"/>
-<text x="601" y="178" text-anchor="start" font-size="16" font-weight="700">99.9</text>
+<rect x="206" y="145" width="453.77" height="15" rx="4" fill="#176BFF"/>
+<text x="669" y="158" text-anchor="start" font-size="16" font-weight="700">117.4</text>
+<rect x="206" y="165" width="380.7" height="15" rx="4" fill="#FF663D"/>
+<text x="596" y="178" text-anchor="start" font-size="16" font-weight="700">98.5</text>
 <text x="24" y="226" text-anchor="start" font-size="16" font-weight="600">RSC document</text>
-<rect x="206" y="203" width="165.01" height="15" rx="4" fill="#176BFF"/>
-<text x="380" y="216" text-anchor="start" font-size="16" font-weight="700">42.7</text>
-<rect x="206" y="223" width="532.87" height="15" rx="4" fill="#FF663D"/>
-<text x="748" y="236" text-anchor="start" font-size="16" font-weight="700">137.8</text>
+<rect x="206" y="203" width="525.81" height="15" rx="4" fill="#176BFF"/>
+<text x="741" y="216" text-anchor="start" font-size="16" font-weight="700">136.0</text>
+<rect x="206" y="223" width="487.35" height="15" rx="4" fill="#FF663D"/>
+<text x="702" y="236" text-anchor="start" font-size="16" font-weight="700">126.0</text>
 <text x="24" y="284" text-anchor="start" font-size="16" font-weight="600">RSC Flight payload</text>
-<rect x="206" y="261" width="151.35" height="15" rx="4" fill="#176BFF"/>
-<text x="366" y="274" text-anchor="start" font-size="16" font-weight="700">39.1</text>
-<rect x="206" y="281" width="363.49" height="15" rx="4" fill="#FF663D"/>
-<text x="578" y="294" text-anchor="start" font-size="16" font-weight="700">94.0</text>
+<rect x="206" y="261" width="522.73" height="15" rx="4" fill="#176BFF"/>
+<text x="738" y="274" text-anchor="start" font-size="16" font-weight="700">135.2</text>
+<rect x="206" y="281" width="362.75" height="15" rx="4" fill="#FF663D"/>
+<text x="578" y="294" text-anchor="start" font-size="16" font-weight="700">93.8</text>
 </g></svg>

@@ -3,9 +3,7 @@
 This workspace example uses React Router framework mode through
 `@react-router/dev/vite`, then runs the worker inside the local `dd` runtime
 during Vite development via
-`@mewhhaha/vite-plugin-dd/react-router`. The dd plugin uses Vite's
-module-runner transforms in dev, so there is no extra React Router server-build
-shim in the example config. Vite still serves its own module graph, client
+`@mewhhaha/vite-plugin-dd/react-router`. The plugin bundles the server entry for Scriptw. Vite still serves its own module graph, client
 runtime, and React Router development endpoints.
 
 The worker binds `EXAMPLE_MEMORY` and passes it through React Router's request
@@ -36,10 +34,9 @@ dist/dd.workers.json
 Run these commands from the repository root with a local dd server running.
 
 ```sh
-pnpm --filter dd-vite-react-router-example build:scriptw
+pnpm --filter dd-vite-react-router-example build
 ./out/dd deploy-config examples/vite-react-router/dist/vite-react-router/dd.deploy.json
 ```
 
 The generated config sends the worker and its private `server-modules/` chunks
-to Scriptw at deployment. Browser assets stay in the client directory. Run
-`pnpm --filter dd-vite-react-router-example build` to return to the default JavaScript VM.
+to Scriptw at deployment. Browser assets stay in the client directory.

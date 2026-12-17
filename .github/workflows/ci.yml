@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  schedule:
+    - cron: '17 4 * * *'
   pull_request:
   push:
     branches: [main]
@@ -17,6 +19,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+      - name: Test latest compiler revisions on scheduled builds
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/update-compilers.py
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -32,7 +39,7 @@ jobs:
       - run: bash scripts/check_public_memory_naming.sh
       - run: pnpm check:worker-js
       - name: Build all Goose binaries via goosew + wtime-aot
-        run: ./build.sh all storage-bench vm-bench
+        run: ./build.sh all storage-bench
       - name: Check CLI profile switches and source invalidation
         run: python3 tests/native-build.py
       - name: Run standalone tests compiled with Goose wtime-aot
@@ -41,16 +48,12 @@ jobs:
         run: |
           ./build.sh test-bootstrap
           ./out/dd_test_bootstrap
-      - name: Verify request collection and timer scheduling
-        run: ./out/dd_vm_bench
       - name: Verify KV values and version ordering
         run: ./out/dd_storage_bench
-      - name: Test native Scriptw and interpreter fallback
-        run: |
-          DD_SCRIPTW_NATIVE=required python3 tests/e2e.py
-          DD_SCRIPTW_NATIVE=0 python3 tests/e2e.py
+      - name: Test AOT workers and standalone Wasm
+        run: python3 tests/e2e.py
       - name: Run 5-generation SIGKILL durable state crash-recovery verification
-        run: DD_SCRIPTW_CORES=2 DD_SCRIPTW_NATIVE=required python3 scripts/verify-durable-state.py --server out/dd_server
+        run: DD_SCRIPTW_CORES=2 python3 scripts/verify-durable-state.py --server out/dd_server
       - name: Run dd-vite dev runtime transport, streaming, WebSocket, and chat tests
         run: node scripts/check-dd-dev-transport.mjs
       - name: Run runtime client and JS package checks

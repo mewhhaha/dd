@@ -33,7 +33,7 @@ fn dd_exports(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&, ty_f
     var alloc: u8[>..] = [];
     w_global_get(alloc, rt.g_heap_ptr); w_global_get(alloc, rt.g_gc_end); w_i32_sub(alloc);
     w_global_get(alloc, rt.g_gc_reused); w_i32_add(alloc);
-    w_i32_const(alloc, 1 << 20); w_i32_ge_u(alloc);
+    w_i32_const(alloc, 6 << 20); w_i32_ge_u(alloc);
     w_if(alloc, WT_VOID); w_call(alloc, rt.fn_gc_collect); drain_jobs(alloc, rt); w_end(alloc);
     w_local_get(alloc, 0); w_call(alloc, rt.fn_alloc);
     embed_export(wm, "dd_alloc", rt.ty_i32_i32, 0, 0, alloc[..]);

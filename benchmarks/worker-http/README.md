@@ -1,5 +1,31 @@
 # Worker HTTP benchmark
 
+## Scriptw AOT
+
+The README uses the [edge measurements](aot-edge-results.json) and [framework measurements](aot-framework-results.json) from a Linux x86-64 release build with the [pinned compilers](../../NOTICE). The reference was workerd 2026-12-14. The runner alternates engine order across rounds and validates responses. It measures local HTTP after deployment with one connection, including artifact restore on restart. The two servers use their respective local storage implementations. The host was shared during the run, so small differences can be noise.
+
+Build the [Hono cart](#stateful-hono-cart) and Solid bundle first. With the workspace dependencies installed, run the following from the repository root. Set `WORKERD` to the executable path.
+
+```sh
+./build.sh server cli
+pnpm --filter dd-vite-react-router-example --filter dd-vite-react-router-rsc-example build
+python3 -B benchmarks/worker-http/edge.py --workerd "$WORKERD" --rounds 3 --requests 60 \
+  --hono-worker out/bench/store.js > benchmarks/worker-http/aot-edge-results.json
+python3 -B benchmarks/worker-http/edge.py --workerd "$WORKERD" --rounds 3 --requests 60 \
+  --frameworks > benchmarks/worker-http/aot-framework-results.json
+python3 benchmarks/worker-http/plot_readme.py
+```
+
+### Warm instance reuse
+
+We also compared the [previous Scriptw path](https://github.com/mewhhaha/dd/commit/8b5e533) with the current release build on identical split React bundles. Both ran native Wasm. Each worker ran twice in opposite binary order with 60 measured warm requests per round. The [paired results](aot-reuse-results.json) include CPU, latency, response size and process memory.
+
+![CPU per warm request fell from 30.5 to 12.6 ms for React Router, 56.2 to 33.8 ms for the RSC document and 27.6 to 7.7 ms for Flight.](charts/aot-cpu.svg)
+
+The previous driver retired a warm instance after a caught exception left an allocated slab in wtime. Keeping one slab with its instance avoids repeating initialization. The guest also collects less often between requests. Together with the compiler updates, this reduced warm CPU by 40–72% while increasing server PSS by 7–9 MiB. The workerd runs above used a separate set of rounds on the same shared machine.
+
+The following historical results include the retired JavaScript VM. Use the linked revisions when reproducing them.
+
 ## Native typed arrays and interpreter branches
 
 [Moving typed arrays into Goose](https://github.com/mewhhaha/dd/commit/b2da354) reduced CPU time most on the two HTML renderers. In a separate profile of [the previous build](https://github.com/mewhhaha/dd/commit/7549440), JavaScript typed array helpers accounted for 48% of executed bytecode on React Router and 33% on the RSC document. Flight spent only 5% of its instructions there. Its serializers also benefit from combining type comparisons and jumps.
@@ -161,7 +187,7 @@ To compare the native Scriptw builds of both React examples, run the following
 after building Solid and installing workerd as above.
 
 ```sh
-pnpm --filter dd-vite-react-router-example --filter dd-vite-react-router-rsc-example build:scriptw
+pnpm --filter dd-vite-react-router-example --filter dd-vite-react-router-rsc-example build
 taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py --workerd "$workerd" \
   --frameworks --rounds 6 --requests 100 > out/workerd-scriptw-frameworks.json
 ```
@@ -264,9 +290,9 @@ for clients in 1 8; do
 done
 ```
 
-To compare latency at a paced load use `--pause-ms 3 --connections 1 --unique-requests`. Each request gets a distinct header. The runner reports median and p99 latency excluding the pause, plus CPU time per request. Add `--default-runtime` to test ordinary JavaScript deployments on both servers.
+To compare latency at a paced load use `--pause-ms 3 --connections 1 --unique-requests`. Each request gets a distinct header. The runner reports median and p99 latency excluding the pause, plus CPU time per request.
 
-The runner deploys the same workers to the release's default JS runtime and to Goose with `--scriptw`. Add `--previous-goose /path/to/previous/out/dd_server` for a third build compatible with the current Goose CLI. Each build uses its own fresh data directory, full durability and persistent HTTP/1.1 connections. Each round rotates the order of the servers. The client keeps up to one request outstanding per connection and reads responses in rotation. Adjust CPU affinity to your machine.
+The runner deploys the same workers to the release's default runtime and to the current Scriptw compiler. Add `--previous-goose /path/to/previous/out/dd_server` for a third build compatible with the current Goose CLI. Each build uses its own fresh data directory, full durability and persistent HTTP/1.1 connections. Each round rotates the order of the servers. The client keeps up to one request outstanding per connection and reads responses in rotation. Adjust CPU affinity to your machine.
 
 [The KV worker](kv.js) reads or overwrites one hot key with a 32-byte value, alternating values between write rounds. The client checks every response and reads the key back after each write round. Output includes each round's requests per second, the median, and median server process CPU time per request in microseconds. The rates include Python client overhead, scheduling, HTTP and any worker execution and storage operations. They measure warm end-to-end throughput at the chosen concurrency. Use `--directory /dev/shm` to investigate filesystem effects separately.
 
@@ -301,7 +327,7 @@ prefix, marker, end = bundle.rpartition("export {")
 assert marker and end.split() == ["worker_default", "as", "default", "};"]
 Path("out/bench/store.js").write_text(prefix + "export default worker_default;\n")
 PYTHON
-DD_SCRIPTW_NATIVE=required python3 -B benchmarks/worker-http/compare-goose.py \
+python3 -B benchmarks/worker-http/compare-goose.py \
   --baseline-server /path/to/dd-server-linux-x64 --baseline-cli /path/to/dd-cli-linux-x64 \
   --server out/dd_server --hono-worker out/bench/store.js --directory "$PWD/out/bench" \
   --pause-ms 3 --connections 1 --rounds 5 --requests 20

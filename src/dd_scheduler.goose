@@ -9,6 +9,7 @@ import http_encoding;
 import dd_encoding;
 import dd_conn;
 import dd_worker;
+import dd_outbound;
 import dd_storage;
 import dd_wakes;
 import scriptw.host;
@@ -18,12 +19,13 @@ import platform.tcp;
 const SCRIPTW_SLOTS: i64 = 8;
 const SCRIPTW_INPUT_LIMIT: i64 = 8 << 20;
 const FETCH_FREE: i64 = 0;
-const FETCH_JS: i64 = 1;
+const FETCH_RUNNING: i64 = 1;
 const FETCH_WAIT: i64 = 2;
 const FETCH_IO: i64 = 3;
 const FETCH_TIMER: i64 = 4;
 const FETCH_WRITE: i64 = 5;
 const FETCH_ENCODING: i64 = 6;
+const FETCH_OUTBOUND: i64 = 7;
 
 struct FetchJob {
     wake_id: i64 = 0,
@@ -215,7 +217,7 @@ fn end_memory(slot: i64) {
 }
 
 fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
-    g_fetch.jobs[slot].state = FETCH_JS;
+    g_fetch.jobs[slot].state = FETCH_RUNNING;
     let job = g_fetch.jobs[slot];
     // A queued write releases its place on completion or cancellation,
     // before its continuation can issue another operation.
@@ -265,7 +267,7 @@ fn admit_fetch(cidx: i64, worker: i64, head: bool, keep: bool, size: i64) -> i64
     g_fetch.idle_since[slot] = 0;
     if g_srv.script_timeout_ms > 0 { dd_guest_interrupt(slot,0); }
     g_fetch.jobs[slot] = FetchJob { worker: worker, conn: cidx, head: head, keep: keep,
-        state: FETCH_JS, deadline: executor::deadline(g_srv.script_timeout_ms), request_bytes: size };
+        state: FETCH_RUNNING, deadline: executor::deadline(g_srv.script_timeout_ms), request_bytes: size };
     g_fetch.active += 1;
     g_fetch.input_bytes += size;
     if g_fetch.active > 1 {
@@ -403,6 +405,28 @@ fn handle_bridge(slot: i64, op: i64, transfer: StorageToken, a: const u8[:], b: 
     if op == SCRIPTW_STREAM_START || op == SCRIPTW_STREAM_CHUNK {
         if g_fetch.jobs[slot].wake_id > 0 { submit_fetch(slot, 0, "", -3); return; }
         stream_write(slot, op, a);
+        return;
+    }
+    if op >= 9 {
+        g_fetch.jobs[slot].can_memoize = false;
+        let job = g_fetch.jobs[slot];
+        if job.expected >= 0 { submit_fetch(slot, 0, "", -3); return; }
+        if op == 12 {
+            let w = g_rt.workers[job.worker];
+            if submit_transfer(slot, g_rt.str_buf[w.rules_off..w.rules_off+w.rules_len], a) == 0 {
+                submit_fetch(slot, 0, "", -3);
+            } else {
+                let ms, valid = parse_i64_decimal(b);
+                g_fetch.jobs[slot].wake = if valid && ms > 0 { executor::deadline(min(ms, 2147483647)) } else { 0 };
+                g_fetch.jobs[slot].state = FETCH_OUTBOUND;
+            }
+            return;
+        }
+        var reply: u8[>..] = [];
+        if op == 15 || op == 17 { finish_storage_batches(); }
+        let ok = if op == 15 { rt_service_call(job.worker, a, b, reply) }
+            else { rt_web_call(job.worker, op, a, b, c, reply) };
+        submit_fetch(slot, 0, reply[..], if ok { 0 } else { -3 });
         return;
     }
     if op == 0 {
@@ -617,11 +641,18 @@ fn start_batch(shard: i64) -> bool {
         prev = i;
         kv_params(p, g_rt.str_buf[w.name_off..w.name_off + w.name_len], data[..job.binding_len], data[job.binding_len..job.key_end]);
         if write {
-            kv_write_params(p, data[job.key_end..], if job.op == 3 { "json" } else { "text" },
-                job.op == 3, slots.len - 1 - job.position);
+            let val = data[job.key_end..];
+            if job.op == 2 && val.len >= 2 && val[0] == 0 {
+                var raw: u8[>..] = [];
+                let enc = kv_decode(val, raw);
+                kv_write_params(p, raw[..], enc, false, slots.len - 1 - job.position);
+            } else {
+                kv_write_params(p, val, if job.op == 3 { "json" } else { "text" },
+                    job.op == 3, slots.len - 1 - job.position);
+            }
             sql_batch_add(batch, KV_UPSERT_SQL, p);
         } else {
-            sql_batch_add(batch, "SELECT value FROM worker_kv WHERE worker = ? AND binding = ? AND key = ? AND deleted = 0", p);
+            sql_batch_add(batch, "SELECT value, encoding FROM worker_kv WHERE worker = ? AND binding = ? AND key = ? AND deleted = 0", p);
         }
     }
     if write {
@@ -724,17 +755,22 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
         return;
     }
     var found = false;
+    var encoded: u8[>..] = [];
     for i in count {
         let slot = slots[i];
         let job = g_fetch.jobs[slot];
         if !job.same_read {
-            found = ok && sql_batch_next(data, off, res) && res.row_count == 1 && res.col_count == 1;
-            if found { memo_save_row(job, pool_slot_slice(g_pending, slot), sql_cell_bytes(res, 0, 0)); }
+            found = ok && sql_batch_next(data, off, res) && res.row_count == 1 && res.col_count == 2;
+            if found {
+                encoded.clear();
+                kv_reply(sql_cell_bytes(res, 0, 0), sql_cell_bytes(res, 0, 1), encoded);
+                memo_save_row(job, pool_slot_slice(g_pending, slot), encoded[..]);
+            }
         }
         pool_slot_consume(g_pending, slot, g_pending.slots[slot].len);
         if found {
             g_fetch.jobs[slots[i]].read_version = g_storage.shard_versions[shard];
-            submit_fetch(slots[i], 0, sql_cell_bytes(res, 0, 0), 0);
+            submit_fetch(slots[i], 0, encoded[..], 0);
         } else {
             g_fetch.jobs[slots[i]].can_memoize = false;
             submit_fetch(slots[i], 0, "", -2);
@@ -747,9 +783,12 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
 fn fetch_wait_ms(maximum: i64) -> i64 {
     var delay = maximum;
     for job in g_fetch.jobs {
+        if job.state == FETCH_OUTBOUND && !job.interrupted {
+            delay = executor::wait_ms(job.wake, executor::wait_ms(job.deadline, delay));
+        }
         if job.state == FETCH_TIMER || job.state == FETCH_WRITE { delay = executor::wait_ms(job.wake, delay); }
         if job.state == FETCH_TIMER || job.state == FETCH_WRITE || job.state == FETCH_WAIT ||
-            (job.state == FETCH_JS && !job.interrupted) {
+            (job.state == FETCH_RUNNING && !job.interrupted) {
             delay = executor::wait_ms(job.deadline, delay);
         }
     }
@@ -759,6 +798,11 @@ fn fetch_wait_ms(maximum: i64) -> i64 {
 fn wake_fetches() {
     for slot in SCRIPTW_SLOTS {
         let job = g_fetch.jobs[slot];
+        if job.state == FETCH_OUTBOUND && !job.interrupted && (executor::expired(job.wake) || executor::expired(job.deadline)) {
+            cancel_transfer(slot);
+            g_fetch.jobs[slot].interrupted = true;
+            continue;
+        }
         if job.state == FETCH_WRITE {
             let conn = g_pool.conns[job.conn];
             if conn.handle != job.stream_handle || executor::expired(job.wake) || executor::expired(job.deadline) {
@@ -774,7 +818,7 @@ fn wake_fetches() {
             submit_fetch(slot, 0, "", 0);
             continue;
         }
-        if job.state == FETCH_JS && !job.interrupted && executor::expired(job.deadline) {
+        if job.state == FETCH_RUNNING && !job.interrupted && executor::expired(job.deadline) {
             dd_guest_interrupt(slot,1);
             g_fetch.jobs[slot].interrupted = true;
         }
@@ -809,6 +853,15 @@ fn poll_batch(rows: u8[>..]&) -> bool {
     return true;
 }
 
+// Synchronous service calls, upgrades and list operations may visit any
+// shard. Wait only for borrowed SQLite connections, never unrelated HTTP.
+fn finish_storage_batches() {
+    var rows: u8[>..] = [];
+    while batch_in_progress() {
+        if !poll_batch(rows) { sleep_ms(1); }
+    }
+}
+
 fn batch_in_progress() -> bool {
     if g_fetch.active > 0 {
         for busy in g_fetch.busy { if busy { return true; } }
@@ -821,6 +874,18 @@ fn pump_fetches() {
     expire_idle_fetches();
     var a: u8[>..] = [];
     while g_fetch.active > 0 {
+        if transfer_count > 0 {
+            let result, ready = qpoll<TransferResult>();
+            if ready {
+                let active = finish_transfer(result.slot);
+                let lane = active.lane;
+                let timed_out = executor::expired(g_fetch.jobs[lane].wake);
+                g_fetch.jobs[lane].interrupted = false;
+                if timed_out { submit_fetch(lane, 0, "{\"timeout\":true}", 0); }
+                else { submit_fetch(lane, 0, result.bytes[..], 0); }
+                continue;
+            }
+        }
         let reply, ok = qpoll<ScriptResult>();
         if ok {
             g_fetch.local_reads += reply.local_reads;
@@ -842,8 +907,21 @@ fn pump_fetches() {
     }
 }
 
+fn cancel_disconnected_fetch(conn: i64) {
+    for slot in SCRIPTW_SLOTS {
+        let job = g_fetch.jobs[slot];
+        if job.state == FETCH_OUTBOUND && job.conn == conn {
+            cancel_transfer(slot);
+            g_fetch.jobs[slot].interrupted = true;
+        }
+    }
+}
+
 fn watch_fetch_writes(poll: tcp::PollSet&) {
     for job in g_fetch.jobs {
+        if job.state == FETCH_OUTBOUND && job.conn >= 0 && !job.interrupted {
+            tcp::watch_disconnect(poll, g_pool.conns[job.conn].handle);
+        }
         if job.state == FETCH_WRITE { tcp::watch_write(poll, job.stream_handle); }
     }
 }

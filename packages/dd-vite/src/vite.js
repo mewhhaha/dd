@@ -6,7 +6,6 @@ import {
 } from "vite";
 import { spawn } from "node:child_process";
 import { json as readJson } from "node:stream/consumers";
-import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
@@ -43,7 +42,6 @@ import {
 } from "./vite/config.js";
 import {
   handleDdWebSocketUpgrade,
-  headerValue,
   isRecoverableRuntimeClientError,
   loadStaticRouting,
   matchesMount,
@@ -52,14 +50,9 @@ import {
   nodeRequestToWorkerRequest,
   optimizeDepsEntryForFile,
   clientDisconnected,
-  patchViteResolvedUrls,
-  rewriteViteDevServerUrls,
   shouldBypassStaticRoutingRequest,
   shouldBypassViteRequest,
   shouldInvalidateOnHotUpdate,
-  viteDevServerActualUrl,
-  viteDevServerUrlCandidates,
-  viteDevServerOrigins,
   viteRequestForFile,
   writeNodeResponse,
   writeStaticAssetResponse,
@@ -85,9 +78,6 @@ const DD_NODE_ASYNC_HOOKS_SHIM_MODULE = "virtual:dd-node-async-hooks";
 const DD_NODE_ASYNC_HOOKS_SHIM_RESOLVED = "\0dd:node-async-hooks";
 const DD_AUXILIARY_WORKERS_MODULE = "virtual:dd-auxiliary-workers";
 const DD_AUXILIARY_WORKERS_RESOLVED = "\0dd:auxiliary-workers";
-const DD_VITE_MODULE_HEADER = "x-dd-vite-module-token";
-const DD_VITE_MODULE_ENDPOINT_PATH = "/__dd_vite/module";
-const DD_VITE_MODULE_INVALIDATE_PATH = "/__dd_vite/invalidate";
 const DD_NODE_ASYNC_HOOKS_SHIM_SOURCE = readFileSync(
   new URL("./shims/node_async_hooks.js", import.meta.url), "utf8",
 );
@@ -236,19 +226,16 @@ export function ddVitePlugin(options = {}) {
 
   let viteCommand = "serve";
   let resolvedConfig;
-  let devServer;
   let rootHint;
   const framework = normalizeFrameworkOptions(options.framework);
   const viteEnvironment = mergeFrameworkViteEnvironment(framework, options.viteEnvironment);
   const auxiliaryWorkers = normalizeAuxiliaryWorkers(options.auxiliaryWorkers);
   const mount = normalizeMount(options.mount ?? DEFAULT_MOUNT);
-  const moduleRunnerToken = randomUUID();
   const ownsRuntime = options.runtime == null;
   let runtime = options.runtime;
   let runtimeClosed = false;
   let deployment;
   let deploymentRuntimeGeneration;
-  let deploymentModuleRunnerMode;
   let deploying;
   const hotReloadMode = normalizeHotReloadMode(options.reloadOnHotUpdate);
   const deploymentConfig = normalizeDeploymentConfigOptions(
@@ -394,13 +381,7 @@ export function ddVitePlugin(options = {}) {
       );
     }
     if (framework && worker.role === "entry") {
-      if (usesViteModuleRunner(worker, sourceOptions)) {
-        return viteModuleRunnerWorkerSource(devServer, entry, moduleRunnerOptions(worker));
-      }
       return bundleFrameworkWorkerSource(framework, entry, { production });
-    }
-    if (usesViteModuleRunner(worker, sourceOptions)) {
-      return viteModuleRunnerWorkerSource(devServer, entry, moduleRunnerOptions(worker));
     }
     return bundleWorkerEntry(entry, {
       viteConfig: mergeConfig(workerBundleViteConfig(), worker.viteConfig ?? {}),
@@ -461,7 +442,6 @@ export function ddVitePlugin(options = {}) {
     runtimeClosed = true;
     deployment = undefined;
     deploymentRuntimeGeneration = undefined;
-    deploymentModuleRunnerMode = undefined;
     if (reactRouterRscClientUpdateTimer) {
       clearTimeout(reactRouterRscClientUpdateTimer);
       reactRouterRscClientUpdateTimer = undefined;
@@ -512,18 +492,15 @@ export function ddVitePlugin(options = {}) {
     if (runtimeClosed) throw new Error("dd Vite runtime is closed");
     runtime ??= createDdRuntime(runtimeOptions());
     const workers = await resolvedWorkers();
-    const moduleRunnerMode = workers.some(worker => usesViteModuleRunner(worker));
-    if (deployment && deploymentRuntimeGeneration === runtime.generation && deploymentModuleRunnerMode === moduleRunnerMode) {
+    if (deployment && deploymentRuntimeGeneration === runtime.generation) {
       return deployment;
     }
     deployment = undefined;
     deploymentRuntimeGeneration = undefined;
     const entryWorker = workers[0];
-    const sourceOptions = { allowDevModuleRunner: moduleRunnerMode };
     const deployAll = async () => {
-      await deployAuxiliaryServiceWorkers(runtime, sourceOptions);
-      const result = await runtime.deploy(entryWorker.runtimeName, await bundledWorkerSource(sourceOptions), entryWorker.config);
-      return { result, moduleRunnerMode };
+      await deployAuxiliaryServiceWorkers(runtime);
+      return runtime.deploy(entryWorker.runtimeName, await bundledWorkerSource(), entryWorker.config);
     };
     deploying ??= deployAll()
       .catch(async (error) => {
@@ -539,21 +516,19 @@ export function ddVitePlugin(options = {}) {
       .finally(() => {
         deploying = undefined;
       });
-    const deployed = await deploying;
-    deployment = deployed.result;
-    deploymentModuleRunnerMode = deployed.moduleRunnerMode;
+    deployment = await deploying;
     deploymentRuntimeGeneration = runtime.generation;
     return deployment;
   }
 
-  async function deployAuxiliaryServiceWorkers(targetRuntime, sourceOptions) {
+  async function deployAuxiliaryServiceWorkers(targetRuntime) {
     for (const worker of await resolvedWorkers()) {
       if (worker.kind !== "service") {
         continue;
       }
       await targetRuntime.deploy(
         worker.runtimeName,
-        await workerSource(worker, sourceOptions),
+        await workerSource(worker),
         worker.config,
       );
     }
@@ -561,78 +536,11 @@ export function ddVitePlugin(options = {}) {
 
   async function invalidateDeployment() {
     frameworkDevBuildComplete = false;
-    if (await updateViteModuleRunnerDeployment()) {
-      return;
-    }
     deployment = undefined;
     deploymentRuntimeGeneration = undefined;
     if (options.eager === true) {
       await ensureDeployed();
     }
-  }
-
-  function moduleRunnerOptions(worker) {
-    return {
-      environmentName: worker.environmentName,
-      childEnvironmentNames: worker.childEnvironmentNames,
-      root: resolveFrameworkRoot(),
-      token: moduleRunnerToken,
-    };
-  }
-
-  async function updateViteModuleRunnerDeployment() {
-    if (
-      viteCommand !== "serve" ||
-      !devServer ||
-      !deployment ||
-      !runtime ||
-      !deploymentModuleRunnerMode ||
-      deploymentRuntimeGeneration !== runtime.generation
-    ) {
-      deployment = undefined;
-      deploymentRuntimeGeneration = undefined;
-      return false;
-    }
-    const workers = await resolvedWorkers();
-    if (workers.some(worker => typeof worker.source === "function")) return false;
-    for (const worker of workers) {
-      if (!worker.entry || typeof worker.source === "string" || typeof worker.source === "function") {
-        continue;
-      }
-      if (!usesViteModuleRunner(worker)) {
-        deployment = undefined;
-        deploymentRuntimeGeneration = undefined;
-        return false;
-      }
-      const response = await runtime.fetch(
-        worker.runtimeName,
-        new Request(`http://${worker.runtimeName}.dd.local${DD_VITE_MODULE_INVALIDATE_PATH}`, {
-          method: "POST",
-          headers: {
-            [DD_VITE_MODULE_HEADER]: moduleRunnerToken,
-          },
-        }),
-      );
-      if (!response.ok) {
-        deployment = undefined;
-        deploymentRuntimeGeneration = undefined;
-        throw new Error(
-          `ddVitePlugin failed to invalidate dev module cache for ${worker.runtimeName}: ` +
-            `${response.status} ${await response.text()}`,
-        );
-      }
-    }
-    return true;
-  }
-
-  function usesViteModuleRunner(worker, sourceOptions = {}) {
-    if (sourceOptions.allowDevModuleRunner === false || viteCommand !== "serve" || !devServer || !viteDevServerActualUrl(devServer)) {
-      return false;
-    }
-    if (!worker.entry || typeof worker.source === "string" || typeof worker.source === "function") {
-      return false;
-    }
-    return !(framework && worker.role === "entry" && framework.name === REACT_ROUTER_RSC_FRAMEWORK);
   }
 
   function registeredWorkerEnvironmentOptions(workers, baseOutDir) {
@@ -647,8 +555,7 @@ export function ddVitePlugin(options = {}) {
   }
 
   function splitPrivateChunks(worker) {
-    return viteCommand === "build" && worker?.role === "entry" && deploymentConfig.enabled &&
-      (deploymentConfig.runtime ?? worker.config.runtime) === "scriptw";
+    return viteCommand === "build" && worker?.role === "entry" && deploymentConfig.enabled;
   }
 
   function workerBuildEnvironmentOptions(worker, baseOutDir) {
@@ -942,11 +849,9 @@ export function ddVitePlugin(options = {}) {
       }
     },
     configureServer(viteServer) {
-      devServer = viteServer;
       runtimeClosed = false;
       deployment = undefined;
       deploymentRuntimeGeneration = undefined;
-      deploymentModuleRunnerMode = undefined;
       const closeServer = viteServer.close.bind(viteServer);
       const restartServer = viteServer.restart.bind(viteServer);
       let closing;
@@ -970,9 +875,6 @@ export function ddVitePlugin(options = {}) {
           restarting = undefined;
         }
       })();
-      installViteModuleMiddleware(viteServer, {
-        token: moduleRunnerToken,
-      });
       if (options.middleware === false) {
         return;
       }
@@ -1615,143 +1517,6 @@ async function fileExists(path) {
   }
 }
 
-function viteModuleRunnerWorkerSource(viteServer, entry, options) {
-  const root = resolve(options.root ?? viteServer.config.root);
-  patchViteResolvedUrls(viteServer);
-  const endpointBase = viteDevServerActualUrl(viteServer) ?? viteDevServerUrlCandidates(viteServer)[0] ?? "http://127.0.0.1:5173/";
-  const payload = {
-    entryEnvironment: options.environmentName,
-    entryId: viteRequestForFile(entry, root),
-    moduleEndpoint: new URL(DD_VITE_MODULE_ENDPOINT_PATH, endpointBase).href,
-    invalidatePath: DD_VITE_MODULE_INVALIDATE_PATH,
-    devFetchOrigins: viteDevServerOrigins(viteServer),
-    token: options.token,
-  };
-  return `${VITE_MODULE_RUNNER_WORKER_BOOTSTRAP}
-const __ddViteConfig = ${JSON.stringify(payload)};
-const __ddViteEntry = await __ddViteImportDev(__ddViteConfig);
-export default __ddViteEntry;
-`;
-}
-
-function installViteModuleMiddleware(viteServer, options) {
-  viteServer.middlewares.use(DD_VITE_MODULE_ENDPOINT_PATH, async (req, res, next) => {
-    try {
-      if ((req.method ?? "GET").toUpperCase() !== "POST") {
-        res.statusCode = 405;
-        res.end("method not allowed");
-        return;
-      }
-      if (headerValue(req.headers[DD_VITE_MODULE_HEADER]) !== options.token) {
-        res.statusCode = 403;
-        res.end("forbidden");
-        return;
-      }
-      const body = await readJson(req);
-      const environmentName = nonEmptyString(body.environmentName);
-      const id = nonEmptyString(body.id);
-      const importer = nonEmptyString(body.importer);
-      if (!environmentName || !id) {
-        res.statusCode = 400;
-        res.end("environmentName and id are required");
-        return;
-      }
-      const environment = viteServer.environments[environmentName];
-      if (!environment) {
-        res.statusCode = 404;
-        res.end(`unknown Vite environment ${environmentName}`);
-        return;
-      }
-      await environment.depsOptimizer?.init?.();
-      let fetched;
-      try {
-        fetched = await fetchViteModule(environment, id, importer);
-      } catch (error) {
-        error.message = `ddVitePlugin failed to fetch ${JSON.stringify(id)} in Vite environment "${environmentName}"` +
-          (importer ? ` imported from ${JSON.stringify(importer)}` : "") +
-          `: ${error.message}`;
-        throw error;
-      }
-      const record = createViteRunnerRecord(environmentName, id, fetched, environment, viteServer);
-      if (record.externalize && !isSupportedViteRunnerExternal(record.externalize)) {
-        throw new Error(
-          `ddVitePlugin cannot run external module ${record.externalize} in the dd runtime` +
-            ` while loading ${JSON.stringify(record.id)}` +
-            (importer ? ` imported from ${JSON.stringify(importer)}` : "") +
-            ". " +
-            "Make sure the dd Vite environment uses resolve.noExternal/optimizeDeps so dependencies are transformed.",
-        );
-      }
-      res.statusCode = 200;
-      res.setHeader("content-type", "application/json; charset=utf-8");
-      res.end(JSON.stringify(record));
-    } catch (error) {
-      next(error);
-    }
-  });
-}
-
-async function fetchViteModule(environment, id, importer) {
-  const options = { inlineSourceMap: false };
-  if (typeof environment.fetchModule === "function") {
-    return environment.fetchModule(id, importer, options);
-  }
-  return fetchModule(environment, id, importer, options);
-}
-
-function createViteRunnerRecord(environmentName, requestedId, fetched, environment, viteServer) {
-  const id = fetched.id ?? fetched.externalize ?? requestedId;
-  const key = viteRunnerKey(environmentName, id);
-  return {
-    key,
-    environmentName,
-    requestedId,
-    id,
-    url: fetched.url ?? requestedId,
-    file: fetched.file,
-    code: rewriteViteRunnerCode(fetched.code, viteServer, id),
-    externalize: fetched.externalize,
-    type: fetched.type,
-    importMetaEnv: viteRunnerImportMetaEnv(environment),
-  };
-}
-
-function rewriteViteRunnerCode(code, viteServer, id) {
-  let rewritten = rewriteViteDevServerUrls(code, viteServer);
-  if (String(id).includes("virtual:vite-rsc/css?")) {
-    rewritten = rewriteViteRscCssVirtualModule(rewritten);
-  }
-  return rewritten;
-}
-
-function rewriteViteRscCssVirtualModule(code) {
-  if (!code?.includes("virtual:vite-rsc/remove-duplicate-server-css")) {
-    return code;
-  }
-  const importPattern =
-    /const\s+(__vite_ssr_import_\d+__)\s*=\s*await\s+__vite_ssr_import__\("\/@id\/__x00__virtual:vite-rsc\/remove-duplicate-server-css"[^;]*;\n*/;
-  const match = code.match(importPattern);
-  if (!match) {
-    return code;
-  }
-  return code
-    .replace(importPattern, "")
-    .split(`(0,${match[1]}.default)`)
-    .join("undefined");
-}
-
-function viteRunnerImportMetaEnv(environment) {
-  const config = environment.config;
-  return {
-    ...(config.env ?? {}),
-    BASE_URL: config.base ?? "/",
-    MODE: config.mode,
-    DEV: !config.isProduction,
-    PROD: Boolean(config.isProduction),
-    SSR: true,
-  };
-}
-
 function workerRuntimeDefines(nodeEnv) {
   return {
     "process.env.NODE_ENV": JSON.stringify(nodeEnv),
@@ -1766,436 +1531,3 @@ function workerRuntimeGlobalsBanner(nodeEnv) {
     "globalThis.process.emit ??= function () { return false; };",
   ].join("\n");
 }
-
-function isSupportedViteRunnerExternal(value) {
-  const external = String(value);
-  return external.startsWith("data:") || external === "node:module";
-}
-
-function viteRunnerKey(environmentName, id) {
-  return `${environmentName}\0${id}`;
-}
-
-const VITE_MODULE_RUNNER_WORKER_BOOTSTRAP = `
-const __ddViteAsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-
-async function __ddViteImportDev(config) {
-  const records = new Map();
-  const aliases = new Map();
-  const pending = new Map();
-  const cache = new Map();
-  const devFetchOrigins = new Set(config.devFetchOrigins ?? []);
-  const token = String(config.token ?? "");
-  const moduleEndpoint = String(config.moduleEndpoint);
-  const nodeModuleShim = Object.freeze({
-    createRequire(url) {
-      const require = (id) => {
-        throw new Error("createRequire(" + url + ") cannot load " + id + " in the dd Vite dev runner");
-      };
-      require.resolve = require;
-      return require;
-    },
-  });
-  const emptyVirtualKey = "__dd_vite_empty_virtual_module__";
-  const emptyCssVirtualKey = "__dd_vite_empty_css_virtual_module__";
-  installInternalRecords(config.entryEnvironment, {});
-  const nodeEnv = "development";
-  globalThis.process ??= { env: {} };
-  globalThis.process.env ??= {};
-  globalThis.process.env.NODE_ENV ??= nodeEnv;
-  if (typeof globalThis.TextEncoderStream === "undefined") {
-    globalThis.TextEncoderStream = class TextEncoderStream {
-      constructor() {
-        const encoder = new TextEncoder();
-        const transform = new TransformStream({
-          transform(chunk, controller) {
-            controller.enqueue(encoder.encode(String(chunk)));
-          },
-        });
-        this.readable = transform.readable;
-        this.writable = transform.writable;
-      }
-    };
-  }
-  if (typeof globalThis.TextDecoderStream === "undefined") {
-    globalThis.TextDecoderStream = class TextDecoderStream {
-      constructor(label = "utf-8", options = {}) {
-        const decoder = new TextDecoder(label, options);
-        const transform = new TransformStream({
-          transform(chunk, controller) {
-            controller.enqueue(decoder.decode(chunk, { stream: true }));
-          },
-          flush(controller) {
-            const tail = decoder.decode();
-            if (tail) controller.enqueue(tail);
-          },
-        });
-        this.readable = transform.readable;
-        this.writable = transform.writable;
-      }
-    };
-  }
-  function installDevFetchBridge() {
-    const rawHostFetch = globalThis.__dd_raw_host_fetch;
-    if (devFetchOrigins.size === 0 || !rawHostFetch || globalThis.fetch?.__ddViteDevFetchBridge) {
-      return;
-    }
-    const policyFetch = globalThis.fetch;
-    const bridge = (input, init) => {
-      try {
-        const url = new URL(input instanceof Request ? input.url : String(input));
-        if (devFetchOrigins.has(url.origin)) {
-          return rawHostFetch(input, init);
-        }
-      } catch {}
-      return policyFetch(input, init);
-    };
-    Object.defineProperty(bridge, "__ddViteDevFetchBridge", { value: true });
-    globalThis.fetch = bridge;
-  }
-
-  function installInternalRecords(environmentName, importMetaEnv) {
-    records.set(emptyVirtualKey, {
-      key: emptyVirtualKey,
-      environmentName,
-      id: emptyVirtualKey,
-      url: emptyVirtualKey,
-      code: "",
-      importMetaEnv,
-    });
-    records.set(emptyCssVirtualKey, {
-      key: emptyCssVirtualKey,
-      environmentName,
-      id: emptyCssVirtualKey,
-      url: emptyCssVirtualKey,
-      code: "__vite_ssr_exportName__(\\"default\\", () => []);",
-      importMetaEnv,
-    });
-  }
-
-  function clean(id) {
-    const value = String(id);
-    const index = value.search(/[?#]/);
-    return index === -1 ? value : value.slice(0, index);
-  }
-
-  function normalizePath(path) {
-    const absolute = path.startsWith("/");
-    const parts = path.split("/");
-    const out = [];
-    for (const part of parts) {
-      if (!part || part === ".") continue;
-      if (part === "..") out.pop();
-      else out.push(part);
-    }
-    return (absolute ? "/" : "") + out.join("/");
-  }
-
-  function dirname(path) {
-    const cleaned = clean(path);
-    const index = cleaned.lastIndexOf("/");
-    return index === -1 ? "" : cleaned.slice(0, index);
-  }
-
-  function resolveRelative(base, specifier) {
-    if (!specifier.startsWith("./") && !specifier.startsWith("../")) {
-      return specifier;
-    }
-    return normalizePath(dirname(base) + "/" + specifier);
-  }
-
-  function addAliases(record, importer, requestedId) {
-    const values = [
-      record.id,
-      record.url,
-      record.file,
-      record.requestedId,
-      requestedId,
-      clean(record.id),
-      clean(record.url),
-      clean(record.file),
-      clean(record.requestedId),
-      clean(requestedId),
-    ];
-    for (const value of values) {
-      if (value) {
-        aliases.set(record.environmentName + "\\0" + value + "\\0" + (importer ?? ""), record.key);
-        aliases.set(record.environmentName + "\\0" + value, record.key);
-      }
-    }
-  }
-
-  function fallbackRecord(environmentName, id) {
-    if (String(id).includes("virtual:vite-rsc/css?")) {
-      return records.get(emptyCssVirtualKey);
-    }
-    if (String(id).includes("virtual:vite-rsc/reference-validation?")) {
-      return records.get(emptyVirtualKey);
-    }
-    return undefined;
-  }
-
-  async function fetchRecord(environmentName, id, importerRecord) {
-    const importer = importerRecord?.file || importerRecord?.id || importerRecord?.url;
-    const raw = String(id);
-    const aliasKey = environmentName + "\\0" + raw + "\\0" + (importer ?? "");
-    const alias = aliases.get(aliasKey) ?? aliases.get(environmentName + "\\0" + raw);
-    if (alias && records.has(alias)) {
-      return records.get(alias);
-    }
-    const fallback = fallbackRecord(environmentName, raw);
-    if (fallback) {
-      return fallback;
-    }
-    const pendingKey = aliasKey;
-    if (pending.has(pendingKey)) {
-      return pending.get(pendingKey);
-    }
-    const promise = (async () => {
-      const response = await hostFetch(moduleEndpoint, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-dd-vite-module-token": token,
-        },
-        body: JSON.stringify({ environmentName, id: raw, importer }),
-      });
-      if (!response.ok) {
-        throw new Error("dd Vite dev runner failed to fetch " + raw + ": " + response.status + " " + await response.text());
-      }
-      const record = await response.json();
-      records.set(record.key, record);
-      addAliases(record, importer, raw);
-      installInternalRecords(record.environmentName, record.importMetaEnv ?? {});
-      return record;
-    })();
-    pending.set(pendingKey, promise);
-    try {
-      return await promise;
-    } finally {
-      pending.delete(pendingKey);
-    }
-  }
-
-  function hostFetch(input, init) {
-    const rawHostFetch = globalThis.__dd_raw_host_fetch ?? globalThis.fetch;
-    return rawHostFetch(input, init);
-  }
-
-  function resolveKey(environmentName, id, importerRecord) {
-    const importer = importerRecord?.file || importerRecord?.id || importerRecord?.url;
-    const raw = String(id);
-    const alias = aliases.get(environmentName + "\\0" + raw + "\\0" + (importer ?? "")) ??
-      aliases.get(environmentName + "\\0" + raw);
-    if (alias && records.has(alias)) {
-      return alias;
-    }
-    const resolved = importerRecord ? resolveRelative(importerRecord.url || importerRecord.id, raw) : raw;
-    const resolvedAlias = aliases.get(environmentName + "\\0" + resolved + "\\0" + (importer ?? "")) ??
-      aliases.get(environmentName + "\\0" + resolved);
-    if (resolvedAlias && records.has(resolvedAlias)) {
-      return resolvedAlias;
-    }
-    const fallback = fallbackRecord(environmentName, raw);
-    if (fallback) {
-      return fallback.key;
-    }
-    return undefined;
-  }
-
-  async function load(environmentName, id, importerRecord) {
-    let key = resolveKey(environmentName, id, importerRecord);
-    let record = key ? records.get(key) : undefined;
-    if (!record) {
-      record = await fetchRecord(environmentName, id, importerRecord);
-      key = record.key;
-    }
-    if (record.externalize) {
-      if (record.externalize === "node:module") {
-        return nodeModuleShim;
-      }
-      return import(record.externalize);
-    }
-
-    const cached = cache.get(key);
-    if (cached?.evaluated) {
-      return cached.exports;
-    }
-    if (cached?.promise) {
-      return cached.executing ? cached.exports : cached.promise;
-    }
-
-    const exports = Object.create(null);
-    Object.defineProperty(exports, Symbol.toStringTag, {
-      value: "Module",
-      enumerable: false,
-      configurable: false,
-    });
-
-    const state = { exports, evaluated: false, executing: true, promise: undefined };
-    cache.set(key, state);
-
-    const request = (specifier) => load(record.environmentName, String(specifier), record);
-    const dynamicRequest = (specifier) => load(record.environmentName, String(specifier), record);
-    const exportAll = (sourceModule) => {
-      if (
-        sourceModule == null ||
-        exports === sourceModule ||
-        typeof sourceModule !== "object" && typeof sourceModule !== "function"
-      ) {
-        return;
-      }
-      for (const name of Object.keys(sourceModule)) {
-        if (name === "default" || name === "__esModule" || name in exports) continue;
-        Object.defineProperty(exports, name, {
-          enumerable: true,
-          configurable: true,
-          get: () => sourceModule[name],
-        });
-      }
-    };
-    const exportName = (name, getter) => {
-      Object.defineProperty(exports, name, {
-        enumerable: true,
-        configurable: true,
-        get: getter,
-      });
-    };
-
-    globalThis.__VITE_ENVIRONMENT_RUNNER_IMPORT__ = (targetEnvironmentName, targetId) =>
-      load(String(targetEnvironmentName), String(targetId), undefined);
-
-    const meta = {
-      url: record.url || record.id,
-      env: { ...(record.importMetaEnv || {}) },
-      dirname: dirname(record.file || record.id),
-      filename: record.file || record.id,
-      resolve(specifier) {
-        return specifier;
-      },
-      glob() {
-        throw new Error("import.meta.glob is not available in the dd Vite dev runner");
-      },
-    };
-
-    state.promise = (async () => {
-      try {
-        await new __ddViteAsyncFunction(
-          "__vite_ssr_exports__",
-          "__vite_ssr_import_meta__",
-          "__vite_ssr_import__",
-          "__vite_ssr_dynamic_import__",
-          "__vite_ssr_exportAll__",
-          "__vite_ssr_exportName__",
-          "\\"use strict\\";\\n" + record.code,
-        )(exports, meta, request, dynamicRequest, exportAll, exportName);
-        Object.seal(exports);
-        state.evaluated = true;
-        return exports;
-      } finally {
-        state.executing = false;
-      }
-    })();
-
-    return state.promise;
-  }
-
-  installDevFetchBridge();
-
-  let activeWorker;
-  let activationPromise;
-
-  async function activateWorker() {
-    const entry = await load(config.entryEnvironment, config.entryId, undefined);
-    const worker = entry.default ?? entry;
-    if (!worker || typeof worker.fetch !== "function") {
-      throw new Error("dd Vite module runner entry did not export a Worker fetch handler");
-    }
-    activeWorker = worker;
-    return worker;
-  }
-
-  function ensureActivated() {
-    if (activeWorker !== undefined) {
-      return Promise.resolve(activeWorker);
-    }
-    if (activationPromise === undefined) {
-      activationPromise = activateWorker().finally(() => {
-        activationPromise = undefined;
-      });
-    }
-    return activationPromise;
-  }
-
-  async function invalidateModules() {
-    records.clear();
-    aliases.clear();
-    cache.clear();
-    activeWorker = undefined;
-    activationPromise = undefined;
-    await ensureActivated();
-  }
-
-  function isInvalidateRequest(request) {
-    if (!(request instanceof Request)) {
-      return false;
-    }
-    if (request.headers.get("x-dd-vite-module-token") !== token) {
-      return false;
-    }
-    try {
-      return new URL(request.url).pathname === config.invalidatePath;
-    } catch {
-      return false;
-    }
-  }
-
-  return new Proxy({}, {
-    get(_target, property) {
-      if (property === "fetch") {
-        return async (request, ...args) => {
-          installDevFetchBridge();
-          if (isInvalidateRequest(request)) {
-            await invalidateModules();
-            return new Response(null, { status: 204 });
-          }
-          const worker = await ensureActivated();
-          return worker.fetch(request, ...args);
-        };
-      }
-      if (property === "wake") {
-        if (activeWorker !== undefined && typeof activeWorker.wake !== "function") {
-          return undefined;
-        }
-        return async (...args) => {
-          installDevFetchBridge();
-          const worker = await ensureActivated();
-          if (typeof worker.wake !== "function") {
-            throw new Error("worker does not define wake(event, env)");
-          }
-          return worker.wake(...args);
-        };
-      }
-      const value = activeWorker?.[property];
-      return typeof value === "function" ? value.bind(activeWorker) : value;
-    },
-    has(_target, property) {
-      return property === "fetch"
-        || (property === "wake" && (activeWorker === undefined || typeof activeWorker.wake === "function"))
-        || property in (activeWorker ?? {});
-    },
-    ownKeys() {
-      return Reflect.ownKeys(activeWorker ?? {});
-    },
-    getOwnPropertyDescriptor(_target, property) {
-      if (property === "fetch" || property in (activeWorker ?? {})) {
-        return {
-          configurable: true,
-          enumerable: true,
-          value: this.get(_target, property),
-        };
-      }
-    },
-  });
-}
-`;

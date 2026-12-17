@@ -3,6 +3,8 @@
 import std;
 import dictionary;
 import dd_common;
+import platform.tcp;
+import dd_http;
 import os;
 import wtime.types.error;
 import wtime.types.features;
@@ -194,17 +196,81 @@ fn scriptw_rebuild(worker: i64, err: u8[>..]&) -> bool {
         g_rt.str_buf[w.modules_off..w.modules_off + w.modules_len], err);
 }
 
+// In development the synchronous driver owns the socket while a worker
+// runs. Pull one upload chunk per suspension, retaining any pipelined bytes.
+fn dev_read_chunk(out: u8[>..]&) -> bool {
+    if !g_rt.dev_upload { return true; }
+    var poll = tcp::PollSet {};
+    tcp::watch(poll, g_rt.dev_socket, false);
+    var buf: u8[16384] = [0; 16384];
+    loop {
+        var used: i64 = 0;
+        let prefix: i64 = if g_rt.dev_received > 0 { 2 } else { 0 };
+        var rc: i64 = 0;
+        if g_rt.dev_input.len >= prefix {
+            if prefix > 0 && g_rt.dev_input[..2] != "\r\n" { return false; }
+            rc = http_decode_chunk_step(g_rt.dev_input[prefix..], out, used);
+            used += prefix;
+        }
+        if rc < 0 { return false; }
+        if rc > 0 {
+            g_rt.dev_received += out.len;
+            if g_rt.dev_received > 67108864 { return false; }
+            let left = g_rt.dev_input.len - used;
+            for i in left { g_rt.dev_input[i] = g_rt.dev_input[used + i]; }
+            g_rt.dev_input.resize(left, 0);
+            if rc == 2 { g_rt.dev_upload = false; }
+            return true;
+        }
+        if g_rt.dev_input.len > 67109888 || tcp::wait(poll, 30000) <= 0 { return false; }
+        let n = tcp::read(g_rt.dev_socket, buf[..]);
+        if n <= 0 { return false; }
+        g_rt.dev_input.append(buf[..n]);
+    }
+    return false;
+}
+
+fn dev_send_chunk(op: i64, data: const u8[:]) -> bool {
+    var wire: u8[>..] = [];
+    if op == SCRIPTW_STREAM_START {
+        var status: i64 = 0;
+        var headers: u8[>..] = [];
+        if scriptw_response_headers(data, status, headers, false) != data.len { return false; }
+        http_write_chunked_head(status, headers[..], g_rt.dev_keep, wire);
+        g_rt.dev_streaming = true;
+    } else if data.len > 0 { http_write_chunk(data, wire); }
+    var sent: i64 = 0;
+    while sent < wire.len {
+        let n = tcp::write(g_rt.dev_socket, wire[sent..]);
+        if n < 0 { return false; }
+        if n == 0 {
+            var poll = tcp::PollSet {};
+            tcp::watch_write(poll, g_rt.dev_socket);
+            if tcp::wait(poll, 30000) <= 0 { return false; }
+        }
+        sent += n;
+    }
+    return true;
+}
+
 // The guest suspends for host operations. Keep binding authorization and
 // storage in Goose, and never retry a request after it may have written KV.
-fn scriptw_run(module_key: i64, worker: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
+fn no_service(idx: i64, binding: const u8[:], input: const u8[:], out: u8[>..]&) -> bool {
+    return false;
+}
+
+fn scriptw_run<Service>(lane: i64, module_key: i64, worker: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
     var arg: u8[>..] = [];
     var key: u8[>..] = [];
     var value: u8[>..] = [];
     var reply: u8[>..] = [];
-    var op = dd_scriptw_step(module_key, request, 0, arg, key, value);
+    let warm = worker >= 0;
+    var delay_ms: i64 = 0;
+    var streamed: u8[>..] = [];
+    var op = dd_scriptw_step(lane, module_key, request, 0, warm, arg, key, value);
     if op == SCRIPTW_COLD && worker >= 0 {
         if !scriptw_rebuild(worker, err) { return false; }
-        op = dd_scriptw_step(module_key, request, 0, arg, key, value);
+        op = dd_scriptw_step(lane, module_key, request, 0, warm, arg, key, value);
     }
     var expected: i64 = -1;
     var read_only = false;
@@ -212,7 +278,23 @@ fn scriptw_run(module_key: i64, worker: i64, request: const u8[:], out: u8[>..]&
     while op >= 0 {
         reply.clear();
         var rc: i32 = -3;
-        if op == 4 && rt_scriptw_bound(worker, arg[..], true) {
+        if op == 0 && worker >= 0 && arg.len == 4 {
+            let delay: i64 = get_u32_le(arg[..], 0);
+            delay_ms += delay;
+            if delay_ms <= 30000 { sleep_ms(delay); rc = 0; }
+        } else if op == 16 && lane != SYNC_LANE && g_rt.dev_socket >= 0 {
+            if dev_read_chunk(reply) { rc = 0; }
+        } else if (op == SCRIPTW_STREAM_START || op == SCRIPTW_STREAM_CHUNK) && lane != SYNC_LANE && g_rt.dev_socket >= 0 {
+            if dev_send_chunk(op, arg[..]) { rc = 0; }
+        } else if op == SCRIPTW_STREAM_START && worker >= 0 {
+            rc = 0;
+        } else if op == SCRIPTW_STREAM_CHUNK && worker >= 0 && streamed.len + arg.len <= 67108864 {
+            streamed.append(arg[..]);
+            rc = 0;
+        } else if op >= 9 && worker >= 0 && expected < 0 {
+            if op == 15 && Service(worker, arg[..], key[..], reply) { rc = 0; }
+            else if rt_web_call(worker, op, arg[..], key[..], value[..], reply) { rc = 0; }
+        } else if op == 4 && rt_scriptw_bound(worker, arg[..], true) {
             let w = g_rt.workers[worker];
             var id: u8[>..] = [];
             put_bytes_u32(id, arg[..]);
@@ -235,7 +317,7 @@ fn scriptw_run(module_key: i64, worker: i64, request: const u8[:], out: u8[>..]&
         arg.clear();
         key.clear();
         value.clear();
-        op = dd_scriptw_step(0, reply[..], rc, arg, key, value);
+        op = dd_scriptw_step(lane, 0, reply[..], rc, warm, arg, key, value);
     }
     if worker >= 0 {
         if key.len > 0 { rt_record_console("log", key[..]); }
@@ -243,5 +325,6 @@ fn scriptw_run(module_key: i64, worker: i64, request: const u8[:], out: u8[>..]&
     }
     if op != -2 { err.append(arg[..]); return false; }
     out.append(arg[..]);
+    out.append(streamed[..]);
     return true;
 }

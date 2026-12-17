@@ -54,7 +54,7 @@ fn scriptw_emit(source: const u8[:], bindings: const u8[:], modules: const u8[:]
     var memory = false;
     while pos < bindings.len {
         if bindings.len - pos < 5 { return false; }
-        model.dd_memory.push(bindings[pos] == 1);
+        model.dd_kind.push(bindings[pos]);
         if bindings[pos] == 1 { memory = true; }
         pos += 1;
         let n: i64 = get_u32_le(bindings, pos);
@@ -69,8 +69,9 @@ fn scriptw_emit(source: const u8[:], bindings: const u8[:], modules: const u8[:]
     model.src.append(READABLE_JS);
     model.src.append(PLATFORM_JS);
     model.src.append(embed_file("dd_scriptw_body.js"));
+    model.src.append(STRUCTURED_JS);
+    model.src.append(embed_file("dd_scriptw_platform.js"));
     if memory {
-        model.src.append(STRUCTURED_JS);
         model.src.append(MEMORY_JS);
     }
     model.src.push('\n');
@@ -158,7 +159,6 @@ fn scriptw_install(key: i64, id: const u8[:], data: const u8[:], required: bool,
     if ARTIFACT_HEADER+n < end {
         native = dd_guest_open(0,tag,data[ARTIFACT_HEADER+n..end],0,1);
         // Retry an incompatible disk image through the compiler once.
-        // On a fresh build, preserve the normal interpreter fallback.
         if native == 0 && !fresh { return false; }
     }
     if native == 0 && required { return false; }
@@ -174,13 +174,11 @@ fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], modules
 }
 
 fn scriptw_load_artifact(key: i64, source: const u8[:], bindings: const u8[:], modules: const u8[:], err: u8[>..]&) -> bool {
-    var mode: u8[>..] = [];
-    let _mode = env("DD_SCRIPTW_NATIVE",mode);
-    let required = mode[..] == "required";
+    let required = dd_guest_enabled();
     var request: u8[>..] = [];
     request.resize(64,0);
     dd_artifact_id(request[..]);
-    request.push(if mode[..] == "0" { 0 } else { 1 });
+    request.push(if required { 1 } else { 0 });
     put_bytes_u32(request,bindings);
     put_bytes_u32(request,modules);
     request.append(source);

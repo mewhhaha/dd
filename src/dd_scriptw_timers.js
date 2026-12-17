@@ -17,6 +17,13 @@
       if (timers[i].id === id) { timers.splice(i, 1); return; }
     }
   };
+  G.setInterval = function (callback, delay, ...args) {
+    const id = G.setTimeout(callback, delay, ...args);
+    timers[timers.length - 1].interval = Math.max(1, Number(delay) | 0);
+    return id;
+  };
+  G.clearInterval = G.clearTimeout;
+  G.queueMicrotask = callback => Promise.resolve().then(callback);
   G.__dd_runTimer = function () {
     if (timers.length === 0) return false;
     let first = 0;
@@ -27,6 +34,10 @@
     timers.splice(first, 1);
     const delay = timer.due - Date.now();
     if (delay > 0) G.__dd_delay(delay);
+    if (timer.interval) {
+      timer.due = Date.now() + timer.interval;
+      timers.push(timer);
+    }
     const callback = timer.callback;
     const previous = context();
     context(timer.context);

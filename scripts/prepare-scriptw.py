@@ -8,12 +8,24 @@ import tarfile
 from pathlib import Path
 
 
-def main(archive, revision):
+def main(archive, revision, wtime):
     source = Path("src")
     adapters = source / "scriptw"
     stage = Path("out") / f"scriptw-{revision}"
     compiler = stage / "scriptw"
-    compiler.mkdir(parents=True, exist_ok=True)
+    # Rebuild staging so removed sources cannot survive a dependency update.
+    if stage.exists():
+        shutil.rmtree(stage)
+    compiler.mkdir(parents=True)
+    runtime = stage / "wtime"
+    for package in ("types", "runtime", "decode", "validate"):
+        (runtime / package).mkdir(parents=True)
+        for path in (Path(wtime) / package).glob("*.goose"):
+            code = re.sub(r"^import (types|runtime|decode|validate)\.", r"import wtime.\1.",
+                          path.read_text(), flags=re.MULTILINE)
+            (runtime / package / path.name).write_text(code)
+    subprocess.run(["git", "apply", f"--directory={runtime}", source / "wtime/upstream.patch"], check=True)
+
     # Keep the linker, replacing its filesystem loader with the deployment manifest.
     prefix = f"scriptw-{revision}/"
     sources = []
@@ -38,14 +50,14 @@ def main(archive, revision):
     for path in sources:
         # The CLI puts everything in one namespace. Isolate that namespace
         # and qualify local imports without changing stdlib import paths.
-        code = re.sub(r"^import (?!std;|binary;|json;)(\w+);", r"import scriptw.\1;",
+        code = re.sub(r"^import (?!std;|binary;|json;|os;)(\w+);", r"import scriptw.\1;",
                       path.read_text(), flags=re.MULTILINE)
         path.write_text("namespace sw;\n" + code)
 
     for path in adapters.glob("*.goose"):
         shutil.copyfile(path, compiler / path.name)
     for path in source.iterdir():
-        if path.name == "scriptw":
+        if path.name in {"scriptw", "wtime"}:
             continue
         link = stage / path.name
         if link.is_symlink():

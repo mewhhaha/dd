@@ -1,4 +1,4 @@
-// Shared by the JavaScript VM and Scriptw. The caller supplies its byte
+// Compiled into the worker with Scriptw. The adapter supplies byte
 // conversion primitives after installing its own typed array constructors.
 globalThis.__dd_installPlatform = function (G, $, utf8Encode) {
   "use strict";
@@ -292,6 +292,7 @@ globalThis.__dd_installPlatform = function (G, $, utf8Encode) {
     }
     static timeout(ms) {
       const s = new AbortSignal();
+      s._deadline = Date.now() + Math.max(0, Number(ms) | 0);
       setTimeout(() => s._trigger(new DOMException("The operation was aborted due to timeout", "TimeoutError")), ms);
       return s;
     }

@@ -431,17 +431,10 @@ export async function bundleWorkerEntry(entry, options = {}) {
 
 function runtimeCommand(options) {
   const args = ["--stdio"];
-  for (const name of ["inspect", "allowCodeGeneration", "wtimeMaxBlocksPerFn", "wtimeMaxIrValsPerFn", "wtimeMaxValPoolPerFn"]) {
+  for (const name of ["inspect", "maxCallStackDepth", "allowCodeGeneration", "wtimeMaxBlocksPerFn", "wtimeMaxIrValsPerFn", "wtimeMaxValPoolPerFn"]) {
     if (options[name] !== undefined) {
-      throw new TypeError(`Unsupported dd runtime option ${name}. The default JS VM supports maxCallStackDepth (16–2000).`);
+      throw new TypeError(`Unsupported dd runtime option ${name}.`);
     }
-  }
-  const depth = options.maxCallStackDepth;
-  if (depth !== undefined) {
-    if (!Number.isInteger(depth) || depth < 16 || depth > 2000) {
-      throw new TypeError("dd runtime option maxCallStackDepth must be an integer from 16 to 2000");
-    }
-    args.push(`--max-call-stack-depth=${depth}`);
   }
   if (options.binary) {
     return { command: options.binary, args, cwd: options.cwd ?? process.cwd() };

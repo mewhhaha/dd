@@ -1,5 +1,4 @@
-// HTTP transfers run on a bounded pool. Only the event loop touches ES
-// objects. Each completion returns to the realm that submitted the request.
+// HTTP transfers run on a bounded pool. Each completion returns to the lane that submitted the request.
 import std;
 import os;
 import json;
@@ -14,7 +13,7 @@ extern fn http_close() = "http_close";
 
 const OUTBOUND_LIMIT: i64 = 16;
 struct TransferSlot {
-    realm: i64 = 0,
+    lane: i64 = 0,
     id: i64 = 0,
 }
 var transfer_slots: TransferSlot[OUTBOUND_LIMIT] = [TransferSlot {}; OUTBOUND_LIMIT];
@@ -132,7 +131,7 @@ thread_fn transfer_worker() {
     }
 }
 
-fn submit_transfer(realm: i64, rules: const u8[:], pay: const u8[:]) -> i64 {
+fn submit_transfer(lane: i64, rules: const u8[:], pay: const u8[:]) -> i64 {
     if transfer_count >= OUTBOUND_LIMIT { return 0; }
     if transfer_threads.len == 0 {
         qlimit<Transfer>(OUTBOUND_LIMIT);
@@ -147,14 +146,14 @@ fn submit_transfer(realm: i64, rules: const u8[:], pay: const u8[:]) -> i64 {
     task.bytes.append(pay);
     if !qput(task) { return 0; }
     transfer_seq += 1;
-    transfer_slots[slot] = TransferSlot { realm, transfer_seq };
+    transfer_slots[slot] = TransferSlot { lane, transfer_seq };
     transfer_count += 1;
     return transfer_seq;
 }
 
-fn cancel_transfer(realm: i64, id: i64) {
-    for active, slot in transfer_slots {
-        if active.realm == realm && active.id == id {
+fn cancel_transfer(lane: i64) {
+    for slot in OUTBOUND_LIMIT {
+        if transfer_slots[slot].id != 0 && transfer_slots[slot].lane == lane {
             http_cancel_set(slot, 1);
             return;
         }

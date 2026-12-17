@@ -4,45 +4,45 @@
 <rect width="100%" height="100%" rx="14" fill="#F7F9FD"/>
 <g font-family="Arial, Helvetica, sans-serif" fill="#14233D">
 <text x="24" y="37" text-anchor="start" font-size="23" font-weight="700">Warm request latency (ms)</text>
-<rect x="662" y="22" width="16" height="16" rx="4" fill="#176BFF"/>
-<text x="686" y="36" text-anchor="start" font-size="17" font-weight="700">dd</text>
-<rect x="742" y="22" width="16" height="16" rx="4" fill="#FF663D"/>
-<text x="766" y="36" text-anchor="start" font-size="17" font-weight="700">workerd</text>
+<rect x="646" y="22" width="16" height="16" rx="4" fill="#176BFF"/>
+<text x="670" y="36" text-anchor="start" font-size="17" font-weight="700">dd</text>
+<rect x="748" y="22" width="16" height="16" rx="4" fill="#FF663D"/>
+<text x="772" y="36" text-anchor="start" font-size="17" font-weight="700">workerd</text>
 <text x="206" y="69" text-anchor="middle" font-size="14" font-weight="400">0</text>
 <path d="M206 78V368" stroke="#D8E1EF"/>
-<text x="322" y="69" text-anchor="middle" font-size="14" font-weight="400">1</text>
+<text x="322" y="69" text-anchor="middle" font-size="14" font-weight="400">0.5</text>
 <path d="M322 78V368" stroke="#D8E1EF"/>
-<text x="438" y="69" text-anchor="middle" font-size="14" font-weight="400">2</text>
+<text x="438" y="69" text-anchor="middle" font-size="14" font-weight="400">1</text>
 <path d="M438 78V368" stroke="#D8E1EF"/>
-<text x="554" y="69" text-anchor="middle" font-size="14" font-weight="400">3</text>
+<text x="554" y="69" text-anchor="middle" font-size="14" font-weight="400">1.5</text>
 <path d="M554 78V368" stroke="#D8E1EF"/>
-<text x="670" y="69" text-anchor="middle" font-size="14" font-weight="400">4</text>
+<text x="670" y="69" text-anchor="middle" font-size="14" font-weight="400">2</text>
 <path d="M670 78V368" stroke="#D8E1EF"/>
-<text x="786" y="69" text-anchor="middle" font-size="14" font-weight="400">5</text>
+<text x="786" y="69" text-anchor="middle" font-size="14" font-weight="400">2.5</text>
 <path d="M786 78V368" stroke="#D8E1EF"/>
 <text x="24" y="110" text-anchor="start" font-size="16" font-weight="600">Route a URL</text>
-<rect x="206" y="87" width="41.37" height="15" rx="4" fill="#176BFF"/>
-<text x="256" y="100" text-anchor="start" font-size="16" font-weight="700">0.36</text>
-<rect x="206" y="107" width="32.33" height="15" rx="4" fill="#FF663D"/>
-<text x="247" y="120" text-anchor="start" font-size="16" font-weight="700">0.28</text>
+<rect x="206" y="87" width="42.57" height="15" rx="4" fill="#176BFF"/>
+<text x="258" y="100" text-anchor="start" font-size="16" font-weight="700">0.18</text>
+<rect x="206" y="107" width="41.35" height="15" rx="4" fill="#FF663D"/>
+<text x="256" y="120" text-anchor="start" font-size="16" font-weight="700">0.18</text>
 <text x="24" y="168" text-anchor="start" font-size="16" font-weight="600">Filter 128 JSON rows</text>
-<rect x="206" y="145" width="50.32" height="15" rx="4" fill="#176BFF"/>
-<text x="265" y="158" text-anchor="start" font-size="16" font-weight="700">0.43</text>
-<rect x="206" y="165" width="36.14" height="15" rx="4" fill="#FF663D"/>
-<text x="251" y="178" text-anchor="start" font-size="16" font-weight="700">0.31</text>
+<rect x="206" y="145" width="47.06" height="15" rx="4" fill="#176BFF"/>
+<text x="262" y="158" text-anchor="start" font-size="16" font-weight="700">0.20</text>
+<rect x="206" y="165" width="42.29" height="15" rx="4" fill="#FF663D"/>
+<text x="257" y="178" text-anchor="start" font-size="16" font-weight="700">0.18</text>
 <text x="24" y="226" text-anchor="start" font-size="16" font-weight="600">Read a hot KV key</text>
-<rect x="206" y="203" width="41.1" height="15" rx="4" fill="#176BFF"/>
-<text x="256" y="216" text-anchor="start" font-size="16" font-weight="700">0.35</text>
-<rect x="206" y="223" width="45.41" height="15" rx="4" fill="#FF663D"/>
-<text x="260" y="236" text-anchor="start" font-size="16" font-weight="700">0.39</text>
+<rect x="206" y="203" width="31.96" height="15" rx="4" fill="#176BFF"/>
+<text x="247" y="216" text-anchor="start" font-size="16" font-weight="700">0.14</text>
+<rect x="206" y="223" width="79.21" height="15" rx="4" fill="#FF663D"/>
+<text x="294" y="236" text-anchor="start" font-size="16" font-weight="700">0.34</text>
 <text x="24" y="284" text-anchor="start" font-size="16" font-weight="600">Durable counter</text>
-<rect x="206" y="261" width="246.98" height="15" rx="4" fill="#176BFF"/>
-<text x="462" y="274" text-anchor="start" font-size="16" font-weight="700">2.13</text>
-<rect x="206" y="281" width="207.95" height="15" rx="4" fill="#FF663D"/>
-<text x="423" y="294" text-anchor="start" font-size="16" font-weight="700">1.79</text>
+<rect x="206" y="261" width="292.12" height="15" rx="4" fill="#176BFF"/>
+<text x="507" y="274" text-anchor="start" font-size="16" font-weight="700">1.26</text>
+<rect x="206" y="281" width="295.22" height="15" rx="4" fill="#FF663D"/>
+<text x="510" y="294" text-anchor="start" font-size="16" font-weight="700">1.27</text>
 <text x="24" y="342" text-anchor="start" font-size="16" font-weight="600">Hono cart</text>
-<rect x="206" y="319" width="509.7" height="15" rx="4" fill="#176BFF"/>
-<text x="725" y="332" text-anchor="start" font-size="16" font-weight="700">4.39</text>
-<rect x="206" y="339" width="291.98" height="15" rx="4" fill="#FF663D"/>
-<text x="507" y="352" text-anchor="start" font-size="16" font-weight="700">2.52</text>
+<rect x="206" y="319" width="441.23" height="15" rx="4" fill="#176BFF"/>
+<text x="656" y="332" text-anchor="start" font-size="16" font-weight="700">1.90</text>
+<rect x="206" y="339" width="557.66" height="15" rx="4" fill="#FF663D"/>
+<text x="773" y="352" text-anchor="start" font-size="16" font-weight="700">2.40</text>
 </g></svg>

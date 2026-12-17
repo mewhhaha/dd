@@ -1,4 +1,4 @@
-// Both runtimes persist the same v1 graph format. Byte conversions are
+// Keep the persisted v1 graph format. Byte conversions are
 // supplied by the embedding runtime.
 globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
   // Only restore built-in views available in this runtime. Persist names so

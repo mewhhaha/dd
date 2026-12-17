@@ -268,10 +268,11 @@ fn http_decode_chunk_step(buf: const u8[:], out_chunk: u8[>..]&, out_consumed: i
         out_consumed = trail_end + 4;
         return 2;
     }
-    if data_start + chunk_size + 2 > buf.len { return 0; }
-    if buf[data_start + chunk_size..data_start + chunk_size + 2] != "\r\n" { return -1; }
+    // A duplex sender can defer the delimiter until the next write.
+    // Leave it for the next pull so the response can make progress.
+    if data_start + chunk_size > buf.len { return 0; }
     out_chunk.append(buf[data_start..data_start + chunk_size]);
-    out_consumed = data_start + chunk_size + 2;
+    out_consumed = data_start + chunk_size;
     return 1;
 }
 

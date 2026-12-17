@@ -276,10 +276,20 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
         return 0;
     }
     if op == guest::RESTORE || op == guest::CAN_REUSE {
-        // Retire stores retaining native exceptions or fiber handles.
         let fibers = load(slot+FIBERS);
-        if load(f+464) != 0 || (fibers != 0 && load(fibers+FIBER_STATE) != 0) { return -1; }
-        if op == guest::CAN_REUSE { return 0; }
+        if fibers != 0 && load(fibers+FIBER_STATE) != 0 { return -1; }
+        // ABI 5 allocates a linked list of 64 KiB exception slabs. A caught
+        // throw leaves the first slab allocated even after a normal return.
+        // Keep it with its owning warm instance, including its cursor and
+        // any live exception references. Retire on growth to a second slab.
+        // Snapshot restoration cannot restore this arena, so still requires
+        // an empty list.
+        let slab = load(f+464);
+        if op == guest::CAN_REUSE {
+            if slab != 0 && load(slab) != 0 { return -1; }
+            return 0;
+        }
+        if slab != 0 { return -1; }
         let saved = load(h+D_SIZE);
         if load(h+D_IMAGE) == 0 || saved > size { return -1; }
         if size > saved {

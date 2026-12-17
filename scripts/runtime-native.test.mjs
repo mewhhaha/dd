@@ -19,25 +19,16 @@ test("native startup rejects invalid values, unknown and unavailable flags", () 
   }
 });
 
-test("the configured JS frame limit changes real requests", async () => {
-  const source = `export default { fetch() {
-    function count(n) { return n === 0 ? 0 : count(n-1) + 1; }
-    try { return new Response(String(count(32))); }
-    catch (error) { return new Response(error.name); }
-  }}`;
-  for (const maxCallStackDepth of [undefined, 16]) {
-    const runtime = createDdRuntime({ binary, maxCallStackDepth });
-    try {
-      await runtime.deploy("depth", source);
-      const response = await runtime.fetch("depth", "http://worker/");
-      assert.equal(await response.text(), maxCallStackDepth ? "RangeError" : "32");
-      if (maxCallStackDepth) {
-        await assert.rejects(runtime.deploy("other", source, { runtime: "scriptw" }), /max-call-stack-depth.*Scriptw/);
-      }
-    } finally {
-      await runtime.close();
-    }
+test("worker source defaults to Scriptw and rejects VM-only options", async () => {
+  const runtime = createDdRuntime({ binary });
+  try {
+    await assert.rejects(runtime.deploy("invalid", "export default 1;"), /missing fetch handler/);
+    await runtime.deploy("worker", 'export default { fetch() { return new Response("compiled") } }');
+    assert.equal(await (await runtime.fetch("worker", "http://worker/")).text(), "compiled");
+  } finally {
+    await runtime.close();
   }
+  await assert.rejects(createDdRuntime({ binary, maxCallStackDepth: 16 }).request({ op: "ping" }), /maxCallStackDepth/);
 });
 
 test("Scriptw resolves local default aliases after initialization and rejects external exports", async () => {

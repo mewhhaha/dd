@@ -93,8 +93,11 @@ fn check_memory_group() -> bool {
     var result = MemoryResult {};
     if dd_db_exec(db, "BEGIN IMMEDIATE", "") < 0 || !apply_memory_group(job, result, rows)
         || dd_db_exec(db, "COMMIT", "") < 0 { return false; }
-    if result.committed != 2 || result.floor != floor + 2 || rows.len != 20
-        || get_u32_le(rows, 6) != 0xffffffff || get_u32_le(rows, 10) != 0xffffffff { return false; }
+    // A stale revision must be distinguishable from the failed SQL write.
+    let conflict = "{\"conflict\":true}";
+    if result.committed != 2 || result.floor != floor + 2 || rows.len != 20 + conflict.len
+        || get_u32_le(rows, 6) != conflict.len || rows[10..10 + conflict.len] != conflict
+        || get_u32_le(rows, 10 + conflict.len) != 0xffffffff { return false; }
     var params = SqlParams {};
     var res = SqlResult {};
     return memory_version(db, "parallel", "ROOMS", "57") == floor + 1

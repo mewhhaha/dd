@@ -1,6 +1,7 @@
-"""Regenerate the six README charts from the recorded paired runs."""
+"""Regenerate the README charts from the recorded paired runs."""
 from html import escape
 import json
+from statistics import median
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -11,14 +12,15 @@ def medians(name):
     return json.loads((ROOT / f"{name}-results.json").read_text())["medians"]
 
 
-def chart(path, title, rows, key, step):
+def chart(path, title, rows, key, step, colors=COLORS):
+    first, second = colors
     height = 94 + len(rows) * 58
     left, width = 206, 580
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="880" height="{height}" '
         f'viewBox="0 0 880 {height}" role="img" aria-labelledby="title description">',
         f'<title id="title">{escape(title)}</title>',
-        '<desc id="description">Lower is better. Each pair shows dd above workerd.</desc>',
+        f'<desc id="description">Lower is better. Each pair shows {first} above {second}.</desc>',
         '<rect width="100%" height="100%" rx="14" fill="#F7F9FD"/>',
         '<g font-family="Arial, Helvetica, sans-serif" fill="#14233D">',
     ]
@@ -28,20 +30,20 @@ def chart(path, title, rows, key, step):
                    f'font-weight="{weight}">{escape(str(label))}</text>')
 
     text(24, 37, title, 23, 700)
-    for x, (runtime, color) in zip((662, 742), COLORS.items()):
+    for x, (runtime, color) in zip((646, 748), colors.items()):
         svg.append(f'<rect x="{x}" y="22" width="16" height="16" rx="4" fill="{color}"/>')
         text(x + 24, 36, runtime, 17, 700)
     for i in range(6):
         x = left + i * width // 5
-        text(x, 69, i * step, 14, anchor="middle")
+        text(x, 69, f"{i * step:g}", 14, anchor="middle")
         svg.append(f'<path d="M{x} 78V{height - 16}" stroke="#D8E1EF"/>')
 
     for i, (name, data, case) in enumerate(rows):
         y = 87 + i * 58
         text(24, y + 23, name, 16, 600)
-        for runtime, color in COLORS.items():
+        for runtime, color in colors.items():
             value = data[f"{runtime} {case}"][key]
-            if key == "warm_p50_us":
+            if key in ("warm_p50_us", "cpu_us_per_request"):
                 value /= 1000
                 label = f"{value:.2f}" if value < 10 else f"{value:.1f}"
             elif key == "restart_ms":
@@ -58,14 +60,14 @@ def chart(path, title, rows, key, step):
 
 
 def main():
-    edge = medians("workerd-edge")
-    frameworks = medians("workerd-framework")
+    edge = medians("aot-edge")
+    frameworks = medians("aot-framework")
     workloads = [
-        ("Route a URL", edge, "default /products/42"),
-        ("Filter 128 JSON rows", edge, "default /json"),
-        ("Read a hot KV key", edge, "default /read"),
-        ("Durable counter", edge, "default /increment"),
-        ("Hono cart", medians("hono-artifact"), "scriptw /api/cart"),
+        ("Route a URL", edge, "scriptw /products/42"),
+        ("Filter 128 JSON rows", edge, "scriptw /json"),
+        ("Read a hot KV key", edge, "scriptw /read"),
+        ("Durable counter", edge, "scriptw /increment"),
+        ("Hono cart", edge, "scriptw /api/cart"),
     ]
     pages = [
         ("Solid 2.0 SSR", frameworks, "solid /projects/runtime"),
@@ -75,9 +77,21 @@ def main():
     ]
     output = ROOT / "charts"
     output.mkdir(exist_ok=True)
+    samples = json.loads((ROOT / "aot-reuse-results.json").read_text())["rounds"]
+    cpu = "cpu_us_per_request"
+    comparison = {}
+    for case, values in samples.items():
+        binary, route = case.split()
+        label = "Before" if binary == "dd_server_before" else "After"
+        comparison[f"{label} {route}"] = {cpu: median(row[cpu] for row in values)}
+    chart(output / "aot-cpu.svg", "CPU per warm request (ms)", [
+        ("React Router", comparison, "router"),
+        ("RSC document", comparison, "rsc-html"),
+        ("RSC Flight payload", comparison, "flight"),
+    ], cpu, 12, {"Before": "#FF663D", "After": "#176BFF"})
     for group, rows, cold, warm, memory in [
-        ("edge", workloads, 60, 1, 16),
-        ("framework", pages, 100, 14, 30),
+        ("edge", workloads, 26, 0.5, 16),
+        ("framework", pages, 45, 8, 30),
     ]:
         chart(output / f"{group}-cold.svg", "Cold start (ms)", rows, "restart_ms", cold)
         chart(output / f"{group}-warm.svg", "Warm request latency (ms)", rows, "warm_p50_us", warm)

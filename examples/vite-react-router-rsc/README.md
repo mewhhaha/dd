@@ -40,10 +40,9 @@ dist/dd.workers.json
 Run these commands from the repository root with a local dd server running.
 
 ```sh
-pnpm --filter dd-vite-react-router-rsc-example build:scriptw
+pnpm --filter dd-vite-react-router-rsc-example build
 ./out/dd deploy-config examples/vite-react-router-rsc/dist/vite-react-router-rsc/dd.deploy.json
 ```
 
 The generated config sends the worker and its private `server-modules/` chunks
-to Scriptw at deployment. Browser assets stay in the client directory. Run
-`pnpm --filter dd-vite-react-router-rsc-example build` to return to the default JavaScript VM.
+to Scriptw at deployment. Browser assets stay in the client directory.

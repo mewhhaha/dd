@@ -158,15 +158,10 @@ def measure(args, work, runtime, route, source, bindings, workerd=None):
     env["DD_PRIVATE_TOKEN"] = secrets.token_hex(24)
     flags = list(bindings)
     chunks = []
-    compiled = runtime.startswith("scriptw ")
-    if compiled:
-        runtime = runtime.removeprefix("scriptw ")
+    if runtime in ("react-router", "react-router-rsc"):
         chunks = list(framework_chunks(source))
         for name, file in chunks:
             flags.extend(["--server-module", f"ESModule:{name}={file}"])
-    if runtime == "scriptw" or compiled:
-        env["DD_SCRIPTW_NATIVE"] = "required"
-        flags.append("--scriptw")
     headers = {"Host": "edge.example.com"}
     # Deploy and seed outside the timed process. Restart with the same database.
     if workerd:
@@ -227,20 +222,13 @@ def workloads(args):
         router = Path("examples/vite-react-router/dist/vite-react-router/worker.js")
         rsc = Path("examples/vite-react-router-rsc/dist/vite-react-router-rsc/worker.js")
         solid = WORKER.parent / "solid/dist/worker.js"
-        def framework(name, source):
-            path = source.with_name("dd.deploy.json")
-            if path.exists() and json.loads(path.read_text())["config"].get("runtime") == "scriptw":
-                return "scriptw " + name
-            return name
-        router_name = framework("react-router", router)
-        rsc_name = framework("react-router-rsc", rsc)
         return [
             ("solid", product, solid, bindings),
-            (router_name, product, router, bindings),
-            (rsc_name, product, rsc, bindings),
-            (rsc_name, product + ".rsc", rsc, bindings),
+            ("react-router", product, router, bindings),
+            ("react-router-rsc", product, rsc, bindings),
+            ("react-router-rsc", product + ".rsc", rsc, bindings),
         ]
-    cases = [(runtime, *case) for runtime in ("default", "scriptw") for case in [
+    cases = [("scriptw", *case) for case in [
         ("/products/42", Path("examples/router.js"), []),
         ("/json", WORKER, []),
         ("/read", WORKER.with_name("kv.js"), ["--kv-binding", "STORE"]),
@@ -273,8 +261,6 @@ def main():
             for engine in engines:
                 prefix = ("workerd " if engine else "dd ") if args.workerd else ""
                 runtime, route = case[:2]
-                if engine:
-                    runtime = runtime.removeprefix("scriptw ")
                 name = prefix + runtime + " " + route
                 with tempfile.TemporaryDirectory(dir="out") as work:
                     row = measure(args, work, *case, workerd=engine)

@@ -3,17 +3,12 @@ Copyright (c) mewhhaha
 
 This repository includes adapted components from the following projects:
 
-- Goose ES202x + WebAssembly VM (`src/es_*.goose`) and TypedArray prelude
-  Adapted from `mewhhaha/kitesurf-goose` / `mewhhaha/goose-surf`
-  License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
-
 - Scriptw compiler and JavaScript runtime (assembled by scripts/prepare-scriptw.py)
-  https://github.com/mewhhaha/scriptw/commit/1238f96f6676a2a218ba57d2a5a98d9e6079c61b
+  https://github.com/mewhhaha/scriptw/commit/f2b8277bc853ba859908706412715f9bd5f8f11d
   MIT license in src/scriptw/LICENSE
   Additional notices in src/scriptw/THIRD-PARTY-NOTICES.md
 
-- wtime decoder, validator and interpreter (src/wtime/), native compiler
+- wtime decoder, validator and interpreter, native compiler
   and embedding library (Linux x86-64 builds)
-  https://github.com/mewhhaha/wtime/pull/7
-  b7bbde582cb0343fb404662cf60cf46708744858
+  https://github.com/mewhhaha/wtime/commit/f2077cf4edec1cab0d88c4f9563487ac3a44ee24
   MIT license in src/wtime/LICENSE-MIT

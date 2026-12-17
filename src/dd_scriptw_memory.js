@@ -1,38 +1,8 @@
 // Memory callbacks stay synchronous. A partial snapshot can suspend for
 // additional point and prefix reads before committing staged changes.
 (function () {
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  function encodeBytes(bytes) {
-    let text = "";
-    for (let i = 0; i < bytes.length; i += 3) {
-      const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | (bytes[i + 2] | 0);
-      text += alphabet[(n >> 18) & 63] + alphabet[(n >> 12) & 63];
-      text += i + 1 < bytes.length ? alphabet[(n >> 6) & 63] : "=";
-      text += i + 2 < bytes.length ? alphabet[n & 63] : "=";
-    }
-    return text;
-  }
-  function decodeBytes(text) {
-    const n = text.length;
-    const size = n / 4 * 3 - (text[n - 1] === "=" ? 1 : 0) - (text[n - 2] === "=" ? 1 : 0);
-    const bytes = new Uint8Array(size);
-    let bits = 0, count = 0, index = 0;
-    for (let i = 0; i < n && text[i] !== "="; i++) {
-      const value = alphabet.indexOf(text[i]);
-      if (value < 0) throw new Error("Invalid Memory bytes");
-      bits = (bits << 6) | value;
-      count += 6;
-      if (count >= 8) {
-        count -= 8;
-        bytes[index++] = (bits >> count) & 255;
-      }
-    }
-    return bytes;
-  }
-
-  const codec = globalThis.__dd_codec(encodeBytes, decodeBytes, TypeError);
-  const encode = codec.encodeStructured;
-  const decode = codec.decodeStructured;
+  const { encodeStructured: encode, decodeStructured: decode, encodeBytes, decodeBytes } = globalThis.__dd_values;
+  delete globalThis.__dd_values;
   let active = false;
   function makeID(value) {
     const name = String(value);
@@ -44,7 +14,7 @@
   globalThis.__dd_wake = async function (request, env) {
     const handler = globalThis.__dd_handler;
     if (typeof handler.wake === "function") {
-      const event = JSON.parse(request.body);
+      const event = JSON.parse(request._body);
       event.stub = env[request.method].get(request.url);
       if (event.binary) event.data = decodeBytes(event.data_b64).buffer;
       await handler.wake(event, env);
@@ -195,6 +165,11 @@
             const payload = JSON.stringify({ ops, actions, outbox, idem_key: idem, idem_result: idem ? encode(result) : "" });
             release = false;
             const committed = JSON.parse(binding.call(entity, "c" + payload));
+            if (committed.conflict) {
+              const error = new Error("Memory changed before commit");
+              error.name = "MemoryConflictError";
+              throw error;
+            }
             if (committed.replay !== undefined) return decode(committed.replay);
           }
           return result;

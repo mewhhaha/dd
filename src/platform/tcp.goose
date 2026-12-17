@@ -64,7 +64,13 @@ fn watch(set: PollSet&, id: i64, writable: bool) {
     set.fds.push(descriptor(id) | (events << 32));
 }
 
-// A suspended stream writer must not consume pipelined input.
+fn watch_disconnect(set: PollSet&, id: i64) {
+    // poll always reports errors and hangups, even with no requested
+    // events. A write-side FIN alone still permits a response.
+    set.handles.push(id);
+    set.fds.push(descriptor(id));
+}
+
 fn watch_write(set: PollSet&, id: i64) {
     set.handles.push(id);
     set.fds.push(descriptor(id) | (WRITE << 32));

@@ -54,7 +54,7 @@ fn read_manifest(m: Model&, files: WorkerManifest&, worker: const u8[:], modules
             if value == "Json" || value == "json" || value == "JSON" { format_id = MODULE_JSON; }
             else if value == "Data" || value == "data" || value == "bytes" { format_id = MODULE_BYTES; }
             else if value == "Text" || value == "text" { format_id = MODULE_TEXT; }
-            else if value != "ESModule" {
+            else if value != "ESModule" && value != "esmodule" {
                 err.append("Scriptw server modules support ESModule, Json, Text and Data");
                 return false;
             }
@@ -80,20 +80,4 @@ fn manifest_read(files: const WorkerManifest&, path: i64, format_id: i64, source
         }
     }
     return false;
-}
-
-// Canonical relative specifier from an importing module to a manifest file.
-fn relative_spec(m: Model&, parent: i64, target: i64) -> i64 {
-    let a = model_atom_bytes(m, parent);
-    let b = model_atom_bytes(m, target);
-    var common: i64 = 0;
-    for i in min(a.len, b.len) {
-        if a[i] != b[i] { break; }
-        if a[i] == '/' { common = i + 1; }
-    }
-    var spec: u8[>..] = [];
-    for c in a[common..] { if c == '/' { spec.append("../"); } }
-    if spec.len == 0 { spec.append("./"); }
-    spec.append(b[common..]);
-    return model_intern(m, spec[..]);
 }

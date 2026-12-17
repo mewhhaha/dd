@@ -7,6 +7,14 @@
 // Stable, aligned interrupt words for the eight scheduler slots. Only
 // the event loop writes these. wtime polls them at calls and loop headers.
 static _Atomic uint32_t interrupts[8];
+_Bool dd_guest_enabled(void) {
+#ifdef DD_GUEST
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 void dd_guest_interrupt(int64_t lane, int64_t expired) {
     if ((uint64_t)lane < 8) atomic_store(&interrupts[lane], expired ? 0x7fff0002 : 0);
 }

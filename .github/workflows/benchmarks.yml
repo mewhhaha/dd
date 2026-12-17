@@ -53,17 +53,14 @@ jobs:
           ROUNDS: ${{ inputs.samples || '5' }}
         run: |
           set -euo pipefail
-          for mode in default scriptw; do
-            options=()
-            if [[ "$mode" == default ]]; then options+=(--default-runtime); fi
-            if [[ -x "$RUNNER_TEMP/previous/out/dd_server" ]]; then
-              options+=(--previous-goose "$RUNNER_TEMP/previous/out/dd_server")
-            fi
-            python3 benchmarks/worker-http/compare-goose.py --unique-requests --pause-ms 3 \
-              --rounds "$ROUNDS" --requests 60 --writes 30 --directory out \
-              --baseline-server out/release/dd-server-linux-x64 --baseline-cli out/release/dd-cli-linux-x64 \
-              "${options[@]}" | tee "out/$mode.jsonl"
-          done
+          options=()
+          if [[ -x "$RUNNER_TEMP/previous/out/dd_server" ]]; then
+            options+=(--previous-goose "$RUNNER_TEMP/previous/out/dd_server")
+          fi
+          python3 benchmarks/worker-http/compare-goose.py --unique-requests --pause-ms 3 \
+            --rounds "$ROUNDS" --requests 60 --writes 30 --directory out \
+            --baseline-server out/release/dd-server-linux-x64 --baseline-cli out/release/dd-cli-linux-x64 \
+            "${options[@]}" | tee "out/scriptw.jsonl"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

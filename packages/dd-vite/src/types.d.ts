@@ -176,8 +176,6 @@ export interface DdRuntimeOptions {
   env?: Record<string, string>;
   timeoutMs?: number;
   closeTimeoutMs?: number;
-  /** Default JS VM frame limit, including runtime frames (16–2000, default 2000). */
-  maxCallStackDepth?: number;
   /** Receives every worker `console` call. Defaults to printing it on this
    * process's stdout (stderr for warnings and errors). */
   onConsole?: (event: DdWorkerConsoleEvent) => void;
@@ -271,7 +269,7 @@ export interface DdFrameworkOptions {
 }
 
 export interface DdGeneratedDeploymentConfigOptions {
-  /** Compile the deployed worker with Scriptw while keeping the Vite dev runtime unchanged. */
+  /** Optional explicit declaration of the worker compiler. */
   runtime?: "scriptw";
   enabled?: boolean;
   input?: string | URL | Partial<DdProjectConfig> | (() => Partial<DdProjectConfig> | Promise<Partial<DdProjectConfig>>);
