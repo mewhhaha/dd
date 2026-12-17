@@ -34,7 +34,7 @@ fn cancel_slot(slot: i64, value: i64) {
 fn send(req: const Request&, method: const u8[:], url: const u8[:], body: const u8[:], res: Response&) -> bool {
     let host, port, target = endpoint(url);
     var fields: u8[>..] = [];
-    var ip: u8[4] = [0;4];
+    var ip = Address {};
     if req.follow || !req.valid || port == 0 || !request_fields(req,fields) ||
        req.cancel_slot < -1 || req.cancel_slot >= cancellation.len ||
        !load_roots(roots,root_bytes) {
@@ -48,14 +48,16 @@ fn send(req: const Request&, method: const u8[:], url: const u8[:], body: const 
     let deadline = clock_ns()+req.timeout_ms*1000000;
     // A synchronous invocation has no transfer slot or external canceller.
     let wake = if req.cancel_slot < 0 { linux::wakeup() } else { cancellation[req.cancel_slot] };
-    if wake < 0 || !route(host,port,wake,deadline,ip) {
+    if wake >= 0 { lease.fd = route(host,port,wake,deadline,ip); }
+    if lease.fd < 0 {
         if req.cancel_slot < 0 && wake >= 0 { let _ = linux::close(wake); }
         res.error.append("HTTPS destination unavailable or disallowed");
         return false;
     }
     let _start = https::start_pool(c,host,port,roots.pool,method,target,fields,body,out,true);
     let ok = https::active(c) &&
-        ddtcp::exchange_until(lease,content,c,out,ip,port,wake,deadline,res.error);
+        ddtcp::exchange_until(lease,content,c,out,ip.bytes[..ip.width],port,wake,deadline,res.error);
+    if lease.fd >= 0 { ddtcp::release(lease,c); }
     if req.cancel_slot < 0 && wake >= 0 { let _ = linux::close(wake); }
     if !ok || c.state != https::COMPLETE {
         res.body.clear();

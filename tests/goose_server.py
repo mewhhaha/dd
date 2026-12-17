@@ -13,6 +13,7 @@ import os
 import shutil
 import sqlite3
 import shlex
+import socket
 import socketserver
 import ssl
 import subprocess
@@ -23,9 +24,9 @@ import time
 
 from goose_host import checkout, ROOT, OUT
 
-LINUX = "dc6550a698bcf52bcbe18fa915463c539918f0ce"
-SQLITE = "603c14114abf615f1bafcb4ff0bd4a524aecfe04"
-HTTPS = "f5290326ae4b96ce491f4fd63ceafd8cde7e980f"
+LINUX = "5eeba509e22ffe715d90b89520ef24ce1a660ad7"
+SQLITE = "4c7127135403798895d977941f8895771c30d966"
+HTTPS = "350aa61e17ebc72750875b8d863facb18e748940"
 
 
 def extract(dest, revision, *paths):
@@ -85,9 +86,11 @@ class Resolver(socketserver.StreamRequestHandler):
         size = int.from_bytes(self.rfile.read(2), "big")
         query = self.rfile.read(size)
         assert query[2:12] == bytes.fromhex("01000001000000000000")
-        self.server.questions.append(query[12:])
+        kind = int.from_bytes(query[-4:-2], "big")
+        self.server.questions.append(kind)
+        address = self.server.addresses[kind]
         answer = query[:2]+bytes.fromhex("81800001000100000000")+query[12:]
-        answer += bytes.fromhex("c00c00010001000000010004")+self.server.address
+        answer += bytes.fromhex("c00c")+query[-4:]+bytes.fromhex("00000001")+len(address).to_bytes(2, "big")+address
         self.wfile.write(len(answer).to_bytes(2, "big")+answer)
 
 
@@ -113,8 +116,8 @@ def deployment(version, port):
     return dict(name="w", source=source, assets=[], server_modules=[], config=config, temporary=False)
 
 
-def get(port, path, status=200, encoding="identity", worker="w"):
-    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=15)) as conn:
+def get(port, path, status=200, encoding="identity", worker="w", host="127.0.0.1"):
+    with closing(http.client.HTTPConnection(host, port, timeout=15)) as conn:
         conn.request("GET", "/"+path, headers={"Host": worker+".example.com", "Accept-Encoding": encoding})
         reply = conn.getresponse()
         data = reply.read()
@@ -158,6 +161,10 @@ def check_configuration(elf, root):
             "--https-ca-file=roots.pem", "--https-resolv-conf", "resolv.conf"]
     for routes, expected in (("bad 127.0.0.1", b"invalid HTTPS routes"),
                              ("a.test:443 127.0.0.1\nA.test:443 127.0.0.2", b"invalid HTTPS routes"),
+                             ("a.test:443 1::2::3", b"invalid HTTPS routes"),
+                             ("a.test:443 ::ffff:127.0.0.1", b"invalid HTTPS routes"),
+                             ("a.test:443 12345::", b"invalid HTTPS routes"),
+                             ("a.test:443 1:2:3:4:5:6:7:8::", b"invalid HTTPS routes"),
                              ("a.test:443 127.0.0.1", b"invalid or unreadable HTTPS CA bundle")):
         (root/"routes").write_text(routes)
         if b"CA bundle" in expected:
@@ -178,11 +185,14 @@ def check_server(elf, root, peer, dns):
     wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(str(elf))} "$@" --https-ca-file roots.pem '
                        '--https-resolv-conf resolv.conf --https-routes routes\n')
     wrapper.chmod(0o700)
-    (root/"resolv.conf").write_text(f"nameserver 127.0.0.1:{dns.server_address[1]}\n")
+    address = peer.server_address[0]
+    kind = 28 if peer.address_family == socket.AF_INET6 else 1
+    resolver = f"[{address}]" if kind == 28 else address
+    (root/"resolv.conf").write_text(f"nameserver {resolver}:{dns.server_address[1]}\n")
     shutil.copyfile(root/"ca.pem", root/"roots.pem")
     check_configuration(elf, root)
-    (root/"routes").write_text(f"fixture.test:{peer.server_port} =127.0.0.1\n"
-                               f"wrong.test:{peer.server_port} 127.0.0.1\n")
+    (root/"routes").write_text(f"fixture.test:{peer.server_port} ={address}\n"
+                               f"wrong.test:{peer.server_port} {address}\n")
     original = deployment("first", peer.server_port)
     original["source"] = "/*"+"x"*(1024*1024)+"*/\n"+original["source"]
     asset = base64.b64encode(b"asset"*10000).decode()
@@ -220,16 +230,23 @@ def check_server(elf, root, peer, dns):
             assert deploy.result()["deployment_id"] != first
         assert get(port, "") == b"second"
         assert len(list(root.glob("scriptw-*"))) == 2
-        assert len(dns.questions) == 1
+        assert dns.questions == [kind]
         assert get(port, "denied", 502) == b"failed"
-        assert len(dns.questions) == 1  # egress check comes before DNS
-        assert get(port, "internal", 502) == b"failed"
-        assert len(dns.questions) == 2 and peer.names == ["fixture.test"]
+        assert dns.questions == [kind]  # egress check comes before DNS
+        for blocked in ("::1", "::ffff:127.0.0.1", "fd00::1", "fe80::1", "2001:db8::1", "2002:7f00:1::"):
+            dns.addresses[28] = socket.inet_pton(socket.AF_INET6, blocked)
+            dns.questions.clear()
+            assert get(port, "internal", 502) == b"failed"
+            assert dns.questions == [28, 1] and peer.names == ["fixture.test"]
+        dns.addresses[28] = socket.inet_pton(socket.AF_INET6, "::1")
+        dns.questions.clear()
         assert get(port, "wrong", 502) == b"failed"
-        assert peer.names[-1] == "wrong.test"
-        dns.address = bytes([127, 0, 0, 2])
+        assert not dns.questions and peer.names[-1] == "wrong.test"
+        pin = dns.addresses[kind]
+        dns.addresses[kind] = pin[:-1]+b"\x02"
         assert get(port, "tls", 502) == b"failed"
-        dns.address = bytes([127, 0, 0, 1])
+        assert dns.questions == [kind]  # no fallback from a mismatched pin
+        dns.addresses[kind] = pin
         shutil.copyfile(root/"unrelated.pem", root/"roots.pem")
         assert get(port, "tls", 502) == b"failed"
         assert len(peer.names) == 3 and peer.names[-1] == "fixture.test"
@@ -289,10 +306,17 @@ def check_server(elf, root, peer, dns):
     print("PASS restart, cache hits, rollback, artifact recovery, eviction and SQLite integrity")
 
 
-def exercise(elf):
+def exercise_family(elf, family, address):
     from test import certificates
 
-    with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Peer) as peer:
+    class PeerServer(http.server.ThreadingHTTPServer):
+        address_family = family
+
+    class ResolverServer(socketserver.ThreadingTCPServer):
+        address_family = family
+
+    print("Testing DNS and HTTPS over", address, flush=True)
+    with tempfile.TemporaryDirectory() as tmp, PeerServer((address, 0), Peer) as peer:
         root = Path(tmp)
         certificates(root)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -305,8 +329,8 @@ def exercise(elf):
         thread = threading.Thread(target=peer.serve_forever)
         thread.start()
         try:
-            with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Resolver) as dns:
-                dns.address = bytes([127, 0, 0, 1])
+            with ResolverServer((address, 0), Resolver) as dns:
+                dns.addresses = {1: socket.inet_aton("127.0.0.1"), 28: socket.inet_pton(socket.AF_INET6, "::1")}
                 dns.questions = []
                 service = threading.Thread(target=dns.serve_forever)
                 service.start()
@@ -318,6 +342,13 @@ def exercise(elf):
         finally:
             peer.shutdown()
             thread.join()
+
+
+def exercise(elf):
+    from goose_durability import check_durability
+    exercise_family(elf, socket.AF_INET, "127.0.0.1")
+    exercise_family(elf, socket.AF_INET6, "::1")
+    check_durability(elf, get)
 
 
 if __name__ == "__main__":

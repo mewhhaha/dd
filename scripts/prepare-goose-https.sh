@@ -28,6 +28,6 @@ trap 'rm -f -- "$stage/roots.pem" "$stage/resolv.conf"; rmdir -- "$stage"' EXIT
 cat -- "$ca" >"$stage/roots.pem"
 cat -- "$resolver" >"$stage/resolv.conf"
 grep -q '^-----BEGIN CERTIFICATE-----' "$stage/roots.pem"
-grep -Eq '^[[:space:]]*nameserver[[:space:]]+[0-9]+\.' "$stage/resolv.conf"
+grep -Eq '^[[:space:]]*nameserver[[:space:]]+(\[?[0-9A-Fa-f]*:|[0-9]+\.)' "$stage/resolv.conf"
 mv -fT -- "$stage/resolv.conf" "$1/https-resolv.conf"
 mv -fT -- "$stage/roots.pem" "$1/https-ca.pem"

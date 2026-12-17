@@ -1,0 +1,160 @@
+"""Crash and WAL recovery through the standalone DD server and stock SQLite."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from pathlib import Path
+import http.client
+import json
+import os
+import secrets
+import select
+import shutil
+import signal
+import socket
+import sqlite3
+import subprocess
+import tempfile
+
+from live_registered import ev, launch
+
+
+@contextmanager
+def crash_server(elf, root):
+    # Exercise both IPv6 listeners. Hold both ports until the child is ready to start.
+    with socket.socket(socket.AF_INET6) as a, socket.socket(socket.AF_INET6) as b:
+        a.bind(("::1", 0))
+        b.bind(("::1", 0))
+        public, private = a.getsockname()[1], b.getsockname()[1]
+    token = secrets.token_hex(24)
+    args = [elf, "--allow-files", ".", "--", "--bind-public-addr", f"[::1]:{public}",
+            "--bind-private-addr", f"[::1]:{private}", "--private-token", token,
+            "--data-dir=", "--public-base-domain", "example.com"]
+    with ev.adopt_orphans(), subprocess.Popen(args, cwd=root, env={}, start_new_session=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as proc:
+        try:
+            assert select.select([proc.stderr], [], [], 15)[0], "no startup banner"
+            banner = proc.stderr.readline()
+            assert banner.startswith(b"dd_server (Goose): public=http://[::1]:"), banner
+            with closing(http.client.HTTPConnection("::1", private, timeout=5)) as conn:
+                conn.request("GET", "/metrics")
+                assert conn.getresponse().status == 401
+            yield public, private, token
+            os.killpg(proc.pid, signal.SIGKILL)
+            assert proc.wait(timeout=5) == -signal.SIGKILL
+        finally:
+            ev.drain_group(proc)
+
+
+def deploy(port, token):
+    item = dict(name="w", source=Path(__file__).with_name("goose_durability_worker.js").read_text(),
+                assets=[], server_modules=[], temporary=False, config=dict(runtime="scriptw", public=True,
+                bindings=[dict(type="kv", binding="KV"), dict(type="memory", binding="M")]))
+    with closing(http.client.HTTPConnection("::1", port, timeout=15)) as conn:
+        conn.request("POST", "/v1/deploy", json.dumps(item).encode(),
+                     {"Authorization": "Bearer "+token, "Content-Type": "application/json"})
+        reply = conn.getresponse()
+        assert reply.status == 200, reply.read()[:256]
+        return json.load(reply)["deployment_id"]
+
+
+def snapshot(root, dest):
+    # Rebuild the WAL index from durable bytes. Stock SQLite can checkpoint
+    # its own copy on close and must never repair the server's test inputs.
+    return shutil.copytree(root, dest, ignore=shutil.ignore_patterns("*-shm", "scriptw-*"))
+
+
+def check_stock(root, deployment, deleted, previous, count):
+    version = wal = memory_wal = None
+    checked = set()
+    for db in root.rglob("*.db"):
+        with closing(sqlite3.connect(db)) as conn:
+            query = conn.execute
+            assert query("PRAGMA integrity_check").fetchall() == [("ok",)], db
+            if db.name == "control.db":
+                assert query("SELECT worker_name, deployment_id FROM active_deployments").fetchall() == [("w", deployment)]
+                checked.add("control")
+            if not db.name.startswith("shard-"):
+                continue
+            floor, = query("SELECT version FROM state_floor").fetchone()
+            kv = query("SELECT key, value, deleted, version FROM worker_kv").fetchall()
+            if kv:
+                assert kv == [("key", b"" if deleted else b"data", deleted, floor)], kv
+                assert floor > previous
+                version = floor
+                wal = db.relative_to(root).with_suffix(".db-wal")
+                checked.add("kv")
+            state = query("SELECT item_key, value, version FROM memory_state WHERE deleted=0").fetchall()
+            if state:
+                assert {k: (json.loads(v)["r"], rev) for k, v, rev in state} == {
+                    "count": (count, floor), "other": (count+10, floor)}
+                assert query("SELECT max_version FROM memory_meta").fetchall() == [(floor,)]
+                assert floor >= count
+                (key, result, revision), = query("SELECT idempotency_key, result_blob, revision FROM memory_commands")
+                assert (key, json.loads(result)["r"], revision) == ("once", 1, 1)
+                memory_wal = db.relative_to(root).with_suffix(".db-wal")
+                checked.add("memory")
+    assert checked == {"control", "kv", "memory"}
+    return version, wal, memory_wal
+
+
+def check_durability(elf, get):
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        root = base/"server"
+        root.mkdir(mode=0o700)
+        version = 0
+        count = 1
+        for i, action in enumerate(("put", "delete", "put")):
+            with crash_server(elf, root) as (port, private, token):
+                def read(path):
+                    return get(port, path, host="::1")
+                if i == 0:
+                    deployment = deploy(private, token)
+                else:
+                    assert read("read") == expected
+                    assert json.loads(read("pair")) == [count, count+10]
+                assert read("command") == b"1"
+                if i == 1:
+                    with ThreadPoolExecutor(4) as pool:
+                        results = list(pool.map(read, ["increment"]*4))
+                    assert sorted(results) == [b"2", b"3", b"4", b"5"], results
+                    count = 5
+                expected = b"null" if action == "delete" else b"data"
+                assert read(action) == expected
+            version, wal, memory_wal = check_stock(
+                snapshot(root, base/f"stock{i}"), deployment, action == "delete", version, count)
+            if i == 0:
+                # A torn Memory commit must lose both fields and the command receipt together.
+                torn = snapshot(root, base/"memory")
+                log = torn/memory_wal
+                log.write_bytes(log.read_bytes()[:-47])
+                with launch(elf, torn) as (restarted, _, _):
+                    assert get(restarted, "pair") == b"[null,null]"
+                    assert get(restarted, "command") == b"1"
+                    assert get(restarted, "pair") == b"[1,11]"
+                check_stock(snapshot(torn, base/"checked-memory"), deployment, False, 0, 1)
+            if i == 1:
+                deleted_version = version
+        print("PASS IPv6 listeners, SIGKILL recovery, versions, concurrent Memory and command replay", flush=True)
+
+        data = (root/wal).read_bytes()
+        assert len(data) > 32+47
+        for mode in ("intact", "torn", "corrupt"):
+            cold = snapshot(root, base/mode)
+            if mode == "torn":
+                (cold/wal).write_bytes(data[:-47])
+            if mode == "corrupt":
+                (cold/wal).write_bytes(data[:-1]+bytes([data[-1] ^ 1]))
+            with launch(elf, cold) as (port, _, _):
+                if mode == "corrupt":
+                    assert json.loads(get(port, "read", 500))["error"] == "KV storage unavailable"
+                else:
+                    assert get(port, "read") == (b"null" if mode == "torn" else b"data")
+                    assert get(port, "put") == b"data"
+                assert get(port, "pair") == b"[5,15]"
+                assert get(port, "command") == b"1"
+            if mode == "corrupt":
+                assert (cold/wal).read_bytes() == data[:-1]+bytes([data[-1] ^ 1])
+            else:
+                check_stock(snapshot(cold, base/f"checked-{mode}"), deployment, False,
+                            deleted_version if mode == "torn" else version, count)
+        print("PASS cold WAL replay, torn commit recovery, checksum rejection and shard isolation", flush=True)
