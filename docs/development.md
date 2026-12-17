@@ -140,6 +140,15 @@ The test needs both IPv4 and IPv6 loopback. It covers replacement during an HTTP
 
 The standalone Memory writer supports split state tables and primary indexes on SQLite shards of up to 128 pages. Encoded state values may span pages up to 12,288 bytes per value, including serialization overhead. The metadata, command receipt and outbox tables still have single-leaf limits. A multi-page transaction in the durability suite writes 33 items including a 5,000-byte string and verifies recovery with stock SQLite.
 
+The standalone provider recognizes a narrow form of trigger installed by SQLite on a complete shard. Its definition must fit on the schema page.
+
+```sql
+CREATE TRIGGER reject_effect BEFORE INSERT ON memory_outbox
+WHEN NEW.kind = 'reject' BEGIN SELECT RAISE(ABORT, 'blocked'); END;
+```
+
+The name, kind and message can vary. DD compares the kind byte for byte. A match fails the insert and DD rolls back the Memory command, including any earlier effects. In a group, successful sibling commands can still commit. Other trigger forms remain unsupported and prevent opening the shard.
+
 The durability checks kill the server process group with `SIGKILL` after acknowledged writes. Across restarts they verify active deployments, KV deletes and rewrites, increasing versions, concurrent Memory updates and idempotent command replay. Stock SQLite independently checks database copies without the shared-memory index. Other copies simulate torn KV and Memory commits and a bad checksum in a complete WAL frame. DD discards an incomplete append, refuses a corrupt shard and keeps unrelated shards available. These tests cover process crashes and simulated file damage. Physical power loss remains untested.
 
 ##### Deployment size and backups

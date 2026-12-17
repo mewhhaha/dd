@@ -97,6 +97,37 @@ def check_stock(root, deployment, deleted, previous, count):
     return version, wal, memory_wal
 
 
+def check_outbox_rollback(elf, root, shard, get):
+    def rows(db):
+        tables = ("state_floor", "memory_state", "memory_meta", "memory_commands", "memory_outbox")
+        return {table: db.execute(f"SELECT rowid,* FROM {table} ORDER BY rowid").fetchall()
+                for table in tables}
+
+    with launch(elf, root) as (port, _, _), closing(sqlite3.connect(root/shard)) as db:
+        assert get(port, "pair") == b"[5,15]"
+        before = rows(db)
+        db.execute("""CREATE TRIGGER reject_effect BEFORE INSERT ON memory_outbox
+                      WHEN NEW.kind = 'reject' BEGIN SELECT RAISE(ABORT, 'blocked'); END""")
+        get(port, "effects", 500)
+        assert get(port, "pair") == b"[5,15]"
+        assert get(port, "large") == b"a"*5000
+        assert rows(db) == before
+        # A nonmatching effect must still commit while the trigger is installed.
+        assert get(port, "allowed") == b"ok"
+        db.execute("DROP TRIGGER reject_effect")
+        assert get(port, "effects") == b"6"
+    with launch(elf, root) as (port, _, _):
+        assert get(port, "effects") == b"6"
+        assert get(port, "pair") == b"[6,16]"
+        assert get(port, "large") == b"b"*5000
+    with closing(sqlite3.connect(root/shard)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert db.execute("SELECT kind,ordinal FROM memory_outbox ORDER BY revision,ordinal").fetchall() == [
+            ("allowed", 0), ("changed", 0), ("reject", 1)]
+        assert db.execute("SELECT count(*) FROM memory_commands WHERE idempotency_key='retry'").fetchone() == (1,)
+    print("PASS outbox trigger rollback, live schema changes and command replay after restart", flush=True)
+
+
 def check_durability(elf, get):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -140,6 +171,7 @@ def check_durability(elf, get):
                 deleted_version = version
         print("PASS IPv6 listeners, SIGKILL recovery, versions, multi-page Memory, concurrent updates and command replay", flush=True)
 
+        check_outbox_rollback(elf, snapshot(root, base/"trigger"), memory_wal.with_suffix(".db"), get)
         data = (root/wal).read_bytes()
         assert len(data) > 32+47
         for mode in ("intact", "torn", "corrupt"):

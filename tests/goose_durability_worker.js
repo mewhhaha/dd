@@ -1,7 +1,11 @@
 export default {
   async fetch(req, env) {
     const path = new URL(req.url).pathname;
-    if (path === "/command" || path === "/increment") {
+    if (path === "/allowed") {
+      await env.M.get("box").atomic(tx => tx.emit("allowed", 1));
+      return new Response("ok");
+    }
+    if (path === "/command" || path === "/increment" || path === "/effects") {
       const result = await env.M.get("box").atomic(tx => {
         const n = (tx.get("count") || 0) + 1;
         tx.put("count", n);
@@ -11,8 +15,14 @@ export default {
           for (let i = 0; i < 30; i++) tx.put("k".repeat(140) + i, i);
           tx.put("huge", "a".repeat(5000));
         }
+        if (path === "/effects") {
+          tx.put("huge", "b".repeat(5000));
+          tx.emit("changed", n);
+          tx.emit("reject", n);
+        }
         return n;
-      }, path === "/command" ? { idempotencyKey: "once" } : {});
+      }, path === "/command" ? { idempotencyKey: "once" } :
+         path === "/effects" ? { idempotencyKey: "retry" } : {});
       return new Response(String(result));
     }
     if (path === "/large") {
