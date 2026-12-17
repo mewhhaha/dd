@@ -1,11 +1,13 @@
 """Stage the private codec sources beside a separate copy of the server."""
 from pathlib import Path
+import json
 import os
 import shutil
 import subprocess
 import sys
 
-REV = "96d14e9efafcd549f9ce891a99549c5d84675550"
+ROOT = Path(__file__).resolve().parents[1]
+REV = json.loads((ROOT/"experiments/standalone/providers.json").read_text())["codecs"]
 repo = Path(os.environ.get("GOOSE_CODECS", "../goose-codecs"))
 if not repo.is_dir():
     sys.exit("Set GOOSE_CODECS to a checkout of mewhhaha/goose-codecs")

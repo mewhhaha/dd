@@ -24,9 +24,7 @@ import time
 
 from goose_host import checkout, ROOT, OUT
 
-LINUX = "5eeba509e22ffe715d90b89520ef24ce1a660ad7"
-SQLITE = "4c7127135403798895d977941f8895771c30d966"
-HTTPS = "350aa61e17ebc72750875b8d863facb18e748940"
+PROVIDERS = json.loads((ROOT/"experiments/standalone/providers.json").read_text())
 
 
 def extract(dest, revision, *paths):
@@ -36,7 +34,7 @@ def extract(dest, revision, *paths):
 
 
 def build(work, goosew, source, wtime, bootstrap, opt):
-    extract(work/"linux", LINUX)
+    extract(work/"linux", PROVIDERS["linux"])
     sys.path.insert(0, str(work/"linux/integration"))
     import dd
     import full_dd
@@ -47,8 +45,8 @@ def build(work, goosew, source, wtime, bootstrap, opt):
     reference = full_dd.sources(work)
     if (reference/"sqlite/host.goose").read_bytes() != (source/"sqlite/host.goose").read_bytes():
         raise ValueError("Review the SQLite ABI before updating the provider")
-    sql_registration.build(work, checkout("sqlite"), reference, revision=SQLITE)
-    extract(work/"https", HTTPS, "src", "scripts", "tests", "integrations/dd")
+    sql_registration.build(work, checkout("sqlite"), reference, revision=PROVIDERS["sqlite"])
+    extract(work/"https", PROVIDERS["https"], "src", "scripts", "tests", "integrations/dd")
     subprocess.run([sys.executable, "-B", work/"https/scripts/prepare.py"], check=True)
 
     trace = work/"server.trace"

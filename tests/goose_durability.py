@@ -85,7 +85,8 @@ def check_stock(root, deployment, deleted, previous, count):
             state = query("SELECT item_key, value, version FROM memory_state WHERE deleted=0").fetchall()
             if state:
                 assert {k: (json.loads(v)["r"], rev) for k, v, rev in state} == {
-                    "count": (count, floor), "other": (count+10, floor)}
+                    "count": (count, floor), "other": (count+10, floor), "huge": ("a"*5000, 1),
+                    **{"k"*140+str(i): (i, 1) for i in range(30)}}
                 assert query("SELECT max_version FROM memory_meta").fetchall() == [(floor,)]
                 assert floor >= count
                 (key, result, revision), = query("SELECT idempotency_key, result_blob, revision FROM memory_commands")
@@ -111,6 +112,7 @@ def check_durability(elf, get):
                     deployment = deploy(private, token)
                 else:
                     assert read("read") == expected
+                    assert read("large") == b"a"*5000
                     assert json.loads(read("pair")) == [count, count+10]
                 assert read("command") == b"1"
                 if i == 1:
@@ -129,12 +131,14 @@ def check_durability(elf, get):
                 log.write_bytes(log.read_bytes()[:-47])
                 with launch(elf, torn) as (restarted, _, _):
                     assert get(restarted, "pair") == b"[null,null]"
+                    assert get(restarted, "large") == b"null"
                     assert get(restarted, "command") == b"1"
+                    assert get(restarted, "large") == b"a"*5000
                     assert get(restarted, "pair") == b"[1,11]"
                 check_stock(snapshot(torn, base/"checked-memory"), deployment, False, 0, 1)
             if i == 1:
                 deleted_version = version
-        print("PASS IPv6 listeners, SIGKILL recovery, versions, concurrent Memory and command replay", flush=True)
+        print("PASS IPv6 listeners, SIGKILL recovery, versions, multi-page Memory, concurrent updates and command replay", flush=True)
 
         data = (root/wal).read_bytes()
         assert len(data) > 32+47
@@ -151,6 +155,7 @@ def check_durability(elf, get):
                     assert get(port, "read") == (b"null" if mode == "torn" else b"data")
                     assert get(port, "put") == b"data"
                 assert get(port, "pair") == b"[5,15]"
+                assert get(port, "large") == b"a"*5000
                 assert get(port, "command") == b"1"
             if mode == "corrupt":
                 assert (cold/wal).read_bytes() == data[:-1]+bytes([data[-1] ^ 1])

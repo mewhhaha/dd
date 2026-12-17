@@ -100,9 +100,13 @@ On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, 
 
 ### Experimental Goose providers
 
-These Linux x86-64 targets use private sibling repositories. The default paths are `../goose-codecs`, `../goose-https`, `../goose-linux` and `../goose-sqlite`. To use different checkouts set `GOOSE_CODECS`, `GOOSE_HTTPS`, `GOOSE_LINUX` and `GOOSE_SQLITE`. Use full Git histories so the pinned commits are available. Normal builds and CI do not need these repositories.
+These Linux x86-64 targets use private sibling repositories. The default paths are `../goose-codecs`, `../goose-https`, `../goose-linux` and `../goose-sqlite`. To use different checkouts set `GOOSE_CODECS`, `GOOSE_HTTPS`, `GOOSE_LINUX` and `GOOSE_SQLITE`. For the standalone server, each checkout must contain the commit in [providers.json](../experiments/standalone/providers.json). Other experimental targets have their own pins. Normal native builds and public unit tests need no private checkouts.
+
+[CI](../.github/workflows/ci.yml) runs the direct Wasm unit suite with both compilers alongside the native reference job on every pull request. On main, the standalone server matrix also runs `./build.sh test-goose-server` at `-O0` and `-O2` when the repository has a `GOOSE_PROVIDERS_TOKEN` Actions secret. Give it read-only contents access to just the four provider repositories. The workflow supplies it only to the provider checkout steps and disables credential persistence. Without it the unit job reports a warning and the server matrix is skipped. After provisioning access, run CI manually on main to verify both profiles.
 
 #### Standalone Goose server
+
+See the [Goose parity plan](goose-parity.md) for measured differences and the checks required to switch the default build and CI.
 
 On Linux x86-64, use all four provider checkouts above, Python 3.12+ with SQLite, Git, curl, tar, patch, strace and the OpenSSL command line. The build downloads pinned sources and bootstrap tools. Those tools still need glibc. The linked server runs without a dynamic loader or the C adapters in `host/native`.
 
@@ -133,6 +137,8 @@ Each listener accepts one loopback address. For IPv6 use `--bind-public-addr '[:
 Scriptw compiles a cold deployment in a separate process. The server installs its AOT image before publishing the new route. A private deployment or rollback waits up to two seconds for active requests to drain. The executor processes inherit up to eight resident modules. Reloading an evicted module needs an idle generation, so a request for one while another worker is active returns HTTP 503. Retry after the active request finishes.
 
 The test needs both IPv4 and IPv6 loopback. It covers replacement during an HTTPS request, rollback, persistence across restart, cache corruption and eviction, text and binary KV, Memory transactions, stock SQLite integrity, gzip, SHA-256, HMAC, HKDF, PBKDF2 and AES-GCM. It also tests a 1 MiB source with public assets and private modules, damaged deployment objects, DNS pins, blocked internal addresses, hostname checks and CA rotation.
+
+The standalone Memory writer supports split state tables and primary indexes on SQLite shards of up to 128 pages. Encoded state values may span pages up to 12,288 bytes per value, including serialization overhead. The metadata, command receipt and outbox tables still have single-leaf limits. A multi-page transaction in the durability suite writes 33 items including a 5,000-byte string and verifies recovery with stock SQLite.
 
 The durability checks kill the server process group with `SIGKILL` after acknowledged writes. Across restarts they verify active deployments, KV deletes and rewrites, increasing versions, concurrent Memory updates and idempotent command replay. Stock SQLite independently checks database copies without the shared-memory index. Other copies simulate torn KV and Memory commits and a bad checksum in a complete WAL frame. DD discards an incomplete append, refuses a corrupt shard and keeps unrelated shards available. These tests cover process crashes and simulated file damage. Physical power loss remains untested.
 

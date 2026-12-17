@@ -6,9 +6,18 @@ export default {
         const n = (tx.get("count") || 0) + 1;
         tx.put("count", n);
         tx.put("other", n + 10);
+        if (path === "/command") {
+          // Force a table split, an index split and an overflow chain in the same commit.
+          for (let i = 0; i < 30; i++) tx.put("k".repeat(140) + i, i);
+          tx.put("huge", "a".repeat(5000));
+        }
         return n;
       }, path === "/command" ? { idempotencyKey: "once" } : {});
       return new Response(String(result));
+    }
+    if (path === "/large") {
+      const value = await env.M.get("box").read(tx => tx.get("huge"));
+      return new Response(String(value));
     }
     if (path === "/pair") {
       return Response.json(await env.M.get("box").read(tx => [tx.get("count"), tx.get("other")]));

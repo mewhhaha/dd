@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_dispatch:
   schedule:
     - cron: '17 4 * * *'
   pull_request:
@@ -15,6 +16,103 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  goose-unit:
+    name: Goose Wasm and AOT
+    runs-on: ubuntu-latest
+    outputs:
+      providers: ${{ steps.pins.outputs.providers }}
+      available: ${{ steps.access.outputs.available }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate standalone provider revisions
+        id: pins
+        run: |
+          pins=$(jq -ec 'select(keys == ["codecs","https","linux","sqlite"] and all(.[]; test("^[0-9a-f]{40}$")))' experiments/standalone/providers.json)
+          echo "providers=$pins" >> "$GITHUB_OUTPUT"
+      - name: Check provider access for main
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        id: access
+        env:
+          AVAILABLE: ${{ secrets.GOOSE_PROVIDERS_TOKEN != '' }}
+        run: |
+          echo "available=$AVAILABLE" >> "$GITHUB_OUTPUT"
+          if [[ "$AVAILABLE" != true ]]; then
+            echo "::warning::Goose server tests skipped. Configure GOOSE_PROVIDERS_TOKEN with read access to the four private providers."
+          fi
+      - name: Test latest compiler revisions on scheduled builds
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/update-compilers.py
+      - uses: actions/cache@v5
+        with:
+          path: toolchain
+          key: goose-unit-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.sh') }}
+      - name: Test the current compiler and release bootstrap
+        run: |
+          ./build.sh test test-bootstrap
+          ./out/dd_test
+          ./out/dd_test_bootstrap
+
+  goose-server:
+    name: Standalone Goose server (${{ matrix.opt }})
+    needs: goose-unit
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.goose-unit.outputs.available == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        opt: ['-O0', '-O2']
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: mewhhaha/goose-codecs
+          ref: ${{ fromJSON(needs.goose-unit.outputs.providers).codecs }}
+          token: ${{ secrets.GOOSE_PROVIDERS_TOKEN }}
+          persist-credentials: false
+          path: out/providers/goose-codecs
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: mewhhaha/goose-https
+          ref: ${{ fromJSON(needs.goose-unit.outputs.providers).https }}
+          token: ${{ secrets.GOOSE_PROVIDERS_TOKEN }}
+          persist-credentials: false
+          path: out/providers/goose-https
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: mewhhaha/goose-linux
+          ref: ${{ fromJSON(needs.goose-unit.outputs.providers).linux }}
+          token: ${{ secrets.GOOSE_PROVIDERS_TOKEN }}
+          persist-credentials: false
+          path: out/providers/goose-linux
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: mewhhaha/goose-sqlite
+          ref: ${{ fromJSON(needs.goose-unit.outputs.providers).sqlite }}
+          token: ${{ secrets.GOOSE_PROVIDERS_TOKEN }}
+          persist-credentials: false
+          path: out/providers/goose-sqlite
+      - name: Install standalone test tools
+        run: sudo apt-get update && sudo apt-get install -y strace openssl patch
+      - name: Test latest compiler revisions on scheduled builds
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/update-compilers.py
+      - name: Build and exercise the standalone server
+        env:
+          GOOSE_OPT: ${{ matrix.opt }}
+          GOOSE_CODECS: ${{ github.workspace }}/out/providers/goose-codecs
+          GOOSE_HTTPS: ${{ github.workspace }}/out/providers/goose-https
+          GOOSE_LINUX: ${{ github.workspace }}/out/providers/goose-linux
+          GOOSE_SQLITE: ${{ github.workspace }}/out/providers/goose-sqlite
+        run: ./build.sh test-goose-server
+
   goose-and-host:
     runs-on: ubuntu-latest
     steps:
@@ -38,16 +136,10 @@ jobs:
           key: toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.sh') }}
       - run: bash scripts/check_public_memory_naming.sh
       - run: pnpm check:worker-js
-      - name: Build all Goose binaries via goosew + wtime-aot
-        run: ./build.sh all storage-bench
+      - name: Build the native reference binaries
+        run: ./build.sh server cli dev storage-bench
       - name: Check CLI profile switches and source invalidation
         run: python3 tests/native-build.py
-      - name: Run standalone tests compiled with Goose wtime-aot
-        run: ./out/dd_test
-      - name: Check the same tests with the bootstrap release
-        run: |
-          ./build.sh test-bootstrap
-          ./out/dd_test_bootstrap
       - name: Verify KV values and version ordering
         run: ./out/dd_storage_bench
       - name: Test AOT workers and standalone Wasm
