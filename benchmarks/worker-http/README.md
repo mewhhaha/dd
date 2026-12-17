@@ -2,9 +2,9 @@
 
 ## Scriptw AOT
 
-The README uses the [edge measurements](aot-edge-results.json) and [framework measurements](aot-framework-results.json) from a Linux x86-64 release build with the [pinned compilers](../../NOTICE). The reference was workerd 2026-12-14. The runner alternates engine order across rounds and validates responses. It measures local HTTP after deployment with one connection, including artifact restore on restart. The two servers use their respective local storage implementations. The host was shared during the run, so small differences can be noise.
+The README uses the [edge measurements](aot-edge-results.json) and [framework measurements](aot-framework-results.json) from the default Linux x86-64 release build of [dd at `dcd190e`](https://github.com/mewhhaha/dd/commit/dcd190e3be35f443a22c57e00699cc487decf4b1) with [Scriptw `c8653ea` and wtime `5287bd3`](https://github.com/mewhhaha/dd/blob/dcd190e3be35f443a22c57e00699cc487decf4b1/NOTICE). The reference was workerd 2026-12-14. The runner alternates engine order across rounds and validates responses. It measures local HTTP after deployment with one connection, including artifact restore on restart. The two servers use their respective local storage implementations. The host was shared during the run, so small differences can be noise.
 
-Build the [Hono cart](#stateful-hono-cart) and Solid bundle first. With the workspace dependencies installed, run the following from the repository root. Set `WORKERD` to the executable path.
+Build the [Hono cart](#stateful-hono-cart) and Solid bundle first. With the workspace dependencies installed, run the following from the repository root. Set `WORKERD` to the native executable, for example `node_modules/@cloudflare/workerd-linux-64/bin/workerd`. The npm launcher adds Node startup time and makes the runner sample the launcher’s CPU usage.
 
 ```sh
 ./build.sh server cli

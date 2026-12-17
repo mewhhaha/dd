@@ -1,6 +1,7 @@
 """Regenerate the README charts from the recorded paired runs."""
 from html import escape
 import json
+import math
 from statistics import median
 from pathlib import Path
 
@@ -59,13 +60,79 @@ def chart(path, title, rows, key, step, colors=COLORS):
     path.write_text("\n".join(svg) + "\n")
 
 
+def paired_chart(path, group, title, rows, key, *, divisor=1, decimals=1):
+    """Compare runtimes on one linear scale, always starting at zero."""
+    values = [(name, [data[f"{runtime} {case}"][key] / divisor for runtime in COLORS])
+              for name, data, case in rows]
+    peak = max(max(pair) for _, pair in values)
+    # Choose round ticks on each new run without clipping the tallest bar.
+    unit = 10 ** math.floor(math.log10(peak / 5))
+    step = next(n * unit for n in (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10) if n * unit * 5 >= peak)
+
+    def label(value):
+        return f"{value:,.{decimals}f}"
+
+    description = ["Lower is better."]
+    for name, (dd, workerd) in values:
+        description.append(f"{name} — dd {label(dd)}, workerd {label(workerd)}.")
+    svg = [
+        '<svg xmlns="http://www.w3.org/2000/svg" width="880" height="336" viewBox="0 0 880 336" '
+        'role="img" aria-labelledby="title description">',
+        f'<title id="title">{escape(group)} · {escape(title)}</title>',
+        f'<desc id="description">{escape(" ".join(description))}</desc>',
+        """<style>
+text { font-family: Arial, Helvetica, sans-serif; font-weight: 700; fill: #14213d }
+.panel { fill: #ffffff; stroke: #dee4ee }
+.grid { stroke: #e5e9f1 }
+.tick { font-weight: 400; fill: #58667c }
+.dd { fill: #1264ff }
+.workerd { fill: #ff6424 }
+.value { stroke: #ffffff; stroke-width: 5; paint-order: stroke; stroke-linejoin: round }
+@media (prefers-color-scheme: dark) {
+  text { fill: #f0f5ff }
+  .panel { fill: #101725; stroke: #303e54 }
+  .grid { stroke: #29364a }
+  .tick { fill: #afbdd3 }
+  .dd { fill: #5092ff }
+  .workerd { fill: #ff8046 }
+  .value { stroke: #101725 }
+}
+</style>""",
+        '<rect class="panel" x=".5" y=".5" width="879" height="335" rx="14"/>',
+        f'<text x="24" y="41" font-size="24">{escape(group)} · {escape(title)}</text>',
+    ]
+    for x, runtime in zip((662, 742), COLORS):
+        svg.append(f'<circle class="{runtime}" cx="{x}" cy="34" r="8"/>')
+        svg.append(f'<text x="{x + 16}" y="40" font-size="18">{runtime}</text>')
+
+    left, right, baseline = 68, 856, 284
+    for i in range(6):
+        y = baseline - 40 * i
+        svg.append(f'<path class="grid" d="M{left} {y}.5H{right}"/>')
+        svg.append(f'<text class="tick" x="{left - 12}" y="{y + 5}" text-anchor="end" '
+                   f'font-size="15">{i * step:,g}</text>')
+
+    pitch = (right - left) / len(values)
+    svg.append('<g text-anchor="middle" font-size="18">')
+    for index, (name, pair) in enumerate(values):
+        center = round(left + pitch * (index + 0.5))
+        svg.append(f'<text x="{center}" y="315">{escape(name)}</text>')
+        for x, runtime, value in zip((center - 30, center + 30), COLORS, pair):
+            height = round(value / step * 40, 2)
+            y = round(baseline - height, 2)
+            svg.append(f'<rect class="{runtime}" x="{x - 26}" y="{y}" width="52" height="{height}" rx="4"/>')
+            svg.append(f'<text class="value" x="{x}" y="{y - 9:.2f}">{label(value)}</text>')
+    svg.append("</g></svg>")
+    path.write_text("\n".join(svg) + "\n")
+
+
 def main():
     edge = medians("aot-edge")
     frameworks = medians("aot-framework")
     workloads = [
-        ("Route a URL", edge, "scriptw /products/42"),
-        ("Filter 128 JSON rows", edge, "scriptw /json"),
-        ("Read a hot KV key", edge, "scriptw /read"),
+        ("URL routing", edge, "scriptw /products/42"),
+        ("JSON filter", edge, "scriptw /json"),
+        ("Hot KV read", edge, "scriptw /read"),
         ("Durable counter", edge, "scriptw /increment"),
         ("Hono cart", edge, "scriptw /api/cart"),
     ]
@@ -106,13 +173,12 @@ def main():
             for coding in ("gzip", "deflate", "br", "zstd") for mode in ("buffer", "stream")]
     chart(output / "codecs-cpu.svg", "Server CPU per 64 KiB response (ms)", rows, cpu, 0.25, colors)
     chart(output / "codecs-size.svg", "Compressed response body (bytes)", rows, "bytes", 600, colors)
-    for group, rows, cold, warm, memory in [
-        ("edge", workloads, 26, 0.5, 16),
-        ("framework", pages, 45, 8, 30),
-    ]:
-        chart(output / f"{group}-cold.svg", "Cold start (ms)", rows, "restart_ms", cold)
-        chart(output / f"{group}-warm.svg", "Warm request latency (ms)", rows, "warm_p50_us", warm)
-        chart(output / f"{group}-memory.svg", "Server memory (MiB)", rows, "pss_mib", memory)
+    for group, heading, rows in [("edge", "Edge", workloads), ("framework", "Frameworks", pages)]:
+        paired_chart(output / f"{group}-cold.svg", heading, "Cold start (ms)", rows, "restart_ms")
+        paired_chart(output / f"{group}-memory.svg", heading, "Server memory (MiB)", rows, "pss_mib")
+    paired_chart(output / "edge-warm.svg", "Edge", "Warm latency (µs)", workloads, "warm_p50_us", decimals=0)
+    paired_chart(output / "framework-warm.svg", "Frameworks", "Warm latency (ms)", pages,
+                 "warm_p50_us", divisor=1000, decimals=2)
 
 
 if __name__ == "__main__":

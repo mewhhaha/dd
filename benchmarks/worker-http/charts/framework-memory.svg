@@ -1,43 +1,61 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="880" height="326" viewBox="0 0 880 326" role="img" aria-labelledby="title description">
-<title id="title">Server memory (MiB)</title>
-<desc id="description">Lower is better. Each pair shows dd above workerd.</desc>
-<rect width="100%" height="100%" rx="14" fill="#F7F9FD"/>
-<g font-family="Arial, Helvetica, sans-serif" fill="#14233D">
-<text x="24" y="37" text-anchor="start" font-size="23" font-weight="700">Server memory (MiB)</text>
-<rect x="646" y="22" width="16" height="16" rx="4" fill="#176BFF"/>
-<text x="670" y="36" text-anchor="start" font-size="17" font-weight="700">dd</text>
-<rect x="748" y="22" width="16" height="16" rx="4" fill="#FF663D"/>
-<text x="772" y="36" text-anchor="start" font-size="17" font-weight="700">workerd</text>
-<text x="206" y="69" text-anchor="middle" font-size="14" font-weight="400">0</text>
-<path d="M206 78V310" stroke="#D8E1EF"/>
-<text x="322" y="69" text-anchor="middle" font-size="14" font-weight="400">30</text>
-<path d="M322 78V310" stroke="#D8E1EF"/>
-<text x="438" y="69" text-anchor="middle" font-size="14" font-weight="400">60</text>
-<path d="M438 78V310" stroke="#D8E1EF"/>
-<text x="554" y="69" text-anchor="middle" font-size="14" font-weight="400">90</text>
-<path d="M554 78V310" stroke="#D8E1EF"/>
-<text x="670" y="69" text-anchor="middle" font-size="14" font-weight="400">120</text>
-<path d="M670 78V310" stroke="#D8E1EF"/>
-<text x="786" y="69" text-anchor="middle" font-size="14" font-weight="400">150</text>
-<path d="M786 78V310" stroke="#D8E1EF"/>
-<text x="24" y="110" text-anchor="start" font-size="16" font-weight="600">Solid 2.0 SSR</text>
-<rect x="206" y="87" width="325.76" height="15" rx="4" fill="#176BFF"/>
-<text x="541" y="100" text-anchor="start" font-size="16" font-weight="700">84.2</text>
-<rect x="206" y="107" width="302.43" height="15" rx="4" fill="#FF663D"/>
-<text x="517" y="120" text-anchor="start" font-size="16" font-weight="700">78.2</text>
-<text x="24" y="168" text-anchor="start" font-size="16" font-weight="600">React Router</text>
-<rect x="206" y="145" width="453.77" height="15" rx="4" fill="#176BFF"/>
-<text x="669" y="158" text-anchor="start" font-size="16" font-weight="700">117.4</text>
-<rect x="206" y="165" width="380.7" height="15" rx="4" fill="#FF663D"/>
-<text x="596" y="178" text-anchor="start" font-size="16" font-weight="700">98.5</text>
-<text x="24" y="226" text-anchor="start" font-size="16" font-weight="600">RSC document</text>
-<rect x="206" y="203" width="525.81" height="15" rx="4" fill="#176BFF"/>
-<text x="741" y="216" text-anchor="start" font-size="16" font-weight="700">136.0</text>
-<rect x="206" y="223" width="487.35" height="15" rx="4" fill="#FF663D"/>
-<text x="702" y="236" text-anchor="start" font-size="16" font-weight="700">126.0</text>
-<text x="24" y="284" text-anchor="start" font-size="16" font-weight="600">RSC Flight payload</text>
-<rect x="206" y="261" width="522.73" height="15" rx="4" fill="#176BFF"/>
-<text x="738" y="274" text-anchor="start" font-size="16" font-weight="700">135.2</text>
-<rect x="206" y="281" width="362.75" height="15" rx="4" fill="#FF663D"/>
-<text x="578" y="294" text-anchor="start" font-size="16" font-weight="700">93.8</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="336" viewBox="0 0 880 336" role="img" aria-labelledby="title description">
+<title id="title">Frameworks · Server memory (MiB)</title>
+<desc id="description">Lower is better. Solid 2.0 SSR — dd 78.6, workerd 82.0. React Router — dd 100.1, workerd 100.8. RSC document — dd 117.9, workerd 126.0. RSC Flight payload — dd 113.3, workerd 95.8.</desc>
+<style>
+text { font-family: Arial, Helvetica, sans-serif; font-weight: 700; fill: #14213d }
+.panel { fill: #ffffff; stroke: #dee4ee }
+.grid { stroke: #e5e9f1 }
+.tick { font-weight: 400; fill: #58667c }
+.dd { fill: #1264ff }
+.workerd { fill: #ff6424 }
+.value { stroke: #ffffff; stroke-width: 5; paint-order: stroke; stroke-linejoin: round }
+@media (prefers-color-scheme: dark) {
+  text { fill: #f0f5ff }
+  .panel { fill: #101725; stroke: #303e54 }
+  .grid { stroke: #29364a }
+  .tick { fill: #afbdd3 }
+  .dd { fill: #5092ff }
+  .workerd { fill: #ff8046 }
+  .value { stroke: #101725 }
+}
+</style>
+<rect class="panel" x=".5" y=".5" width="879" height="335" rx="14"/>
+<text x="24" y="41" font-size="24">Frameworks · Server memory (MiB)</text>
+<circle class="dd" cx="662" cy="34" r="8"/>
+<text x="678" y="40" font-size="18">dd</text>
+<circle class="workerd" cx="742" cy="34" r="8"/>
+<text x="758" y="40" font-size="18">workerd</text>
+<path class="grid" d="M68 284.5H856"/>
+<text class="tick" x="56" y="289" text-anchor="end" font-size="15">0</text>
+<path class="grid" d="M68 244.5H856"/>
+<text class="tick" x="56" y="249" text-anchor="end" font-size="15">30</text>
+<path class="grid" d="M68 204.5H856"/>
+<text class="tick" x="56" y="209" text-anchor="end" font-size="15">60</text>
+<path class="grid" d="M68 164.5H856"/>
+<text class="tick" x="56" y="169" text-anchor="end" font-size="15">90</text>
+<path class="grid" d="M68 124.5H856"/>
+<text class="tick" x="56" y="129" text-anchor="end" font-size="15">120</text>
+<path class="grid" d="M68 84.5H856"/>
+<text class="tick" x="56" y="89" text-anchor="end" font-size="15">150</text>
+<g text-anchor="middle" font-size="18">
+<text x="166" y="315">Solid 2.0 SSR</text>
+<rect class="dd" x="110" y="179.21" width="52" height="104.79" rx="4"/>
+<text class="value" x="136" y="170.21">78.6</text>
+<rect class="workerd" x="170" y="174.61" width="52" height="109.39" rx="4"/>
+<text class="value" x="196" y="165.61">82.0</text>
+<text x="364" y="315">React Router</text>
+<rect class="dd" x="308" y="150.55" width="52" height="133.45" rx="4"/>
+<text class="value" x="334" y="141.55">100.1</text>
+<rect class="workerd" x="368" y="149.61" width="52" height="134.39" rx="4"/>
+<text class="value" x="394" y="140.61">100.8</text>
+<text x="560" y="315">RSC document</text>
+<rect class="dd" x="504" y="126.79" width="52" height="157.21" rx="4"/>
+<text class="value" x="530" y="117.79">117.9</text>
+<rect class="workerd" x="564" y="115.98" width="52" height="168.02" rx="4"/>
+<text class="value" x="590" y="106.98">126.0</text>
+<text x="758" y="315">RSC Flight payload</text>
+<rect class="dd" x="702" y="132.89" width="52" height="151.11" rx="4"/>
+<text class="value" x="728" y="123.89">113.3</text>
+<rect class="workerd" x="762" y="156.26" width="52" height="127.74" rx="4"/>
+<text class="value" x="788" y="147.26">95.8</text>
 </g></svg>

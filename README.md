@@ -54,29 +54,29 @@ curl -X POST -H 'Host: counter.example.com' 'http://127.0.0.1:8080/inc?user=ada'
 
 ## Benchmarks
 
-We ran nine workers on dd and [Cloudflare’s workerd](https://github.com/cloudflare/workerd) on a shared Ryzen 7 7800X3D Linux host. Both servers received the same worker bundles and private modules. Each chart shows the median of three paired rounds with 60 warm requests per round. Lower is better.
+We compared dd’s default Linux server with [Cloudflare’s workerd](https://github.com/cloudflare/workerd) on nine workloads. Both ran the same worker bundles and private modules on a shared Ryzen 7 7800X3D. Each bar shows the median of three paired rounds. **Lower is better** on all six graphs.
 
-Cold start covers process launch through the first complete response after deployment. Warm latency is the median on a persistent connection. Memory is the server’s proportional set size (PSS) 250 ms after disconnect.
+Warm latency is the median of 60 requests per round on one persistent connection. Cold start runs from process launch to the first complete response with a worker already deployed. Memory is the server’s proportional set size (PSS) 250 ms after disconnect.
 
 ### Edge workloads
 
-A hot KV read took 0.14 ms on dd and 0.34 ms on workerd. The two servers were close on durable increments. Workerd started faster on all five workloads.
+A hot KV read took 143 µs on dd and 303 µs on workerd. Both servers took about 1.28 ms to increment a durable counter. Across all five workloads, workerd started faster and dd used less memory.
 
-![Edge cold starts in milliseconds](benchmarks/worker-http/charts/edge-cold.svg)
+![Warm edge latency in microseconds. dd was faster on hot KV reads and the Hono cart.](benchmarks/worker-http/charts/edge-warm.svg)
 
-![Warm edge request latency in milliseconds](benchmarks/worker-http/charts/edge-warm.svg)
+![Edge cold starts in milliseconds. The largest gap was the Hono cart at 124.2 ms on dd and 40.3 ms on workerd.](benchmarks/worker-http/charts/edge-cold.svg)
 
-![Edge server memory in MiB](benchmarks/worker-http/charts/edge-memory.svg)
+![Edge server memory. dd used 48–65 MiB and workerd used 61–80 MiB.](benchmarks/worker-http/charts/edge-memory.svg)
 
 ### Framework workloads
 
-React rendering remains the largest gap. The warm RSC document took 35.2 ms on dd and 4.2 ms on workerd. The Flight payload alone took 8.4 ms and 3.0 ms.
+The largest warm latency gap was the React Server Components (RSC) document. Rendering it took 29.51 ms on dd and 4.50 ms on workerd. Serving the Flight payload alone took 8.54 ms and 3.02 ms, respectively.
 
-![Framework cold starts in milliseconds](benchmarks/worker-http/charts/framework-cold.svg)
+![Warm framework latency in milliseconds. Solid SSR was closest at 2.99 ms on dd and 2.77 ms on workerd.](benchmarks/worker-http/charts/framework-warm.svg)
 
-![Warm framework request latency in milliseconds](benchmarks/worker-http/charts/framework-warm.svg)
+![Framework cold starts. dd took 148–193 ms and workerd took 52–65 ms.](benchmarks/worker-http/charts/framework-cold.svg)
 
-![Framework server memory in MiB](benchmarks/worker-http/charts/framework-memory.svg)
+![Framework server memory in MiB. React Router used about 100 MiB on both servers.](benchmarks/worker-http/charts/framework-memory.svg)
 
 The runs include host contention and exclude TLS, internet latency and browser rendering. See the [benchmark report](benchmarks/worker-http/README.md#scriptw-aot) for commands, raw results and limitations.
 
