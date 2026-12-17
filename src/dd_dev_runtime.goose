@@ -497,7 +497,7 @@ fn main() {
         }
         pool_watch(g_dev_pool, poll);
         let poll_ms: i64 = if g_rt.active_streams > 0 || js_pending() { 5 } else { 100 };
-        let n = tcp::wait(poll, poll_ms);
+        let n = tcp::wait(poll, js_timer_wait(poll_ms));
         if process::interrupted() { break; }
         if n < 0 { write_stderr("poll failed\n"); break; }
         for i in poll.handles.len {

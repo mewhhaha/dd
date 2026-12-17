@@ -54,6 +54,8 @@ curl -X POST -H 'Host: counter.example.com' 'http://127.0.0.1:8080/inc?user=ada'
 
 ## Benchmarks
 
+The charts below predate the latest JavaScript VM changes. See the [follow-up measurements](benchmarks/worker-http/README.md#default-javascript-vm-improvements) for the effect on startup, memory and warm requests.
+
 We ran identical worker bundles on dd and [Cloudflare’s workerd](https://github.com/cloudflare/workerd) on a shared Ryzen 7 7800X3D Linux host. Each server used local SQLite and one local HTTP client. The results are medians across six paired rounds, with 100 warm requests per round.
 
 **Lower is better** in all six charts. Cold start includes process launch through the first complete response. Warm latency is the median on a persistent connection. Memory is the server’s proportional set size (PSS) 250 ms after disconnect.

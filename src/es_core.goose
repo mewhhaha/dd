@@ -1999,7 +1999,7 @@ fn own_prop(es: Es&, obj: i64, key: i64) -> i64 {
 }
 // Only for ordinary objects. Props append in order, and removal leaves
 // a tombstone. An unbroken range therefore belongs entirely to this object.
-fn cached_field(es: Es&, site: i64, o: i64, key: i64) -> i64 {
+inline fn cached_field(es: Es&, site: i64, o: i64, key: i64) -> i64 {
     let at = site & (FIELD_SITES - 1);
     let ic = es.field_ic[at];
     let first = es.objs[o].first;
@@ -2269,7 +2269,7 @@ fn array_from_vals(es: Es&, vals: const Val[:]) -> i64 {
 fn env_new(es: Es&, parent: i64, n: i64) -> i64 {
     let id = es.envs.len;
     let start = es.env_vals.len;
-    for i in n { es.env_vals.push(v_undef()); }
+    es.env_vals.resize(start + n, v_undef());
     es.envs.push(Env { parent: parent, start: start, len: n });
     return id;
 }

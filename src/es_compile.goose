@@ -243,7 +243,7 @@ fn code_push(es: Es&, v: i64) {
     es.code.push((CODE_WIDE + off) as! u16);
     es.wide_code.push(v as i32);
 }
-fn code_operand(es: const Es&, pc: i64) -> i64 {
+inline fn code_operand(es: const Es&, pc: i64) -> i64 {
     let v = es.code[pc] as i64;
     if v < CODE_WIDE { return v; }
     return es.wide_code[es.wide_base[pc >> 8] + (v & 255)];

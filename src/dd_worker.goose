@@ -15,6 +15,7 @@ import es_gc;
 import es_typed;
 import es_wasm_run;
 import dd_common;
+import dd_bytecode;
 import dd_wasm;
 import wtime.decode.reader;
 import wtime.runtime.engine;
@@ -765,7 +766,7 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         str_utf8(es, a0.r, es.src);
         let end = es.src.len;
         es.compile_world = realm_now(es) * 2;
-        let tmpl = compile_module_source(es, start, end);
+        let tmpl = compile_entry(es, start, end);
         es.compile_world = 0;
         if tmpl < 0 { return v_undef(), false; }
         return v_obj(dd_module_value(es, tmpl)), true;
@@ -1206,7 +1207,7 @@ fn rt_init(data_dir: const u8[:], in_memory: bool, dev_mode: bool) -> bool {
     if !storage_init(g_storage, data_dir, in_memory) {
         return false;
     }
-    if !in_memory { scriptw_artifact_dir(data_dir); }
+    if !in_memory { scriptw_artifact_dir(data_dir); js_bytecode_dir(data_dir); }
     let _events = tcp::completion_fd();
     js_pool_init();
     g_rt.initialized = true;
@@ -1219,8 +1220,15 @@ fn js_init_heap(vm: Es&) -> bool {
     vm.gc_host = true;
     host_clock(vm);
     // The prelude and all constructors belong to this thread.
-    if !compile_boot(vm, boot, URL_JS) || !compile_boot(vm, boot, READABLE_JS) || !compile_boot(vm, boot, STRUCTURED_JS) ||
-        !compile_boot(vm, boot, WEB_RUNTIME_JS) { return false; }
+    var path: u8[>..] = [];
+    var key: u8[32] = [0;32];
+    let cache = bytecode_key(vm, false, path, key);
+    if !cache || !load_bytecode(vm, boot, path[..], key, 4) {
+        let before = image_start(vm);
+        if !compile_boot(vm, boot, URL_JS) || !compile_boot(vm, boot, READABLE_JS) || !compile_boot(vm, boot, STRUCTURED_JS) ||
+            !compile_boot(vm, boot, WEB_RUNTIME_JS) { return false; }
+        if cache { save_bytecode(vm, before, boot[..], path[..], key); }
+    }
     vm.quiet_tmpls = vm.tmpls.len;
     gc_init(vm, vm.objs.len);
     return new_worker_realm(vm, boot[..]) == 1;

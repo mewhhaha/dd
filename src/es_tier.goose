@@ -2,6 +2,17 @@
 // compiler's own bytecode. No page supplies executable memory.
 import es_compile;
 
+// Hot functions that could not become leaves can still specialize individual
+// loads. Pack the lexical depth and slot in the opcode. Leave both operand
+// words intact for loop plans, branch targets and source locations.
+const HOT_LOAD: i64 = 32768;
+const HOT_SLOT_MASK: i64 = 4095;
+fn specialize_load(es: Es&, pc: i64, hops: i64, slot: i64) {
+    if hops < 8 && slot <= HOT_SLOT_MASK {
+        es.code[pc] = (HOT_LOAD | (hops << 12) | slot) as! u16;
+    }
+}
+
 fn local_slot(es: const Es&, env: i64, at: i64) -> i64 {
     var e = env;
     for _ in code_operand(es, at) { e = es.envs[e].parent; }
@@ -20,7 +31,7 @@ fn series(es: const Es&, env: i64, pc: i64, index: i64) -> Series {
     let slot = local_slot(es, env, pc + 1);
     if slot == index { return Series {}; }
     let a = es.env_vals[slot];
-    if !(es.code[pc + 3] == OP_GET_VAR && es.code[pc + 6] == OP_GET_ELEM) {
+    if !((es.code[pc + 3] == OP_GET_VAR || es.code[pc + 3] >= HOT_LOAD) && es.code[pc + 6] == OP_GET_ELEM) {
         return invariant_term(a);
     }
     if a.k != VK_OBJ || es.objs[a.r].cls != OC_ARRAY || el_compact(es, a.r) { return Series { start: 0 }; }

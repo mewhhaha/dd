@@ -14,6 +14,10 @@ Start with the [quickstart](../README.md#quickstart). Run these commands from th
 
 The default runtime keeps up to eight warm JavaScript workers. Each has a separate Goose thread, heap and garbage collector. Under pressure, the least recently used idle worker gives up its slot. A cold request reruns module initialization. Keep durable state in Memory or KV.
 
+On disk, dd saves compiled JavaScript under `js-bytecode/` in the data directory. Workers reuse the same on-disk copy of the built-in runtime code. Entry modules of at least 16 KiB can also reuse bytecode on restart or after eviction. A missing or damaged file triggers recompilation. In-memory servers skip this cache.
+
+Keep the directory private to the server account. The cache can contain worker source and constants. It has no automatic eviction. You can delete it while the server is stopped or omit it from backups.
+
 - `DD_JS_ISOLATES` sets the number of resident JavaScript workers from 1 to 8. The default is 8.
 - `DD_JS_HEAP_MB` sets the estimated heap budget per worker from 8 to 2048 MiB. The default is 128 MiB. Native allocations and queue storage are separate.
 - `DD_WS_WAKE_TIMEOUT_MS` sets the WebSocket callback deadline from 1 to 86400000 ms, including time queued. The default is 30000 ms.

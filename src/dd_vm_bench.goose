@@ -6,6 +6,7 @@ import dd_worker;
 import dd_isolates;
 import es_core;
 import es_run;
+import es_vm;
 import es_gc;
 
 thread_fn check_replies(count: i64) {
@@ -65,6 +66,28 @@ fn requests(vm: Es&) {
     thread_wait(thread);
 }
 
+// Fusing adjacent loads must charge exactly the same work, including
+// when the budget runs out between them or crosses a heap checkpoint.
+fn check_hot_budget(vm: Es&) {
+    begin_turn(vm, 1);
+    let add, compiled = run_script_text(vm, "(function(a,b){let sum=a+b;if(sum>1)return sum+a;return b})");
+    assert(compiled && add.k == VK_OBJ);
+    var cost: i64 = 0;
+    for i in HOT_CALLS + 8 {
+        vm.fuel = 1025;
+        let result, ok = call2(vm, add, v_undef(), v_int(2), v_int(3));
+        assert(ok && result.k == VK_NUM && result.n == 7.0);
+        if i == 0 { cost = 1025 - vm.fuel; }
+        assert(cost > 1 && 1025 - vm.fuel == cost);
+    }
+    for budget in cost {
+        vm.fuel = budget;
+        let _result, ok = call2(vm, add, v_undef(), v_int(2), v_int(3));
+        assert(!ok && vm.fuel == 0 && vm.fp == 0 && vm.sp == 0);
+    }
+    vm.exc = v_undef();
+}
+
 fn check_timer_order(vm: Es&) {
     begin_turn(vm, 1);
     // Use fixed virtual deadlines so real clock ticks cannot break ties.
@@ -116,6 +139,7 @@ fn timers(vm: Es&) {
 fn main() {
     var vm = Es {};
     assert(js_init_heap(vm));
+    check_hot_budget(vm);
     check_timer_order(vm);
     timers(vm);
     requests(vm);

@@ -1,5 +1,29 @@
 # Worker HTTP benchmark
 
+## Default JavaScript VM improvements
+
+This follow-up compares [the previous server](https://github.com/mewhhaha/dd/commit/f81cc64) with the timer, bytecode cache and interpreter changes in this revision. We rebuilt the [framework workers](#framework-workloads) and used the same workerd version as the paired runs below. The machine was heavily loaded. Compare the builds within this experiment. The older tables and README charts describe separate runs.
+
+### Warm requests
+
+Each of four rounds ran the previous server, the new server and workerd on CPUs 4–7, reversing the order every other round. Each process served a first request, 10 warmups and 26 timed, checked requests with a 3 ms pause between requests. The charts show the median of the four round averages for CPU and the median of the four memory readings.
+
+![CPU per warm request fell across the four framework workloads. React Router dropped from 25.55 to 21.18 ms.](charts/js-warm-cpu.svg)
+
+![Server PSS fell 33–47% across the four framework workloads. The RSC document dropped from 37.95 to 24.72 MiB.](charts/js-memory-pss.svg)
+
+Warm p50 fell from 13.22 to 9.76 ms on Solid and from 83.69 to 55.36 ms on React Router. The RSC document rose from 105.85 to 109.52 ms, while Flight fell from 34.59 to 33.69 ms. The updated dd server still used about 6.8 times as much CPU per request as workerd on React Router and 6.3 times as much on the RSC document.
+
+To reduce the time between samples under changing load, we also kept both dd servers warm and alternated which server went first on each request. Across 100 checked requests per server on CPUs 10–13, the RSC document p50 fell from 79.54 to 72.76 ms and p95 from 141.22 to 134.21 ms. Flight p50 fell from 24.57 to 18.62 ms, while p95 rose from 44.74 to 48.79 ms.
+
+### Restart cost
+
+We deployed each worker once and alternated the two builds across four restarts each on CPUs 10–13. Each run used the same data directory for that workload. We measured the Linux process CPU clock immediately after the first checked response. The updated server reused the shared prelude for every workload and the entry module for Solid and RSC. Initial deployment pays the cost of writing the images.
+
+![CPU through the first response fell by 33–44%. The RSC document dropped from 137.63 to 76.94 ms.](charts/js-restart-cpu.svg)
+
+The URL worker’s peak resident memory through its first response rose from 17.32 to 18.45 MiB. The RSC document’s peak dropped from 41.93 to 32.35 MiB. Peak RSS and the warm PSS readings above measure different points in the worker lifecycle.
+
 ## Paired runs with workerd
 
 The original paired runs below predate [persistent Scriptw artifacts](#hono-with-persistent-artifacts). They compare [dd at `96ab215`](https://github.com/mewhhaha/dd/commit/96ab21507c9b000376fd4045c656e1a6766406dd) with the native Linux x86-64 binary from [workerd 1.20261214.1](https://www.npmjs.com/package/workerd/v/1.20261214.1). Both run the same worker source on the same host. The comparison covers local HTTP responses and local disk storage. It excludes Cloudflare’s network, distributed Workers KV, browser hydration and asset downloads.

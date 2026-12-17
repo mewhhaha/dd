@@ -121,15 +121,15 @@ fn describe_for_error(es: Es&, v: Val, out: u8[>..]&) {
 // ---------------------------------------------------------------------------
 // Stack
 
-fn push(es: Es&, v: Val) {
+inline fn push(es: Es&, v: Val) {
     if es.sp < es.stack.len { es.stack[es.sp] = v; }
     else { es.stack.push(v); }
     es.sp += 1;
 }
-fn pop(es: Es&) -> Val { es.sp -= 1; return es.stack[es.sp]; }
+inline fn pop(es: Es&) -> Val { es.sp -= 1; return es.stack[es.sp]; }
 fn top(es: const Es&) -> Val { return es.stack[es.sp - 1]; }
 fn peek(es: const Es&, n: i64) -> Val { return es.stack[es.sp - 1 - n]; }
-fn arg(es: const Es&, base: i64, argc: i64, i: i64) -> Val {
+inline fn arg(es: const Es&, base: i64, argc: i64, i: i64) -> Val {
     if i < argc { return es.stack[base + i]; }
     return v_undef();
 }
@@ -1049,6 +1049,17 @@ recursive fn enter_frame(es: Es&, f: i64, argbase: i64, argc: i64, construct: bo
     return true;
 }
 
+// A native function returns into the callee slot that the VM already
+// reserved. It may have grown the stack or invoked JavaScript in between.
+recursive fn invoke_native(es: Es&, f: i64, base: i64, argc: i64, construct: bool, target: Val) -> bool {
+    let v, ok = native_call(es, es.objs[f].a, f, es.stack[base - 1], base, argc, construct, target);
+    es.sp = base - 2;
+    if !ok { return false; }
+    es.stack[es.sp] = v;
+    es.sp += 1;
+    return true;
+}
+
 // Generic invocation. On success leaves result at stack (sp = argbase-2 + 1).
 recursive fn invoke(es: Es&, argbase: i64, argc: i64, construct: bool, newtarget: Val) -> bool {
     let fv = es.stack[argbase - 2];
@@ -1088,12 +1099,7 @@ recursive fn invoke(es: Es&, argbase: i64, argc: i64, construct: bool, newtarget
         return st == 0;
     }
     if cls == OC_NATIVE {
-        var thisv = es.stack[argbase - 1];
-        let r, ok = native_call(es, es.objs[f].a, f, thisv, argbase, argc, construct, newtarget);
-        es.sp = argbase - 2;
-        if !ok { return false; }
-        push(es, r);
-        return true;
+        return invoke_native(es, f, argbase, argc, construct, newtarget);
     }
     if cls == OC_BOUND {
         // rebuild args: target, boundThis, boundArgs..., args...
@@ -2121,8 +2127,25 @@ recursive fn run(es: Es&, floor: i64) -> i64 {
             }
             es.fuel -= 1;
         }
-        let op = es.code[pc];
+        var op = es.code[pc];
         pc += 1;
+        // Run consecutive specialized loads and the following consumer in
+        // one dispatch. Stop before budget/heap checkpoints. The consumer
+        // still takes the ordinary accessor, proxy and exception paths.
+        while op >= HOT_LOAD {
+            var e = env;
+            var hops = (op >> 12) & 7;
+            while hops > 0 { e = es.envs[e].parent; hops -= 1; }
+            push(es, es.env_vals[es.envs[e].start + (op & HOT_SLOT_MASK)]);
+            pc += 2;
+            if es.fuel >= 0 {
+                if (es.fuel & 1023) == 0 { break; }
+                es.fuel -= 1;
+            }
+            op = es.code[pc];
+            pc += 1;
+        }
+        if op >= HOT_LOAD { continue; }
         var ok = true;
         match op {
             OP_NOP => {},
@@ -2161,9 +2184,12 @@ recursive fn run(es: Es&, floor: i64) -> i64 {
             },
             OP_GET_VAR => {
                 var e = env;
-                var h = code_operand(es, pc);
+                let hops = code_operand(es, pc);
+                let slot = code_operand(es, pc + 1);
+                if es.tmpls[es.frames[fi].tmpl].tier == -1 { specialize_load(es, pc - 1, hops, slot); }
+                var h = hops;
                 while h > 0 { e = es.envs[e].parent; h -= 1; }
-                push(es, es.env_vals[es.envs[e].start + code_operand(es, pc + 1)]);
+                push(es, es.env_vals[es.envs[e].start + slot]);
                 pc += 2;
             },
             OP_GET_VAR_CHK => {
@@ -2750,9 +2776,11 @@ recursive fn run(es: Es&, floor: i64) -> i64 {
                 let argbase = es.sp - argc;
                 let fv = es.stack[argbase - 2];
                 let construct = op == OP_NEW;
-                if fv.k == VK_OBJ && es.objs[fv.r].cls == OC_FUNC && (es.tmpls[es.objs[fv.r].a].flags & (TF_GEN | TF_ASYNC | TF_CTOR)) == 0 && (!construct || es.objs[fv.r].ctor) {
+                if !construct && fv.k == VK_OBJ && es.objs[fv.r].cls == OC_NATIVE && es.objs[fv.r].callable {
+                    ok = invoke_native(es, fv.r, argbase, argc, false, v_undef());
+                } else if fv.k == VK_OBJ && es.objs[fv.r].cls == OC_FUNC && (es.tmpls[es.objs[fv.r].a].flags & (TF_GEN | TF_ASYNC | TF_CTOR)) == 0 && (!construct || es.objs[fv.r].ctor) {
                     // inline call
-                    if !construct && try_leaf(es, es.objs[fv.r].a, argbase, argc) { continue; }
+                    if !construct && es.tmpls[es.objs[fv.r].a].tier != -1 && try_leaf(es, es.objs[fv.r].a, argbase, argc) { continue; }
                     if !enter_frame(es, fv.r, argbase, argc, construct, fv, false) { ok = false; }
                     else {
                         fi = es.fp - 1;

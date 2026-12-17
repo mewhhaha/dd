@@ -220,6 +220,8 @@ thread_fn js_thread(slot: i64, dev: bool, limit: i64, depth: i64) {
                 }
                 event.op = if event.op < 0 { JS_LOAD_FAILED } else { JS_READY };
                 loading = false;
+                // Release temporary compiler and bytecode image buffers.
+                let _trimmed = trim_memory();
             }
         }
         let before = clock_ns();
@@ -380,7 +382,7 @@ fn js_load(w: WorkerEntry, err: u8[>..]&) -> i64 {
         if js_slots[slot].loading_until == 0 { break; }
         tcp::reset(poll);
         tcp::watch(poll, tcp::completion_fd(), false);
-        let _n = tcp::wait(poll, 5);
+        let _n = tcp::wait(poll, js_timer_wait(5));
         let _fd = tcp::completion_fd();
     }
     js_validating = -1;
@@ -471,6 +473,20 @@ fn js_abort(slot: i64, reason: const u8[:]) {
             js_service_done(svc.to, svc.id, "{\"error\":\"worker isolate stopped\"}");
         }
     }
+}
+
+// Isolate deadlines use the same monotonic millisecond clock as js_pump.
+// A queued turn will notify us with a new deadline when it finishes.
+fn js_timer_wait(maximum: i64) -> i64 {
+    if js_stopping || maximum == 0 { return maximum; }
+    var next: i64 = -1;
+    for lane in js_slots {
+        if lane.due >= 0 && lane.queued == 0 && !lane.aborted && (next < 0 || lane.due < next) {
+            next = lane.due;
+        }
+    }
+    if next < 0 { return maximum; }
+    return min(maximum, max(0, next - clock_ns() / 1000000));
 }
 
 fn js_pending() -> bool {

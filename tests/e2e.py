@@ -941,6 +941,66 @@ export default {async fetch(r, env) {
             raise AssertionError(f"no outbox entries for {name}")
 
 
+def check_js_bytecode(cli, directory, private, token, public, start_server, wait_ready):
+    data = directory / "bytecode"
+    cache = data / "js-bytecode"
+    worker = directory / "bytecode.js"
+    # Exercise the entry cache with a bundle above its small-source threshold.
+    worker.write_text("const label = '" + "x" * 20000 + "';\n" + """
+        let calls = 0;
+        function read(o, extra) { return o.value + extra + calls }
+        export default {
+          async fetch() {
+            const obj = {value: 1};
+            const proxy = new Proxy(obj, {get: () => 10});
+            let sum = 0;
+            for (let i = 0; i < 80; i++) sum += read(obj, 2);
+            Object.defineProperty(obj, 'value', {get: () => 7});
+            sum += read(obj, 2) + read(proxy, 2);
+            await new Promise(done => setTimeout(done, 1));
+            return new Response(label.length + '/π/' + (++calls) + '/' + sum + '/' + (12345678901234567890n + 1n));
+          }
+        };
+    """)
+
+    def visit(count, label="π"):
+        status, _, body = http_req(public, "GET", "/", {"Host": "bytecode.example.com"})
+        assert status == 200 and body.decode() == f"20000/{label}/{count}/{261 + 82 * (count - 1)}/12345678901234567891", body
+
+    def files():
+        return {p: p.stat().st_mtime_ns for p in cache.iterdir()}
+
+    for attempt in range(3):
+        proc = start_server(data)
+        try:
+            wait_ready(proc)
+            if attempt == 0:
+                run_cli(cli, private, token, ["deploy", "bytecode", str(worker), "--public"])
+            visit(1)
+            visit(2)
+            if attempt == 0:
+                initial = files()
+                assert len(initial) == 2  # shared prelude and entry module
+            elif attempt == 1:
+                assert files() == initial  # reloaded without rebuilding either image
+            else:
+                assert files().keys() == initial.keys()
+                assert all(p.stat().st_size > 64 for p in initial)
+                # Replacing a module with one of identical size must invalidate it.
+                worker.write_text(worker.read_text().replace("π", "δ"))
+                run_cli(cli, private, token, ["deploy", "bytecode", str(worker), "--public"])
+                visit(1, "δ")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+        if attempt == 1:
+            first, second = initial
+            first.write_bytes(b"truncated")
+            damaged = bytearray(second.read_bytes())
+            damaged[len(damaged) // 2] ^= 1
+            second.write_bytes(damaged)
+
+
 def check_temporary_deployments(cli, directory, private, token, public, start_server, wait_ready):
     data = directory / "temporary"
     worker = directory / "temporary.js"
@@ -2140,6 +2200,7 @@ def main() -> None:
                 raise RuntimeError(f"dd_server exited during startup with status {proc.returncode}")
             raise RuntimeError(f"dd_server startup exceeded {timeout}s")
 
+        check_js_bytecode(args.cli, tmp_path, priv_url, admin_token, pub_port, start_server, wait_ready)
         check_temporary_deployments(args.cli, tmp_path, priv_url, admin_token, pub_port, start_server, wait_ready)
         proc = start_server(data_dir)
         try:
