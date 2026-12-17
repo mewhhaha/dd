@@ -180,7 +180,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--public-origin', required=True)
     parser.add_argument('--worker-domain', required=True)
-    parser.add_argument('--private-origin', default='http://127.0.0.1:18089')
+    parser.add_argument('--private-origin', default='http://127.0.0.1:8081')
     parser.add_argument('--private-token-file', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
     parser.add_argument('--seconds', type=int, default=10)
@@ -251,7 +251,7 @@ def main():
                 deploy(name, fixture('REALWORLD_AUTH_FRONTEND_WORKER_SOURCE'),
                        [{'type': 'service', 'binding': 'AUTH', 'service': backend}], True)
             else:
-                deploy(name, (ROOT / 'scripts/fly-api-case-studies/inventory.js').read_text(),
+                deploy(name, (ROOT / 'scripts/public-api-case-studies/inventory.js').read_text(),
                        [{'type': 'memory', 'binding': 'INVENTORY'}], True)
             population = 32 if case == 'inventory-dashboard' else 16
             for key in range(population):

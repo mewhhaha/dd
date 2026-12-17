@@ -12,7 +12,7 @@ updates:
     schedule:
       interval: weekly
   - package-ecosystem: docker
-    directory: /deploy/fly
+    directory: /deploy
     schedule:
       interval: weekly
 

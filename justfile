@@ -1,9 +1,5 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
 
-default_app := "your-dd-app"
-default_fly_config := "deploy/fly/fly.toml"
-default_private_server := "http://127.0.0.1:18081"
-
 # Build all Goose targets (dd_server, dd_dev_runtime, dd CLI, dd_test) with goosew and standalone tests with wtime-aot.
 build *targets:
   ./build.sh {{targets}}
@@ -75,51 +71,6 @@ server *args:
 cli *args:
   ./build.sh cli
   ./out/dd {{args}}
-
-# Deploy the dd_server app to Fly.
-fly-deploy app=default_app config=default_fly_config:
-  FLYCTL_BIN="${FLYCTL_BIN:-$(if command -v flyctl >/dev/null 2>&1; then command -v flyctl; elif [ -x "$HOME/.fly/bin/flyctl" ]; then printf %s "$HOME/.fly/bin/flyctl"; elif command -v fly >/dev/null 2>&1; then command -v fly; else echo "flyctl not found (set FLYCTL_BIN or install flyctl)" >&2; exit 1; fi)}"; \
-  "$FLYCTL_BIN" deploy --app {{app}} --config {{config}} --remote-only
-
-# Drain writes, checkpoint every database, schedule a Fly volume snapshot, and always resume.
-fly-snapshot app volume_id port='18081':
-  ./deploy/fly/snapshot.sh {{app}} {{volume_id}} {{port}}
-
-# Open a local proxy to the private deploy port on Fly.
-fly-proxy app=default_app local_port='18081' remote_port='8081':
-  ./deploy/fly/proxy-private-deploy.sh {{app}} {{local_port}} {{remote_port}}
-
-# Deploy a worker into the running Fly app through the private proxy.
-fly-worker-deploy name file +flags:
-  ./deploy/fly/post-worker-deploy.sh {{default_private_server}} {{name}} {{file}} {{flags}}
-
-# Deploy a generated worker config into the running Fly app through the private proxy.
-fly-worker-deploy-config config *flags:
-  ./out/dd --server {{default_private_server}} deploy-config {{config}} {{flags}}
-
-# Mint a scoped token through the private proxy.
-fly-worker-mint-token +flags:
-  ./out/dd --server {{default_private_server}} mint-token {{flags}}
-
-# List token metadata through the private proxy.
-fly-worker-list-tokens:
-  ./out/dd --server {{default_private_server}} list-tokens
-
-# Delete a token through the private proxy.
-fly-worker-delete-token id:
-  ./out/dd --server {{default_private_server}} delete-token {{id}}
-
-# Deploy a generated worker config through the public Fly endpoint with DD_TOKEN.
-fly-worker-public-deploy-config app=default_app config='dist/dev-worker/dd.deploy.json' *flags:
-  ./out/dd --server https://{{app}}.fly.dev deploy-config {{config}} {{flags}}
-
-# Deploy a worker into the running Fly app through an explicitly chosen private proxy endpoint.
-fly-worker-deploy-at server name file +flags:
-  ./deploy/fly/post-worker-deploy.sh {{server}} {{name}} {{file}} {{flags}}
-
-# Deploy a generated worker config through an explicitly chosen private proxy endpoint.
-fly-worker-deploy-config-at server config *flags:
-  ./out/dd --server {{server}} deploy-config {{config}} {{flags}}
 
 # Exercise the pinned upstream Goose compiler with the full HTTP and KV suite.
 test-scriptw-preview:

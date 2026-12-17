@@ -41,7 +41,7 @@ export DD_SERVER=http://127.0.0.1:8081
   "schema_version": 1,
   "name": "my-worker",
   "entrypoint": "src/worker.ts",
-  "base_url": "https://your-dd-app.fly.dev",
+  "base_url": "https://dd.example.com",
   "config": { "public": true }
 }
 ```
@@ -78,9 +78,33 @@ the resolved project runtime configuration.
 
 The default JavaScript worker uses the Goose ES VM with `src/dd_web_runtime.js`. For single-module workers, `--scriptw` selects the optional compiler and Goose wtime interpreter. See [runtime architecture](architecture.md) for the execution and database boundaries.
 
+## Build targets and tests
+
+`./build.sh` downloads pinned tools. It emits C for the threaded programs, compiles independent units in parallel, and reuses unchanged objects under `out/native/` in separate fast and optimized directories. The resulting binaries run directly. Run a normal build after using `DD_FAST=1` to restore optimization.
+
+```sh
+./build.sh server      # rebuild only dd_server
+DD_FAST=1 ./build.sh server  # quick build without C optimization
+./build.sh dev         # rebuild only dd_dev_runtime
+./build.sh cli         # rebuild only dd CLI
+./build.sh test        # rebuild standalone zero-libc out/dd_test
+./build.sh vm-bench storage-bench  # build the VM and storage probes
+
+./out/dd_test                                                # standalone Goose unit tests
+./out/dd_vm_bench                                            # timers and request collection
+./out/dd_storage_bench                                       # storage checks and timings
+python3 tests/e2e.py                                         # 10-suite server + CLI E2E tests
+python3 scripts/verify-durable-state.py --server out/dd_server # 5-gen SIGKILL crash recovery
+node scripts/check-dd-dev-transport.mjs                      # dd-vite dev runtime + streaming + WS + chat
+```
+
+The server embeds the decoder, validator and interpreter from [Goose wtime](https://github.com/mewhhaha/wtime/commit/b7bbde582cb0343fb404662cf60cf46708744858) at `b7bbde5`. Linux x86-64 builds also include its native guest library. Use `DD_BUILD_NATIVE_GUEST=0 ./build.sh server` to omit the library.
+
+On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, which builds `out/dd_test`. Other hosts use the release compiler directly. Run `./build.sh test-bootstrap && ./out/dd_test_bootstrap` to check the release compiler separately.
+
 ## Distribution builds
 
-Run `./build.sh all` for the server, CLI, development runtime and standalone tests. The release workflow packages the native binaries and smoke-tests a deployment in a temporary directory. The Fly image installs the runtime libraries and runs `dd_server` directly.
+Run `./build.sh all` for the server, CLI, development runtime and standalone tests. The release workflow packages the native binaries and smoke-tests a deployment in a temporary directory. To build a container image, run `docker build -f deploy/Dockerfile -t dd-server .` from the repository root.
 
 ## Vite and Vitest worker development
 
@@ -245,7 +269,6 @@ Package or deploy the generated config with:
 ./out/dd package-deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ./out/dd deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ./out/dd deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root --temporary
-just fly-worker-deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
 The generated config points at sibling client assets, so the CLI requires the
@@ -260,7 +283,7 @@ For CI, mint a scoped token once through the private control plane, then
 deploy through the public endpoint:
 
 ```bash
-./out/dd --server http://127.0.0.1:18081 mint-token \
+./out/dd --server http://127.0.0.1:8081 mint-token \
   --name my-worker-ci \
   --worker my-worker \
   --public \
@@ -270,7 +293,7 @@ deploy through the public endpoint:
   --max-asset-bytes 16777216
 
 export DD_TOKEN=dddt_...
-./out/dd --server https://your-dd-app.fly.dev deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd --server https://dd.example.com deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
 The token capability set controls worker names, public/private deploys,
@@ -280,14 +303,14 @@ for listing, reading, and deleting the token. Omit expiry for a long-lived
 repository token. For local use, store the returned token with:
 
 ```bash
-./out/dd --server https://your-dd-app.fly.dev auth login --token "$DEPLOY_TOKEN"
-./out/dd --server https://your-dd-app.fly.dev deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd --server https://dd.example.com auth login --token "$DEPLOY_TOKEN"
+./out/dd --server https://dd.example.com deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
 Revoke with:
 
 ```bash
-./out/dd --server http://127.0.0.1:18081 delete-token my-worker-ci
+./out/dd --server http://127.0.0.1:8081 delete-token my-worker-ci
 ```
 
 Deployment history and deploy-token metadata live in the durable
@@ -374,11 +397,3 @@ curl -H "host: hello.example.com" http://127.0.0.1:8080/
 ## Contributor checks
 
 Run `just check` for the standalone suite, storage and version checks, HTTP integration, crash recovery and development transport tests. The HTTP suite covers the pinned Scriptw compiler, including Unicode, private fields and generators. See [the HTTP benchmark](../benchmarks/worker-http/README.md) for release comparisons.
-
-## Fly helpers
-
-- proxy private port: `just fly-proxy <app>`
-- deploy worker through proxy: `just fly-worker-deploy <name> <file> [flags...]`
-- deploy a generated worker config through proxy: `just fly-worker-deploy-config <config> [flags...]`
-
-Canonical operational guide: [deploy/fly/README.md](../deploy/fly/README.md)

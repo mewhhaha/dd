@@ -11,54 +11,18 @@ This example is a small browser chat built with:
 - browser files live under [examples/chat-worker/assets](assets)
 - the root [examples/chat-worker/assets/_headers](assets/_headers) file applies asset-only response headers
 
-## Deploy
+## Run locally
 
-```bash
-export DD_PRIVATE_TOKEN=dev-token
-./out/dd --server http://127.0.0.1:8081 deploy chat examples/chat-worker/src/worker.js --memory-binding CHAT_ROOM --public --assets-dir examples/chat-worker/assets
+Start [the local server](../../README.md#quickstart), then deploy from the repository root.
+The [worker config](dd.json) includes the static assets and the `CHAT_ROOM` Memory binding.
+
+```sh
+DD_PRIVATE_TOKEN=local-dev ./out/dd deploy-config examples/chat-worker/dd.json
 ```
 
-If you are deploying into the Fly app through the private proxy:
-
-```bash
-just fly-proxy your-dd-app
-just fly-worker-deploy chat examples/chat-worker/src/worker.js --memory-binding CHAT_ROOM --public --assets-dir examples/chat-worker/assets
-```
-
-The equivalent config-driven deploy uses the same source, binding, assets, and
-production endpoint as CI:
-
-```bash
-DD_TOKEN=dddt_... ./out/dd deploy-config examples/chat-worker/dd.json
-```
-
-## CI deploy
-
-The `Deploy Workers` GitHub Actions workflow deploys `chat` after `CI` succeeds
-on `main`, then checks `https://chat.wdyt.chat/`. Mint its scoped token once
-through the private proxy:
-
-```bash
-just fly-worker-mint-token \
-  --name github-actions-chat \
-  --worker chat \
-  --public \
-  --memory-binding CHAT_ROOM \
-  --max-source-bytes 1048576 \
-  --max-assets 256 \
-  --max-asset-bytes 16777216
-```
-
-Store the returned `token` as the `DD_CHAT_DEPLOY_TOKEN` secret in the
-`production` GitHub environment. The workflow carries no private control-plane
-credential and the token cannot deploy another worker or add another binding.
-Run the workflow manually to redeploy the current `main` commit.
-
-## Use
-
-- `https://chat.wdyt.chat/` shows the join page
-- submit the form to enter a room at `https://chat.wdyt.chat/rooms/<room-id>?username=...&participant=...`
-- websocket updates are streamed into the page as fixi-style JSON swap commands
+Point `chat.example.com` at `127.0.0.1` in your hosts file. Open
+`http://chat.example.com:8080/` in two tabs and join the same room to try
+live messages. The worker sends WebSocket updates as JSON swap commands.
 
 ## Notes
 

@@ -16,7 +16,7 @@ memory and dispatch workloads, and the
 [concurrent memory comparison](#paired-memory-comparisons). Both verify prebuilt
 binaries against exact source snapshots, including working-tree patches. The
 general sampler below requires clean source trees for its commit-to-commit
-acceptance checks. [Fly public API case studies](#fly-public-api-case-studies)
+acceptance checks. [Public API case studies](#public-api-case-studies)
 measure a deployed app over HTTPS, and
 [what earlier investigations found](#what-earlier-investigations-found)
 summarizes the measurements behind the current memory design.
@@ -80,15 +80,14 @@ for both source revisions so the metadata and benchmark definitions match:
 
 ```bash
 DD_BENCH_SOURCE_DIR=/path/to/baseline-checkout \
-  node benchmarks/run.mjs --samples 5 --config fly-production.sh \
+  node benchmarks/run.mjs --samples 5 --config http1-server-front-cache.sh \
   --out /tmp/dd-baseline.json
-node benchmarks/run.mjs --samples 5 --config fly-production.sh \
+node benchmarks/run.mjs --samples 5 --config http1-server-front-cache.sh \
   --out /tmp/dd-candidate.json
 ```
 
 `DD_BENCH_SOURCE_DIR` selects the source checkout to build; the invoking
-harness supplies the benchmark scripts. The Fly profile records its selected
-CPU and defaults to the first CPU allowed by the current affinity mask.
+harness supplies the benchmark scripts.
 
 Inspect the exact plan without spawning child processes or writing a result
 file:
@@ -128,28 +127,6 @@ warms the latter, then reports `http1-server/uncached-small` and
 Every measured response is checked for its body, status, cache header, and
 propagated trace id. Captured server output also makes the run fail on a panic
 or a `WHOPPER_*` debug probe.
-
-## Fly production profile
-
-[`fly-production.sh`](configs/fly-production.sh) pins benchmark processes to one
-CPU when `taskset` is available and uses the isolate, inflight, and snapshot
-cache limits from `deploy/fly/fly.toml`. It covers the real HTTP server, memory
-transactions, durable effects, the rate
-limiter, multi-worker auth, and lifecycle cold starts under the two-isolate
-global budget.
-
-Run it directly or through the sampler:
-
-```bash
-node benchmarks/run.mjs --samples 3 \
-  --config fly-production.sh \
-  --out benchmarks/results/local-fly-production.json
-```
-
-Set `DD_BENCH_CPUSET` to select a different CPU. The scheduled production
-regression workflow compares this profile against the previous main commit;
-the wider scaling matrix remains separate because it answers a different
-question.
 
 ## Atomic scaling matrix
 
@@ -299,43 +276,26 @@ needs matplotlib.
   Profiling slows the service, so use it to attribute time, not to compare
   speed. Native timings are overlapping elapsed waits, not CPU time.
 
-## Fly public API case studies
+## Public API case studies
 
-`scripts/bench-fly-api.py` measures latency through a deployed app's public
-HTTPS endpoint at a small, capped load. It deploys temporary workers through
-the private control plane, undeploys them on success or failure, and never
-calls an external service from a worker. The cases are a durable rate limiter
-(one memory transaction per request), an auth dashboard (a service-binding
-call, a durable session touch and a KV user lookup), and an inventory
-dashboard reading eight memories concurrently
-(`scripts/fly-api-case-studies/inventory.js`).
-
-By default it sends 600 timed requests in ten-second phases at 5 and 15
-requests/s per case, with at most two in flight. It refuses more than 20
-requests/s, phases over 15 seconds or budgets over 1,000 requests, stops on the
-first failed request or once recent p95 exceeds one second, and then checks
-exact durable counters. The target must already run the current storage
-format; the runner does not migrate it.
+The [public API runner](../scripts/bench-public-api.py) measures a deployed
+server over HTTPS. It creates temporary workers using the private control
+plane and removes them after the run. The inventory workload uses a
+[self-contained worker](../scripts/public-api-case-studies/inventory.js).
+The historical rate limiter and auth dashboard require worker sources from
+the former Rust tree.
 
 ```sh
-just fly-proxy your-dd-app 18089
-
-python3 scripts/bench-fly-api.py \
-  --public-origin https://your-dd-app.fly.dev \
+python3 scripts/bench-public-api.py --case inventory-dashboard \
+  --public-origin https://dd.example.com \
   --worker-domain workers.example.com \
-  --private-origin http://127.0.0.1:18089 \
+  --private-origin http://127.0.0.1:8081 \
   --private-token-file /path/to/private-token \
   --output /path/to/new-results-directory
 ```
 
-Repeat `--case rate-limiter`, `--case auth-dashboard` or
-`--case inventory-dashboard` to select cases. Public requests go to the origin
-with the worker's domain in the Host header, so that domain must be configured
-on the app. `results.json` keeps every response's latency and validation, phase
-summaries, source hashes, deployment IDs and cleanup results; the token is
-never written. `python3 scripts/test-bench-fly-api.py`, part of `just check`,
-tests the runner's limits without a network. For a local end-to-end run, point
-both origins at a disposable `dd_server` and pass `--seconds 1 --rate 2`.
+Use a dedicated test server with the worker domain configured. Run
+`python3 scripts/test-bench-public-api.py` to check the request limits locally.
 
 ## Broad runtime suite diagnostics
 
@@ -512,8 +472,3 @@ their absolute numbers do not describe the current runtime.
   request-context reuse showed no reliable gain and were reverted. Two changes
   stayed: shard routing hashes only when a snapshot needs a SQL load, and the
   fan-out summarizer reports CPU time per request.
-- **Fly public API** (`benchmarks/FLY-API.md`, `benchmarks/FLY-API-RESULTS.md`,
-  2026-09-08). On one shared Fly CPU, all 600 public HTTPS requests across the
-  three case studies succeeded at 5 and 15 requests/s, with medians of 36-39 ms
-  and p95 under 51 ms. The latency includes TLS and Fly routing, so this shows
-  correct behaviour at a modest load, not capacity.

@@ -57,6 +57,8 @@ On all four routes, workerd had lower warm p50 latency and dd used less resident
 
 ### Hono with persistent artifacts
 
+Run `python3 benchmarks/worker-http/plot_readme.py` from the repository root to regenerate the README charts from the recorded medians.
+
 The top-level README uses [six new paired Hono rounds](hono-artifact-results.json) with the same bundle, workerd version, CPU set and measurement protocol. The dd server now starts with the compiled artifact saved by the deployment process. Both runtimes still create the shopping session and seed the catalog during the first request.
 
 | Runtime | Cold (ms) | First (ms) | Warm p50 (ms) | Warm p95 (ms) | CPU (µs/req) | RAM (MiB) |
@@ -360,7 +362,7 @@ A guest-only benchmark repeated the same 128-row parse, sum and stringify kernel
 
 ## Comparing wtime revisions inside dd
 
-Use the [Rust example](../../crates/runtime/examples/bench_engine_revision.rs) to measure the worker service directly. For this comparison dd was `358beaa` and Scriptw was `d8083e4c`. Each build used the same benchmark source, Rust 1.99.0, release flags and CPU set. Six runs per revision, with order rotated, gave these medians.
+This historical comparison used a [Rust example](https://github.com/mewhhaha/dd/blob/e3f6e0c21e0f67838b77882ce97f8fa2d7caf9cc/crates/runtime/examples/bench_engine_revision.rs) to measure the worker service directly. For this comparison dd was `358beaa` and Scriptw was `d8083e4c`. Each build used the same benchmark source, Rust 1.99.0, release flags and CPU set. Six runs per revision, with order rotated, gave these medians.
 
 | wtime | First JSON request | Warm JSON p50 | Idle RSS per worker | Wake to response |
 | --- | ---: | ---: | ---: | ---: |
@@ -380,6 +382,8 @@ The earlier dd build (`7f95467`, Scriptw `c4617c8e`, wtime `3eab156`) was also m
 | `7f95467` | 8.79 ms | 263 µs | 4.90 MiB | 33.6 ms |
 
 For a register-only Wasm checksum, adding a cancellation check at each native loop header changed the median CPU time for five million iterations from 4.138 to 4.148 ms (+0.25%). A longer, finite checksum took another 80 ms to finish on the old engine after cancellation was requested. The new engine trapped within 1 µs at the timer’s resolution, and the same Store ran its next call. Both builds used the same input and CPU.
+
+Run the example in a checkout of the [Rust version of dd](https://github.com/mewhhaha/dd/tree/e3f6e0c21e0f67838b77882ce97f8fa2d7caf9cc).
 
 ```sh
 cargo run --locked --release -p runtime --example bench_engine_revision

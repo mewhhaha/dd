@@ -12,8 +12,8 @@ import time
 import unittest
 
 sys.dont_write_bytecode = True
-SCRIPT = Path(__file__).with_name('bench-fly-api.py')
-spec = importlib.util.spec_from_file_location('bench_fly_api', SCRIPT)
+SCRIPT = Path(__file__).with_name('bench-public-api.py')
+spec = importlib.util.spec_from_file_location('bench_public_api', SCRIPT)
 bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
 

@@ -104,7 +104,7 @@ for (const path of paths) {
   assert.equal(match?.[0], undefined, `${path} exposes a retired runtime API`);
 }
 assert.deepEqual(schema.$defs.binding.oneOf.map((branch) => branch.properties.type.const), ["kv", "memory", "service"]);
-for (const path of ["build.sh", "scripts/build-native.py", "deploy/fly/Dockerfile"]) {
+for (const path of ["build.sh", "scripts/build-native.py", "deploy/Dockerfile"]) {
   assert.doesNotMatch(await readFile(join(root, path), "utf8"), /\b(?:capnp|capnpc|capnproto|wasmtime(?:-[\w-]+)?)\b/, path);
 }
 const obsoleteConfig = /\b(?:db_url|memory_namespace_shards|memory_databases_dir|memory_connections|memory_database_cache_max_entries|cache_db_url|memory_rpc|DD_BENCH_(?:MATRIX_)?MEMORY_NAMESPACE_SHARDS|DD_(?:BENCH_)?MEMORY_DB_\w+)\b/;
@@ -114,8 +114,6 @@ for (const path of [
   "docs/development.md",
   "benchmarks/README.md",
   "benchmarks/SCALING.md",
-  "deploy/fly/fly.toml",
-  "deploy/fly/README.md",
   ".github/workflows/benchmarks.yml",
 ]) {
   const match = obsoleteConfig.exec(sources.get(path) ?? await readFile(join(root, path), "utf8"));
