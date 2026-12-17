@@ -12,7 +12,7 @@ WTIME_BACKEND=x64
 if [[ "$ARCH" == arm64 || "$ARCH" == aarch64 ]]; then WTIME_BACKEND=aarch64; fi
 
 GOOSE_VERSION="v2026.6-2"
-WTIME_VERSION="v0.17.4"
+WTIME_VERSION="v0.18.0"
 
 fetch_verified() {
   local url="$1" dest="$2" sha256="$3"
@@ -84,15 +84,15 @@ resolve_wtime_aot() {
   case "$OS/$ARCH" in
     Linux/x86_64)
       asset="wtime-aot-${WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-      sha="ca9dbb67f287276e72c773ab92ce423254d066e648da5956a673c963cb732236"
+      sha="05e921afc91ef1338e95bad73bfc964582104e37ab8cd4134435f3d72ded2b3b"
       ;;
     Linux/aarch64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
-      sha="64c765b790a8e01ecaa3d41482e2d8b86831835cc186ab9349bc621a3ab72c45"
+      sha="f4041ca91b2fea38330f729e604fe5aacb81cf12809924fa10a6851603540ecf"
       ;;
     Darwin/arm64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-apple-darwin.tar.gz"
-      sha="60ee8e48ecc5b27fe48dd44ede1b467938f0ab0342e683a897b2277158238aca"
+      sha="8b57c6568e05527579bbc62a3201e03282ab5db7c39439919ea86781bc2e756b"
       ;;
     *)
       if command -v wtime-aot >/dev/null 2>&1; then
@@ -115,20 +115,20 @@ resolve_wtime_aot() {
 prepare_wtime() {
   # Bootstrap the Goose AOT compiler from the same commit as the embedded Wasm runtime.
   if [[ -n "$WTIME_SRC" ]]; then return; fi
-  local rev=5287bd3ca8a20a3f81ce283a4d1ff4eec2732b3a
+  local rev=e2be7742c1a4dd84def6d3c6507c5a759f168548
   local archive="$ROOT/toolchain/wtime-$rev.tar.gz"
   WTIME_SRC="$ROOT/out/wtime-$rev"
   fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
-    8e4f0eef26c3c614762acd9ec280f016a21e908f40d5f957eea6edd060e14907
+    ae8262f8b271d151f5d90ac29e12be5054aee123f41392ee828bbe371271f98d
   mkdir -p "$WTIME_SRC"
   tar -xzf "$archive" -C "$WTIME_SRC" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
 }
 
 prepare_scriptw() {
-  local rev=c8653ea08f508f2dc5421a0f0d5c770495de779b
+  local rev=d5889e2c1e0bccebedb8ffa9d41bba44c09103d5
   local archive="$ROOT/toolchain/scriptw-$rev.tar.gz"
   fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
-    0d076e74b9ed5b92e0bcd1e65095316a0562722994e8475ed0c5f6a05cc1cf6e
+    2984985513d27979ab44adbc5e74bbe96dcaa27fbb88b9c162c67460e6018274
   prepare_wtime
   python3 scripts/prepare-scriptw.py "$archive" "$rev" "$WTIME_SRC/src"
   SCRIPTW_SRC="out/scriptw-$rev"
