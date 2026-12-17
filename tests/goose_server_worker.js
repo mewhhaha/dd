@@ -1,6 +1,19 @@
+async function outbound(path) {
+  try {
+    const url = path === "/plain" ? "http://fixture.test:PORT/data" : "https://fixture.test:PORT" + path;
+    const response = await fetch(url);
+    return (response.redirected ? "redirected " : "") + await response.text();
+  } catch (e) {
+    if (path === "/plain") return e.name;
+    return e.message.includes("egress_allow_hosts") ? "denied" : String(e);
+  }
+}
+
 export default {
   async fetch(req, env) {
     const path = new URL(req.url).pathname;
+    if (path === "/ws") return env.M.get("socket").atomic(tx => tx.accept(req).response);
+    if (path.startsWith("/probe/")) return new Response(await outbound(path.slice("/probe".length)));
     if (path === "/large") return new Response("abcdefgh".repeat(12000));
     if (path === "/crypto") {
       const enc = new TextEncoder();
@@ -46,5 +59,10 @@ export default {
       }
     }
     return new Response("VERSION");
+  },
+  async wake(event) {
+    if (event.type !== "socketmessage") return;
+    const result = await outbound(event.data);
+    return event.stub.atomic(tx => tx.sockets.send(event.handle, result));
   }
 };

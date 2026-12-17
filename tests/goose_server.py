@@ -99,6 +99,13 @@ class Peer(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.started.set()
         self.server.release.wait(5)
+        if self.path in ("/redirect", "/blocked"):
+            self.send_response(302)
+            location = "/data" if self.path == "/redirect" else "https://denied.test/data"
+            self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         blob = gzip.compress(b"hello from TLS")
         self.send_response(200)
         self.send_header("Content-Encoding", "gzip")
@@ -162,6 +169,13 @@ def check_crypto(port):
 def check_configuration(elf, root):
     args = [elf, "--allow-files", ".", "--", "--data-dir=", "--private-token", "test",
             "--https-ca-file=roots.pem", "--https-resolv-conf", "resolv.conf"]
+    for routes in ("", "host 127.0.0.1", "host:0 127.0.0.1", "host:80 =127.0.0.1",
+                   "127.0.0.1:80 127.0.0.2", "[::1]:80 127.0.0.1", "::1:80 ::1",
+                   "host:80 ::1\nHOST:80 ::1", "[::ffff:127.0.0.1]:80 ::ffff:127.0.0.1"):
+        (root/"plain").write_text(routes)
+        result = subprocess.run([*args, "--http-routes=plain"], cwd=root, env={},
+                                capture_output=True, timeout=5)
+        assert result.returncode == 1 and b"invalid HTTP routes" in result.stderr, (routes, result.stderr[:256])
     for routes, expected in (("bad 127.0.0.1", b"invalid HTTPS routes"),
                              ("a.test:443 127.0.0.1\nA.test:443 127.0.0.2", b"invalid HTTPS routes"),
                              ("a.test:443 1::2::3", b"invalid HTTPS routes"),
@@ -177,6 +191,29 @@ def check_configuration(elf, root):
         assert result.returncode == 1 and expected in result.stderr, result.stderr[:256]
     shutil.copyfile(root/"ca.pem", root/"roots.pem")
     print("PASS invalid routes, duplicate destinations and malformed CA bundles", flush=True)
+
+
+def check_outbound_handlers(port, dns, kind):
+    from e2e import open_websocket, ws_encode_client_frame, ws_recv_frame
+
+    # A worker allowlist and an HTTPS route do not grant cleartext access.
+    # Check DNS too so a failed exchange cannot masquerade as an early denial.
+    with open_websocket(port, "w") as sock:
+        for path, expected, lookups in (
+            ("plain", b"TypeError", []),
+            ("blocked", b"denied", [kind]),
+            ("redirect", b"redirected hello from TLS", [kind, kind]),
+            ("data", b"hello from TLS", [kind]),
+        ):
+            dns.questions.clear()
+            assert get(port, "probe/"+path) == expected, path
+            assert dns.questions == lookups, (path, dns.questions)
+            dns.questions.clear()
+            sock.sendall(ws_encode_client_frame(1, ("/"+path).encode()))
+            frame = ws_recv_frame(sock)
+            assert frame == (1, expected), (path, frame)
+            assert dns.questions == lookups, (path, dns.questions)
+    print("PASS fetch and WebSocket wake HTTPS, redirects, gzip and egress checks", flush=True)
 
 
 def check_server(elf, root, peer, dns):
@@ -301,6 +338,7 @@ def check_server(elf, root, peer, dns):
         assert cache_counts(proc) == (9, 1)
         assert get(port, "asset") == b"asset"*10000
         assert get(port, "", worker="copy7") == b"second"
+        check_outbound_handlers(port, dns, kind)
     databases = list(root.rglob("*.db"))
     assert databases
     for db in databases:
@@ -345,6 +383,36 @@ def exercise_family(elf, family, address):
         finally:
             peer.shutdown()
             thread.join()
+
+
+def check_http(elf):
+    from e2e import (check_fragment_errors, check_outbound, open_websocket,
+                     outbound_origin, ws_encode_client_frame, ws_recv_frame)
+    from live_registered import launch
+
+    with tempfile.TemporaryDirectory() as tmp, outbound_origin() as v4, outbound_origin("::1") as v6:
+        root = Path(tmp)
+        wrapper = root/"test-server"
+        wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(str(elf))} "$@" --http-routes routes\n')
+        wrapper.chmod(0o700)
+        # localhost has a host route but no worker grant. The IPv4 literal
+        # has a worker grant for every port but a host route for only one.
+        (root/"routes").write_text(f"127.0.0.1:{v4} 127.0.0.1\nlocalhost:{v4} 127.0.0.1\n"
+                                   f"fixture.test:{v4} 127.0.0.1\n[::1]:{v6} ::1\n")
+        config = dict(runtime="scriptw", public=True, bindings=[dict(type="memory", binding="WS_MEM")],
+                      egress_allow_hosts=["127.0.0.1", f"[::1]:{v6}", "fixture.test"])
+        with launch(wrapper, root) as (port, post, proc):
+            post("/v1/deploy", dict(name="cws", config=config, assets=[], server_modules=[], temporary=False,
+                                    source=Path(__file__).with_name("crypto_ws.js").read_text()))
+            check_outbound(port, v4)
+            check_fragment_errors(port)
+            with open_websocket(port, "cws") as sock:
+                for authority, expected in [(f"fixture.test:{v4}", b"decoded"), (f"[::1]:{v6}", b"decoded"),
+                                            ("127.0.0.1:1", b"TypeError: HTTP destination unavailable or disallowed by --http-routes")]:
+                    sock.sendall(ws_encode_client_frame(1, f"http://{authority}/start".encode()))
+                    frame = ws_recv_frame(sock)
+                    assert frame == (1, expected), (authority, frame)
+    print("PASS standalone HTTP routes, worker grants, WebSocket wake, redirects, headers and gzip", flush=True)
 
 
 def check_response_cache(elf):
@@ -502,6 +570,7 @@ def exercise(elf):
     from goose_durability import check_durability
     exercise_family(elf, socket.AF_INET, "127.0.0.1")
     exercise_family(elf, socket.AF_INET6, "::1")
+    check_http(elf)
     check_response_cache(elf)
     check_services(elf)
     check_output_limit(elf)

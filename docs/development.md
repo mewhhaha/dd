@@ -114,7 +114,11 @@ On Linux x86-64, use all four provider checkouts above, Python 3.12+ with SQLite
 ./build.sh server-goose             # build the server
 ./build.sh test-goose-server        # build and exercise it over loopback
 GOOSE_OPT=-O0 ./build.sh test-goose-server  # faster compiler profile
+./build.sh cli
+python3 -B tests/e2e.py --standalone  # same suite and CLI as native DD
 ```
+
+The full E2E comparison currently stops at [worker reuse in group 10](goose-parity.md#current-e2e-result). The standalone server checks exercise HTTP and HTTPS independently.
 
 The build produces `out/dd_server_goose.wasm` and `out/dd_server_goose`. Run the latter, a static executable built from the memory64 module by the wtime AOT toolchain. The module uses Linux-specific host imports. A generic WASI runtime cannot run it. The build checks the SQLite ABI, traces compiler inputs and inspects the ELF headers. The test publishes its outputs only after the HTTP checks pass.
 
@@ -157,13 +161,13 @@ The durability checks kill the server process group with `SIGKILL` after acknowl
 
 ##### Deployment size and backups
 
-`POST /v1/deploy` uses DD's 64 MiB request body budget, including JSON, Base64 assets and private modules. There is no separate 12 KiB source cap. The compiler still enforces its code and artifact limits. Other HTTP requests and encoded Scriptw calls remain bounded to 512 KiB. Outbound messages allow 60,000 bytes including framing. Crypto inputs are bounded to 64 KiB. AES-GCM requires a 12-byte IV and a 16-byte tag.
+`POST /v1/deploy` uses DD's 64 MiB request body budget, including JSON, Base64 assets and private modules. There is no separate 12 KiB source cap. The compiler still enforces its code and artifact limits. Other HTTP requests and encoded Scriptw calls remain bounded to 512 KiB. Outbound messages allow 60,000 bytes including framing. Crypto inputs are bounded to 64 KiB. AES-GCM requires a 12-byte IV and accepts tags of 4, 8 or 12–16 bytes.
 
 Large source, configuration, asset, module and header fields live in `dd-object-v1-*` files. DD syncs them before the SQLite transaction publishes a deployment. Readback, restart and rollback check the SHA-256 digest. Missing or damaged files prevent activation. **Keep the objects with the databases**, including when restoring a backup. Stop the experimental server before copying its directory. The `scriptw-*` files are rebuildable. Deployment objects are retained for history and have no automatic garbage collection. Older binaries cannot restore deployments that reference objects.
 
 ##### Outbound HTTPS
 
-Outbound access is disabled when no HTTPS options are supplied. To enable it with the host's public CA bundle and resolver settings, run the following from the repository root with the server stopped. Use the same private directory and token as above.
+Outbound HTTPS is disabled when no HTTPS options are supplied. To enable it with the host's public CA bundle and resolver settings, run the following from the repository root with the server stopped. Use the same private directory and token as above.
 
 ```sh
 ./scripts/prepare-goose-https.sh "$root"
@@ -178,12 +182,29 @@ Outbound access is disabled when no HTTPS options are supplied. To enable it wit
 
 The optional setup script copies a PEM bundle and `/etc/resolv.conf` into the private directory. Set `DD_HTTPS_CA_FILE` or `DD_HTTPS_RESOLV_CONF` to select different input files. This is a snapshot of the exported PEM certificates, independent of OS-specific trust policies. The server requires regular files and rejects invalid settings at startup. Rerun the script after system updates. It replaces each file atomically. New exchanges reread the CA bundle and fail closed on invalid updates. Restart to pick up resolver or route changes.
 
-- Give each worker an explicit `egress_allow_hosts` list, for example `["api.example.com:443"]`. DD checks it before DNS and verifies TLS against the original hostname. Redirects are disabled.
+- Give each worker an explicit `egress_allow_hosts` list, for example `["api.example.com:443"]`. DD checks the list before DNS and verifies TLS against the requested hostname. Both request handlers and WebSocket wake handlers use the same policy.
+- Scriptw follows redirects by default. DD checks each destination again, including changes in scheme, hostname or port. Use `redirect: "manual"` to return the redirect response or `redirect: "error"` to reject it.
 - Use a trusted IPv4 or IPv6 resolver that accepts [DNS over TCP](https://www.rfc-editor.org/rfc/rfc7766.html). DD uses up to three nameservers and looks up absolute names without search suffixes. Use `nameserver ::1` for the default port or `nameserver [::1]:5353` for a custom port.
 - Use DNS names in HTTPS URLs. DD tries [AAAA records](https://www.rfc-editor.org/rfc/rfc3596.html) first, allowing up to 2.5 seconds and at most half the remaining request time for IPv6 resolution and connection. If no eligible IPv6 address connects, DD tries A records. Fallback ends before TLS starts so a failed exchange cannot replay a request.
 - Automatic routing excludes private, loopback, link-local and other special-use ranges for [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml) and [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml), plus the [Azure platform address](https://learn.microsoft.com/en-us/azure/virtual-network/what-is-ip-address-168-63-129-16). Keep network-level egress rules in place.
 - For an operator-approved destination, add `--https-routes FILE`. Each line contains an exact `hostname:port` and an IPv4 or unbracketed IPv6 address. For example, `api.example.com:443 =fd00::8` requires that exact AAAA answer. A pin never falls back to another address. Omit the equals sign for a static route without DNS. Scoped addresses and IPv4-mapped IPv6 addresses are unsupported. These mappings explicitly allow private destinations. Omit `--https-resolv-conf` to restrict the server to static routes. A route never bypasses the worker's allowlist or certificate verification.
 - To migrate from the previous preview, supply the existing route file explicitly and convert a DER root with `openssl x509 -inform DER -in https-root.der -out https-ca.pem`. DD no longer discovers either file implicitly.
+
+##### Outbound HTTP
+
+Cleartext HTTP is disabled by default. To reach a trusted test origin, put its exact authority and address in a separate file inside the server directory. Include the port even for port 80. For example, to allow a local service on port 9000 through three different URLs, run the following.
+
+```sh
+cat > "$root/http.routes" <<'EOF'
+127.0.0.1:9000 127.0.0.1
+[::1]:9000 ::1
+fixture.test:9000 127.0.0.1
+EOF
+```
+
+Add `--http-routes http.routes` after `--` in the server command and grant the worker only the authorities it needs in `egress_allow_hosts`, such as `["127.0.0.1:9000"]`. Restart after changing routes. The server checks both permissions on each redirect, including requests from WebSocket handlers. HTTP uses static addresses only. An IP literal must match the address on its line. DNS pins with `=`, scoped addresses and IPv4-mapped IPv6 addresses are rejected.
+
+HTTP needs no CA bundle. It provides no encryption or peer authentication. HTTPS settings never grant HTTP access and failed TLS verification never triggers a cleartext retry. Both transports support GET, HEAD and POST. The HTTP client also accepts HTTP/1.0 responses and bodies delimited by a clean connection close.
 
 These options apply to worker fetches. Both server listeners still use loopback HTTP. See [runtime settings](runtime.md) for inbound TLS termination.
 

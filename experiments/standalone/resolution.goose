@@ -7,12 +7,13 @@ import resolver;
 
 var ca_file: u8[>..] = [];
 var resolver_file: u8[>..] = [];
+var http_routes_file: u8[>..] = [];
 var routes_file: u8[>..] = [];
 var roots = trustsource::Snapshot {};
 var root_bytes: u8[>..] = [];
 
 fn option(flag: const u8[:], key: const u8[:], i: i64&, argc: i64, path: u8[>..]&) -> bool {
-    if path.len > 0 { write_stderr("dd: duplicate HTTPS option\n"); return false; }
+    if path.len > 0 { write_stderr("dd: duplicate outbound option\n"); return false; }
     if flag.len > key.len {
         path.append(flag[key.len+1..]);
     } else if i+1 < argc {
@@ -20,7 +21,7 @@ fn option(flag: const u8[:], key: const u8[:], i: i64&, argc: i64, path: u8[>..]
         arg(i,path);
     }
     if path.len == 0 || ascii_starts_with(path[..],"--") {
-        write_stderr("dd: missing path for HTTPS option\n");
+        write_stderr("dd: missing path for outbound option\n");
         return false;
     }
     return true;
@@ -51,70 +52,18 @@ fn load_roots(snapshot: trustsource::Snapshot&, previous: u8[>..]&) -> bool {
 
 struct Address { bytes: u8[16] = [0;16], width: i64 = 0 }
 struct Server { ip: Address = Address {}, port: i64 = 53 }
-struct Route { start: i64, size: i64, ip: Address, pin: bool }
+struct Route { start: i64, size: i64, ip: Address, pin: bool, cleartext: bool }
 var servers: Server[>..] = [];
 var routes: Route[>..] = [];
 var route_text: u8[>..] = [];
 
-fn ipv4(text: const u8[:], dst: u8[:]) -> bool {
-    var start: i64 = 0;
-    for i in 4 {
-        let end = if i == 3 { text.len } else { find_byte(text,'.',start) };
-        if end <= start || end-start > 3 || (end-start > 1 && text[start] == '0') { return false; }
-        let n = http1::length(text[start..end],10,255);
-        if n < 0 { return false; }
-        dst[i] = n as u8;
-        start = end+1;
-    }
-    return true;
-}
-
-// An unscoped IPv6 address has eight words, with at most one run of
-// omitted zero words. The last two words can be written as dotted IPv4.
-fn ipv6(text: const u8[:], dst: u8[:]) -> bool {
-    if text.len < 2 || text.len > 45 { return false; }
-    var pos: i64 = 0;
-    var used: i64 = 0;
-    var gap: i64 = -1;
-    if text[..2] == "::" { gap = 0; pos = 2; }
-    while pos < text.len {
-        var end = find_byte(text,':',pos);
-        if end < 0 { end = text.len; }
-        if end == pos || used >= 16 { return false; }
-        if end == text.len && find_byte(text,'.',pos) >= 0 {
-            if used > 12 || !ipv4(text[pos..],dst[used..used+4]) { return false; }
-            used += 4;
-            break;
-        }
-        if end-pos > 4 { return false; }
-        let word = http1::length(text[pos..end],16,65535);
-        if word < 0 { return false; }
-        dst[used] = (word >> 8) as u8;
-        dst[used+1] = (word & 255) as u8;
-        used += 2;
-        if end == text.len { break; }
-        pos = end+1;
-        if pos == text.len { return false; }
-        if text[pos] == ':' {
-            if gap >= 0 { return false; }
-            gap = used;
-            pos += 1;
-        }
-    }
-    if gap < 0 { return used == 16; }
-    if used == 16 { return false; }
-    for i in used-gap { dst[15-i] = dst[used-1-i]; }
-    for i in gap..gap+16-used { dst[i] = 0; }
-    return true;
-}
-
 fn address(text: const u8[:], ip: Address&) -> bool {
     if find_byte(text,':',0) < 0 {
         ip.width = 4;
-        return ipv4(text,ip.bytes[..4]);
+        return http1::ipv4(text,ip.bytes[..4]);
     }
     ip.width = 16;
-    if !ipv6(text,ip.bytes) { return false; }
+    if !http1::ipv6(text,ip.bytes) { return false; }
     // Never use a mapped IPv4 address as an alternate spelling of a pin.
     return ip.bytes[..12] != "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff";
 }
@@ -165,24 +114,27 @@ fn add_server(value: const u8[:]) -> bool {
     return true;
 }
 
-fn add_route(key: const u8[:], value: const u8[:]) -> bool {
-    let colon = find_byte(key,':',0);
-    if colon < 1 || !http1::valid_host(key[..colon]) || colon+1 >= key.len ||
-       key[colon+1] == '0' || http1::length(key[colon+1..],10,65535) < 1 ||
-       value.len == 0 || routes.len >= 1024 { return false; }
+fn add_route(key: const u8[:], value: const u8[:], cleartext: bool) -> bool {
+    let host, port = http1::authority_parts(key,cleartext,true);
+    if port == 0 || value.len == 0 || routes.len >= 1024 { return false; }
     for old in routes {
-        if ascii_eq_ignore_case(route_text[old.start..old.start+old.size],key) { return false; }
+        if old.cleartext == cleartext && ascii_eq_ignore_case(route_text[old.start..old.start+old.size],key) { return false; }
     }
     let pin = value[0] == '=';
     var ip = Address {};
     let start = if pin { 1 } else { 0 };
-    if (pin && servers.len == 0) || !address(value[start..],ip) { return false; }
-    routes.push(Route { route_text.len,key.len,ip,pin });
+    if (pin && (cleartext || servers.len == 0)) || !address(value[start..],ip) { return false; }
+    if cleartext && !http1::valid_host(host) {
+        var bytes: u8[16] = [0;16];
+        if http1::literal(host,bytes) != ip.width || bytes[..ip.width] != ip.bytes[..ip.width] { return false; }
+    }
+    routes.push(Route { route_text.len,key.len,ip,pin,cleartext });
     route_text.append(key);
     return true;
 }
 
-fn load_lines(file: const u8[:], dns: bool) -> bool {
+fn load_lines(file: const u8[:], dns: bool, cleartext: bool = false) -> bool {
+    let previous = routes.len;
     var data: u8[>..] = [];
     if !read_config(file,data) || data.len > 65536 { return false; }
     var pos: i64 = 0;
@@ -199,12 +151,20 @@ fn load_lines(file: const u8[:], dns: bool) -> bool {
         let value = ascii_trim(line[i..]);
         if dns {
             if line[..i] == "nameserver" && !add_server(value) { return false; }
-        } else if !add_route(line[..i],value) { return false; }
+        } else if !add_route(line[..i],value,cleartext) { return false; }
     }
-    return if dns { servers.len > 0 } else { routes.len > 0 };
+    return if dns { servers.len > 0 } else { routes.len > previous };
 }
 
 fn configure() -> bool {
+    if !configure_https() { return false; }
+    if http_routes_file.len > 0 && !load_lines(http_routes_file[..],false,true) {
+        write_stderr("dd: invalid HTTP routes\n"); return false;
+    }
+    return true;
+}
+
+fn configure_https() -> bool {
     if ca_file.len == 0 && routes_file.len == 0 && resolver_file.len == 0 { return true; }
     // Validate before starting listeners. Each fork owns its own cached pool.
     var checked = trustsource::Snapshot {};
@@ -302,18 +262,20 @@ fn connect_family(host: const u8[:], port: i64, wake: i64, deadline: i64, width:
     return -1;
 }
 
-fn route(host: const u8[:], port: i64, wake: i64, deadline: i64, selected: Address&) -> i64 {
+fn route(host: const u8[:], port: i64, cleartext: bool, wake: i64, deadline: i64, selected: Address&) -> i64 {
     var key: u8[>..] = [];
     key.append(host);
     key.push(':');
     format_int(key,port);
     var pin = Address {};
     for entry in routes {
-        if !ascii_eq_ignore_case(route_text[entry.start..entry.start+entry.size],key[..]) { continue; }
+        if entry.cleartext != cleartext || !ascii_eq_ignore_case(route_text[entry.start..entry.start+entry.size],key[..]) { continue; }
         if entry.pin { pin = entry.ip; break; }
         selected = entry.ip;
         return connect_ip(selected.bytes[..selected.width],port,wake,deadline);
     }
+    // Plain HTTP never falls through to automatic DNS.
+    if cleartext { return -1; }
     if pin.width > 0 {
         return connect_family(host,port,wake,deadline,pin.width,pin,selected);
     }

@@ -18,9 +18,21 @@ Warm workers can now reuse [several KV keys on one shard](../benchmarks/worker-h
 
 The [standalone service checks](../tests/goose_server.py) cover private Scriptw and pure Wasm targets, cold reload, KV writes and deletes, and replacement with a Memory-backed worker.
 
-The original [E2E suite](../tests/e2e.py) now passes the first seven groups and deploys the crypto/WebSocket worker (`cws`). In the failing run, the supervisor had written about 250 MiB. Saving the 8.3 MiB Scriptw image exceeded wtime’s cumulative 256 MiB output budget. The [standalone server](development.md#standalone-goose-server) now handles an explicit budget as a fallible write and defaults to no lifetime cap on these writes.
+The [E2E suite](../tests/e2e.py) now deploys the crypto/WebSocket worker (`cws`). In the original failing run, the supervisor had written about 250 MiB. Saving the 8.3 MiB Scriptw image exceeded wtime’s cumulative 256 MiB output budget. The [standalone server](development.md#standalone-goose-server) now handles an explicit budget as a fallible write and defaults to no lifetime cap on these writes.
 
-The suite passes `/crypto` and `/keys` and stops at `/tags`. The Goose HTTPS adapter accepts a 128-bit AES-GCM tag and rejects the six shorter lengths the native server supports. The `cws` WebSocket exchange and fragment error cases pass when run separately. The isolated `check_worker_runtime` passes the cache assertions and stops waiting for a local HTTP upstream connection.
+The suite passes `/crypto`, `/keys` and `/tags` with [Goose HTTPS d174398](https://github.com/mewhhaha/goose-https/commit/d1743988452d1d164f784b9dc1cb635b6493a039). The AES-GCM response matches native byte for byte at all seven tag lengths, including rejection of altered tags.
+
+### Outbound requests from WebSocket handlers
+
+Previously, both ordinary fetch and WebSocket wake returned an allowlist error for an approved loopback HTTP URL. The HTTPS parser rejected the URL before the worker grant was checked. [Goose HTTPS a143788](https://github.com/mewhhaha/goose-https/commit/a1437881cddd78d3647509521a8a8b567e591621) adds an explicit single-use HTTP exchange. DD requires [a separate static route](development.md#outbound-http) and a worker grant. HTTP and HTTPS share cancellation, response limits and decoding. [Scriptw](../src/dd_scriptw_platform.js) follows redirects one hop at a time and DD checks each destination.
+
+The [standalone tests](../tests/goose_server.py) run the same [worker](../tests/crypto_ws.js) and loopback origin as native DD. They check IPv4, IPv6, hostnames, blocked destinations, manual redirects, gzip and escaped paths. The HTTPS tests check both handlers and count DNS lookups, including a redirect to an unlisted host. The isolated `check_worker_runtime` passes with the same loopback route and timeout settings as the full suite, including streaming, abort, timeout and drain.
+
+### Current E2E result
+
+Run `python3 -B tests/e2e.py --standalone` after building the CLI and standalone server. The launcher grants a temporary directory, forwards the test settings and adds one static HTTP route. Native DD passes all ten groups. Standalone passes groups 1 through 9 and the restart checks in group 10. The listeners use the same address reuse setting as native DD so an immediate restart can bind while closed connections remain in `TIME_WAIT`.
+
+The first remaining failure is the warm worker counter in group 10. Two calls to worker A return 1 and 2. After deploying worker B, native A returns 3 and standalone A returns 1. [Standalone staging](../experiments/standalone/stage.py) retires all executors before deployment because each process inherits its module set at fork. The next step is to preserve unaffected workers when publishing a new module.
 
 ## Baseline at DD `6edda03`
 
@@ -96,10 +108,11 @@ Effort estimates assume one engineer familiar with the providers. They describe 
 - [x] Restore local KV reads on warm workers. Check alternating keys on one shard, empty values, external writes, deletes and worker retirement.
 - [x] Run the multi-module service binding case with Scriptw and pure Wasm targets, including eviction and caller resumption.
 - [x] Deploy `cws` after cumulative writes exceed 256 MiB. Exercise explicit budget exhaustion, the active route and restart.
-- [ ] Match native AES-GCM tag lengths and reject tampered tags at every length.
+- [x] Match native AES-GCM tag lengths and reject tampered tags at every length.
 - [ ] Run the remaining deployment, token, pure Wasm, WebSocket wake, streaming, compression, drain, timeout, readiness and restoration cases. Exercise replacement with suspended requests and more than eight hot worker identities. The current [staging code](../experiments/standalone/stage.py) can return 503 when reloading an evicted worker under load.
 - [ ] Compare request, response, log, crypto and outbound size boundaries. The 64 MiB deploy budget coexists with a 512 KiB limit on ordinary request bodies and encoded calls, 60,000-byte transfer messages and 64 KiB crypto inputs. Stream or chunk large payloads and test cancellation and backpressure. Record any intentionally changed public limit before switching.
-- [ ] Resolve the outbound contract. Existing E2E expects local HTTP and redirect following. Standalone fetch requires configured HTTPS and rejects automatic redirects. Either implement the supported behavior with destination checks on every hop or explicitly revise the API and tests. Preserve hostname verification, DNS filtering, address pins and CA rotation.
+- [x] Check HTTPS fetches, redirects, gzip and per-hop egress checks from both ordinary and WebSocket wake handlers.
+- [x] Support HTTP via explicit static routes for hostnames and IP literals. Keep HTTPS routes separate and retain destination checks on every hop.
 
 ### 5. Remove the other native targets · weeks, independent of server rollout
 

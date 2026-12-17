@@ -33,35 +33,48 @@ fn cancel_slot(slot: i64, value: i64) {
 
 fn send(req: const Request&, method: const u8[:], url: const u8[:], body: const u8[:], res: Response&) -> bool {
     let host, port, target = endpoint(url);
+    let plain = ascii_starts_with_ci(url,"http://");
     var fields: u8[>..] = [];
     var ip = Address {};
     if req.follow || !req.valid || port == 0 || !request_fields(req,fields) ||
-       req.cancel_slot < -1 || req.cancel_slot >= cancellation.len ||
-       !load_roots(roots,root_bytes) {
-        res.error.append("HTTPS disabled, invalid trust or invalid request");
+       req.cancel_slot < -1 || req.cancel_slot >= cancellation.len {
+        res.error.append("invalid outbound request");
         return false;
     }
     var c = https::Client {};
     var out: u8[>..] = [];
+    if plain {
+        if !ddtcp::start_cleartext(c,host,port,method,target,fields,body,out) {
+            res.error.append("invalid HTTP request");
+            return false;
+        }
+    } else if !load_roots(roots,root_bytes) {
+        res.error.append("HTTPS disabled or invalid trust");
+        return false;
+    }
     var lease = ddtcp::Lease {};
     var content = coding::Content { plain:res.body, .. };
     let deadline = clock_ns()+req.timeout_ms*1000000;
     // A synchronous invocation has no transfer slot or external canceller.
     let wake = if req.cancel_slot < 0 { linux::wakeup() } else { cancellation[req.cancel_slot] };
-    if wake >= 0 { lease.fd = route(host,port,wake,deadline,ip); }
+    if wake >= 0 { lease.fd = route(host,port,plain,wake,deadline,ip); }
     if lease.fd < 0 {
         if req.cancel_slot < 0 && wake >= 0 { let _ = linux::close(wake); }
-        res.error.append("HTTPS destination unavailable or disallowed");
+        if plain { res.error.append("HTTP destination unavailable or disallowed by --http-routes"); }
+        else { res.error.append("HTTPS destination unavailable or disallowed"); }
         return false;
     }
-    let _start = https::start_pool(c,host,port,roots.pool,method,target,fields,body,out,true);
+    if !plain { let _start = https::start_pool(c,host,port,roots.pool,method,target,fields,body,out,true); }
     let ok = https::active(c) &&
         ddtcp::exchange_until(lease,content,c,out,ip.bytes[..ip.width],port,wake,deadline,res.error);
     if lease.fd >= 0 { ddtcp::release(lease,c); }
     if req.cancel_slot < 0 && wake >= 0 { let _ = linux::close(wake); }
     if !ok || c.state != https::COMPLETE {
         res.body.clear();
-        if res.error.len == 0 { res.error.append("HTTPS verification or exchange failed"); }
+        if res.error.len == 0 {
+            if plain { res.error.append("HTTP exchange failed"); }
+            else { res.error.append("HTTPS verification or exchange failed"); }
+        }
         return false;
     }
     res.status = c.response.status;

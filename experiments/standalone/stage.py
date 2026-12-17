@@ -42,17 +42,19 @@ def outbound(src, provider, deps):
         code = (provider/(name+".goose")).read_text().replace("import ascii;", "import platform.ascii;")
         (src/("worker_tcp.goose" if name == "tcp" else name+".goose")).write_text(code)
     adapter = (provider/"adapter.goose").read_text().split("fn send(")[0]
+    adapter = replace(adapter, "let ALLOW_CLEARTEXT = false;", "let ALLOW_CLEARTEXT = true;")
     adapter = replace(adapter, r"find_byte(req.headers[..], '\n', pos)", "find_byte(req.headers[..], 0, pos)")
     client = (HERE/"https.goose").read_text() + (HERE/"resolution.goose").read_text()
     (src/"platform/curl.goose").write_text(client + adapter)
     path = src/"dd_server.goose"
     options = ""
-    for flag, field in (("ca-file", "ca_file"), ("resolv-conf", "resolver_file"), ("routes", "routes_file")):
-        options += f"""        }} else if s == "--https-{flag}" || ascii_starts_with(s,"--https-{flag}=") {{
-            if !client::option(s,"--https-{flag}",i,argc,client::{field}) {{ process::exit(1); return false; }}
+    for flag, field in (("https-ca-file", "ca_file"), ("https-resolv-conf", "resolver_file"),
+                        ("https-routes", "routes_file"), ("http-routes", "http_routes_file")):
+        options += f"""        }} else if s == "--{flag}" || ascii_starts_with(s,"--{flag}=") {{
+            if !client::option(s,"--{flag}",i,argc,client::{field}) {{ process::exit(1); return false; }}
 """
-    options += """        } else if ascii_starts_with(s,"--https-") {
-            write_stderr("dd: unknown HTTPS option\\n");
+    options += """        } else if ascii_starts_with(s,"--https-") || ascii_starts_with(s,"--http-") {
+            write_stderr("dd: unknown outbound option\\n");
             process::exit(1);
             return false;
 """
@@ -60,7 +62,7 @@ def outbound(src, provider, deps):
     code = replace(path.read_text(), marker, options+marker)
     code = replace(code, "    if !parse_server_args() { return; }", """    if !parse_server_args() { return; }
     if !client::configure() { process::exit(1); return; }""")
-    code = replace(code, "[--data-dir DIR]", "[--data-dir DIR] [--https-ca-file PEM] [--https-resolv-conf FILE] [--https-routes FILE]")
+    code = replace(code, "[--data-dir DIR]", "[--data-dir DIR] [--https-ca-file PEM] [--https-resolv-conf FILE] [--https-routes FILE] [--http-routes FILE]")
     path.write_text("import platform.curl;\n"+code)
     path = src/"dd_outbound.goose"
     code = cut(path.read_text(),"extern fn http_cancel_set", "const OUTBOUND_LIMIT", "import platform.tcp;\n")
@@ -156,6 +158,7 @@ def install(work, src, tree, provider, deps, opt):
     artifact_guest.cache_binding(tree)
     dest = tree/"src/guest"
     live_registered.install_workers(dest,src)
+    listener_reuse(tree)
     limits(tree)
     storage_replies(tree)
     services(tree)
@@ -168,6 +171,20 @@ def install(work, src, tree, provider, deps, opt):
             digest.update(hashlib.sha256(module.read_bytes()).digest())
     with (dest/"dd_artifact.goose").open("a") as f:
         f.write(f'\nconst BUILD_ID: const u8[:] = "{digest.hexdigest()}";\n')
+
+
+def listener_reuse(tree):
+    # The standalone host only binds DD listeners. Match host/native/posix.c
+    # so a restart can reclaim the port while closed connections are in TIME_WAIT.
+    path = tree/"src/aot/support/runner.goose"
+    code = replace(path.read_text(), "        if op == 1 { return sys_bind(fd, addr, 28); }",
+                   """        if op == 1 {
+            var enabled: u32[1] = [1];
+            let result = sys_set_option(fd, 1, 2, enabled, 4); // SOL_SOCKET, SO_REUSEADDR
+            if result < 0 { return result; }
+            return sys_bind(fd, addr, 28);
+        }""")
+    path.write_text(code)
 
 
 def services(tree):

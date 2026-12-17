@@ -38,7 +38,7 @@ import threading
 import time
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -222,7 +222,11 @@ def check_fragment_errors(port: int):
             assert op == 8 and struct.unpack("!H", data[:2])[0] == code, (op, data[:40])
 
 
-def check_outbound(port: int) -> None:
+@contextmanager
+def outbound_origin(address="127.0.0.1", port=0):
+    class Server(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ":" in address else socket.AF_INET
+
     class Origin(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -253,23 +257,27 @@ def check_outbound(port: int) -> None:
             self.end_headers()
             self.wfile.write(payload)
 
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin) as origin:
+    with Server((address, port), Origin) as origin:
         thread = threading.Thread(target=origin.serve_forever)
         thread.start()
         try:
-            check_websocket(port, "cws", origin.server_port)
-            url = f"http://127.0.0.1:{origin.server_port}/start"
-            st, _, body = http_req(port, "GET", "/outbound", {"Host": "cws.example.com", "X-Endpoint": url})
-            assert st == 200, (st, body)
-            assert json.loads(body) == {
-                "status": 200, "body": "decoded", "first": None, "final": "yes",
-                "encoding": None, "length": None, "manual": 302, "location": "/final",
-                "url": url.replace("/start", "/final"), "followed": True, "cloned": True,
-                "manualRedirect": False, "directRedirect": False, "report": "report",
-            }, body
+            yield origin.server_port
         finally:
             origin.shutdown()
             thread.join()
+
+
+def check_outbound(port: int, origin_port: int) -> None:
+    check_websocket(port, "cws", origin_port)
+    url = f"http://127.0.0.1:{origin_port}/start"
+    st, _, body = http_req(port, "GET", "/outbound", {"Host": "cws.example.com", "X-Endpoint": url})
+    assert st == 200, (st, body)
+    assert json.loads(body) == {
+        "status": 200, "body": "decoded", "first": None, "final": "yes",
+        "encoding": None, "length": None, "manual": 302, "location": "/final",
+        "url": url.replace("/start", "/final"), "followed": True, "cloned": True,
+        "manualRedirect": False, "directRedirect": False, "report": "report",
+    }, body
 
 
 def run_cli(
@@ -1734,7 +1742,7 @@ export default {async fetch(req) {
     assert result.returncode != 0 and "missing.js" in result.stderr, result
 
 
-def check_worker_runtime(cli, directory, private, token, public):
+def check_worker_runtime(cli, directory, private, token, public, origin_port=0):
     def deploy(name, source, *flags):
         file = directory / (name + ".js")
         file.write_text(source)
@@ -1944,7 +1952,7 @@ export default { fetch(r) {
             self.end_headers()
             self.wfile.write(b"last")
 
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Origin) as origin:
+    with http.server.ThreadingHTTPServer(("127.0.0.1", origin_port), Origin) as origin:
         thread = threading.Thread(target=origin.serve_forever)
         thread.start()
         try:
@@ -2264,7 +2272,9 @@ export default { fetch(r) {
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--server", default=str(ROOT / "out" / "dd_server"))
+    server = parser.add_mutually_exclusive_group()
+    server.add_argument("--server", default=str(ROOT / "out" / "dd_server"))
+    server.add_argument("--standalone", action="store_true", help="Run out/dd_server_goose with a static loopback HTTP route")
     parser.add_argument("--cli", default=str(ROOT / "out" / "dd"))
     # Older callers pass this flag. The regular compiler now runs these cases.
     parser.add_argument("--scriptw-preview", action="store_true", help=argparse.SUPPRESS)
@@ -2273,6 +2283,8 @@ def main() -> None:
     warm_workers = os.environ.get("DD_SCRIPTW_IDLE_MS") != "0"
     pub_port = free_port()
     priv_port = free_port()
+    # Standalone DD needs the exact test origin before server startup.
+    origin_port = free_port() if args.standalone else 0
     priv_url = f"http://127.0.0.1:{priv_port}"
     pub_url = f"http://127.0.0.1:{pub_port}"
     admin_token = "e2e-admin-secret"
@@ -2284,13 +2296,23 @@ def main() -> None:
         log_f = open(log_path, "w+")
 
         def start_server(directory, public=pub_port, private=priv_port, **env):
-            return subprocess.Popen(
-                [args.server, "--bind-public-addr", f"127.0.0.1:{public}",
-                 "--bind-private-addr", f"127.0.0.1:{private}",
-                 "--private-token", admin_token, "--public-base-domain", "example.com",
-                 "--data-dir", str(directory)],
-                env=dict(os.environ, **env), stdout=log_f, stderr=log_f,
-            )
+            options = ["--bind-public-addr", f"127.0.0.1:{public}",
+                       "--bind-private-addr", f"127.0.0.1:{private}",
+                       "--private-token", admin_token, "--public-base-domain", "example.com"]
+            cwd = None
+            if args.standalone:
+                directory.mkdir(mode=0o700, exist_ok=True)
+                cwd = directory
+                routes = directory / "http.routes"
+                if not routes.exists():
+                    routes.write_text(f"127.0.0.1:{origin_port} 127.0.0.1\n")
+                cmd = [ROOT / "out" / "dd_server_goose", "--allow-files", "."]
+                for key in sorted(set(env) | {"DD_SCRIPTW_IDLE_MS"}):
+                    cmd.extend(["--allow-env", key])
+                cmd.extend(["--", "--data-dir=", "--http-routes", routes.name, *options])
+            else:
+                cmd = [args.server, *options, "--data-dir", str(directory)]
+            return subprocess.Popen(cmd, cwd=cwd, env=dict(os.environ, **env), stdout=log_f, stderr=log_f)
 
         def wait_ready(proc, timeout=15, port=priv_port, expected=200):
             deadline = time.monotonic() + timeout
@@ -3238,120 +3260,7 @@ export default {
             print("PASS 7/10: ES multi-module graph (JS/JSON/Text/Data) + JS & Wasm service bindings")
 
             # 8. WebCrypto + RFC 6455 WebSockets
-            crypto_ws = tmp_path / "crypto_ws.js"
-            crypto_ws.write_text(
-                """
-export default {
-  async fetch(request, env) {
-    const url = new URL(request.url);
-    if (url.pathname === "/ws") {
-      return env.WS_MEM.get("room1").atomic(tx => tx.accept(request).response);
-    }
-    if (url.pathname === "/outbound") {
-      const endpoint = request.headers.get("x-endpoint");
-      const result = await fetch(endpoint);
-      const manual = await fetch(endpoint, { redirect: "manual" });
-      const direct = await fetch(result.url);
-      const report = await fetch(endpoint.replace("/start", "/files/report 2026.pdf?q=two words"),
-        { headers: { "X-Empty": "", "X-Test": "a;b" } });
-      return Response.json({
-        url: result.url, followed: result.redirected, cloned: result.clone().redirected,
-        manualRedirect: manual.redirected, directRedirect: direct.redirected, report: await report.text(),
-        status: result.status, body: await result.text(),
-        first: result.headers.get("x-first"), final: result.headers.get("x-final"),
-        encoding: result.headers.get("content-encoding"), length: result.headers.get("content-length"),
-        manual: manual.status, location: manual.headers.get("location")
-      });
-    }
-    const enc = new TextEncoder();
-    const dec = new TextDecoder();
-    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode("abc")));
-    const hex = bytes => Array.from(new Uint8Array(bytes)).map(b => b.toString(16).padStart(2, "0")).join("");
-    const digestHex = hex(digest);
-    if (url.pathname === "/keys") {
-      const subtle = crypto.subtle;
-      const alg = {name: "HMAC", hash: {name: "SHA-256"}};
-      const data = new Uint8Array([1, 2, 3]);
-      const signer = await subtle.importKey("raw", data, alg, false, ["sign"]);
-      const verifier = await subtle.importKey("raw", data, alg, true, ["verify"]);
-      const generated = await subtle.generateKey({name: "AES-GCM", length: 128}, false, ["encrypt"]);
-      const rows = [];
-      for (const key of [signer, generated]) {
-        rows.push([key instanceof CryptoKey, key.extractable, Object.keys(key), JSON.stringify(key)]);
-        Object.defineProperty(key, "extractable", {value: true});
-        try { await subtle.exportKey("raw", key); } catch (e) { rows.push(e.name); }
-      }
-      alg.hash.name = "SHA-512";
-      signer.algorithm.hash.name = "SHA-512";
-      verifier.usages.push("sign");
-      data[0] = 0;
-      const exported = new Uint8Array(await subtle.exportKey("raw", verifier));
-      exported[0] = 0;
-      const sig = await subtle.sign("HMAC", signer, data);
-      rows.push(await subtle.verify("HMAC", verifier, sig, data));
-      try { await subtle.sign("HMAC", verifier, data); } catch (e) { rows.push(e.name); }
-      return Response.json(rows);
-    }
-    if (url.pathname === "/tags") {
-      const key = await crypto.subtle.importKey("raw", new Uint8Array(16), "AES-GCM", false, ["encrypt", "decrypt"]);
-      const input = new Uint8Array([0, 1, 2, 255]);
-      const rows = [];
-      for (const tagLength of [32, 64, 96, 104, 112, 120, 128, 48]) {
-        const alg = {name: "AES-GCM", iv: new Uint8Array(12), additionalData: new Uint8Array([9, 8, 7]), tagLength};
-        try {
-          const ct = new Uint8Array(await crypto.subtle.encrypt(alg, key, input));
-          const pt = await crypto.subtle.decrypt(alg, key, ct);
-          const encrypted = hex(ct);
-          ct[ct.length - 1] ^= 1;
-          let error = "";
-          try { await crypto.subtle.decrypt(alg, key, ct); } catch (e) { error = e.name; }
-          rows.push([encrypted, hex(pt), error]);
-        } catch (e) { rows.push(e.name); }
-      }
-      return Response.json(rows);
-    }
-    const salt = enc.encode("salt");
-    const pk = await crypto.subtle.importKey("raw", enc.encode("secret"), "PBKDF2", false, ["deriveBits"]);
-    const hk = await crypto.subtle.importKey("raw", enc.encode("secret"), "HKDF", false, ["deriveBits"]);
-    const pbkdf = hex(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", iterations: 2, salt }, pk, 256));
-    const hkdf = hex(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", info: enc.encode("info"), salt }, hk, 256));
-
-    const hkey = await crypto.subtle.importKey("raw", enc.encode("secret"), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
-    const sig = await crypto.subtle.sign("HMAC", hkey, enc.encode("payload"));
-    const verified = await crypto.subtle.verify("HMAC", hkey, sig, enc.encode("payload"));
-
-    const akey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, akey, enc.encode("secret-msg"));
-    const pt = dec.decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, akey, ct));
-
-    const emptyAlg = {name: "AES-GCM", iv: crypto.getRandomValues(new Uint8Array(12))};
-    const tag = await crypto.subtle.encrypt(emptyAlg, akey, new Uint8Array(0));
-    const empty = await crypto.subtle.decrypt(emptyAlg, akey, tag);
-    const tampered = new Uint8Array(ct);
-    tampered[0] ^= 1;
-    let rejected = false;
-    try {
-      await crypto.subtle.decrypt({ name: "AES-GCM", iv }, akey, tampered);
-    } catch (e) { rejected = e.name === "OperationError"; }
-    return Response.json({ digestHex, verified, pt, pbkdf, hkdf, rejected, emptyLength: empty.byteLength, uuidLen: crypto.randomUUID().length });
-  },
-  async wake(event) {
-    if (event.type !== "socketmessage") return;
-    if (typeof event.data === "string" && event.data.startsWith("http://")) {
-      let result;
-      try { result = await (await fetch(event.data)).text(); }
-      catch (e) { result = e.message.includes("egress_allow_hosts") ? "denied" : String(e); }
-      return event.stub.atomic(tx => tx.sockets.send(event.handle, result));
-    }
-    await event.stub.atomic(tx => {
-      if (event.data === "bye") tx.sockets.close(event.handle, 1000, "done");
-      else tx.sockets.send(event.handle, event.data);
-    });
-  },
-};
-"""
-            )
+            crypto_ws = Path(__file__).with_name("crypto_ws.js")
             run_cli(
                 args.cli,
                 priv_url,
@@ -3379,7 +3288,8 @@ export default {
             rows = [[vector[:8 + bits // 4], "000102ff", "OperationError"]
                     for bits in (32, 64, 96, 104, 112, 120, 128)]
             assert st == 200 and json.loads(body) == rows + ["OperationError"], (st, body)
-            check_outbound(pub_port)
+            with outbound_origin(port=origin_port) as bound_port:
+                check_outbound(pub_port, bound_port)
             check_fragment_errors(pub_port)
 
             st, _, body = http_req(pub_port, "GET", "/decline", {
@@ -3700,7 +3610,7 @@ export default { async fetch(req, env) {
             finally:
                 peer.terminate()
                 peer.wait(timeout=5)
-            check_worker_runtime(args.cli, tmp_path, priv_url, admin_token, pub_port)
+            check_worker_runtime(args.cli, tmp_path, priv_url, admin_token, pub_port, origin_port)
             print("PASS 10/10: deployment lifecycle, admin controls, restart and module cache eviction")
             print("\nALL 10 E2E SUITES PASSED!")
         except Exception:
