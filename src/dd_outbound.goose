@@ -5,9 +5,9 @@ import json;
 import base64;
 import dd_common;
 import platform.http;
+import platform.curl;
 import runtime.notify;
 
-extern fn http_authority(url: const u8[:], dst: u8[:]) -> i64 = "http_authority";
 extern fn http_cancel_set(slot: i64, value: i64) = "http_cancel_set";
 extern fn http_close() = "http_close";
 
@@ -35,7 +35,7 @@ fn allowed_destination(url: const u8[:], rules: const u8[:]) -> bool {
     if rules.len == 0 { return false; }
     var buf: u8[>..] = [];
     buf.resize(1024, 0);
-    let len = http_authority(url, buf[..]);
+    let len = client::authority(url, buf[..]);
     if len <= 0 { return false; }
     var end = len - 1;
     while end > 0 && buf[end] != ':' { end -= 1; }

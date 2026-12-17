@@ -229,6 +229,9 @@ def check_outbound(port: int) -> None:
 
         def do_GET(self):
             if self.path == "/files/report%202026.pdf?q=two%20words":
+                if self.headers.get("X-Empty") != "" or self.headers.get("X-Test") != "a;b":
+                    self.send_error(400)
+                    return
                 self.send_response(200)
                 self.end_headers()
                 self.wfile.write(b"report")
@@ -3249,7 +3252,8 @@ export default {
       const result = await fetch(endpoint);
       const manual = await fetch(endpoint, { redirect: "manual" });
       const direct = await fetch(result.url);
-      const report = await fetch(endpoint.replace("/start", "/files/report 2026.pdf?q=two words"));
+      const report = await fetch(endpoint.replace("/start", "/files/report 2026.pdf?q=two words"),
+        { headers: { "X-Empty": "", "X-Test": "a;b" } });
       return Response.json({
         url: result.url, followed: result.redirected, cloned: result.clone().redirected,
         manualRedirect: manual.redirected, directRedirect: direct.redirected, report: await report.text(),

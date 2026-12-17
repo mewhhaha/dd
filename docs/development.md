@@ -98,6 +98,12 @@ The server embeds the decoder, validator and interpreter from the [pinned wtime 
 
 On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, which builds `out/dd_test`. Other hosts use the release compiler directly. Run `./build.sh test-bootstrap && ./out/dd_test_bootstrap` to check the release compiler separately.
 
+### Optional Goose HTTPS test
+
+On Linux x86-64, run `GOOSE_HTTPS=/path/to/goose-https ./build.sh test-https` with an existing checkout of `mewhhaha/goose-https`. The default path is `../goose-https`. The test reads a pinned commit with Git, fetches its pinned Goose dependencies, and uses the OpenSSL command line to create a temporary certificate authority. It requires Python 3, Git, patch and tar.
+
+The AOT client uses dd’s header helpers, Goose TLS and the copy of goose-codecs pinned by goose-https. A local Python TLS peer checks an HTTP/1.1 POST, repeated headers, gzip, redirects, truncation and certificate failures. The fixture uses a socket pair and explicit roots. Production transfers still use libcurl for DNS, connection pooling, trust and cancellation. Normal builds and CI do not need access to the private repository.
+
 ## Distribution builds
 
 Run `./build.sh all` for the server, CLI, development runtime and standalone tests. The release workflow packages the native binaries and smoke-tests a deployment in a temporary directory. To build a container image, run `docker build -f deploy/Dockerfile -t dd-server .` from the repository root.

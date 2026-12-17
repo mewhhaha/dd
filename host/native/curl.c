@@ -47,20 +47,16 @@ void http_take(int64_t i, Bytes dst) {
     *s = (Sink){0};
 }
 
-static char *string(Bytes src) {
-    if (memchr(src.ptr, 0, src.len)) return NULL;
-    char *text = malloc(src.len + 1);
-    if (text) {
-        memcpy(text, src.ptr, src.len);
-        text[src.len] = 0;
-    }
-    return text;
+// Goose owns the terminated slices for the duration of this call.
+static const char *terminated(Bytes src) {
+    return src.len && !src.ptr[src.len - 1] ? (const char *)src.ptr : NULL;
 }
 
 // Use the transfer library's own URL parser for the policy decision.
 int64_t http_authority(Bytes src, Bytes dst) {
     if (pthread_once(&once, init) || initialized != CURLE_OK) return -1;
-    char *url = string(src), *host = NULL, *port = NULL;
+    const char *url = terminated(src);
+    char *host = NULL, *port = NULL;
     CURLU *u = curl_url();
     int64_t n = -1;
     if (u && url && !curl_url_set(u, CURLUPART_URL, url, CURLU_DISALLOW_USER)
@@ -77,7 +73,6 @@ int64_t http_authority(Bytes src, Bytes dst) {
     curl_free(port);
     curl_free(host);
     curl_url_cleanup(u);
-    free(url);
     return n;
 }
 
@@ -105,14 +100,15 @@ int64_t http_perform(Bytes method, Bytes url, Bytes headers, Bytes body,
         if (!easy) return -1;
     }
     Sink *effective = response, *head = response+1, *data = response+2;
-    char *verb = string(method), *target = string(url), *lines = string(headers);
+    const char *verb = terminated(method), *target = terminated(url);
     struct curl_slist *list = NULL;
     CURLcode rc = CURLE_BAD_FUNCTION_ARGUMENT;
     long status = 0;
     char *final_url = NULL;
-    if (!verb || !target || !lines) goto done;
-    char *save = NULL;
-    for (char *line = strtok_r(lines, "\n", &save); line; line = strtok_r(NULL, "\n", &save)) {
+    if (!verb || !target || (headers.len && !terminated(headers))) goto done;
+    for (size_t pos = 0; pos < headers.len; ) {
+        const char *line = (const char *)headers.ptr + pos;
+        pos += strlen(line) + 1;
         struct curl_slist *next = curl_slist_append(list, line);
         if (!next) { rc = CURLE_OUT_OF_MEMORY; goto done; }
         list = next;
@@ -158,9 +154,6 @@ int64_t http_perform(Bytes method, Bytes url, Bytes headers, Bytes body,
 done:
     curl_easy_reset(easy);
     curl_slist_free_all(list);
-    free(lines);
-    free(target);
-    free(verb);
     if (rc) {
         const char *msg = curl_easy_strerror(rc);
         append((char *)msg, 1, strlen(msg), effective);

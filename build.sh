@@ -148,17 +148,22 @@ build_native() {
   DD_GUEST_LIB="$guest" python3 scripts/build-native.py "$GOOSEW_BIN" "$source" "$ROOT/out/$2"
 }
 
-build_standalone_test() {
-  local output="${1:-dd_test}" aot
-  aot="$(resolve_wtime_aot)"
+prepare_test_aot() {
+  local output="$1"
+  TEST_AOT="$(resolve_wtime_aot)"
   # The upstream bootstrap produces a Linux host executable. Keep the
   # release compiler available for comparison and on other hosts.
   if [[ "$output" == dd_test_wtime || ( "$OS/$ARCH" == Linux/x86_64 && "$output" == dd_test ) ]]; then
     prepare_wtime
     python3 "$WTIME_SRC/scripts/build.py" --target wtime-aot --backend "$WTIME_BACKEND" \
-      --goosew "$GOOSEW_BIN" --wtime-aot "$aot"
-    aot="$WTIME_SRC/build/wtime-aot"
+      --goosew "$GOOSEW_BIN" --wtime-aot "$TEST_AOT"
+    TEST_AOT="$WTIME_SRC/build/wtime-aot"
   fi
+}
+
+build_standalone_test() {
+  local output="${1:-dd_test}"
+  prepare_test_aot "$output"
   "$GOOSEW_BIN" "$ROOT/src/dd_test.goose" \
     --target wasm-direct \
     --wasm-bundled-host \
@@ -167,7 +172,7 @@ build_standalone_test() {
     --cache-dir "$ROOT/out/goose-cache" \
     -O2 \
     -o "$ROOT/out/dd_test.wasm"
-  "$aot" "$ROOT/out/dd_test.wasm" --backend "$WTIME_BACKEND" -o "$ROOT/out/$output"
+  "$TEST_AOT" "$ROOT/out/dd_test.wasm" --backend "$WTIME_BACKEND" -o "$ROOT/out/$output"
 }
 
 TARGETS=("$@")
@@ -189,6 +194,10 @@ for target in "${TARGETS[@]}"; do
       ;;
     server)
       build_native src/dd_server.goose dd_server
+      ;;
+    test-https)
+      prepare_test_aot dd_test
+      PATH="$(dirname "$GOOSEW_BIN"):$(dirname "$TEST_AOT"):$PATH" python3 -B tests/goose_https.py
       ;;
     test-bootstrap)
       build_standalone_test dd_test_bootstrap
@@ -215,7 +224,7 @@ for target in "${TARGETS[@]}"; do
       build_standalone_test
       ;;
     *)
-      echo "unknown target: $target (expected: all, server, scriptw-preview, wtime-preview, dev, cli, test, test-bootstrap, storage-bench)" >&2
+      echo "unknown target: $target (expected: all, server, scriptw-preview, wtime-preview, dev, cli, test, test-https, test-bootstrap, storage-bench)" >&2
       exit 1
       ;;
   esac
