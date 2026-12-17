@@ -46,6 +46,7 @@ struct ScriptTask {
     key: i64 = 0,
     status: i64 = 0,
     code_len: i64 = 0,
+    validation_parent: i64 = 0,
     native: i64 = 0,
     token: StorageToken = StorageToken {},
     warm: bool = false,
@@ -184,6 +185,7 @@ root struct ScriptIO {
     logs: u8[>..] = [],
     errors: u8[>..] = [],
     clock: bool = false,
+    origin_ns: i64 = 0,
     repeatable: bool = false,
     deadline: i64 = 0,
 }
@@ -244,7 +246,7 @@ fn script_host(s: wrt::Store&, io: ScriptIO&, kind: u32, id: u32) -> wtype::Erro
         let _precision = s.stack.pop();
         let kind = wtype::val_as_u32(s.stack.pop());
         io.clock = true;
-        let ns = if kind == 0 { time_ns() } else { clock_ns() };
+        let ns = if kind == 0 { time_ns() } else if kind == 2 { io.origin_ns } else { clock_ns() };
         var bytes: u8[>..] = [];
         binary::write_u64le(bytes,ns as! u64);
         let e = script_write(s,io,dst,bytes);
@@ -426,12 +428,18 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
 // Modes 0/1 restore/save the isolated snapshot. Mode 2 checks whether the
 // live instance can handle another fetch. Housekeeping has separate fuel.
 fn script_state(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, mode: i32) -> bool {
+    return script_state_value(eng,s,io,mode) == 1;
+}
+
+// Mode 3 checks the same determinism guard and reports the scalar layout.
+fn script_state_value(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, mode: i32) -> i32 {
     let remaining = s.fuel_remaining;
     s.fuel_remaining = 4096;
     let args: wtype::Value[>..] = [wtype::val_i32(mode)];
     let r = script_call(eng,s,io,"dd_state",args);
     s.fuel_remaining = remaining;
-    return r.kind == wrt::OutcomeKind.Returned && wtype::val_as_i32(s.last_results[r.results_start]) == 1;
+    if r.kind != wrt::OutcomeKind.Returned { return 0; }
+    return wtype::val_as_i32(s.last_results[r.results_start]);
 }
 
 fn script_failure(r: wrt::RunOutcome) -> wtype::Error {
@@ -444,11 +452,16 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
     let resume = io.waiting;
     io.waiting = false;
     if executor::expired(io.deadline) { return wtype::err_new(wtype::ErrorKind.ResourceLimit, "Scriptw deadline exceeded"); }
+    if !resume && (!warm || budget == 0) { io.origin_ns = time_ns(); }
     var initialized = budget > 0 || resume;
     if !initialized {
         if io.native != 0 {
             s.fuel_remaining = eng.config.limits.fuel;
-            if dd_guest_reset(io.native,lane,s.fuel_remaining,eng.config.limits.max_memory_pages) != 0 {
+            let left = dd_guest_reset(io.native,lane,s.fuel_remaining,eng.config.limits.max_memory_pages);
+            if left > 0 {
+                s.fuel_remaining = left as u64;
+                initialized = true;
+            } else if left < 0 {
                 return wtype::err_new(wtype::ErrorKind.Host,"Scriptw native instantiation failed");
             }
         } else {
@@ -464,10 +477,24 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
             if !wtype::err_is_ok(e) { return e; }
         }
         let empty: wtype::Value[>..] = [];
-        let init = script_call(eng,s,io,"dd_init",empty);
-        if init.kind != wrt::OutcomeKind.Returned { return script_failure(init); }
-        initialized = wtype::val_as_i32(s.last_results[init.results_start]) == 0;
-        if initialized && data.len == 0 { return wtype::err_ok(); }
+        if !initialized {
+            let init = script_call(eng,s,io,"dd_init",empty);
+            if init.kind != wrt::OutcomeKind.Returned { return script_failure(init); }
+            initialized = wtype::val_as_i32(s.last_results[init.results_start]) == 0;
+        }
+        if initialized && data.len == 0 {
+            // Validation is synchronous. The event loop retains the
+            // template until this thread has returned its verdict.
+            if task.validation_parent != 0 && !io.clock && io.logs.len == 0 && io.errors.len == 0 {
+                let count = script_state_value(eng,s,io,3);
+                if count > 0 && s.fuel_remaining > 0 {
+                    var words: u64[8] = [0;8];
+                    words[0] = count as u64;
+                    let _ = dd_guest_step(io.native,guest::SEED,task.validation_parent as u64,s.fuel_remaining,words);
+                }
+            }
+            return wtype::err_ok();
+        }
         if initialized && !warm && !io.clock && io.logs.len == 0 && io.errors.len == 0 &&
             script_state(eng,s,io,1) {
             if io.native != 0 {
@@ -547,17 +574,19 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
     return wtype::err_new(wtype::ErrorKind.Host, "Scriptw fetch did not settle");
 }
 
-// The event loop owns this cache. A native template owns a module and
-// engine but never a Store. Each inbox receives its own retained handle,
-// so even eviction during an active fetch cannot invalidate that fetch.
+// The event loop owns the module cache. A native template can also hold
+// one validated Store until its first handoff. Each inbox receives its own
+// retained handle so eviction cannot invalidate an active fetch.
 const SCRIPT_MODULES: i64 = 8;
 const SCRIPT_CODE_LIMIT: i64 = 24 << 20;
 struct ScriptModule {
-    key: i64, used: i64, start: i64, size: i64, native: i64, tag: u64,
+    key: i64, used: i64, start: i64, size: i64, native: i64, tag: u64, mapped_bytes: i64,
 }
 root struct ScriptCache {
     tick: i64 = 0,
     native_loads: i64 = 0,
+    mapped: i64 = 0,
+    mapped_bytes: i64 = 0,
     artifact_hits: i64 = 0,
     compilations: i64 = 0,
     artifact_dir: u8[>..] = [],
@@ -570,9 +599,12 @@ var script_cache = ScriptCache {};
 fn script_remove(index: i64) {
     let entry = script_cache.modules[index];
     if entry.native != 0 { dd_guest_close(entry.native); }
+    script_cache.mapped_bytes -= entry.mapped_bytes;
     // Compact only on eviction. No lane borrows a slice of this arena.
     let end = entry.start + entry.size;
-    for i in end..script_cache.bytes.len { script_cache.bytes[i-entry.size] = script_cache.bytes[i]; }
+    if entry.size > 0 {
+        for i in end..script_cache.bytes.len { script_cache.bytes[i-entry.size] = script_cache.bytes[i]; }
+    }
     script_cache.bytes.resize(script_cache.bytes.len-entry.size,0);
     for i in index+1..script_cache.modules.len {
         var next = script_cache.modules[i];
@@ -588,16 +620,21 @@ fn script_forget(key: i64) {
     }
 }
 
-fn script_publish(key: i64, bytes: const u8[:], native: i64, tag: u64) {
-    while script_cache.modules.len >= SCRIPT_MODULES || script_cache.bytes.len + bytes.len > SCRIPT_CODE_LIMIT {
+fn script_publish(key: i64, bytes: const u8[:], native: i64, tag: u64, mapped_bytes: i64 = 0) {
+    // Mapped artifacts omit the Wasm copy, but still count toward the
+    // same aggregate limit as fresh compilations.
+    let cost = bytes.len + mapped_bytes;
+    while script_cache.modules.len >= SCRIPT_MODULES ||
+        script_cache.bytes.len + script_cache.mapped_bytes + cost > SCRIPT_CODE_LIMIT {
         var oldest: i64 = 0;
         for i in script_cache.modules.len {
             if script_cache.modules[i].used < script_cache.modules[oldest].used { oldest = i; }
         }
         script_remove(oldest);
     }
+    script_cache.mapped_bytes += mapped_bytes;
     script_cache.tick += 1;
-    script_cache.modules.push(ScriptModule { key, script_cache.tick, script_cache.bytes.len, bytes.len, native, tag });
+    script_cache.modules.push(ScriptModule { key, script_cache.tick, script_cache.bytes.len, bytes.len, native, tag, mapped_bytes });
     script_cache.bytes.append(bytes);
 }
 
@@ -611,6 +648,8 @@ fn script_load(msg: ScriptTask&, resident: bool) -> bool {
         if entry.native != 0 {
             let core = if script_pin == 0 || msg.lane == SYNC_LANE { 0 } else { msg.lane % script_core_count };
             msg.native = dd_guest_open(entry.native,entry.tag,"",core,0);
+            if msg.native == 0 { msg.code_len = -1; return true; }
+            if msg.lane == SYNC_LANE && !msg.warm { msg.validation_parent = entry.native; }
         }
         if msg.native == 0 {
             msg.data.append(script_cache.bytes[entry.start..entry.start+entry.size]);
@@ -823,6 +862,7 @@ fn dd_scriptw_submit(lane: i64, key: i64, data: const u8[:], status: i64, deadli
     if key != 0 {
         let resident = script_keys[lane] == key;
         if !script_load(msg, resident) && !resident { return SCRIPTW_COLD; }
+        if msg.code_len < 0 { return -1; }
         // The extra slots are native continuations only.
         if !resident && lane >= 8 && lane != SYNC_LANE && msg.native == 0 { return -1; }
         if !resident {

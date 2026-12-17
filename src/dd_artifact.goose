@@ -28,6 +28,8 @@ const COMPILER_HEADER: i64 = 64 + 1 + 4 + 4;
 const ARTIFACT_HEADER: i64 = 32 + 4 + 8;
 extern fn dd_artifact_id(dst: u8[:]) = "dd_artifact_id";
 extern fn dd_artifact_private(path: const u8[:], directory: i64) -> bool = "dd_artifact_private";
+extern fn dd_guest_metric(which: i64) -> i64 = "dd_guest_metric";
+extern fn dd_guest_cached(path: const u8[:], id: const u8[:], limit: i64, wasm_limit: i64, bridge: u8[:]) -> i64 = "dd_guest_cached";
 extern fn dd_compile_worker(request: const u8[:]) -> i64 = "dd_compile_worker";
 extern fn dd_compile_size(fd: i64) -> i64 = "dd_compile_size";
 extern fn dd_compile_finish(fd: i64, dst: u8[:]) -> bool = "dd_compile_finish";
@@ -189,6 +191,16 @@ fn scriptw_load_artifact(key: i64, source: const u8[:], bindings: const u8[:], m
     if script_cache.artifact_dir.len > 0 {
         path.append(script_cache.artifact_dir[..]);
         hex_encode(id,path);
+        if required {
+            var bridge: u8[12] = [0;12];
+            let h = dd_guest_cached(path[..],id,ARTIFACT_LIMIT,SCRIPT_CODE_LIMIT,bridge);
+            if h != 0 {
+                script_publish(key,"",h,get_i64_le(bridge,0) as! u64,get_u32_le(bridge,8));
+                script_cache.artifact_hits += 1;
+                script_cache.mapped += 1;
+                return true;
+            }
+        }
         if dd_artifact_private(path[..],0) && read_file(path[..],0,ARTIFACT_LIMIT+1,result) > 0 &&
             scriptw_install(key,id,result[..],required,false) {
             script_cache.artifact_hits += 1;

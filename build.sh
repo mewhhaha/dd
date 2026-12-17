@@ -122,6 +122,8 @@ prepare_wtime() {
     ae8262f8b271d151f5d90ac29e12be5054aee123f41392ee828bbe371271f98d
   mkdir -p "$WTIME_SRC"
   tar -xzf "$archive" -C "$WTIME_SRC" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
+  # Both Linux server variants use the same private wtime embedding.
+  git apply --directory="out/wtime-$rev/src" src/guest/wtime.patch
 }
 
 prepare_scriptw() {

@@ -1,0 +1,73 @@
+--- a/c_api/modules.goose
++++ b/c_api/modules.goose
+@@ -34,5 +34,9 @@
+ let MOD_TABLES: u64 = 168;
+ let CODE_SIZE: u64 = 176;
+-let MOD_SIZE: u64 = 184;
++// Immutable, validated descriptor bounds for subsequent instances.
++let MOD_RO: u64 = 184;
++let MOD_RX: u64 = 192;
++let MOD_END: u64 = 200;
++let MOD_SIZE: u64 = 208;
+
+ fn profile(eng: u64) -> waot::StoreProfile {
+@@ -62,5 +66,5 @@
+     let code = load(mod+CODE);
+     if code != 0 { let _ = unmap(code,load(mod+CODE_SIZE)); }
+-    release(load(mod+IMAGE));
++    if load(mod+IMAGE) != code { release(load(mod+IMAGE)); }
+     release(load(mod+EXPORTS));
+     wtime_engine_delete(load(mod+MOD_ENGINE));
+@@ -157,9 +161,14 @@
+     // serialized size for snapshots and the mapped length for unmap.
+     var desc: u8[96] = [0;96];
+-    let base = wwasi::map_store_image(raw,elf,desc);
++    // Current Linux x64 images are a position-independent ELF with a
++    // version trailer. Keep both in the same R/RX mapping. Other layouts
++    // retain a separate serialized copy for transfer to another engine.
++    let direct = image.start == 0 && elf.text_gap == 0;
++    let mapped = if direct { data } else { raw };
++    let base = wwasi::map_store_image(mapped,elf,desc);
+     if base == -13 { return "failed to protect native Store ELF"; }
+     if base <= 0 { return "failed to map native Store ELF"; }
+     save(mod+CODE,base as u64);
+-    save(mod+CODE_SIZE,wwasi::store_mapping_length(raw.len,elf) as u64);
++    save(mod+CODE_SIZE,wwasi::store_mapping_length(mapped.len,elf) as u64);
+     save(mod+RAW_START,image.start as u64);
+     save(mod+RAW_SIZE,image.length as u64);
+@@ -182,9 +191,12 @@
+     save(mod+EXPORTS,buf);
+     copy_out(buf,directory);
+-    let bytes = alloc(data.len as u64);
++    save(mod+MOD_RO,elf.ro_end as u64);
++    save(mod+MOD_RX,elf.rx as u64);
++    save(mod+MOD_END,elf.end as u64);
++    let bytes = if direct { base as u64 } else { alloc(data.len as u64) };
+     if bytes == 0 { return "failed to allocate serialized module"; }
+     save(mod+IMAGE,bytes);
+     save(mod+IMAGE_SIZE,data.len as u64);
+-    copy_out(bytes,data);
++    if !direct { copy_out(bytes,data); }
+     return "";
+ }
+--- a/c_api/instances.goose
++++ b/c_api/instances.goose
+@@ -432,7 +432,15 @@
+     var code = waot::StoreCode {};
+     var raw: u8[>..] = [];
+-    raw.resize(load(mod+RAW_SIZE) as i64,0);
+-    copy_in(load(mod+IMAGE)+load(mod+RAW_START),raw);
+-    if !descriptor(mod,raw,m,meta,code) { return error("invalid native Store descriptor"); }
++    // map_module already checked the full ELF. store_descriptor reads
++    // only its read-only segment and bounds-checks addresses against RX.
++    let elf = waot::StoreElf { ro_end: load(mod+MOD_RO) as i64,
++        rx: load(mod+MOD_RX) as i64, end: load(mod+MOD_END) as i64, .. };
++    raw.resize(elf.ro_end,0);
++    copy_in(load(mod+CODE),raw);
++    var desc: u8[96] = [0;96];
++    copy_in(mod+DESCRIPTOR,desc);
++    if !waot::store_descriptor(raw,elf,load(mod+CODE),desc,m,meta,code) {
++        return error("invalid native Store descriptor");
++    }
+     if m.imports.len > 0 && linker == 0 && provider == 0 { return error(str("import count mismatch: expected ",m.imports.len,", got 0")); }
+     if m.imported_funcs+m.imported_globals != m.imports.len || !wwasi::native_tables_supported(m,meta,provider != 0,false,linker != 0) || m.memories.len > 65 || meta.ctx_bytes > 67108864 ||

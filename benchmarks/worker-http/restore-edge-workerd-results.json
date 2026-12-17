@@ -1,0 +1,78 @@
+{
+  "medians": {
+    "dd scriptw /products/42": {"first_listen_ms": 76.7639865, "first_http_ms": 2.259699, "first_total_ms": 79.0236855, "first_shards": 0.0, "reopen_listen_ms": 49.926685500000005, "reopen_http_ms": 1.7356215, "reopen_total_ms": 51.662307, "reopen_shards": 0.0},
+    "workerd scriptw /products/42": {"first_listen_ms": 33.7688555, "first_http_ms": 10.6172875, "first_total_ms": 44.386143000000004, "reopen_listen_ms": 29.312188499999998, "reopen_http_ms": 9.767636, "reopen_total_ms": 39.137404},
+    "dd scriptw /json": {"first_listen_ms": 48.5550875, "first_http_ms": 1.6757165, "first_total_ms": 52.8906455, "first_shards": 0.0, "reopen_listen_ms": 57.447218, "reopen_http_ms": 2.93727, "reopen_total_ms": 59.140564499999996, "reopen_shards": 0.0},
+    "workerd scriptw /json": {"first_listen_ms": 30.304263499999998, "first_http_ms": 9.6848215, "first_total_ms": 39.989085, "reopen_listen_ms": 32.9122705, "reopen_http_ms": 10.613837, "reopen_total_ms": 43.4194725},
+    "dd scriptw /read": {"first_listen_ms": 66.3208485, "first_http_ms": 4.367128, "first_total_ms": 77.408728, "first_shards": 1.0, "reopen_listen_ms": 59.9568855, "reopen_http_ms": 2.450603, "reopen_total_ms": 63.335314, "reopen_shards": 1.0},
+    "workerd scriptw /read": {"first_listen_ms": 32.631157, "first_http_ms": 12.6600915, "first_total_ms": 47.480827500000004, "reopen_listen_ms": 31.396138, "reopen_http_ms": 13.941256, "reopen_total_ms": 48.80009149999999},
+    "dd scriptw /increment": {"first_listen_ms": 50.119909500000006, "first_http_ms": 9.5487225, "first_total_ms": 58.208259, "first_shards": 1.0, "reopen_listen_ms": 49.1268395, "reopen_http_ms": 8.537412499999999, "reopen_total_ms": 56.3209135, "reopen_shards": 1.0},
+    "workerd scriptw /increment": {"first_listen_ms": 29.9012655, "first_http_ms": 28.335538500000002, "first_total_ms": 59.924121, "reopen_listen_ms": 41.143904, "reopen_http_ms": 22.5504275, "reopen_total_ms": 60.250219},
+    "dd scriptw /api/cart": {"first_listen_ms": 52.4941075, "first_http_ms": 80.08530999999999, "first_total_ms": 140.8404865, "first_shards": 7.0, "reopen_listen_ms": 50.9862105, "reopen_http_ms": 15.113468999999998, "reopen_total_ms": 66.96852, "reopen_shards": 7.0},
+    "workerd scriptw /api/cart": {"first_listen_ms": 34.187529, "first_http_ms": 35.564032, "first_total_ms": 70.8985255, "reopen_listen_ms": 28.259968999999998, "reopen_http_ms": 21.824695499999997, "reopen_total_ms": 48.8914405}
+  },
+  "rounds": {
+    "dd scriptw /products/42": [
+      {"first_listen_ms": 72.12365, "first_http_ms": 2.610477, "first_total_ms": 74.734127, "first_shards": 0, "reopen_listen_ms": 95.366294, "reopen_http_ms": 5.819771, "reopen_total_ms": 101.186065, "reopen_shards": 0},
+      {"first_listen_ms": 38.974286, "first_http_ms": 0.924605, "first_total_ms": 39.898891, "first_shards": 0, "reopen_listen_ms": 40.942836, "reopen_http_ms": 1.262704, "reopen_total_ms": 42.20554, "reopen_shards": 0},
+      {"first_listen_ms": 94.15022, "first_http_ms": 3.840881, "first_total_ms": 97.991101, "first_shards": 0, "reopen_listen_ms": 46.519728, "reopen_http_ms": 2.01069, "reopen_total_ms": 48.530418, "reopen_shards": 0},
+      {"first_listen_ms": 81.404323, "first_http_ms": 1.908921, "first_total_ms": 83.313244, "first_shards": 0, "reopen_listen_ms": 53.333643, "reopen_http_ms": 1.460553, "reopen_total_ms": 54.794196, "reopen_shards": 0}
+    ],
+    "workerd scriptw /products/42": [
+      {"first_listen_ms": 38.349108, "first_http_ms": 15.188415, "first_total_ms": 53.537523, "reopen_listen_ms": 38.715387, "reopen_http_ms": 11.360163, "reopen_total_ms": 50.07555},
+      {"first_listen_ms": 28.991285, "first_http_ms": 8.741526, "first_total_ms": 37.732811, "reopen_listen_ms": 19.563142, "reopen_http_ms": 7.545232, "reopen_total_ms": 27.108374},
+      {"first_listen_ms": 37.712181, "first_http_ms": 9.305794, "first_total_ms": 47.017975, "reopen_listen_ms": 24.743587, "reopen_http_ms": 11.475322, "reopen_total_ms": 36.218909},
+      {"first_listen_ms": 29.82553, "first_http_ms": 11.928781, "first_total_ms": 41.754311, "reopen_listen_ms": 33.88079, "reopen_http_ms": 8.175109, "reopen_total_ms": 42.055899}
+    ],
+    "dd scriptw /json": [
+      {"first_listen_ms": 49.789891, "first_http_ms": 2.248939, "first_total_ms": 52.03883, "first_shards": 0, "reopen_listen_ms": 63.663853, "reopen_http_ms": 7.175704, "reopen_total_ms": 70.839557, "reopen_shards": 0},
+      {"first_listen_ms": 47.320284, "first_http_ms": 6.422177, "first_total_ms": 53.742461, "first_shards": 0, "reopen_listen_ms": 57.803261, "reopen_http_ms": 2.155039, "reopen_total_ms": 59.9583, "reopen_shards": 0},
+      {"first_listen_ms": 43.491093, "first_http_ms": 1.102494, "first_total_ms": 44.593587, "first_shards": 0, "reopen_listen_ms": 41.869871, "reopen_http_ms": 3.719501, "reopen_total_ms": 45.589372, "reopen_shards": 0},
+      {"first_listen_ms": 58.01568, "first_http_ms": 1.016765, "first_total_ms": 59.032445, "first_shards": 0, "reopen_listen_ms": 57.091175, "reopen_http_ms": 1.231654, "reopen_total_ms": 58.322829, "reopen_shards": 0}
+    ],
+    "workerd scriptw /json": [
+      {"first_listen_ms": 33.967261, "first_http_ms": 11.762131, "first_total_ms": 45.729392, "reopen_listen_ms": 38.326178, "reopen_http_ms": 13.054425, "reopen_total_ms": 51.380603},
+      {"first_listen_ms": 25.631502, "first_http_ms": 9.214374, "first_total_ms": 34.845876, "reopen_listen_ms": 26.181189, "reopen_http_ms": 8.682697, "reopen_total_ms": 34.863886},
+      {"first_listen_ms": 27.443723, "first_http_ms": 9.757691, "first_total_ms": 37.201414, "reopen_listen_ms": 29.228374, "reopen_http_ms": 8.469427, "reopen_total_ms": 37.697801},
+      {"first_listen_ms": 33.164804, "first_http_ms": 9.611952, "first_total_ms": 42.776756, "reopen_listen_ms": 36.596167, "reopen_http_ms": 12.544977, "reopen_total_ms": 49.141144}
+    ],
+    "dd scriptw /read": [
+      {"first_listen_ms": 50.384068, "first_http_ms": 1.97128, "first_total_ms": 52.355348, "first_shards": 1, "reopen_listen_ms": 62.892736, "reopen_http_ms": 2.665257, "reopen_total_ms": 65.557993, "reopen_shards": 1},
+      {"first_listen_ms": 69.213874, "first_http_ms": 15.599732, "first_total_ms": 84.813606, "first_shards": 1, "reopen_listen_ms": 52.561048, "reopen_http_ms": 8.551587, "reopen_total_ms": 61.112635, "reopen_shards": 1},
+      {"first_listen_ms": 63.427823, "first_http_ms": 6.576027, "first_total_ms": 70.00385, "first_shards": 1, "reopen_listen_ms": 57.021035, "reopen_http_ms": 2.235949, "reopen_total_ms": 59.256984, "reopen_shards": 1},
+      {"first_listen_ms": 87.573102, "first_http_ms": 2.158229, "first_total_ms": 89.731331, "first_shards": 1, "reopen_listen_ms": 64.921475, "reopen_http_ms": 2.05668, "reopen_total_ms": 66.978155, "reopen_shards": 1}
+    ],
+    "workerd scriptw /read": [
+      {"first_listen_ms": 32.841836, "first_http_ms": 11.114605, "first_total_ms": 43.956441, "reopen_listen_ms": 31.373283, "reopen_http_ms": 15.600973, "reopen_total_ms": 46.974256},
+      {"first_listen_ms": 30.892675, "first_http_ms": 14.184609, "first_total_ms": 45.077284, "reopen_listen_ms": 31.418993, "reopen_http_ms": 11.417273, "reopen_total_ms": 42.836266},
+      {"first_listen_ms": 32.420478, "first_http_ms": 17.463893, "first_total_ms": 49.884371, "reopen_listen_ms": 28.367539, "reopen_http_ms": 24.401978, "reopen_total_ms": 52.769517},
+      {"first_listen_ms": 39.336053, "first_http_ms": 11.135574, "first_total_ms": 50.471627, "reopen_listen_ms": 38.344388, "reopen_http_ms": 12.281539, "reopen_total_ms": 50.625927}
+    ],
+    "dd scriptw /increment": [
+      {"first_listen_ms": 47.97464, "first_http_ms": 10.08599, "first_total_ms": 58.06063, "first_shards": 1, "reopen_listen_ms": 50.06487, "reopen_http_ms": 4.784256, "reopen_total_ms": 54.849126, "reopen_shards": 1},
+      {"first_listen_ms": 43.662851, "first_http_ms": 9.011455, "first_total_ms": 52.674306, "first_shards": 1, "reopen_listen_ms": 48.188809, "reopen_http_ms": 9.603892, "reopen_total_ms": 57.792701, "reopen_shards": 1},
+      {"first_listen_ms": 52.265179, "first_http_ms": 6.090709, "first_total_ms": 58.355888, "first_shards": 1, "reopen_listen_ms": 38.556138, "reopen_http_ms": 8.251489, "reopen_total_ms": 46.807627, "reopen_shards": 1},
+      {"first_listen_ms": 70.645417, "first_http_ms": 21.123494, "first_total_ms": 91.768911, "first_shards": 1, "reopen_listen_ms": 59.97038, "reopen_http_ms": 8.823336, "reopen_total_ms": 68.793716, "reopen_shards": 1}
+    ],
+    "workerd scriptw /increment": [
+      {"first_listen_ms": 44.270959, "first_http_ms": 38.839606, "first_total_ms": 83.110565, "reopen_listen_ms": 28.975435, "reopen_http_ms": 27.877201, "reopen_total_ms": 56.852636},
+      {"first_listen_ms": 36.03314, "first_http_ms": 44.16602, "first_total_ms": 80.19916, "reopen_listen_ms": 45.90851, "reopen_http_ms": 21.678512, "reopen_total_ms": 67.587022},
+      {"first_listen_ms": 23.769391, "first_http_ms": 14.894385, "first_total_ms": 38.663776, "reopen_listen_ms": 48.730156, "reopen_http_ms": 11.968641, "reopen_total_ms": 60.698797},
+      {"first_listen_ms": 21.817611, "first_http_ms": 17.831471, "first_total_ms": 39.649082, "reopen_listen_ms": 36.379298, "reopen_http_ms": 23.422343, "reopen_total_ms": 59.801641}
+    ],
+    "dd scriptw /api/cart": [
+      {"first_listen_ms": 94.914986, "first_http_ms": 83.716482, "first_total_ms": 178.631468, "first_shards": 7, "reopen_listen_ms": 50.723417, "reopen_http_ms": 28.479987, "reopen_total_ms": 79.203404, "reopen_shards": 7},
+      {"first_listen_ms": 43.033285, "first_http_ms": 100.23862, "first_total_ms": 143.271905, "first_shards": 7, "reopen_listen_ms": 51.249004, "reopen_http_ms": 13.420033, "reopen_total_ms": 64.669037, "reopen_shards": 7},
+      {"first_listen_ms": 39.323513, "first_http_ms": 73.075135, "first_total_ms": 112.398648, "first_shards": 7, "reopen_listen_ms": 53.91359, "reopen_http_ms": 15.354413, "reopen_total_ms": 69.268003, "reopen_shards": 7},
+      {"first_listen_ms": 61.95493, "first_http_ms": 76.454138, "first_total_ms": 138.409068, "first_shards": 6, "reopen_listen_ms": 49.619982, "reopen_http_ms": 14.872525, "reopen_total_ms": 64.492507, "reopen_shards": 6}
+    ],
+    "workerd scriptw /api/cart": [
+      {"first_listen_ms": 35.152164, "first_http_ms": 33.591882, "first_total_ms": 68.744046, "reopen_listen_ms": 29.071625, "reopen_http_ms": 19.494092, "reopen_total_ms": 48.565717},
+      {"first_listen_ms": 28.437918, "first_http_ms": 43.92917, "first_total_ms": 72.367088, "reopen_listen_ms": 29.96506, "reopen_http_ms": 24.542578, "reopen_total_ms": 54.507638},
+      {"first_listen_ms": 33.222894, "first_http_ms": 37.536182, "first_total_ms": 70.759076, "reopen_listen_ms": 27.448313, "reopen_http_ms": 19.326954, "reopen_total_ms": 46.775267},
+      {"first_listen_ms": 38.607297, "first_http_ms": 32.430678, "first_total_ms": 71.037975, "reopen_listen_ms": 25.061865, "reopen_http_ms": 24.155299, "reopen_total_ms": 49.217164}
+    ]
+  },
+  "mode": "restart-pair",
+  "workerd": "workerd 2026-12-14\nv8 16.0.141.12"
+}

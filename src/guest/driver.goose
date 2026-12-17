@@ -258,6 +258,40 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
     let f = load(slot+FRAME);
     let mem = load(slot+MEMORY);
     let size = load(f+MEM_BYTES);
+    if op == guest::ADOPT {
+        // The validation Store moves to exactly one execution lane.
+        if data != 0 { save(f+(wwasi::CTX as u64)+216,data); }
+        return 0;
+    }
+    if op == guest::SEED || op == guest::CLONE {
+        // Scriptw uses the x64 Store ABI's contiguous i32/i64 globals.
+        // Never copy the context header, table addresses or fiber handles.
+        let ctx = load(load(h+D_MODULE)+DESCRIPTOR+8);
+        let globals = f+(wwasi::CTX as u64)+256;
+        if len != 64 || ctx < 256 || load(h+D_RESUME) != 0 || load(f+464) != 0 { return -1; }
+        let fibers = load(slot+FIBERS);
+        if fibers != 0 && load(fibers+FIBER_STATE) != 0 { return -1; }
+        let n = load(data);
+        if n == 0 || n > (ctx-256)/8 || n > 131072 { return -1; }
+        if op == guest::SEED {
+            if size == 0 || size > 8388608 { return -1; }
+            save(data+8,mem);
+            save(data+16,size);
+            save(data+24,globals);
+            return 0;
+        }
+        let bytes = load(data+16);
+        if bytes < size || bytes > 8388608 || (bytes & 65535) != 0 ||
+            (bytes >> 16) > load(f+MEM_MAX) { return -1; }
+        // Replace only the committed prefix of this Store's reservation.
+        // MAP_PRIVATE gives the instance its own dirty pages. Growth still
+        // uses the anonymous tail and the normal memory limit.
+        let base = reserve(mem,bytes,3,0x12,load(data+8) as i64,0);
+        if base <= 0 || base as u64 != mem { return -1; }
+        native_copy(globals,load(data+24),n*8);
+        save(f+MEM_BYTES,bytes);
+        return 0;
+    }
     if op == guest::READ || op == guest::WRITE {
         if a > size || len > size-a { return -1; }
         if len > 0 {

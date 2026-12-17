@@ -146,6 +146,23 @@ def main():
     ]
     output = ROOT / "charts"
     output.mkdir(exist_ok=True)
+    restoration = {}
+    reference = {}
+    for family in ("edge", "framework"):
+        cases = json.loads((ROOT / f"restore-{family}-results.json").read_text())["cases"]
+        for case, results in cases.items():
+            for label, build in (("Main", "baseline"), ("New", "candidate")):
+                restoration[f"{label} {case}"] = results["medians"][build]
+        reference.update(medians(f"restore-{family}-workerd"))
+    for name, title, data, metric, colors in (
+        ("first", "Launch to first response (ms)", restoration, "first_total_ms", {"Main": "#FF663D", "New": "#176BFF"}),
+        ("reopen", "Restart with existing state (ms)", restoration, "reopen_total_ms", {"Main": "#FF663D", "New": "#176BFF"}),
+        ("workerd", "Launch to first response (ms)", reference, "first_total_ms", COLORS),
+    ):
+        step = math.ceil(max(row[metric] for row in data.values()) / 50) * 10
+        chart(output / f"restore-{name}.svg", title,
+              [(label, data, case) for label, _, case in workloads + pages], metric, step, colors)
+
     restarts = medians("restart-edge") | medians("restart-framework")
     phases = {"First": "#FF663D", "Reopen": "#176BFF"}
     measured = {f"{phase} {case}": {"restart_ms": restarts[f"dd {case}"][f"{phase.lower()}_total_ms"]}

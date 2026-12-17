@@ -22,6 +22,9 @@ const STATE: i64 = 12;
 const CAN_REUSE: i64 = 13;
 const OPEN_IMAGE: i64 = 14;
 const COPY_IMAGE: i64 = 15;
+const SEED: i64 = 16;
+const ADOPT: i64 = 17;
+const CLONE: i64 = 18;
 
 // Positive events 1..4 use the same IDs as script_host.
 const BRIDGE: i64 = 5;

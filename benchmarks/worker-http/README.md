@@ -34,7 +34,42 @@ These are separate medians from three paired rounds. The totals need not equal t
 
 In a separate three-round instrumented dd build, the first Hono request spent a median 18 ms opening shard databases and 53 ms setting up their schemas and restoring version floors. On a restart those costs fell to 1.7 and 0.6 ms. Before batching, [shard initialization](../../src/dd_storage.goose) committed six table definitions and one version-floor insert separately under [full synchronization](../../src/sqlite/host.goose). The [batching measurements](#sqlite-schema-batching) below isolate the cost of those extra commits.
 
-The remaining pre-listen cost grows with the compiled module. On the RSC document, the instrumented build spent about 7 ms preparing and reading the [artifact](../../src/dd_artifact.goose), 11 ms hashing it, 31 ms opening the native image and 24 ms [validating startup](../../src/dd_worker.goose). Validation included 22 ms [instantiating the guest](../../src/guest/driver.goose). The first fetch spent another 15 ms instantiating a separate guest. A longer-term option is to share immutable mapped code and copy-on-write initial memory between validation and fetch. That would address both launches but requires wtime support, private mutable state and fresh execution of time-dependent initialization. Savings from this design remain unmeasured.
+The remaining pre-listen cost grows with the compiled module. On the RSC document, the instrumented build spent about 7 ms preparing and reading the [artifact](../../src/dd_artifact.goose), 11 ms hashing it, 31 ms opening the native image and 24 ms [validating startup](../../src/dd_worker.goose). Validation included 22 ms [instantiating the guest](../../src/guest/driver.goose). The first fetch spent another 15 ms instantiating a separate guest. The [newer comparison](#reusing-worker-initialization) measures the changes to image loading, validation and guest reuse together.
+
+#### Reusing worker initialization
+
+The native Linux server can [hand the validated instance to its first request](../../docs/architecture.md#reusing-worker-initialization). Later instances can share initialized linear memory with copy-on-write. The loader maps cached artifacts privately, and wtime avoids copying executable text into each new Store. These measurements cover the combined changes. A single-request launch exercises the first handoff and includes the cost of creating the sealed image. It does not measure throughput from sharing the image across concurrent lanes.
+
+![Launch to first response on main and the new build. All nine medians fell.](charts/restore-first.svg)
+
+In eight alternating rounds against [main at b87d8c0](https://github.com/mewhhaha/dd/commit/b87d8c0), **62 of 72** first responses finished sooner. The median of the nine percentage reductions was **21%**. The first HTTP step after the port opened fell from 12.8 to 1.2 ms on URL routing and from 9.2 to 1.1 ms on JSON. The durable counter was the closest overall, winning five of eight launches. It took 2.8 ms longer to reach the port, then saved 6.3 ms on HTTP. Phase medians need not sum to the median total.
+
+![Restarting with existing storage. The new build reduced median launch time by 16 to 37 percent.](charts/restore-reopen.svg)
+
+A second cold process reopened each directory using the same session. RSC document time fell from 235.6 to 181.1 ms. The [edge](restore-edge-results.json) and [framework](restore-framework-results.json) results include individual samples, both executable hashes, time to listen, time for HTTP and shard counts. All 288 timed dd launches across both builds restored an artifact without compiling.
+
+![Updated dd against workerd. Eight medians favor workerd, while the durable counter is close.](charts/restore-workerd.svg)
+
+In a separate four-round comparison with workerd 2026-12-14, dd took **1.78 times as long** to launch and respond at the median of the nine ratios. Workerd won all four pairs on eight workloads. The counter split two pairs each. Its 58.2 vs 59.9 ms medians are too close to call. The [edge](restore-edge-workerd-results.json) and [framework](restore-framework-workerd-results.json) runs show that dd took longer to reach the public port on every workload. On routing, the first HTTP step took just 2.3 ms on dd against 10.6 ms on workerd, but dd took 76.8 ms to listen against 33.8 ms on workerd.
+
+Both comparisons used CPUs 4–7 on the same shared Ryzen 7 7800X3D with ext4 on NVMe. Host contention varied substantially. Compare the two bars within each pair. The absolute times in different runs are not directly comparable.
+
+To reproduce, build the original server at `b87d8c0` with `./build.sh server cli` and save `out/dd_server` as `out/main-b87d8c0`. Rebuild on the candidate and use the same bundles and native `WORKERD` path as above.
+
+```sh
+compare_restore() {
+  family="$1"
+  shift
+  taskset -c 4-7 python3 -B benchmarks/worker-http/compare-startup.py \
+    --baseline-server out/main-b87d8c0 --server out/dd_server --rounds 8 "$@" \
+    > "benchmarks/worker-http/restore-$family-results.json"
+  taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py --workerd "$WORKERD" \
+    --rounds 4 --restart-pair "$@" > "benchmarks/worker-http/restore-$family-workerd-results.json"
+}
+compare_restore edge --hono-worker out/bench/store.js
+compare_restore framework --frameworks
+python3 -B benchmarks/worker-http/plot_readme.py
+```
 
 #### Reproduce the restart pairs
 

@@ -2886,11 +2886,60 @@ export default {
                 response = client.getresponse()
                 assert response.status == 400 and response.read() == b"bad json"
 
+            # Both lanes start with the initialized heap, then mutate it
+            # independently while suspended. A second instance must never
+            # see the first request's globals, typed array or grown pages.
+            native = not args.standalone and sys.platform == "linux" and platform.machine() == "x86_64"
+            adoptions = b"dd_scriptw_validated_reuses"
+            clones = b"dd_scriptw_cow_clones"
+            if native:
+                before = scriptw_metric(adoptions), scriptw_metric(clones)
+            isolated = tmp_path / "isolated.js"
+            isolated.write_text("""
+const bytes = new Uint8Array(131072);
+bytes[65537] = 37;
+let visits = 10;
+export default { async fetch(req) {
+  const prior = bytes[65537];
+  const value = req.url.endsWith("/a") ? 81 : 92;
+  bytes[65537] = value;
+  visits++;
+  const grown = new Uint8Array(3000000);
+  grown[2999999] = value;
+  await new Promise(resolve => setTimeout(resolve, 120));
+  return Response.json([prior, bytes[65537], visits, grown[0], grown[2999999],
+    performance.timeOrigin, performance.now()]);
+}};
+""")
+            run_cli(args.cli, priv_url, admin_token, ["deploy", "isolated", str(isolated), "--public"])
+            time.sleep(0.04)
+            earliest = time.time() * 1000 - 5
+            def isolated_request(path):
+                st, _, body = http_req(pub_port, "GET", path, {"Host": "isolated.example.com"})
+                assert st == 200, (st, body)
+                return json.loads(body)
+            with ThreadPoolExecutor(2) as clients:
+                pair = list(clients.map(isolated_request, ["/a", "/b"]))
+            for row, value in zip(pair, [81, 92]):
+                assert row[:5] == [37, value, 11, 0, value], pair
+                assert row[5] >= earliest and row[6] >= 100, row
+            if native:
+                # Only a lane on the validator's wtime library can take
+                # its Store. Other pinned cores all use private mappings.
+                moved = scriptw_metric(adoptions) - before[0]
+                copied = scriptw_metric(clones) - before[1]
+                assert moved + copied == 2 and copied >= 1, (moved, copied)
+                if int(os.environ.get("DD_SCRIPTW_CORES", "1")) <= 1:
+                    assert moved == 1, (moved, copied)
+
             # A time-dependent initializer runs once per live instance.
             clock = tmp_path / "clock.js"
             clock.write_text("const t = Date.now(); export default { fetch() { return new Response(String(t)); } };")
             run_cli(args.cli, priv_url, admin_token, ["deploy", "clock", str(clock), "--scriptw", "--public"])
+            time.sleep(0.04)
+            earliest = time.time() * 1000 - 5
             st, _, first = http_req(pub_port, "GET", "/", {"Host": "clock.example.com"})
+            assert float(first) >= earliest, first
             time.sleep(0.03)
             st2, _, second = http_req(pub_port, "GET", "/", {"Host": "clock.example.com"})
             assert st == st2 == 200

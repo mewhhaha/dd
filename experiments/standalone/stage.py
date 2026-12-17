@@ -88,6 +88,8 @@ def compiler(src):
     code = replace(code,"import platform.crypto;","")
     code = replace(code,"    var digest: u8[32] = [0;32];\n    if !webcrypto::digest(2,data[..end],digest) ||",
                    "    var digest: u8[>..] = [];\n    sha256_bytes(data[..end],digest);\n    if")
+    # Native handle transfers cannot cross the standalone process boundary.
+    code += "fn dd_guest_metric(which: i64) -> i64 { return 0; }\n"
     path.write_text(code + (HERE/"compiler.goose").read_text())
     path = src/"dd_server.goose"
     path.write_text(replace(path.read_text(),"    if scriptw_compiler_main() { return; }\n",""))

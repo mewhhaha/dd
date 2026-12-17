@@ -298,6 +298,12 @@ fn write_metrics_text(out: u8[>..]&) {
     format_int(out, g_fetch.local_points);
     out.append("\n# TYPE dd_scriptw_native_module_loads counter\ndd_scriptw_native_module_loads ");
     format_int(out, script_cache.native_loads);
+    out.append("\n# TYPE dd_scriptw_mapped_artifacts counter\ndd_scriptw_mapped_artifacts ");
+    format_int(out, script_cache.mapped);
+    out.append("\n# TYPE dd_scriptw_validated_reuses counter\ndd_scriptw_validated_reuses ");
+    format_int(out, dd_guest_metric(0));
+    out.append("\n# TYPE dd_scriptw_cow_clones counter\ndd_scriptw_cow_clones ");
+    format_int(out, dd_guest_metric(1));
     out.append("\n# TYPE dd_scriptw_artifact_hits counter\ndd_scriptw_artifact_hits ");
     format_int(out, script_cache.artifact_hits);
     out.append("\n# TYPE dd_scriptw_compilations counter\ndd_scriptw_compilations ");

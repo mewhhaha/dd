@@ -316,10 +316,13 @@ globalThis.__dd_installPlatform = function (G, $, utf8Encode) {
   G.AbortController = AbortController;
 
   // --- performance ---
-  const perfStart = Date.now();
+  // The host records the origin when the lane starts. Only observing
+  // it should make an initializer depend on the clock.
+  const origin = G.__dd_origin;
+  delete G.__dd_origin;
   G.performance = {
-    timeOrigin: perfStart,
-    now() { return Date.now() - perfStart; },
+    get timeOrigin() { return origin(); },
+    now() { return Date.now() - origin(); },
   };
 
   if (typeof G.queueMicrotask !== "function") {

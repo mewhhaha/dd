@@ -28,7 +28,8 @@ const WEB_WRITE: i64 = 4110;
 const WEB_CONTEXT: i64 = 4111;
 const WEB_UTF8: i64 = 4112;
 const WEB_HOST: i64 = 4113;
-const WEB_STORAGE: i64 = 4114; // three method slots per binding
+const WEB_ORIGIN: i64 = 4114;
+const WEB_STORAGE: i64 = 4115; // three method slots per binding
 
 struct WebRealm {
     headers: i64 = -1,
@@ -81,6 +82,7 @@ fn web_install(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
     w_def_builtin(b, wm, rt, m, 0, "__dd_raw", WEB_RAW, 3);
     w_def_builtin(b, wm, rt, m, 0, "__dd_write", WEB_WRITE, 3);
 
+    w_def_builtin(b, wm, rt, m, 0, "__dd_origin", WEB_ORIGIN, 0);
     w_def_builtin(b, wm, rt, m, 0, "__dd_context", WEB_CONTEXT, 1);
     w_def_builtin(b, wm, rt, m, 0, "__dd_delay", WEB_DELAY, 1);
     w_def_builtin(b, wm, rt, m, 0, "__dd_host", WEB_HOST, 4);
@@ -546,6 +548,13 @@ fn emit_web_methods(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm
         w_i64_const(b, JS_UNDEF); w_return(b);
     w_end(b);
 
+    w_bi_case(b, WEB_ORIGIN);
+        // Private clock ID 2 returns this lane's wall-clock origin.
+        w_i32_const(b, 2); w_i64_const(b, 1000000); w_i32_const(b, MEM_CLOCK_OUT);
+        w_call(b, rt.imp_clock_time_get); w_drop(b);
+        w_i32_const(b, MEM_CLOCK_OUT); w_i64_load(b, 0); w_i64_const(b, 1000000); w_i64_div_u(b);
+        w_f64_convert_i64_u(b); w_call(b, rt.fn_box_f64); w_return(b);
+    w_end(b);
     w_bi_case(b, WEB_CONTEXT);
         w_local_get(b, 3); w_if(b, WT_VOID);
             w_bi_arg(b, 0); w_global_set(b, rt.g_dd_context);
