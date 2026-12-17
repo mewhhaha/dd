@@ -1,0 +1,191 @@
+"""Compose DD's Linux-only standalone server in a disposable tree."""
+from pathlib import Path
+import hashlib
+import shutil
+import sys
+
+work, source, wtime, goosew, bootstrap = (Path(arg).resolve() for arg in sys.argv[1:6])
+sys.path[:0] = [str(work/"linux/integration"), str(work/"scripts")]
+from event_loop import replace, cut
+import dd
+import native_build
+import full_guest
+import live_registered
+import sql_registration
+import artifact_guest
+import build
+import dd_link
+
+HERE = Path(__file__).resolve().parent
+
+
+def crypto(src, provider):
+    shutil.copyfile(provider/"evp.goose", src/"dd_evp.goose")
+    path = src/"platform/crypto.goose"
+    code = cut(path.read_text(), "// The JS adapter", "fn take(", "import dd_evp;\n")
+    for name in ("digest", "hmac", "gcm", "pbkdf2", "hkdf"):
+        code = replace(code, "return "+name+"(", "return ddevp::"+name+"(")
+    code = replace(code, "size > 1048576", "size > ddevp::MAX_DERIVED")
+    code = replace(code, "    out.clear();", "    ddevp::discard(out);\n    if data.len > ddevp::MAX_FRAME { return false; }")
+    path.write_text(code)
+
+
+def outbound(src, provider, deps):
+    for path in deps.glob("*.goose"):
+        if path.name in ("fixture.goose","dd_https.goose"):
+            continue
+        dest = src/path.name
+        if dest.exists():
+            raise ValueError(f"duplicate module {dest}")
+        shutil.copyfile(path, dest)
+    for name in ("trust", "publication", "content", "tcp"):
+        code = (provider/(name+".goose")).read_text().replace("import ascii;", "import platform.ascii;")
+        (src/("worker_tcp.goose" if name == "tcp" else name+".goose")).write_text(code)
+    adapter = (provider/"adapter.goose").read_text().split("fn send(")[0]
+    adapter = replace(adapter, r"find_byte(req.headers[..], '\n', pos)", "find_byte(req.headers[..], 0, pos)")
+    (src/"platform/curl.goose").write_text((HERE/"https.goose").read_text()+adapter)
+    path = src/"dd_outbound.goose"
+    code = cut(path.read_text(),"extern fn http_cancel_set", "const OUTBOUND_LIMIT", "import platform.tcp;\n")
+    code = code.replace("http_cancel_set(", "client::cancel_slot(")
+    code = replace(code,"http_close(); return;", "return;")
+    code = replace(code,"thread_fn transfer_worker() {","thread_fn transfer_worker() {\n    tcp::detach_server_sockets();")
+    code = replace(code, "        assert(qput(done));", r'''        if done.bytes.len > 60000 {
+            done.bytes.clear();
+            done.bytes.append("{\"error\":\"transfer too large\"}");
+        }
+        assert(qput(done));''')
+    code = replace(code, "if transfer_count >= OUTBOUND_LIMIT", "if pay.len + rules.len > 60000 || transfer_count >= OUTBOUND_LIMIT")
+    code = replace(code, "        qlimit<Transfer>", "        client::open_slots();\n        qlimit<Transfer>")
+    code = replace(code, "    for tid in transfer_threads { thread_wait(tid); }", "    for tid in transfer_threads { thread_wait(tid); }\n    client::close_slots();")
+    path.write_text(code)
+
+
+def compiler(src):
+    path = src/"dd_artifact.goose"
+    code = cut(path.read_text(),"extern fn dd_artifact_id", "fn scriptw_emit(")
+    code = cut(code, "// stdin carries", "fn scriptw_install(")
+    code = code[:code.index("fn scriptw_prepare(")]
+    code = replace(code,"import platform.crypto;","")
+    code = replace(code,"    var digest: u8[32] = [0;32];\n    if !webcrypto::digest(2,data[..end],digest) ||",
+                   "    var digest: u8[>..] = [];\n    sha256_bytes(data[..end],digest);\n    if")
+    path.write_text(code + (HERE/"compiler.goose").read_text())
+    path = src/"dd_server.goose"
+    path.write_text(replace(path.read_text(),"    if scriptw_compiler_main() { return; }\n",""))
+    path = src/"dd_worker.goose"
+    path.write_text(replace(path.read_text(),"    if !in_memory { scriptw_artifact_dir(data_dir); }\n",""))
+
+
+def install(work, src, tree, provider, deps, opt):
+    sql_registration.register(work,src,work/"out/dd-sql")
+    dd.bind_server_platform(src)
+    crypto(src,provider)
+    outbound(src,provider,deps)
+    compiler(src)
+    live_registered.install(src, fault_controls=False)
+    live_registered.watch_sql(src)
+    native_build.prepare_driver(src,tree)
+    build.install_runner_bindings(tree)
+    full_guest.install(tree,src,artifacts=True)
+    artifact_guest.cache_binding(tree)
+    dest = tree/"src/guest"
+    live_registered.install_workers(dest,src)
+    limits(tree)
+    digest = hashlib.sha256(opt.encode())
+    for tool in (goosew, bootstrap):
+        digest.update(hashlib.sha256(tool.read_bytes()).digest())
+    for module in sorted((tree/"src").rglob("*")):
+        if module.is_file():
+            digest.update(module.relative_to(tree).as_posix().encode())
+            digest.update(hashlib.sha256(module.read_bytes()).digest())
+    with (dest/"dd_artifact.goose").open("a") as f:
+        f.write(f'\nconst BUILD_ID: const u8[:] = "{digest.hexdigest()}";\n')
+
+
+def limits(tree):
+    # Process queues have fixed-size message slots. Budget the encoded job,
+    # headers, logs and codec expansion separately from the worker payload.
+    runner = tree/"src/aot/support/runner.goose"
+    runner.write_text(replace(runner.read_text(), "const GL_PACKET: i64 = 65536;",
+                             "const GL_PACKET: i64 = 1048576;"))
+    path = tree/"src/scriptw/host.goose"
+    code = replace(path.read_text(), "if len <= 67108864 {",
+                   "if len <= 524288 && dst.len <= 524288 - (len as i64) {")
+    code = replace(code, "    let local_token = StorageToken", """    if data.len > 524288 {
+        if key == 0 { script_evict(lane); }
+        return -1;
+    }
+    let local_token = StorageToken""")
+    code = replace(code, "    if lane != SYNC_LANE { executor::release(); }\n    script_publish(lane,op,io.local_reads",
+                   """    if io.logs.len + io.errors.len > 131072 {
+        io.logs.clear();
+        io.errors.clear();
+        io.errors.append("console output too large");
+    }
+    if lane != SYNC_LANE { executor::release(); }
+    script_publish(lane,op,io.local_reads""")
+    path.write_text(code)
+    path = tree/"src/guest/dd_encoding.goose"
+    code = replace(path.read_text(), "g_encoding.buffered + headers.len + body.len <= ENCODE_BYTES",
+                   "headers.len + body.len <= 524288 && g_encoding.buffered + headers.len + body.len <= ENCODE_BYTES")
+    path.write_text(code)
+    path = tree/"src/guest/dd_host.goose"
+    code = replace(path.read_text(),"max_body_bytes: i64 = 67108864", "max_body_bytes: i64 = 524288")
+    code = replace(code,"    assert(g_srv.data_dir.len == 0 && g_srv.private_token.len > 0);",r'''    if g_srv.data_dir.len != 0 || g_srv.private_token.len == 0 {
+        write_stderr("Use a disposable working directory, --data-dir= and --private-token\n");
+        process::exit(1);
+        return;
+    }''')
+    # Public tokens are validated by the handler. Retire only after authorization.
+    code = replace(code, "    if rotating { retire_executors(); }",
+                   '    if rotating && path == "/v1/admin/rollback" { retire_executors(); }')
+    code = replace(code, "    let rc = rt_deploy(", """    if source.len > 12288 {
+        send_error(cidx, ERR_BAD_REQUEST, "Goose SQLite source limit is 12288 bytes", is_head, req.keep_alive);
+        return;
+    }
+    retire_executors();
+    let rc = rt_deploy(""")
+    path.write_text(code)
+
+    # A fork inherits a snapshot of the eight resident modules. On eviction
+    # the first job needs new executors before it can use the reloaded image.
+    path = tree/"src/guest/dd_scheduler.goose"
+    code = replace(path.read_text(), "    if rc == SCRIPTW_COLD {", """    if rc == SCRIPTW_COLD {
+        if g_fetch.active > 1 {
+            g_fetch.jobs[slot].refused = 503;
+            complete_fetch(slot, -1, "", "", "", true);
+            return;
+        }
+        join_script_executors();""")
+    # The parser still owns the current request on a synchronous admission
+    # failure. Requeueing those bytes would retry the same request forever.
+    code = replace(code, "logs: const u8[:], errors: const u8[:]) {\n    let job = g_fetch.jobs[slot];",
+                   "logs: const u8[:], errors: const u8[:], admitting: bool = false) {\n    let job = g_fetch.jobs[slot];")
+    code = replace(code, 'complete_fetch(slot, -1, err[..], "", "");',
+                   'complete_fetch(slot, -1, err[..], "", "", true);')
+    code = replace(code, 'complete_fetch(slot, -1, "Scriptw worker unavailable", "", "");',
+                   'complete_fetch(slot, -1, "Scriptw worker unavailable", "", "", module_key != 0);')
+    code = replace(code, "    if conn.active && !conn.close_after_write &&",
+                   "    if !admitting && conn.active && !conn.close_after_write &&")
+    code = replace(code, "    let can_memoize = repeated", """    if input.len > 524288 {
+        send_error(cidx, ERR_BAD_REQUEST, "Scriptw request exceeds 512 KiB", head, req.keep_alive);
+        return;
+    }
+    let can_memoize = repeated""")
+    path.write_text(code)
+
+
+def main(opt):
+    src = work/"current"
+    tree = work/"wt"
+    shutil.copytree(source, src, ignore=shutil.ignore_patterns("wtime"))
+    for folder in ("src", "scripts"):
+        shutil.copytree(wtime/folder, tree/folder, ignore=shutil.ignore_patterns("guest"))
+    install(work, src, tree, work/"https/integrations/dd", work/"https/build", opt)
+    result = work/"result"
+    result.mkdir()
+    artifact_guest.link_host(result, tree, goosew, bootstrap, opt, "guest/dd_host.goose",
+                             lower=dd_link.intrinsics)
+
+
+if __name__ == "__main__":
+    main(sys.argv[6])

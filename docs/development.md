@@ -102,6 +102,40 @@ On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, 
 
 These Linux x86-64 targets use private sibling repositories. The default paths are `../goose-codecs`, `../goose-https`, `../goose-linux` and `../goose-sqlite`. To use different checkouts set `GOOSE_CODECS`, `GOOSE_HTTPS`, `GOOSE_LINUX` and `GOOSE_SQLITE`. Use full Git histories so the pinned commits are available. Normal builds and CI do not need these repositories.
 
+#### Standalone Goose server
+
+On Linux x86-64, use all four provider checkouts above, Python 3.12+ with SQLite, Git, curl, tar, patch, strace and the OpenSSL command line. The build downloads pinned sources and bootstrap tools. Those tools still need glibc. The linked server runs without a dynamic loader or the C adapters in `host/native`.
+
+```sh
+./build.sh server-goose             # build the server
+./build.sh test-goose-server        # build and exercise it over loopback
+GOOSE_OPT=-O0 ./build.sh test-goose-server  # faster compiler profile
+```
+
+The build produces `out/dd_server_goose.wasm` and `out/dd_server_goose`. Run the latter, a static executable built from the memory64 module by the wtime AOT toolchain. The module uses Linux-specific host imports. A generic WASI runtime cannot run it. The build checks the SQLite ABI, traces compiler inputs and inspects the ELF headers. The test publishes its outputs only after the HTTP checks pass.
+
+**Use a fresh disposable directory and trusted test workers only.** Goose SQLite implements a bounded subset of dd's queries and storage format. Keep live databases away from this build. The regular server and release packages still use native adapters.
+
+```sh
+server="$PWD/out/dd_server_goose"
+root="$(mktemp -d)"
+export DD_PRIVATE_TOKEN="$(openssl rand -hex 24)"
+(
+  cd "$root" || exit 1
+  exec "$server" --allow-files . -- --data-dir= --private-token "$DD_PRIVATE_TOKEN" \
+    --public-base-domain example.com --bind-public-addr 127.0.0.1:8080 \
+    --bind-private-addr 127.0.0.1:8081
+)
+```
+
+Both listeners require IPv4 loopback. Use the private API on port 8081 for authenticated deployment. Send worker requests to port 8080 with `Host: <worker>.example.com`. Stop with Ctrl+C. Reuse the same directory to test restart. The directory holds databases and executable worker artifacts. Keep it private to the server user. The cache checks ownership, permissions, build identity and checksums before loading an image.
+
+Scriptw compiles a cold deployment in a separate process. The server installs its AOT image before publishing the new route. A private deployment or rollback waits up to two seconds for active requests to drain. The executor processes inherit up to eight resident modules. Reloading an evicted module needs an idle generation, so a request for one while another worker is active returns HTTP 503. Retry after the active request finishes.
+
+The test covers replacement during an HTTPS request, rollback, persistence across restart, cache corruption and eviction, text and binary KV, Memory transactions, stock SQLite integrity, gzip, SHA-256, HMAC, HKDF, PBKDF2 and AES-GCM. It also checks that a mismatched TLS trust root fails.
+
+Current limits include 12,288 bytes of source per deployment, 512 KiB per encoded Scriptw request or response and 60,000 bytes per outbound transfer message including framing. Crypto inputs are bounded to 64 KiB. AES-GCM requires a 12-byte IV and a 16-byte tag. Outbound fetch uses explicit HTTPS routes. Put one `hostname:port IPv4` pair per line in `https-routes` and the DER trust anchor in `https-root.der`, both inside the working directory. The worker's `egress_allow_hosts` must also allow the host. There is no ambient DNS or system trust store.
+
 #### Response compression
 
 ```sh
@@ -126,7 +160,7 @@ Run `./build.sh test-goose-worker` on Linux x86-64 with the goose-linux checkout
 
 The target saves `out/dd_worker_preview.wasm` and the linked executable `out/dd_worker_preview`. Run the executable to print a loopback address, then send a GET or POST to that address. The embedded worker echoes the method, path and body. Each request starts with fresh globals. Stop it with SIGTERM or Ctrl+C.
 
-This preview compiles one fixed worker at startup. It tests a corrupt image checksum, request isolation, rejected outbound fetch, subsequent recovery and clean shutdown. It has no deployment API, disk cache, storage or outbound service. The full server still uses native adapters.
+This preview compiles one fixed worker at startup. It tests a corrupt image checksum, request isolation, rejected outbound fetch, subsequent recovery and clean shutdown. It has no deployment API, disk cache, storage or outbound service. Use the standalone Goose server above to test those services together.
 
 #### Linux host and SQLite
 
@@ -134,7 +168,7 @@ This preview compiles one fixed worker at startup. It tests a corrupt image chec
 
 The command performs two separate checks.
 
-1. Compile the current server with Goose compression, the Linux socket, polling, signal and completion adapters, and 22 Goose SQLite bindings. Inspect the imports in `out/dd_host_preview.wasm`. This memory64 module requires further host integration. The full server still needs the worker preview’s linker and executor integration, a compiler process, artifact storage, outbound HTTP and WebCrypto.
+1. Compile the current server with Goose compression, the Linux socket, polling, signal and completion adapters, and 22 Goose SQLite bindings. Inspect the imports in `out/dd_host_preview.wasm`. This target stops at import inspection for the current server. The standalone Goose server target completes the link and executes it.
 2. Build and execute the Linux provider’s **older dd fixture** at `ca6dff2` as a static ELF with all four providers. It exercises authenticated deployment, gzip, KV and Memory recovery, rollback, restart and stock SQLite integrity. Its 12,288-byte deployment limit, fixture-specific network permissions and bounded SQLite implementation preclude using it as a production server.
 
 ## Distribution builds

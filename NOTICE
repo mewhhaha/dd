@@ -4,11 +4,11 @@ Copyright (c) mewhhaha
 This repository includes adapted components from the following projects:
 
 - Scriptw compiler and JavaScript runtime (assembled by scripts/prepare-scriptw.py)
-  https://github.com/mewhhaha/scriptw/commit/cedfd151d7ae193629a3e5ad9bf51556a7b570d7
+  https://github.com/mewhhaha/scriptw/commit/7e6db469011e2d2cfc9b7152b8e752a030393193
   MIT license in src/scriptw/LICENSE
   Additional notices in src/scriptw/THIRD-PARTY-NOTICES.md
 
 - wtime decoder, validator and interpreter, native compiler
   and embedding library (Linux x86-64 builds)
-  https://github.com/mewhhaha/wtime/commit/906075a77730d761f13a6f0ac2e3b92923ac5d7e
+  https://github.com/mewhhaha/wtime/commit/97083c2f4c32afbf850ee963f9d2c0185f1ca803
   MIT license in src/wtime/LICENSE-MIT

@@ -12,7 +12,7 @@ WTIME_BACKEND=x64
 if [[ "$ARCH" == arm64 || "$ARCH" == aarch64 ]]; then WTIME_BACKEND=aarch64; fi
 
 GOOSE_VERSION="v2026.6-2"
-WTIME_VERSION="v0.16.0"
+WTIME_VERSION="v0.17.0"
 
 fetch_verified() {
   local url="$1" dest="$2" sha256="$3"
@@ -84,15 +84,15 @@ resolve_wtime_aot() {
   case "$OS/$ARCH" in
     Linux/x86_64)
       asset="wtime-aot-${WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-      sha="8e1124b7918ff79ce0c983d7afc1e42b9444fa5c37236531f863f81b99cdcfaa"
+      sha="95f1b4719e15a6dca6deadfea06e6e378e213eca0f757ca92968026745a239d2"
       ;;
     Linux/aarch64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
-      sha="4613a99562f5662c8807db8a821b60316afcef154f06c5337b4d17823074d201"
+      sha="45b998540971f4b39331c07cb285dd169608f1ab98ee2a32c98d63faf4841720"
       ;;
     Darwin/arm64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-apple-darwin.tar.gz"
-      sha="4b0645159b14df7949d5b65c8fc355acb31d03c019085a8b8d33f29c59fc897f"
+      sha="7589a8e6a1b5649b81772b6a6a4ddd8088263d4aa2f50e8a769a0651f5361fc1"
       ;;
     *)
       if command -v wtime-aot >/dev/null 2>&1; then
@@ -115,20 +115,20 @@ resolve_wtime_aot() {
 prepare_wtime() {
   # Bootstrap the Goose AOT compiler from the same commit as the embedded Wasm runtime.
   if [[ -n "$WTIME_SRC" ]]; then return; fi
-  local rev=906075a77730d761f13a6f0ac2e3b92923ac5d7e
+  local rev=97083c2f4c32afbf850ee963f9d2c0185f1ca803
   local archive="$ROOT/toolchain/wtime-$rev.tar.gz"
   WTIME_SRC="$ROOT/out/wtime-$rev"
   fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
-    57cf27d2575209276105aa3c82560198ac2cb45f3ee01f2352bd9ffd6ba0fea4
+    0c83804e279ec8ddc0465496bd51250bb6f73f8a9662f62cb69da662c186a658
   mkdir -p "$WTIME_SRC"
   tar -xzf "$archive" -C "$WTIME_SRC" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
 }
 
 prepare_scriptw() {
-  local rev=cedfd151d7ae193629a3e5ad9bf51556a7b570d7
+  local rev=7e6db469011e2d2cfc9b7152b8e752a030393193
   local archive="$ROOT/toolchain/scriptw-$rev.tar.gz"
   fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
-    82f19e2b1780c444c19deb0efb548a92c5ea10119ffab3e66e1205ba2c1a4aa4
+    54cec2411a1ea515b7cde85bd8a1ec36eb0f039340668f2e676c475807738a4a
   prepare_wtime
   python3 scripts/prepare-scriptw.py "$archive" "$rev" "$WTIME_SRC/src"
   SCRIPTW_SRC="out/scriptw-$rev"
@@ -202,6 +202,12 @@ for target in "${TARGETS[@]}"; do
     server-codecs)
       build_native src/dd_server.goose dd_server_codecs
       ;;
+    server-goose|test-goose-server)
+      if [[ -z "$SCRIPTW_SRC" ]]; then prepare_scriptw; fi
+      python3 scripts/prepare-codecs.py "$SCRIPTW_SRC"
+      PATH="$(dirname "$GOOSEW_BIN"):$PATH" python3 -B tests/goose_server.py \
+        "$GOOSEW_BIN" "$SCRIPTW_SRC-codecs" "$WTIME_SRC" "$(resolve_wtime_aot)" "$target"
+      ;;
     test-goose-worker)
       if [[ -z "$SCRIPTW_SRC" ]]; then prepare_scriptw; fi
       python3 -B tests/goose_host.py "$GOOSEW_BIN" "$SCRIPTW_SRC" "$WTIME_SRC" "$(resolve_wtime_aot)"
@@ -240,7 +246,7 @@ for target in "${TARGETS[@]}"; do
       build_standalone_test
       ;;
     *)
-      echo "unknown target: $target (expected: all, server, server-codecs, scriptw-preview, wtime-preview, dev, cli, test, test-https, test-goose-worker, test-goose-host, test-bootstrap, storage-bench)" >&2
+      echo "unknown target: $target (expected: all, server, server-codecs, server-goose, test-goose-server, scriptw-preview, wtime-preview, dev, cli, test, test-https, test-goose-worker, test-goose-host, test-bootstrap, storage-bench)" >&2
       exit 1
       ;;
   esac
