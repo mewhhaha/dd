@@ -122,7 +122,7 @@ def expected_body(runtime, route, count):
             if runtime == "react-router-rsc":
                 markers.append(b"__FLIGHT_DATA")
         return markers
-    return {"/products/42": b"/products/42", "/json": EXPECTED["/json"],
+    return {"/dispatch": b"412000", "/products/42": b"/products/42", "/json": EXPECTED["/json"],
             "/read": b"a" * 32, "/increment": str(count).encode(),
             "/api/cart": b"No prints selected"}[route]
 

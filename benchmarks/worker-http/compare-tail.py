@@ -16,6 +16,10 @@ import edge
 
 def compare(case, binaries, requests):
     runtime, route, source, bindings = case
+    chunks = list(edge.framework_chunks(source)) if runtime in ("react-router", "react-router-rsc") else []
+    flags = list(bindings)
+    for name, file in chunks:
+        flags.extend(["--server-module", f"ESModule:{name}={file}"])
     env = {k: v for k, v in os.environ.items() if not k.startswith("DD_")}
     env["DD_PRIVATE_TOKEN"] = secrets.token_hex(24)
     samples = {name: [] for name in binaries}
@@ -28,12 +32,12 @@ def compare(case, binaries, requests):
                 work = stack.enter_context(tempfile.TemporaryDirectory(dir="out"))
                 binary = binaries[name]
                 if name == "workerd":
-                    edge.configure_workerd(work, source, bool(bindings), runtime == "react-router-rsc")
+                    edge.configure_workerd(work, source, bool(bindings), runtime == "react-router-rsc", chunks)
                     server = edge.server(work, env, workerd=binary, paired=True)
                 else:
                     with edge.server(work, env, binary=binary) as (_, private, _, _):
                         subprocess.run([Path("out/dd").resolve(), "--server", f"http://127.0.0.1:{private}",
-                                        "deploy", "edge", source.resolve(), "--public", *bindings],
+                                        "deploy", "edge", source.resolve(), "--public", *flags],
                                        check=True, env=env, cwd=work, stdout=subprocess.DEVNULL, timeout=60)
                     server = edge.server(work, env, binary=binary)
                 client, _, pid, _ = stack.enter_context(server)
@@ -71,6 +75,7 @@ def main():
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--requests", type=int, default=400, help="timed requests per build per pass")
+    parser.add_argument("--dispatch", action="store_true", help="run only the property and call microbenchmark")
     parser.add_argument("--workerd", type=Path, help="include this workerd binary as a third server")
     args = parser.parse_args()
     if args.requests < 1:
@@ -78,7 +83,10 @@ def main():
     binaries = {"before": args.before, "after": args.after}
     if args.workerd:
         binaries["workerd"] = args.workerd
-    cases = edge.workloads(argparse.Namespace(frameworks=True))
+    if args.dispatch:
+        cases = [("dispatch", "/dispatch", Path(__file__).with_name("dispatch.js"), [])]
+    else:
+        cases = edge.workloads(argparse.Namespace(frameworks=True))
     print(json.dumps({" ".join(case[:2]): compare(case, binaries, args.requests)
                       for case in cases}, indent=2))
 

@@ -311,3 +311,85 @@
 +
  fn wm_emit(wm: const WasmModule&, out: u8[>..]&) {
      // Magic + version 1.
+--- a/rt_obj.goose
++++ b/rt_obj.goose
+@@ -1745,7 +1745,7 @@
+         w_i32_const(b, PROP_ENTRY_SIZE); w_i32_div_u(b); w_i32_store(b, 0);
+         w_local_get(b, 5); w_i64_load(b, 8); w_return(b);
+     w_end(b);
+-    w_local_get(b, 0); w_local_get(b, 1); w_call(b, rt.fn_prop_get);
++    w_local_get(b, 0); w_local_get(b, 1); w_return_call(b, rt.fn_prop_get);
+     wm_set_func_body(wm, rt.fn_cached_get, 3, 0, 0, b[..]);
+ }
+
+@@ -1830,12 +1830,26 @@
+
+ fn emit_rt_prop_get(wm: WasmModule&, rt: RtPlan&, m: Model&) {
+     var b: u8[>..] = [];
+-    w_local_get(b, 0); w_local_get(b, 1); w_local_get(b, 0); w_call(b, rt.fn_get_receiver);
++    w_local_get(b, 0); w_local_get(b, 1); w_local_get(b, 0); w_return_call(b, rt.fn_get_receiver);
+     wm_set_func_body(wm, rt.fn_prop_get, 0, 0, 0, b[..]);
+     b.clear();
+     // params: 0=target, 1=key, 2=receiver
+     // locals i32: 3=cur_ptr, 4=entry, 5=idx, 6=tmp, 7=kind, 8=elem_ptr
+     // locals i64: 9=norm_key, 10=getter. Local f64: 11=tmp_f
++    // Length on primitive strings and real arrays needs no key conversion
++    // or index parsing. Callable and array proxies must reach their traps.
++    w_local_get(b, 1); w_push_static_str_atom(b, wm, rt, m, ATOM_LENGTH); w_i64_eq(b);
++    w_if(b, WT_VOID);
++        w_has_tag_local(b, 0, TAG_ARR); w_if(b, WT_VOID);
++            w_local_get(b, 0); w_i32_wrap_i64(b); w_local_tee(b, 3); w_i32_load(b, 0);
++            w_i32_const(b, OK_ARR); w_i32_eq(b); w_if(b, WT_VOID);
++                w_array_length(b, 3); w_f64_convert_i32_u(b); w_i64_reinterpret_f64(b); w_return(b);
++            w_end(b);
++        w_end(b);
++        w_has_tag_local(b, 0, TAG_STR); w_if(b, WT_VOID);
++            w_string_length(b, rt, 0); w_f64_convert_i32_u(b); w_i64_reinterpret_f64(b); w_return(b);
++        w_end(b);
++    w_end(b);
+     w_get_byte_element(b);
+     w_private_access(b, wm, rt, m, false);
+     // Throw TypeError on null / undefined property access!
+@@ -3286,6 +3300,33 @@
+     w_local_get(b, 5); w_i32_load(b, 36); w_local_tee(b, 6);
+     w_if(b, WT_VOID);
+         if rt.fn_call_builtin >= 0 {
++            // Forward an existing argument window directly. The target still
++            // goes through the normal callable, bound, proxy and realm checks.
++            w_local_get(b, 6); w_i32_const(b, BI_FN_CALL); w_i32_eq(b);
++            w_if(b, WT_VOID);
++                w_local_get(b, 3); w_i32_eqz(b); w_br_if(b, 0);
++                w_local_get(b, 1); w_local_get(b, 2); w_i64_load(b, 0);
++                w_local_get(b, 2); w_i32_const(b, 8); w_i32_add(b);
++                w_local_get(b, 3); w_i32_const(b, 1); w_i32_sub(b);
++                w_i64_const(b, JS_UNDEF); w_return_call(b, rt.fn_call);
++            w_end(b);
++            // A resolved intrinsic getter on a fixed, attached view can
++            // read the element count without re-entering builtin dispatch.
++            w_local_get(b, 6); w_i32_const(b, BI_TARR_LENGTH); w_i32_sub(b);
++            w_i32_const(b, 1); w_i32_le_u(b);
++            w_if(b, WT_VOID);
++                w_has_tag_local(b, 1, TAG_OBJ); w_i32_eqz(b); w_br_if(b, 0);
++                w_local_get(b, 1); w_i32_wrap_i64(b); w_local_tee(b, 7);
++                w_i32_load(b, 0); w_i32_const(b, OK_TARR); w_i32_ne(b); w_br_if(b, 0);
++                w_local_get(b, 7); w_i32_load(b, 40); w_i32_load(b, 20);
++                w_i32_const(b, OF_RESIZABLE | OF_DETACHED); w_i32_and(b); w_br_if(b, 0);
++                w_local_get(b, 7); w_i32_load(b, 24);
++                w_local_get(b, 6); w_i32_const(b, BI_TARR_BYTES); w_i32_eq(b);
++                w_if(b, WT_I32);
++                    w_local_get(b, 7); w_i32_load(b, 28); w_local_set(b, 8); w_typed_size(b, 8);
++                w_else(b); w_i32_const(b, 1); w_end(b);
++                w_i32_mul(b); w_f64_convert_i32_u(b); w_i64_reinterpret_f64(b); w_return(b);
++            w_end(b);
+             // Fast paths only after builtin identity, proxy and realm dispatch.
+             // No arguments need coercion here. Byte offsets are UTF-16 indices
+             // on an ASCII receiver, even when the needle contains non-ASCII.
+@@ -3433,7 +3474,7 @@
+             w_local_get(b, 6); w_i32_const(b, BI_DISPOSE_RESUME); w_i32_sub(b); w_i32_const(b, 1); w_i32_le_u(b); w_i32_or(b);
+             w_if(b, WT_VOID); w_local_get(b, 5); w_i64_load(b, 40); w_local_set(b, 1); w_end(b);
+             w_local_get(b, 6); w_local_get(b, 1); w_local_get(b, 2); w_local_get(b, 3); w_local_get(b, 4);
+-            w_call(b, rt.fn_call_builtin); w_return(b);
++            w_return_call(b, rt.fn_call_builtin);
+         }
+         w_i64_const(b, JS_UNDEF); w_return(b);
+     w_end(b);

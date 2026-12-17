@@ -16,6 +16,23 @@ python3 -B benchmarks/worker-http/edge.py --workerd "$WORKERD" --rounds 3 --requ
 python3 benchmarks/worker-http/plot_readme.py
 ```
 
+### Property reads and builtin calls
+
+[Scriptw #74](https://github.com/mewhhaha/scriptw/issues/74) tracks named lookup fallbacks. [Scriptw #75](https://github.com/mewhhaha/scriptw/issues/75) tracks calls to resolved builtins. The [dd patch](../../src/scriptw/upstream.patch) handles real array and primitive string lengths early. It also forwards the argument list for `Function.prototype.call` and reads the size of fixed, attached typed arrays after resolving the actual getter. Proxies, shadowed properties and resizable buffers retain their normal behavior.
+
+The [focused worker](dispatch.js) checks the result of 4,000 iterations per request. Its CPU time fell from 7.79 to 6.11 ms (22%). The full release used 5.3% less CPU on React Router, 2.9% less on the RSC document, 4.1% less on Flight and 2.1% less on Solid. The RSC document still took 50.31 ms of CPU compared with 6.64 ms on workerd.
+
+![CPU per warm request for the focused loop, Solid, React Router, the RSC document and Flight](charts/dispatch-cpu.svg)
+
+The [paired results](dispatch-results.json) compare [4bdd81f](https://github.com/mewhhaha/dd/commit/4bdd81f) with the optimized release including Scriptw a10aa7d and wtime baf1aa5. The final Scriptw pin 0a0f500 produces identical staged compiler sources. Each route ran 50 measured requests per process in each of two passes. The runner rotated request order and reversed launch order on the second pass. This was a busy shared Linux x86-64 host. Warm p95 fell on all four routes, while p99 rose from 250 to 252 ms for the RSC document and 58 to 60 ms for Flight. The tail measurements varied between runs.
+
+Build the same framework bundles as above, save the baseline as `out/dd-before`, then run both comparisons.
+
+```sh
+python3 -B benchmarks/worker-http/compare-tail.py out/dd-before out/dd_server --dispatch --requests 50
+python3 -B benchmarks/worker-http/compare-tail.py out/dd-before out/dd_server --requests 50 --workerd "$WORKERD"
+```
+
 ### Warm instance reuse
 
 We also compared the [previous Scriptw path](https://github.com/mewhhaha/dd/commit/8b5e533) with the current release build on identical split React bundles. Both ran native Wasm. Each worker ran twice in opposite binary order with 60 measured warm requests per round. The [paired results](aot-reuse-results.json) include CPU, latency, response size and process memory.

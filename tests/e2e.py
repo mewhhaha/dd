@@ -1740,6 +1740,38 @@ def check_worker_runtime(cli, directory, private, token, public):
     def get(name, path="/", **headers):
         return http_req(public, "GET", path, {"Host": name + ".example.com", **headers})
 
+    deploy("native-dispatch", """
+export default { fetch() {
+  function probe(a, b) { return [this, a, b, arguments.length]; }
+  const proxy = new Proxy(probe, { apply(target, self, args) {
+    return [self, args.length, args[0]];
+  }});
+  const bound = probe.bind("bound", 7);
+  const calls = [probe.call("direct", 2, 3), probe.call(), bound.call(null, 8),
+                 proxy.call(9, 10)];
+  probe.call = () => "own";
+  calls.push(probe.call(0));
+  const view = new Uint16Array(3);
+  const sizes = [view.length, view.byteLength];
+  Object.defineProperty(view, "length", {value: 42});
+  Object.defineProperty(view, "byteLength", {get() { return this.length + 1; }});
+  sizes.push(view.length, view.byteLength);
+  const getter = Object.getOwnPropertyDescriptor(
+    Object.getPrototypeOf(Uint16Array.prototype), "byteLength").get;
+  sizes.push(getter.call(view));
+  try { getter.call({}); } catch (error) { sizes.push(error.name); }
+  const sparse = [];
+  sparse[100000] = 4;
+  const wrapped = new Proxy(sparse, {get(t, k) { return k === "length" ? 9 : t[k]; }});
+  return Response.json([calls, sizes, sparse.length, wrapped.length, "a🍋".length]);
+}};
+""")
+    st, _, body = get("native-dispatch")
+    assert st == 200 and json.loads(body) == [
+        [["direct", 2, 3, 2], [None, None, None, 0], ["bound", 7, 8, 2], [9, 1, 10], "own"],
+        [3, 6, 42, 43, 6, "TypeError"], 100001, 9, 3,
+    ], (st, body)
+
     deploy("native-views", """
 export default { fetch() {
   function failure(f) {

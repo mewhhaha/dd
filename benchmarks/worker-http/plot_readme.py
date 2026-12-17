@@ -89,6 +89,14 @@ def main():
         ("RSC document", comparison, "rsc-html"),
         ("RSC Flight payload", comparison, "flight"),
     ], cpu, 12, {"Before": "#FF663D", "After": "#176BFF"})
+    dispatch = json.loads((ROOT / "dispatch-results.json").read_text())
+    pair = {"Before": "#FF663D", "After": "#176BFF"}
+    measured = {f"{label} {route}": {cpu: data[label.lower()]["cpu_ms"] * 1000}
+                for route, data in dispatch.items() for label in pair}
+    chart(output / "dispatch-cpu.svg", "CPU per warm request (ms)", [
+        ("Property and call loop", measured, "dispatch /dispatch"),
+        *((name, measured, route) for name, _, route in pages),
+    ], cpu, 12, pair)
     for group, rows, cold, warm, memory in [
         ("edge", workloads, 26, 0.5, 16),
         ("framework", pages, 45, 8, 30),
