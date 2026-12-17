@@ -20,8 +20,8 @@ def archive_digest(repo, revision):
 
 
 def refresh(build, notice):
-    for repo, branch in (("scriptw", "main"), ("wtime", "rewrite/goose")):
-        latest = github(f"{repo}/commits/{branch}")["sha"]
+    for repo in ("scriptw", "wtime"):
+        latest = github(f"{repo}/commits/main")["sha"]
         section = build.split(f"prepare_{repo}() {{", 1)[1].split("\n}", 1)[0]
         revision = re.search(r"local rev=([0-9a-f]{40})", section)[1]
         print(repo, latest)

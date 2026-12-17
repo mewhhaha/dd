@@ -144,9 +144,9 @@
 +    w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
      w_call(b, rt.fn_arr_push); w_drop(b);
      w_local_get(b, 15); w_return(b);
-@@ -2624,4 +2627,5 @@
-     }
+@@ -2702,4 +2705,5 @@
      if rt.utf8 { emit_utf8_methods(b, wm, rt, m); }
+     if rt.extended_globals && rt.utf8 { builtin_group(b, wm, rt, plan, "host"); }
 +    web_dispatch(b, rt);
      foreign_dispatch(b, wm, rt, m);
      if rt.extended_globals {
