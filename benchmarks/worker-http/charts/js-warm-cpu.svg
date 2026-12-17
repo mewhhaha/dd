@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="496" viewBox="0 0 900 496"><rect width="100%" height="100%" rx="16" fill="#F7F9FD"/><g fill="#15243D" font-family="Arial, Helvetica, sans-serif">
+<text x="24" y="36" text-anchor="start" font-weight="700" font-size="23">Warm CPU per request (ms)</text>
+<rect x="504" y="22" width="16" height="16" rx="4" fill="#FF6944"/>
+<text x="528" y="36" text-anchor="start" font-weight="700" font-size="16">Before</text>
+<rect x="636" y="22" width="16" height="16" rx="4" fill="#176BFF"/>
+<text x="660" y="36" text-anchor="start" font-weight="700" font-size="16">After</text>
+<rect x="768" y="22" width="16" height="16" rx="4" fill="#08BC88"/>
+<text x="792" y="36" text-anchor="start" font-weight="700" font-size="16">workerd</text>
+<text x="182" y="70" text-anchor="middle" font-weight="400" font-size="15">0</text>
+<path d="M182 81V446" stroke="#DFE6EF"/>
+<text x="306" y="70" text-anchor="middle" font-weight="400" font-size="15">10</text>
+<path d="M306 81V446" stroke="#DFE6EF"/>
+<text x="430" y="70" text-anchor="middle" font-weight="400" font-size="15">20</text>
+<path d="M430 81V446" stroke="#DFE6EF"/>
+<text x="554" y="70" text-anchor="middle" font-weight="400" font-size="15">30</text>
+<path d="M554 81V446" stroke="#DFE6EF"/>
+<text x="678" y="70" text-anchor="middle" font-weight="400" font-size="15">40</text>
+<path d="M678 81V446" stroke="#DFE6EF"/>
+<text x="802" y="70" text-anchor="middle" font-weight="400" font-size="15">50</text>
+<path d="M802 81V446" stroke="#DFE6EF"/>
+<text x="20" y="126" text-anchor="start" font-weight="600" font-size="16">Solid SSR</text>
+<rect x="182" y="87" width="24.07" height="17" rx="4" fill="#FF6944"/>
+<text x="214" y="101" text-anchor="start" font-weight="700" font-size="16">1.94</text>
+<rect x="182" y="111" width="23.01" height="17" rx="4" fill="#176BFF"/>
+<text x="213" y="125" text-anchor="start" font-weight="700" font-size="16">1.86</text>
+<rect x="182" y="135" width="14.56" height="17" rx="4" fill="#08BC88"/>
+<text x="205" y="149" text-anchor="start" font-weight="700" font-size="16">1.17</text>
+<text x="20" y="216" text-anchor="start" font-weight="600" font-size="16">React Router</text>
+<rect x="182" y="177" width="316.83" height="17" rx="4" fill="#FF6944"/>
+<text x="507" y="191" text-anchor="start" font-weight="700" font-size="16">25.55</text>
+<rect x="182" y="201" width="262.59" height="17" rx="4" fill="#176BFF"/>
+<text x="453" y="215" text-anchor="start" font-weight="700" font-size="16">21.18</text>
+<rect x="182" y="225" width="38.77" height="17" rx="4" fill="#08BC88"/>
+<text x="229" y="239" text-anchor="start" font-weight="700" font-size="16">3.13</text>
+<text x="20" y="306" text-anchor="start" font-weight="600" font-size="16">RSC document</text>
+<rect x="182" y="267" width="597.51" height="17" rx="4" fill="#FF6944"/>
+<text x="788" y="281" text-anchor="start" font-weight="700" font-size="16">48.19</text>
+<rect x="182" y="291" width="522.74" height="17" rx="4" fill="#176BFF"/>
+<text x="713" y="305" text-anchor="start" font-weight="700" font-size="16">42.16</text>
+<rect x="182" y="315" width="83.31" height="17" rx="4" fill="#08BC88"/>
+<text x="273" y="329" text-anchor="start" font-weight="700" font-size="16">6.72</text>
+<text x="20" y="396" text-anchor="start" font-weight="600" font-size="16">RSC Flight</text>
+<rect x="182" y="357" width="126.58" height="17" rx="4" fill="#FF6944"/>
+<text x="317" y="371" text-anchor="start" font-weight="700" font-size="16">10.21</text>
+<rect x="182" y="381" width="116.47" height="17" rx="4" fill="#176BFF"/>
+<text x="306" y="395" text-anchor="start" font-weight="700" font-size="16">9.39</text>
+<rect x="182" y="405" width="36.41" height="17" rx="4" fill="#08BC88"/>
+<text x="226" y="419" text-anchor="start" font-weight="700" font-size="16">2.94</text>
+<text x="24" y="475" text-anchor="start" font-weight="400" font-size="15">Lower is better. Four paired rounds on a shared host. Each round averaged 26 checked requests.</text>
+</g></svg>

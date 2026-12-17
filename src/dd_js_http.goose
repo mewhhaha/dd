@@ -196,7 +196,7 @@ fn js_wait_ms() -> i64 {
         let conn = g_pool.conns[job.conn];
         if conn.stream_id != job.sid || (job.pull && g_pool.slots[conn.out_slot].len == 0) { return 0; }
     }
-    return if g_rt.active_streams > 0 || js_pending() { 5 } else { 250 };
+    return if g_rt.active_streams > 0 || js_pending() { js_timer_wait(5) } else { 250 };
 }
 
 fn pump_js_http() {
