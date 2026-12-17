@@ -223,7 +223,40 @@ def storage_replies(tree):
     path.write_text(code + "\n" + (HERE/"storage_reply.goose").read_text())
 
 
+def server_output(tree):
+    # A CLI's cumulative 256 MiB budget can expire halfway through an
+    # unrelated deployment. Only the DD server defaults to no lifetime cap.
+    # Preserve the read/list limits and operator-supplied --output-limit.
+    aot = tree/"src/aot"
+    host = aot/"x64_host.goose"
+    host.write_text(replace(host.read_text(), """    x64_mov_ri32(a, RAX, 268435456);
+    x64_mov_mr(a, true, R15, OUTPUT_LIMIT, RAX);
+    host_next_arg(a, done); // program name""", """    x64_mov_mi32(a, true, R15, OUTPUT_LIMIT, -1);
+    host_next_arg(a, done); // program name"""))
+
+    # Expose the existing counter only to wtime's private support module.
+    # There is a single writer in the supervisor. Check before charging so
+    # exhaustion returns a failed atomic write instead of trapping the host.
+    path = aot/"x64_process.goose"
+    code = replace(path.read_text(), 'name == "output_limit" {',
+                   'name == "output_limit" || name == "file_written" {')
+    path.write_text(replace(code, "x64_mov_rm(a, true, RAX, RAX, OUTPUT_LIMIT);",
+                            'x64_mov_rm(a, true, RAX, RAX, if name == "file_written" { FILE_WRITTEN } else { OUTPUT_LIMIT });'))
+    path = aot/"support/process.goose"
+    code = replace(path.read_text(), "extern fn output_limit() -> i64;", """extern fn write_limit() -> u64 = "output_limit";
+extern fn file_written() -> u64;
+fn output_limit() -> i64 {
+    let n = write_limit() as i64;
+    return if n == -1 { 268435456 } else { n };
+}""")
+    path.write_text(replace(code, """    charge_output(size);
+    var name: u8[256]""", """    if (size as u64) > write_limit() - file_written() { return 0; }
+    charge_output(size);
+    var name: u8[256]"""))
+
+
 def limits(tree):
+    server_output(tree)
     # Process queues have fixed-size message slots. Budget the encoded job,
     # headers, logs and codec expansion separately from the worker payload.
     runner = tree/"src/aot/support/runner.goose"

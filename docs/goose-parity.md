@@ -16,7 +16,11 @@ Warm standalone workers now [reuse a Memory value](architecture.md#scriptw-resul
 
 Warm workers can now reuse [several KV keys on one shard](../benchmarks/worker-http/README.md#storage-read-measurements). The 70 distinct `/fresh/` requests, an external SQLite write and subsequent KV mutations pass.
 
-The [standalone service checks](../tests/goose_server.py) cover private Scriptw and pure Wasm targets, cold reload, KV writes and deletes, and replacement with a Memory-backed worker. With the launcher, the original E2E suite passes the first seven groups. The server exits with `Host: host failure` during the next deployment (`cws`). Skipping the `multi` invocation reproduces the same exit on both this build and the previous build at `e4bd40b`. The isolated `check_worker_runtime` passes the cache assertions and stops waiting for a local HTTP upstream connection.
+The [standalone service checks](../tests/goose_server.py) cover private Scriptw and pure Wasm targets, cold reload, KV writes and deletes, and replacement with a Memory-backed worker.
+
+The original [E2E suite](../tests/e2e.py) now passes the first seven groups and deploys the crypto/WebSocket worker (`cws`). In the failing run, the supervisor had written about 250 MiB. Saving the 8.3 MiB Scriptw image exceeded wtime’s cumulative 256 MiB output budget. The [standalone server](development.md#standalone-goose-server) now handles an explicit budget as a fallible write and defaults to no lifetime cap on these writes.
+
+The suite passes `/crypto` and `/keys` and stops at `/tags`. The Goose HTTPS adapter accepts a 128-bit AES-GCM tag and rejects the six shorter lengths the native server supports. The `cws` WebSocket exchange and fragment error cases pass when run separately. The isolated `check_worker_runtime` passes the cache assertions and stops waiting for a local HTTP upstream connection.
 
 ## Baseline at DD `6edda03`
 
@@ -91,7 +95,9 @@ Effort estimates assume one engineer familiar with the providers. They describe 
 - [x] Count warm Memory value reuse once per hit. Check follow-up gets, lists, cancellation, worker retirement and invalidation by DD and stock SQLite in the [standalone suite](../tests/goose_durability.py).
 - [x] Restore local KV reads on warm workers. Check alternating keys on one shard, empty values, external writes, deletes and worker retirement.
 - [x] Run the multi-module service binding case with Scriptw and pure Wasm targets, including eviction and caller resumption.
-- [ ] Trace the host exit during the `cws` deployment. Run the remaining deployment, token, pure Wasm, WebSocket wake, streaming, compression, drain, timeout, readiness and restoration cases. Exercise replacement with suspended requests and more than eight hot worker identities. The current [staging code](../experiments/standalone/stage.py) can return 503 when reloading an evicted worker under load.
+- [x] Deploy `cws` after cumulative writes exceed 256 MiB. Exercise explicit budget exhaustion, the active route and restart.
+- [ ] Match native AES-GCM tag lengths and reject tampered tags at every length.
+- [ ] Run the remaining deployment, token, pure Wasm, WebSocket wake, streaming, compression, drain, timeout, readiness and restoration cases. Exercise replacement with suspended requests and more than eight hot worker identities. The current [staging code](../experiments/standalone/stage.py) can return 503 when reloading an evicted worker under load.
 - [ ] Compare request, response, log, crypto and outbound size boundaries. The 64 MiB deploy budget coexists with a 512 KiB limit on ordinary request bodies and encoded calls, 60,000-byte transfer messages and 64 KiB crypto inputs. Stream or chunk large payloads and test cancellation and backpressure. Record any intentionally changed public limit before switching.
 - [ ] Resolve the outbound contract. Existing E2E expects local HTTP and redirect following. Standalone fetch requires configured HTTPS and rejects automatic redirects. Either implement the supported behavior with destination checks on every hop or explicitly revise the API and tests. Preserve hostname verification, DNS filtering, address pins and CA rotation.
 

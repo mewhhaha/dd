@@ -10,6 +10,7 @@ import http.client
 import http.server
 import json
 import os
+import select
 import shutil
 import sqlite3
 import shlex
@@ -466,12 +467,44 @@ export default { async fetch(req, env) {
     print("PASS private Scriptw and Wasm services, storage, cold targets and replacement", flush=True)
 
 
+def check_output_limit(elf):
+    from live_registered import launch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        item = deployment("live", 443)
+        # Prewarm the image so only the durable source is charged on restart.
+        with launch(elf, root) as (_, post, _proc):
+            post("/v1/deploy", item)
+        size = len(item["source"].encode())
+        wrapper = root/"test-server"
+        wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(str(elf))} --output-limit {size} "$@"\n')
+        wrapper.chmod(0o700)
+        with launch(wrapper, root) as (port, post, proc):
+            # One exact fit, then a refusal with the previous route intact.
+            saved = post("/v1/deploy", item)["deployment_id"]
+            assert cache_counts(proc)[1] == 0
+            # A cold replacement cannot cache its image or save its source.
+            post("/v1/deploy", deployment("next", 443), 503)
+            assert select.select([proc.stderr], [], [], 5)[0]
+            assert proc.stderr.readline() == b"dd: artifact persistence failed\n"
+            assert get(port, "") == b"live"
+            check_crypto(port)
+            admin_get(proc, "/v1/admin/deployment?id="+saved)
+        with launch(elf, root) as (port, post, _proc):
+            assert get(port, "") == b"live"
+            post("/v1/deploy", deployment("next", 443))
+            assert get(port, "") == b"next"
+    print("PASS cumulative output limit, live route and recovery after refused write", flush=True)
+
+
 def exercise(elf):
     from goose_durability import check_durability
     exercise_family(elf, socket.AF_INET, "127.0.0.1")
     exercise_family(elf, socket.AF_INET6, "::1")
     check_response_cache(elf)
     check_services(elf)
+    check_output_limit(elf)
     check_durability(elf, get, scriptw_metrics)
 
 
