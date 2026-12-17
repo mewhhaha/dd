@@ -259,6 +259,8 @@ fn host_init(es: Es&) {
     let _t16 = def_fn(es, tb, "utf8Decode", 2011, 4);
     let _t17 = def_fn(es, tb, "bytesToBase64", 2012, 3);
     let _t18 = def_fn(es, tb, "base64ToBytes", 2013, 2);
+    let _t19 = def_fn(es, tb, "installViewMethods", 2014, 1);
+    let _t20 = def_fn(es, tb, "viewConstructor", 2020, 5);
     put_prop(es, es.global, atom(es, "__dd_typed"), v_obj(tb), PF_HIDDEN);
 }
 
@@ -667,15 +669,42 @@ fn ws_apply_actions(worker: const u8[:], binding: const u8[:], entity: const u8[
 
 // --- Native host bridge called by JS `dd_web_runtime.js` ---
 recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64, construct: bool, nt: Val) -> Val, bool {
-    let _f = f;
-    let _t = this;
-    let _c = construct;
-    let _n = nt;
     if (id >= 1464 && id <= 1472) || (id >= 1500 && id <= 1505) {
         return native_bytes(es, id, ab, argc);
     }
     if id >= 1540 && id <= 1564 {
         return native_wasm(es, id, ab, argc);
+    }
+    if id == 2020 {
+        // Bootstrap supplies the intrinsic prototypes once per realm.
+        var name: u8[>..] = [];
+        str_utf8(es, arg(es, ab, argc, 0).r, name);
+        let kind = arg(es, ab, argc, 1).n as! i64;
+        let ctor = make_native(es, VIEW_CTOR + kind, name[..], 3);
+        let proto = obj_new(es, arg(es, ab, argc, 3).r, OC_PLAIN);
+        es.objs[ctor].ctor = true;
+        es.objs[ctor].proto = arg(es, ab, argc, 2).r;
+        es.objs[ctor].b = proto;
+        es.objs[ctor].c = arg(es, ab, argc, 4).r;
+        put_prop(es, ctor, A_PROTOTYPE, v_obj(proto), 0);
+        put_prop(es, proto, A_CONSTRUCTOR, v_obj(ctor), PF_HIDDEN);
+        return v_obj(ctor), true;
+    }
+    if id >= VIEW_CTOR && id <= VIEW_CTOR + TK_F16 {
+        if !construct { return v_undef(), throw_type(es, "Typed array constructor requires new"); }
+        return construct_view(es, f, nt, ab, argc);
+    }
+    if id == 2014 {
+        let proto = arg(es, ab, argc, 0).r;
+        let _buffer = def_getter(es, proto, "buffer", VIEW_BUFFER);
+        let _offset = def_getter(es, proto, "byteOffset", VIEW_OFFSET);
+        let _bytes = def_getter(es, proto, "byteLength", VIEW_BYTES);
+        let _length = def_getter(es, proto, "length", VIEW_LENGTH);
+        let _set = def_fn(es, proto, "set", VIEW_SET, 1);
+        return v_undef(), true;
+    }
+    if id >= VIEW_BUFFER && id <= VIEW_SET {
+        return native_view(es, id, this, ab, argc);
     }
     if id == 2010 {
         // $.utf8Encode(str, abProto) -> ArrayBuffer

@@ -202,26 +202,7 @@
 
     class TypedArray {
       constructor() { throw new TypeError("Abstract class TypedArray not directly constructable"); }
-      get buffer() { return $.typedInfo(info(this), 1); }
-      get byteOffset() { return $.typedInfo(info(this), 2); }
-      get byteLength() { return $.typedInfo(info(this), 3) * this.BYTES_PER_ELEMENT; }
-      get length() { return $.typedInfo(info(this), 3); }
       get [Symbol.toStringTag]() { const k = $.typedInfo(this, 0); return k < 0 ? undefined : KINDS[k][0]; }
-      set(src, at = 0) {
-        info(this);
-        at = Math.trunc(Number(at)) || 0;
-        if (at < 0) throw new RangeError("offset is out of bounds");
-        usable(this);
-        const s = Object(src), n = s.length >>> 0;
-        if (at + n > this.length) throw new RangeError("offset is out of bounds");
-        if ($.typedInfo(s, 0) === $.typedInfo(this, 0)) {
-          const z = this.BYTES_PER_ELEMENT;
-          $.bytesCopy(s.buffer, s.byteOffset, this.buffer, this.byteOffset + at * z, n * z);
-          return;
-        }
-        const from = $.typedInfo(s, 0) >= 0 && s.buffer === this.buffer ? Array.from(s) : s;
-        for (let i = 0; i < n; i++) this[at + i] = from[i];
-      }
       subarray(a, b) {
         const len = this.length, from = relative(a, len, 0), n = Math.max(relative(b, len, len) - from, 0);
         return new (speciesOf(this, G[KINDS[$.typedInfo(this, 0)][0]]))(
@@ -281,6 +262,7 @@
       static of(...l) { return new this(l); }
       static get [Symbol.species]() { return this; }
     }
+    $.installViewMethods(TypedArray.prototype);
     for (const n of ["at", "copyWithin", "entries", "every", "find", "findIndex", "findLast", "findLastIndex", "forEach", "includes", "indexOf", "join", "keys", "lastIndexOf", "reduce", "reduceRight", "reverse", "some", "toLocaleString", "toString", "values"]) {
       hide(TypedArray.prototype, n, Array.prototype[n]);
     }
@@ -291,37 +273,7 @@
     }
 
     KINDS.forEach(([name, size], kind) => {
-      const C = class extends TypedArray {
-        constructor(a, off, len) {
-          const proto = new.target.prototype;
-          if (typeof a !== "object" || a === null) {
-            const n = toIndex(a, "typed array length");
-            return $.typed(kind, $.buffer(n * size, ArrayBuffer.prototype), 0, n, proto);
-          }
-          if ($.bufferLength(a) >= 0) {
-            off = toIndex(off, "offset");
-            if (off % size) throw new RangeError("start offset of " + name + " should be a multiple of " + size);
-            if (len !== undefined) len = toIndex(len, "typed array length");
-            living(a, "Construct");
-            const total = $.bufferLength(a);
-            if (len === undefined) {
-              if (off > total) throw new RangeError("Start offset " + off + " is outside the bounds of the buffer");
-              if ($.bufferInfo(a, 2) >= 0) return $.typed(kind, a, off, -1, proto);
-              if (total % size) throw new RangeError("byte length of " + name + " should be a multiple of " + size);
-              len = (total - off) / size;
-            } else if (off + len * size > total) {
-              throw new RangeError("Invalid typed array length: " + len);
-            }
-            return $.typed(kind, a, off, len, proto);
-          }
-          if ($.typedInfo(a, 0) >= 0) usable(a);
-          const l = $.typedInfo(a, 0) < 0 && typeof a[Symbol.iterator] === "function" && !Array.isArray(a) ? [...a] : a;
-          const n = l.length >>> 0, out = $.typed(kind, $.buffer(n * size, ArrayBuffer.prototype), 0, n, proto);
-          if (n) TypedArray.prototype.set.call(out, l);
-          return out;
-        }
-      };
-      Object.defineProperty(C, "name", { value: name, configurable: true });
+      const C = $.viewConstructor(name, kind, TypedArray, TypedArray.prototype, ArrayBuffer.prototype);
       for (const o of [C, C.prototype]) Object.defineProperty(o, "BYTES_PER_ELEMENT", { value: size });
       expose(name, C);
       MAKERS[kind] = C;

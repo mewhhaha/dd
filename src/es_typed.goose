@@ -2,7 +2,7 @@
 // es.bytes (a = start, b = length, c = the most it may grow to or -1, d = BF_
 // flags). An OC_HOST object is an integer-indexed view: a = element kind, b =
 // buffer object, c = byte offset, d = length, or -1 when it follows its buffer.
-// The classes themselves are in web/1-typed.js.
+// The shared prototype is installed by dd_web_runtime.js.
 import es_vm;
 import binary;
 
@@ -47,12 +47,12 @@ fn typed_size(k: i64) -> i64 {
     return 1;
 }
 // Little-endian unsigned number at `at`.
-fn bytes_load(es: const Es&, at: i64, n: i64, little: bool) -> u64 {
+fn bytes_load(data: const u8[:], at: i64, n: i64, little: bool) -> u64 {
     var v: u64 = 0;
     for i in n {
         var j = n - 1 - i;
         if !little { j = i; }
-        v = (v << 8) | (es.bytes[at + j] as u64);
+        v = (v << 8) | (data[at + j] as u64);
     }
     return v;
 }
@@ -88,9 +88,9 @@ fn half_to(u: u64) -> f64 {
     if (u & 32768) != 0 { return -m; }
     return m;
 }
-fn bytes_read(es: const Es&, at: i64, k: i64, little: bool) -> f64 {
+fn bytes_read(data: const u8[:], at: i64, k: i64, little: bool) -> f64 {
     let n = typed_size(k);
-    let u = bytes_load(es, at, n, little);
+    let u = bytes_load(data, at, n, little);
     if k == TK_F64 { return f64_from(u); }
     if k == TK_F32 { return binary::f32_of_bits(u as! u32) as f64; }
     if k == TK_F16 { return half_to(u); }
@@ -149,8 +149,8 @@ fn typed_get(es: Es&, o: i64, i: i64) -> Val {
     if i < 0 || i >= typed_len(es, o) { return v_undef(); }
     let kd = es.objs[o].a;
     let at = typed_at(es, o, i);
-    if kd == TK_I64 || kd == TK_U64 { return big_of_u64(es, bytes_load(es, at, 8, true), kd == TK_I64); }
-    return v_num(bytes_read(es, at, kd, true));
+    if kd == TK_I64 || kd == TK_U64 { return big_of_u64(es, bytes_load(es.bytes[..], at, 8, true), kd == TK_I64); }
+    return v_num(bytes_read(es.bytes[..], at, kd, true));
 }
 fn typed_put(es: Es&, o: i64, i: i64, x: f64) {
     if i < 0 || i >= typed_len(es, o) { return; }
@@ -240,7 +240,6 @@ recursive fn node_names(es: Es&, o: i64, enum_only: bool) {
 // Property hooks of views: value, handled?, no exception?
 fn host_get(es: Es&, o: i64, key: i64, receiver: Val) -> Val, bool, bool {
     if key_is_sym(key) { return v_undef(), false, true; }
-    if key == A_LENGTH { return v_int(typed_len(es, o)), true, true; }
     let i = view_index(es, key);
     if i < 0 { return v_undef(), false, true; }
     return typed_get(es, o, i), true, true;
@@ -280,7 +279,178 @@ fn buffer_copy(es: Es&, from: i64, to: i64, n: i64) {
     if from < to { for i in n { es.bytes[to + n - 1 - i] = es.bytes[from + n - 1 - i]; } }
     else { for i in n { es.bytes[to + i] = es.bytes[from + i]; } }
 }
-// Primitives for web/1-typed.js, which checks every argument.
+const VIEW_BUFFER: i64 = 2015;
+const VIEW_OFFSET: i64 = 2016;
+const VIEW_BYTES: i64 = 2017;
+const VIEW_LENGTH: i64 = 2018;
+const VIEW_SET: i64 = 2019;
+
+fn view_big(kind: i64) -> bool { return kind == TK_I64 || kind == TK_U64; }
+
+// Both views have been validated. Matching layouts can copy raw bytes,
+// including NaN payloads. Snapshot overlapping conversions before writing.
+fn copy_view(es: Es&, dst: i64, at: i64, src: i64, n: i64) -> bool {
+    let a = es.objs[src].a;
+    let b = es.objs[dst].a;
+    if view_big(a) != view_big(b) { return throw_type(es, "Cannot mix BigInt and other types"); }
+    let from = typed_at(es, src, 0);
+    let to = typed_at(es, dst, at);
+    let width = typed_size(a);
+    if a == b || view_big(a) {
+        buffer_copy(es, from, to, n * width);
+        return true;
+    }
+    let step = typed_size(b);
+    var snapshot: u8[>..] = [];
+    if from < to + n * step && to < from + n * width {
+        snapshot.append(es.bytes[from..from + n * width]);
+    }
+    for i in n {
+        let x = if snapshot.len > 0 { bytes_read(snapshot[..], i * width, a, true) }
+                else { bytes_read(es.bytes[..], from + i * width, a, true) };
+        bytes_write(es, to + i * step, b, x, true);
+    }
+    return true;
+}
+
+recursive fn copy_array_like(es: Es&, dst: i64, at: i64, src: Val, n: i64) -> bool {
+    for i in n {
+        if !charge_step(es) { return false; }
+        let v, ok = get_index(es, src, i as f64);
+        if !ok { return false; }
+        // Conversion can resize or detach the target. Recheck each store.
+        if view_big(es.objs[dst].a) {
+            let b, valid = to_bigint(es, v);
+            if !valid { return false; }
+            if at + i < typed_len(es, dst) {
+                bytes_store(es, typed_at(es, dst, at + i), big_to_u64(es, b), true);
+            }
+        } else {
+            let x, valid = to_number(es, v);
+            if !valid { return false; }
+            typed_put(es, dst, at + i, x);
+        }
+    }
+    return true;
+}
+
+recursive fn native_view(es: Es&, id: i64, this: Val, ab: i64, argc: i64) -> Val, bool {
+    if this.k != VK_OBJ || es.objs[this.r].cls != OC_HOST {
+        return v_undef(), throw_type(es, "this is not a typed array.");
+    }
+    let o = this.r;
+    if id == VIEW_BUFFER { return v_obj(es.objs[o].b), true; }
+    if id == VIEW_OFFSET { return v_int(if typed_lost(es, o) { 0 } else { es.objs[o].c }), true; }
+    if id == VIEW_BYTES { return v_int(typed_len(es, o) * typed_size(es.objs[o].a)), true; }
+    if id == VIEW_LENGTH { return v_int(typed_len(es, o)), true; }
+
+    let src = arg(es, ab, argc, 0);
+    let offset, ok = to_number(es, arg(es, ab, argc, 1));
+    if !ok { return v_undef(), false; }
+    let at = to_integer_f(offset);
+    if at < 0.0 { return v_undef(), throw_range(es, "offset is out of bounds"); }
+    if typed_lost(es, o) { return v_undef(), throw_type(es, "Invalid target buffer"); }
+    let capacity = typed_len(es, o);
+    let view = src.k == VK_OBJ && es.objs[src.r].cls == OC_HOST;
+    if view && typed_lost(es, src.r) { return v_undef(), throw_type(es, "Invalid source buffer"); }
+    let n, valid = len_of(es, src);
+    if !valid { return v_undef(), false; }
+    if at > (capacity - n) as f64 { return v_undef(), throw_range(es, "offset is out of bounds"); }
+    if view { return v_undef(), copy_view(es, o, at as! i64, src.r, n); }
+    return v_undef(), copy_array_like(es, o, at as! i64, src, n);
+}
+
+// Each native constructor stores its intrinsic view and buffer prototypes
+// in b and c. Both are ordinary GC references, even after global rebinding.
+const VIEW_CTOR: i64 = 2021;
+
+recursive fn view_index_arg(es: Es&, v: Val) -> i64, bool {
+    let x, ok = to_number(es, v);
+    if !ok { return 0, false; }
+    let n = to_integer_f(x);
+    if n < 0.0 || n > 2147483647.0 { return 0, throw_range(es, "Invalid typed array index"); }
+    return n as! i64, true;
+}
+
+fn init_view(es: Es&, o: i64, kind: i64, buffer: i64, offset: i64, length: i64) -> Val {
+    es.objs[o].a = kind;
+    es.objs[o].b = buffer;
+    es.objs[o].c = offset;
+    es.objs[o].d = length;
+    return v_obj(o);
+}
+
+recursive fn construct_view(es: Es&, f: i64, nt: Val, ab: i64, argc: i64) -> Val, bool {
+    let kind = es.objs[f].a - VIEW_CTOR;
+    let size = typed_size(kind);
+    let o, made = ordinary_create_from(es, nt, es.objs[f].b, OC_HOST);
+    if !made { return v_undef(), false; }
+    var src = arg(es, ab, argc, 0);
+    var n: i64 = 0;
+    if src.k != VK_OBJ {
+        let count, ok = view_index_arg(es, src);
+        if !ok { return v_undef(), false; }
+        n = count;
+    } else if es.objs[src.r].cls == OC_BUFFER {
+        let offset, ok = view_index_arg(es, arg(es, ab, argc, 1));
+        if !ok { return v_undef(), false; }
+        if offset % size != 0 { return v_undef(), throw_range(es, "Misaligned typed array offset"); }
+        let length = arg(es, ab, argc, 2);
+        let count, valid = view_index_arg(es, length);
+        if !valid { return v_undef(), false; }
+        // Both argument conversions may have executed arbitrary JS.
+        if (buffer_flags(es, src.r) & BF_DETACHED) != 0 {
+            return v_undef(), throw_type(es, "Cannot construct a view on a detached ArrayBuffer");
+        }
+        let total = es.objs[src.r].b;
+        if offset + count * size > total { return v_undef(), throw_range(es, "Invalid typed array length"); }
+        n = count;
+        if length.k == VK_UNDEF {
+            if es.objs[src.r].c >= 0 { n = -1; }
+            else {
+                if total % size != 0 { return v_undef(), throw_range(es, "Misaligned buffer length"); }
+                n = (total - offset) / size;
+            }
+        }
+        return init_view(es, o, kind, src.r, offset, n), true;
+    } else if es.objs[src.r].cls == OC_HOST {
+        if typed_lost(es, src.r) { return v_undef(), throw_type(es, "Invalid source buffer"); }
+        n = typed_len(es, src.r);
+    } else {
+        // Resolve Symbol.iterator once. Iterable contents are collected
+        // before element conversion, unlike array-like indexed properties.
+        let method, ok = get(es, src, key_sym(SYM_ITERATOR));
+        if !ok { return v_undef(), false; }
+        if !is_nullish(method) {
+            let it, nx, started = iterator_from_method(es, src, method);
+            if !started { return v_undef(), false; }
+            let items, complete = collect_iterator(es, it, nx);
+            if !complete { return v_undef(), false; }
+            src = v_obj(items);
+        }
+        let count, valid = len_of(es, src);
+        if !valid { return v_undef(), false; }
+        n = count;
+    }
+    if n > 2147483647 { return v_undef(), throw_range(es, "Invalid typed array length"); }
+    let buffer, allocated = alloc_buffer(es, n * size, es.objs[f].c);
+    if !allocated { return v_undef(), false; }
+    let result = init_view(es, o, kind, buffer, 0, n);
+    if src.k != VK_OBJ { return result, true; }
+    if es.objs[src.r].cls == OC_HOST { return result, copy_view(es, o, 0, src.r, n); }
+    return result, copy_array_like(es, o, 0, src, n);
+}
+
+fn alloc_buffer(es: Es&, n: i64, proto: i64) -> i64, bool {
+    if es.heap_limit > 0 && n > es.heap_limit - js_heap_bytes(es) {
+        es.heap_exceeded = true;
+        es.fuel = 0;
+        return -1, false;
+    }
+    return buffer_new(es, n, proto), true;
+}
+
+// Internal ArrayBuffer and DataView primitives used by dd_web_runtime.js.
 recursive fn native_bytes(es: Es&, id: i64, ab: i64, argc: i64) -> Val, bool {
     let a0 = arg(es, ab, argc, 0);
     let a1 = arg(es, ab, argc, 1);
@@ -288,12 +458,8 @@ recursive fn native_bytes(es: Es&, id: i64, ab: i64, argc: i64) -> Val, bool {
     let a3 = arg(es, ab, argc, 3);
     let a4 = arg(es, ab, argc, 4);
     if id == 1464 { // buffer(n, proto)
-        if es.heap_limit > 0 && a0.n > (es.heap_limit - js_heap_bytes(es)) as f64 {
-            es.heap_exceeded = true;
-            es.fuel = 0;
-            return v_undef(), false;
-        }
-        let o = buffer_new(es, a0.n as! i64, a1.r);
+        let o, ok = alloc_buffer(es, a0.n as! i64, a1.r);
+        if !ok { return v_undef(), false; }
         return v_obj(o), true;
     }
     if id == 1465 { // bufferLength(x), -1 when not a buffer
@@ -302,11 +468,7 @@ recursive fn native_bytes(es: Es&, id: i64, ab: i64, argc: i64) -> Val, bool {
     }
     if id == 1466 { // typed(kind, buffer, offset, length, proto)
         let o = obj_new(es, a4.r, OC_HOST);
-        es.objs[o].a = a0.n as! i64;
-        es.objs[o].b = a1.r;
-        es.objs[o].c = a2.n as! i64;
-        es.objs[o].d = a3.n as! i64;
-        return v_obj(o), true;
+        return init_view(es, o, a0.n as! i64, a1.r, a2.n as! i64, a3.n as! i64), true;
     }
     if id == 1467 { // typedInfo(x, 0 kind | 1 buffer | 2 offset | 3 length); kind -1 when not a view
         if a0.k != VK_OBJ || es.objs[a0.r].cls != OC_HOST { return v_int(-1), true; }
@@ -326,8 +488,8 @@ recursive fn native_bytes(es: Es&, id: i64, ab: i64, argc: i64) -> Val, bool {
     if id == 1469 { // bytesGet(buffer, at, kind, little)
         let at = es.objs[a0.r].a + (a1.n as! i64);
         let little = truthy(es, a3);
-        if a2.n == 9.0 || a2.n == 10.0 { return big_of_u64(es, bytes_load(es, at, 8, little), a2.n == 9.0), true; }
-        return v_num(bytes_read(es, at, a2.n as! i64, little)), true;
+        if a2.n == 9.0 || a2.n == 10.0 { return big_of_u64(es, bytes_load(es.bytes[..], at, 8, little), a2.n == 9.0), true; }
+        return v_num(bytes_read(es.bytes[..], at, a2.n as! i64, little)), true;
     }
     if id == 1470 { // bytesSet(buffer, at, kind, value, little)
         let lit = truthy(es, a4);

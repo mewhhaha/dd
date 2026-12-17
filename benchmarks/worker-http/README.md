@@ -1,5 +1,27 @@
 # Worker HTTP benchmark
 
+## Native typed arrays and interpreter branches
+
+[Moving typed arrays into Goose](https://github.com/mewhhaha/dd/commit/b2da354) reduced CPU time most on the two HTML renderers. In a separate profile of [the previous build](https://github.com/mewhhaha/dd/commit/7549440), JavaScript typed array helpers accounted for 48% of executed bytecode on React Router and 33% on the RSC document. Flight spent only 5% of its instructions there. Its serializers also benefit from combining type comparisons and jumps.
+
+![Mean CPU per warm request fell 40% for React Router, 26% for the RSC document, 8% for Flight and 4% for Solid.](charts/js-views-cpu.svg)
+
+The updated server used 3.9 times workerd’s CPU on React Router, 5.0 times on the RSC document and 2.9 times on Flight. The largest remaining gap in milliseconds was the document, which used 30.18 ms of CPU compared with workerd’s 5.99 ms.
+
+![Warm p95 fell from 133.66 to 86.09 ms for React Router and from 212.78 to 161.03 ms for the RSC document. Solid and Flight rose by less than a millisecond.](charts/js-views-p95.svg)
+
+The shared host was heavily loaded. Compare the three builds within this run. The [raw results](js-views-results.json) include p99, which in 180 samples per workload depends on the second slowest request. React Router p99 rose from 179.59 to 460.36 ms. A separate run on CPUs 4–7 alternated 400 requests per dd build for each of three routes. React Router p99 fell from 104.12 to 85.47 ms, Solid from 35.34 to 26.62 ms and Flight from 94.97 to 91.53 ms. The CPU gains held up better across runs than the tail latency changes.
+
+The [runner](compare-tail.py) rotated request order across both dd builds and workerd 2026-12-14 on CPUs 12–15. Each pass started fresh processes, checked a first request and ten warmups, then timed 90 requests per server on persistent connections. The second pass reversed launch order. CPU measures all server threads from just before sending each request through the checked response. The 3 ms pauses between requests are outside the timers.
+
+To repeat, build the [framework workers](#run-the-framework-benchmark) once, save the previous server as `out/dd-before` and use the same bundles for all three servers.
+
+```sh
+./build.sh server cli
+taskset -c 12-15 python3 -B benchmarks/worker-http/compare-tail.py \
+  out/dd-before out/dd_server --requests 90 --workerd "$(command -v workerd)"
+```
+
 ## Default JavaScript VM improvements
 
 This follow-up compares [the previous server](https://github.com/mewhhaha/dd/commit/f81cc64) with the timer, bytecode cache and interpreter changes in [PR #91](https://github.com/mewhhaha/dd/pull/91). We rebuilt the [framework workers](#framework-workloads) and used the same workerd version as the paired runs below. The machine was heavily loaded. Compare the builds within this experiment. The older tables and README charts describe separate runs.
