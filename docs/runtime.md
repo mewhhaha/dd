@@ -90,7 +90,7 @@ Use the default JavaScript runtime for module graphs, outbound fetch, service cl
 
 ### Unicode and number formatting
 
-The server and dev runtime use [Scriptw at `cb96273`](https://github.com/mewhhaha/scriptw/commit/cb962733e4f40def15579b6a2e6d3d95ac45300f) for `--scriptw` deployments. The default JavaScript runtime remains the Goose ES VM. The example below uses private fields, generators, Unicode normalization and `Intl.NumberFormat`.
+The server and dev runtime use [Scriptw v0.2.0-preview.2](https://github.com/mewhhaha/scriptw/commit/1238f96f6676a2a218ba57d2a5a98d9e6079c61b) for `--scriptw` deployments. The default JavaScript runtime remains the Goose ES VM. The example below uses private fields, generators, Unicode normalization and `Intl.NumberFormat`.
 
 ```sh
 ./build.sh server cli

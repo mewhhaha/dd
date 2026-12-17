@@ -62,7 +62,7 @@ Both `/readyz` endpoints return 503 when restoration fails. The private admin st
 
 #### Wasm and Scriptw
 
-`src/dd_wasm.goose` embeds the Goose interpreter from [wtime #7](https://github.com/mewhhaha/wtime/pull/7) and the Goose compiler from [Scriptw #57](https://github.com/mewhhaha/scriptw/pull/57). [NOTICE](../NOTICE) records the source revisions and licenses.
+`src/dd_wasm.goose` embeds the Goose interpreter from [wtime #7](https://github.com/mewhhaha/wtime/pull/7) and the Goose compiler from [Scriptw v0.2.0-preview.2](https://github.com/mewhhaha/scriptw/releases/tag/v0.2.0-preview.2). [NOTICE](../NOTICE) records the source revisions and licenses.
 
 - Direct and service requests to Wasm workers share the same interpreter and response handling. A pure Wasm module exports `memory`, optionally `dd_alloc(i32) -> i32`, and either `dd_handle(i32, i32) -> i64` or `dd_fetch(i32, i32) -> i64`. The low 32 bits of the return value hold the response pointer and the high 32 bits hold its length.
 - Each Wasm request gets a fresh store. A worker retains the module index and its pool identity. Before compiling another module, dd resets the pool if it holds 16 modules, 500,000 instructions or 16 MiB of module bytes. The next request for an evicted worker recompiles from its saved binary, even if a different worker has reused the index.
