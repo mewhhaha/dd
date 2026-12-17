@@ -2,7 +2,7 @@
 
 ## Default JavaScript VM improvements
 
-This follow-up compares [the previous server](https://github.com/mewhhaha/dd/commit/f81cc64) with the timer, bytecode cache and interpreter changes in this revision. We rebuilt the [framework workers](#framework-workloads) and used the same workerd version as the paired runs below. The machine was heavily loaded. Compare the builds within this experiment. The older tables and README charts describe separate runs.
+This follow-up compares [the previous server](https://github.com/mewhhaha/dd/commit/f81cc64) with the timer, bytecode cache and interpreter changes in [PR #91](https://github.com/mewhhaha/dd/pull/91). We rebuilt the [framework workers](#framework-workloads) and used the same workerd version as the paired runs below. The machine was heavily loaded. Compare the builds within this experiment. The older tables and README charts describe separate runs.
 
 ### Warm requests
 
@@ -23,6 +23,25 @@ We deployed each worker once and alternated the two builds across four restarts 
 ![CPU through the first response fell by 33–44%. The RSC document dropped from 137.63 to 76.94 ms.](charts/js-restart-cpu.svg)
 
 The URL worker’s peak resident memory through its first response rose from 17.32 to 18.45 MiB. The RSC document’s peak dropped from 41.93 to 32.35 MiB. Peak RSS and the warm PSS readings above measure different points in the worker lifecycle.
+
+## Streaming response latency
+
+The [follow-up](https://github.com/mewhhaha/dd/commit/2d3d1c8) sends queued bytes directly to the socket loop. In the Flight workload this turned six data chunks into one. The server still sends live data immediately and waits for each write to drain before pulling more. The RSC document already used one data chunk.
+
+The charts compare [merged PR #91](https://github.com/mewhhaha/dd/commit/a323a72) with the follow-up on CPUs 0–3. Each build served 800 checked requests per workload in two passes. We reversed launch order between passes and alternated which server went first on each request. The [runner](compare-tail.py) uses a persistent connection per build, a first request, ten warmups and a 3 ms pause outside each timer. The [results](js-tail-results.json) pool both passes.
+
+![Warm p95 fell on all four routes, with Flight dropping from 9.56 to 9.04 ms.](charts/js-warm-p95.svg)
+
+![Warm p99 fell on three routes. RSC document p99 rose from 42.16 to 42.65 ms.](charts/js-warm-p99.svg)
+
+Host load matters. In a separate run on CPUs 10–13, Flight p95 fell from 18.09 to 16.49 ms and p99 from 22.91 to 21.78 ms. React Router p95 rose from 27.30 to 29.05 ms across those two passes. Flight improved at both percentiles on both CPU sets.
+
+To repeat the comparison, save the baseline server as `out/dd-before`, build the [framework workers](#run-the-framework-benchmark) and run the following from the repository root.
+
+```sh
+./build.sh server cli
+taskset -c 0-3 python3 -B benchmarks/worker-http/compare-tail.py out/dd-before out/dd_server --requests 400
+```
 
 ## Paired runs with workerd
 

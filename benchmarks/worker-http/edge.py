@@ -57,7 +57,7 @@ def configure_workerd(work, source, stateful, rsc):
 
 
 @contextmanager
-def server(work, env, workerd=None, paired=False):
+def server(work, env, workerd=None, paired=False, *, binary=Path("out/dd_server")):
     public, private = port(), port()
     while private == public:
         private = port()
@@ -65,7 +65,7 @@ def server(work, env, workerd=None, paired=False):
     if workerd:
         command = [workerd.resolve(), "serve", "config.capnp", "--socket-addr=http=" + addr]
     else:
-        command = [Path("out/dd_server").resolve(), "--bind-public-addr", addr,
+        command = [binary.resolve(), "--bind-public-addr", addr,
                    "--bind-private-addr", f"127.0.0.1:{private}", "--public-base-domain", "example.com"]
     start = time.perf_counter_ns()
     proc = subprocess.Popen(command, cwd=work, env=env, stdout=subprocess.DEVNULL)
@@ -127,6 +127,17 @@ def fetch(client, path, headers, expected):
     return response, len(body)
 
 
+def check_session(response, headers, route, i):
+    if route == "/api/cart" or route.startswith("/projects/"):
+        if response.getheader("x-memory-count") != str(i):
+            raise ValueError("unexpected storefront counter")
+        if i == 1:
+            cookie = response.getheader("set-cookie", "")
+            if not cookie.startswith("dd_storefront_session="):
+                raise ValueError("missing storefront session")
+            headers["Cookie"] = cookie.split(";", 1)[0]
+
+
 def measure(args, work, runtime, route, source, bindings, workerd=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("DD_")}
     env["DD_PRIVATE_TOKEN"] = secrets.token_hex(24)
@@ -166,14 +177,7 @@ def measure(args, work, runtime, route, source, bindings, workerd=None):
             before = time.perf_counter_ns()
             response, size = fetch(client, route, headers, check)
             end = time.perf_counter_ns()
-            if route == "/api/cart" or route.startswith("/projects/"):
-                if response.getheader("x-memory-count") != str(i):
-                    raise ValueError("unexpected storefront counter")
-                if i == 1:
-                    cookie = response.getheader("set-cookie", "")
-                    if not cookie.startswith("dd_storefront_session="):
-                        raise ValueError("missing storefront session")
-                    headers["Cookie"] = cookie.split(";", 1)[0]
+            check_session(response, headers, route, i)
             if i == 1:
                 first_ms = (end - before) / 1e6
                 restart_ms = (end - start) / 1e6
