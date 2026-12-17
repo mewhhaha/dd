@@ -115,15 +115,13 @@ resolve_wtime_aot() {
 prepare_wtime() {
   # Bootstrap the Goose AOT compiler from the same commit as the embedded Wasm runtime.
   if [[ -n "$WTIME_SRC" ]]; then return; fi
-  local rev=e2be7742c1a4dd84def6d3c6507c5a759f168548
+  local rev=1db013275645f60ac9bb639b74b58d3edec9e347
   local archive="$ROOT/toolchain/wtime-$rev.tar.gz"
   WTIME_SRC="$ROOT/out/wtime-$rev"
   fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
-    ae8262f8b271d151f5d90ac29e12be5054aee123f41392ee828bbe371271f98d
+    8ce7f9f7ce084267e52a0a3680826b66613bb89f39a42a7027215d69cba5fb98
   mkdir -p "$WTIME_SRC"
   tar -xzf "$archive" -C "$WTIME_SRC" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
-  # Both Linux server variants use the same private wtime embedding.
-  git apply --directory="out/wtime-$rev/src" src/guest/wtime.patch
 }
 
 prepare_scriptw() {

@@ -15,7 +15,7 @@ dest = root / "dd-guest.so"
 stamp = dest.with_suffix(".sha256")
 digest = sha256()
 sources = sorted(Path("src/guest").glob("*.goose"))
-for path in [Path(__file__), goosew, aot, Path("src/guest/wtime.patch"), *sources]:
+for path in [Path(__file__), goosew, aot, *sources]:
     digest.update(sha256(path.read_bytes()).digest())
 if dest.exists() and stamp.exists() and stamp.read_text() == digest.hexdigest():
     sys.exit(0)
