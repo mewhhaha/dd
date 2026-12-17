@@ -38,12 +38,30 @@ def outbound(src, provider, deps):
         if dest.exists():
             raise ValueError(f"duplicate module {dest}")
         shutil.copyfile(path, dest)
-    for name in ("trust", "publication", "content", "tcp"):
+    for name in ("trust", "publication", "content", "tcp", "resolver"):
         code = (provider/(name+".goose")).read_text().replace("import ascii;", "import platform.ascii;")
         (src/("worker_tcp.goose" if name == "tcp" else name+".goose")).write_text(code)
     adapter = (provider/"adapter.goose").read_text().split("fn send(")[0]
     adapter = replace(adapter, r"find_byte(req.headers[..], '\n', pos)", "find_byte(req.headers[..], 0, pos)")
-    (src/"platform/curl.goose").write_text((HERE/"https.goose").read_text()+adapter)
+    client = (HERE/"https.goose").read_text() + (HERE/"resolution.goose").read_text()
+    (src/"platform/curl.goose").write_text(client + adapter)
+    path = src/"dd_server.goose"
+    options = ""
+    for flag, field in (("ca-file", "ca_file"), ("resolv-conf", "resolver_file"), ("routes", "routes_file")):
+        options += f"""        }} else if s == "--https-{flag}" || ascii_starts_with(s,"--https-{flag}=") {{
+            if !client::option(s,"--https-{flag}",i,argc,client::{field}) {{ process::exit(1); return false; }}
+"""
+    options += """        } else if ascii_starts_with(s,"--https-") {
+            write_stderr("dd: unknown HTTPS option\\n");
+            process::exit(1);
+            return false;
+"""
+    marker = '        } else if s == "--data-dir" && i + 1 < argc {'
+    code = replace(path.read_text(), marker, options+marker)
+    code = replace(code, "    if !parse_server_args() { return; }", """    if !parse_server_args() { return; }
+    if !client::configure() { process::exit(1); return; }""")
+    code = replace(code, "[--data-dir DIR]", "[--data-dir DIR] [--https-ca-file PEM] [--https-resolv-conf FILE] [--https-routes FILE]")
+    path.write_text("import platform.curl;\n"+code)
     path = src/"dd_outbound.goose"
     code = cut(path.read_text(),"extern fn http_cancel_set", "const OUTBOUND_LIMIT", "import platform.tcp;\n")
     code = code.replace("http_cancel_set(", "client::cancel_slot(")
@@ -75,12 +93,61 @@ def compiler(src):
     path.write_text(replace(path.read_text(),"    if !in_memory { scriptw_artifact_dir(data_dir); }\n",""))
 
 
+def deployment(src):
+    # Only deployment uploads use the larger HTTP budget.
+    path = src/"dd_http.goose"
+    code = replace(path.read_text(), "fn http_parse_request(buf: const u8[:], max_body_bytes: i64,",
+                   "fn http_parse_request(buf: const u8[:], limit: i64,")
+    code = replace(code, "    let body_start = req.consumed;", """    let max_body_bytes = if req.method[..] == "POST" && req.path[..] == "/v1/deploy" {
+        limit
+    } else { min(limit,524288) };
+    let body_start = req.consumed;""")
+    path.write_text(code)
+    path = src/"dd_storage.goose"
+    code = path.read_text()
+    start = code.index("    let now_ms = now_unix_ms();", code.index("fn ctrl_save_deployment("))
+    end = code.index("    sqlp_i64(p, now_ms);", start)
+    code = code[:start] + """    let now_ms = now_unix_ms();
+    var p = SqlParams {};
+    sqlp_reset(p);
+    sqlp_text(p, dep_id[..]);
+    sqlp_text(p, worker);
+    if !deployment_text(p,source) || !deployment_text(p,config_json) ||
+       !deployment_text(p,assets_json) || !deployment_text(p,server_modules_json) { return false; }
+    if has_asset_headers {
+        if !deployment_text(p,asset_headers) { return false; }
+    } else { sqlp_null(p); }
+    var empty = SqlParams {};
+    sqlp_reset(empty);
+    if dd_db_exec(st.control_db, "BEGIN IMMEDIATE", sqlp_finish(empty)) < 0 { return false; }
+""" + code[end:]
+    detail = code.index("fn ctrl_get_deployment_json(")
+    code = code[:detail] + code[detail:].replace("    if res.row_count == 0 { return 0; }",
+        "    if res.row_count == 0 { return 0; }\n    if !deployment_fields(res,0,6) { return -1; }", 1)
+    path.write_text(replace(code, "fn ctrl_save_deployment(", (HERE/"deployment.goose").read_text()+"\nfn ctrl_save_deployment("))
+    path = src/"dd_worker.goose"
+    code = replace(path.read_text(), "        let wname = sql_cell_bytes(res, r, 0);",
+                   """        if !deployment_fields(res,r,2) {
+            rt_record_restore_failure(sql_cell_bytes(res,r,0));
+            continue;
+        }
+        let wname = sql_cell_bytes(res, r, 0);""")
+    code = replace(code, "    if res.row_count == 0 || sql_cell_bytes(res, 0, 0) != name {",
+                   """    if res.row_count > 0 && !deployment_fields(res,0,2) {
+        err_out.append("missing or damaged deployment object");
+        return ERR_STORAGE_UNAVAILABLE;
+    }
+    if res.row_count == 0 || sql_cell_bytes(res, 0, 0) != name {""")
+    path.write_text(code)
+
+
 def install(work, src, tree, provider, deps, opt):
     sql_registration.register(work,src,work/"out/dd-sql")
     dd.bind_server_platform(src)
     crypto(src,provider)
     outbound(src,provider,deps)
     compiler(src)
+    deployment(src)
     live_registered.install(src, fault_controls=False)
     live_registered.watch_sql(src)
     native_build.prepare_driver(src,tree)
@@ -129,7 +196,7 @@ def limits(tree):
                    "headers.len + body.len <= 524288 && g_encoding.buffered + headers.len + body.len <= ENCODE_BYTES")
     path.write_text(code)
     path = tree/"src/guest/dd_host.goose"
-    code = replace(path.read_text(),"max_body_bytes: i64 = 67108864", "max_body_bytes: i64 = 524288")
+    code = path.read_text()
     code = replace(code,"    assert(g_srv.data_dir.len == 0 && g_srv.private_token.len > 0);",r'''    if g_srv.data_dir.len != 0 || g_srv.private_token.len == 0 {
         write_stderr("Use a disposable working directory, --data-dir= and --private-token\n");
         process::exit(1);
@@ -138,11 +205,7 @@ def limits(tree):
     # Public tokens are validated by the handler. Retire only after authorization.
     code = replace(code, "    if rotating { retire_executors(); }",
                    '    if rotating && path == "/v1/admin/rollback" { retire_executors(); }')
-    code = replace(code, "    let rc = rt_deploy(", """    if source.len > 12288 {
-        send_error(cidx, ERR_BAD_REQUEST, "Goose SQLite source limit is 12288 bytes", is_head, req.keep_alive);
-        return;
-    }
-    retire_executors();
+    code = replace(code, "    let rc = rt_deploy(", """    retire_executors();
     let rc = rt_deploy(""")
     path.write_text(code)
 

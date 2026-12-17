@@ -122,7 +122,7 @@ root="$(mktemp -d)"
 export DD_PRIVATE_TOKEN="$(openssl rand -hex 24)"
 (
   cd "$root" || exit 1
-  exec "$server" --allow-files . -- --data-dir= --private-token "$DD_PRIVATE_TOKEN" \
+  exec "$server" --allow-files . --allow-env DD_PRIVATE_TOKEN -- --data-dir= \
     --public-base-domain example.com --bind-public-addr 127.0.0.1:8080 \
     --bind-private-addr 127.0.0.1:8081
 )
@@ -132,9 +132,37 @@ Both listeners require IPv4 loopback. Use the private API on port 8081 for authe
 
 Scriptw compiles a cold deployment in a separate process. The server installs its AOT image before publishing the new route. A private deployment or rollback waits up to two seconds for active requests to drain. The executor processes inherit up to eight resident modules. Reloading an evicted module needs an idle generation, so a request for one while another worker is active returns HTTP 503. Retry after the active request finishes.
 
-The test covers replacement during an HTTPS request, rollback, persistence across restart, cache corruption and eviction, text and binary KV, Memory transactions, stock SQLite integrity, gzip, SHA-256, HMAC, HKDF, PBKDF2 and AES-GCM. It also checks that a mismatched TLS trust root fails.
+The test covers replacement during an HTTPS request, rollback, persistence across restart, cache corruption and eviction, text and binary KV, Memory transactions, stock SQLite integrity, gzip, SHA-256, HMAC, HKDF, PBKDF2 and AES-GCM. It also tests a 1 MiB source with public assets and private modules, damaged deployment objects, DNS pins, blocked internal addresses, hostname checks and CA rotation.
 
-Current limits include 12,288 bytes of source per deployment, 512 KiB per encoded Scriptw request or response and 60,000 bytes per outbound transfer message including framing. Crypto inputs are bounded to 64 KiB. AES-GCM requires a 12-byte IV and a 16-byte tag. Outbound fetch uses explicit HTTPS routes. Put one `hostname:port IPv4` pair per line in `https-routes` and the DER trust anchor in `https-root.der`, both inside the working directory. The worker's `egress_allow_hosts` must also allow the host. There is no ambient DNS or system trust store.
+##### Deployment size and backups
+
+`POST /v1/deploy` uses DD's 64 MiB request body budget, including JSON, Base64 assets and private modules. There is no separate 12 KiB source cap. The compiler still enforces its code and artifact limits. Other HTTP requests and encoded Scriptw calls remain bounded to 512 KiB. Outbound messages allow 60,000 bytes including framing. Crypto inputs are bounded to 64 KiB. AES-GCM requires a 12-byte IV and a 16-byte tag.
+
+Large source, configuration, asset, module and header fields live in `dd-object-v1-*` files. DD syncs them before the SQLite transaction publishes a deployment. Readback, restart and rollback check the SHA-256 digest. Missing or damaged files prevent activation. **Keep the objects with the databases**, including when restoring a backup. Stop the experimental server before copying its directory. The `scriptw-*` files are rebuildable. Deployment objects are retained for history and have no automatic garbage collection. Older binaries cannot restore deployments that reference objects.
+
+##### Outbound HTTPS
+
+Outbound access is disabled when no HTTPS options are supplied. To enable it with the host's public CA bundle and resolver settings, run the following from the repository root with the server stopped. Use the same private directory and token as above.
+
+```sh
+./scripts/prepare-goose-https.sh "$root"
+(
+  cd "$root" || exit 1
+  exec "$server" --allow-files . --allow-env DD_PRIVATE_TOKEN -- --data-dir= \
+    --public-base-domain example.com --bind-public-addr 127.0.0.1:8080 \
+    --bind-private-addr 127.0.0.1:8081 \
+    --https-ca-file https-ca.pem --https-resolv-conf https-resolv.conf
+)
+```
+
+The optional setup script copies a PEM bundle and `/etc/resolv.conf` into the private directory. Set `DD_HTTPS_CA_FILE` or `DD_HTTPS_RESOLV_CONF` to select different input files. This is a snapshot of the exported PEM certificates, independent of OS-specific trust policies. The server requires regular files and rejects invalid settings at startup. Rerun the script after system updates. It replaces each file atomically. New exchanges reread the CA bundle and fail closed on invalid updates. Restart to pick up resolver or route changes.
+
+- Give each worker an explicit `egress_allow_hosts` list, for example `["api.example.com:443"]`. DD checks it before DNS and verifies TLS against the original hostname. Redirects are disabled.
+- Use a trusted IPv4 resolver that accepts [DNS over TCP](https://www.rfc-editor.org/rfc/rfc7766.html). DD uses up to three nameservers and looks up absolute names without search suffixes. It connects directly to a checked A record. Public DNS routing excludes private, loopback, link-local and other [special-use ranges](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml) and the [Azure platform address](https://learn.microsoft.com/en-us/azure/virtual-network/what-is-ip-address-168-63-129-16). Keep network-level egress rules in place.
+- For an operator-approved internal destination, add `--https-routes FILE`. Each line contains an exact `hostname:port` and an IPv4 address. A line such as `api.example.com:443 =10.0.0.8` also requires the DNS answer to contain that address. Omit the equals sign for a static route without DNS. These mappings explicitly allow private destinations. Omit `--https-resolv-conf` to restrict the server to static routes. A route never bypasses the worker's allowlist or certificate verification.
+- To migrate from the previous preview, supply the existing route file explicitly and convert a DER root with `openssl x509 -inform DER -in https-root.der -out https-ca.pem`. DD no longer discovers either file implicitly.
+
+These options apply to worker fetches. Both server listeners still use loopback HTTP. See [runtime settings](runtime.md) for inbound TLS termination.
 
 #### Response compression
 

@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
+import base64
 import gzip
 import hashlib
 import hmac
@@ -11,6 +12,8 @@ import json
 import os
 import shutil
 import sqlite3
+import shlex
+import socketserver
 import ssl
 import subprocess
 import sys
@@ -22,7 +25,7 @@ from goose_host import checkout, ROOT, OUT
 
 LINUX = "dc6550a698bcf52bcbe18fa915463c539918f0ce"
 SQLITE = "603c14114abf615f1bafcb4ff0bd4a524aecfe04"
-HTTPS = "4a453fc1162b1721cc5c22c2e1833b8b34b4a19a"
+HTTPS = "f5290326ae4b96ce491f4fd63ceafd8cde7e980f"
 
 
 def extract(dest, revision, *paths):
@@ -77,6 +80,17 @@ def main():
         wasm.replace(OUT/"dd_server_goose.wasm")
         elf.replace(OUT/"dd_server_goose")
 
+class Resolver(socketserver.StreamRequestHandler):
+    def handle(self):
+        size = int.from_bytes(self.rfile.read(2), "big")
+        query = self.rfile.read(size)
+        assert query[2:12] == bytes.fromhex("01000001000000000000")
+        self.server.questions.append(query[12:])
+        answer = query[:2]+bytes.fromhex("81800001000100000000")+query[12:]
+        answer += bytes.fromhex("c00c00010001000000010004")+self.server.address
+        self.wfile.write(len(answer).to_bytes(2, "big")+answer)
+
+
 class Peer(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -94,7 +108,7 @@ class Peer(http.server.BaseHTTPRequestHandler):
 def deployment(version, port):
     fixture = Path(__file__).with_name("goose_server_worker.js").read_text()
     source = fixture.replace("VERSION", version).replace("PORT", str(port))
-    config = dict(runtime="scriptw", public=True, egress_allow_hosts=["fixture.test"],
+    config = dict(runtime="scriptw", public=True, egress_allow_hosts=["fixture.test", "wrong.test", "internal.test"],
                   bindings=[dict(type="kv", binding="KV"), dict(type="memory", binding="M")])
     return dict(name="w", source=source, assets=[], server_modules=[], config=config, temporary=False)
 
@@ -109,16 +123,21 @@ def get(port, path, status=200, encoding="identity", worker="w"):
         return gzip.decompress(data) if encoding == "gzip" else data
 
 
-def cache_counts(proc):
+def admin_get(proc, path, status=200):
     args = proc.args
     address = args[args.index("--bind-private-addr")+1]
     token = args[args.index("--private-token")+1]
     with closing(http.client.HTTPConnection(address, timeout=5)) as conn:
-        conn.request("GET", "/metrics", headers={"Authorization": "Bearer "+token})
+        conn.request("GET", path, headers={"Authorization": "Bearer "+token})
         reply = conn.getresponse()
-        assert reply.status == 200
-        metrics = dict(row.split() for row in reply.read().decode().splitlines() if row.startswith("dd_scriptw_"))
-        return int(metrics["dd_scriptw_artifact_hits"]), int(metrics["dd_scriptw_compilations"])
+        assert reply.status == status, (reply.status, reply.read()[:100])
+        return reply.read()
+
+
+def cache_counts(proc):
+    rows = admin_get(proc, "/metrics").decode().splitlines()
+    metrics = dict(row.split() for row in rows if row.startswith("dd_scriptw_"))
+    return int(metrics["dd_scriptw_artifact_hits"]), int(metrics["dd_scriptw_compilations"])
 
 
 def check_crypto(port):
@@ -134,13 +153,49 @@ def check_crypto(port):
     ], results
 
 
-def check_server(elf, root, peer):
+def check_configuration(elf, root):
+    args = [elf, "--allow-files", ".", "--", "--data-dir=", "--private-token", "test",
+            "--https-ca-file=roots.pem", "--https-resolv-conf", "resolv.conf"]
+    for routes, expected in (("bad 127.0.0.1", b"invalid HTTPS routes"),
+                             ("a.test:443 127.0.0.1\nA.test:443 127.0.0.2", b"invalid HTTPS routes"),
+                             ("a.test:443 127.0.0.1", b"invalid or unreadable HTTPS CA bundle")):
+        (root/"routes").write_text(routes)
+        if b"CA bundle" in expected:
+            (root/"roots.pem").write_bytes((root/"ca.pem").read_bytes()+b"invalid\n")
+        result = subprocess.run([*args, "--https-routes", "routes"], cwd=root, env={},
+                                capture_output=True, timeout=5)
+        assert result.returncode == 1 and expected in result.stderr, result.stderr[:256]
+    shutil.copyfile(root/"ca.pem", root/"roots.pem")
+    print("PASS invalid routes, duplicate destinations and malformed CA bundles", flush=True)
+
+
+def check_server(elf, root, peer, dns):
     from live_registered import launch
 
-    (root/"https-routes").write_text(f"fixture.test:{peer.server_port} 127.0.0.1\n")
-    shutil.copyfile(root/"ca.der", root/"https-root.der")
-    with launch(elf, root) as (port, post, proc):
-        first = post("/v1/deploy", deployment("first", peer.server_port))["deployment_id"]
+    # The upstream launcher chooses ephemeral ports and a fresh private token.
+    # Forward those arguments unchanged and add the operator configuration.
+    wrapper = root/"test-server"
+    wrapper.write_text(f'#!/bin/sh\nexec {shlex.quote(str(elf))} "$@" --https-ca-file roots.pem '
+                       '--https-resolv-conf resolv.conf --https-routes routes\n')
+    wrapper.chmod(0o700)
+    (root/"resolv.conf").write_text(f"nameserver 127.0.0.1:{dns.server_address[1]}\n")
+    shutil.copyfile(root/"ca.pem", root/"roots.pem")
+    check_configuration(elf, root)
+    (root/"routes").write_text(f"fixture.test:{peer.server_port} =127.0.0.1\n"
+                               f"wrong.test:{peer.server_port} 127.0.0.1\n")
+    original = deployment("first", peer.server_port)
+    original["source"] = "/*"+"x"*(1024*1024)+"*/\n"+original["source"]
+    asset = base64.b64encode(b"asset"*10000).decode()
+    original["assets"] = [dict(path="/asset", content_base64=asset)]
+    original["server_modules"] = [dict(path="large.txt", type="Text", content_base64=asset)]
+    with launch(wrapper, root) as (port, post, proc):
+        first = post("/v1/deploy", original)["deployment_id"]
+        detail = "/v1/admin/deployment?id="+first
+        saved = json.loads(admin_get(proc, detail))["deployment"]
+        for field in ("source", "assets", "server_modules"):
+            assert saved[field] == original[field], field
+        assert get(port, "asset") == b"asset"*10000
+        print("PASS 1 MiB source, assets, private modules and deployment readback", flush=True)
         assert get(port, "") == b"first"
         assert cache_counts(proc) == (0, 1)
         artifact, = root.glob("scriptw-*")
@@ -165,22 +220,43 @@ def check_server(elf, root, peer):
             assert deploy.result()["deployment_id"] != first
         assert get(port, "") == b"second"
         assert len(list(root.glob("scriptw-*"))) == 2
-        shutil.copyfile(root/"unrelated.der", root/"https-root.der")
+        assert len(dns.questions) == 1
+        assert get(port, "denied", 502) == b"failed"
+        assert len(dns.questions) == 1  # egress check comes before DNS
+        assert get(port, "internal", 502) == b"failed"
+        assert len(dns.questions) == 2 and peer.names == ["fixture.test"]
+        assert get(port, "wrong", 502) == b"failed"
+        assert peer.names[-1] == "wrong.test"
+        dns.address = bytes([127, 0, 0, 2])
         assert get(port, "tls", 502) == b"failed"
-        print("PASS verified HTTPS, generation drain, replacement and rejection of unrelated CA", flush=True)
-    with launch(elf, root) as (port, post, proc):
+        dns.address = bytes([127, 0, 0, 1])
+        shutil.copyfile(root/"unrelated.pem", root/"roots.pem")
+        assert get(port, "tls", 502) == b"failed"
+        assert len(peer.names) == 3 and peer.names[-1] == "fixture.test"
+        # Cycle all transfer workers after rotation, including the worker
+        # that cached a good CA before the replacement.
+        for _ in range(4):
+            assert get(port, "tls", 502) == b"failed"
+        print("PASS DNS, private address denial, egress, TLS identity, trust rotation and replacement", flush=True)
+    with launch(wrapper, root) as (port, post, proc):
         assert get(port, "") == b"second"
         assert cache_counts(proc) == (1, 0)
         assert get(port, "mem") == b"3"
         assert get(port, "read") == b"the value"
         assert get(port, "bytes") == bytes([0, 2, 255])
         command = dict(worker="w", deployment_id=first)
+        object_path = root/("dd-object-v1-"+hashlib.sha256(original["source"].encode()).hexdigest())
+        object_path.write_bytes(b"damaged")
+        admin_get(proc, detail, 503)
+        post("/v1/admin/rollback", command, 503)
+        assert get(port, "") == b"second"
+        object_path.write_bytes(original["source"].encode())
         assert post("/v1/admin/rollback", command)["deployment_id"] == first
         assert get(port, "") == b"first"
         assert cache_counts(proc) == (2, 0)
     data = artifact.read_bytes()
     artifact.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
-    with launch(elf, root) as (port, post, proc):
+    with launch(wrapper, root) as (port, post, proc):
         assert get(port, "") == b"first"
         assert cache_counts(proc) == (0, 1)
         # Eight further identities fill the template registry. Serve a warm
@@ -189,7 +265,7 @@ def check_server(elf, root, peer):
             item = deployment("second", peer.server_port)
             item["name"] = f"copy{i}"
             post("/v1/deploy", item)
-        shutil.copyfile(root/"ca.der", root/"https-root.der")
+        shutil.copyfile(root/"ca.pem", root/"roots.pem")
         peer.started.clear()
         peer.release.clear()
         with ThreadPoolExecutor(1) as pool:
@@ -203,8 +279,7 @@ def check_server(elf, root, peer):
             assert request.result() == b"hello from TLS"
         assert get(port, "") == b"first"
         assert cache_counts(proc) == (9, 1)
-        item["source"] = "x"*12289
-        post("/v1/deploy", item, 400)
+        assert get(port, "asset") == b"asset"*10000
         assert get(port, "", worker="copy7") == b"second"
     databases = list(root.rglob("*.db"))
     assert databases
@@ -222,13 +297,24 @@ def exercise(elf):
         certificates(root)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.load_cert_chain(root/"leaf.pem", root/"leaf.key")
+        peer.names = []
+        ctx.set_servername_callback(lambda sock, name, ctx: peer.names.append(name))
         peer.socket = ctx.wrap_socket(peer.socket, server_side=True)
         peer.started = threading.Event()
         peer.release = threading.Event()
         thread = threading.Thread(target=peer.serve_forever)
         thread.start()
         try:
-            check_server(elf, root, peer)
+            with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Resolver) as dns:
+                dns.address = bytes([127, 0, 0, 1])
+                dns.questions = []
+                service = threading.Thread(target=dns.serve_forever)
+                service.start()
+                try:
+                    check_server(elf, root, peer, dns)
+                finally:
+                    dns.shutdown()
+                    service.join()
         finally:
             peer.shutdown()
             thread.join()

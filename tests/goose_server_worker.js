@@ -37,9 +37,10 @@ export default {
       });
       return new Response(String(count));
     }
-    if (path === "/tls") {
+    if (path === "/tls" || path === "/wrong" || path === "/internal" || path === "/denied") {
+      const host = path === "/tls" ? "fixture" : path.slice(1);
       try {
-        return new Response(await (await fetch("https://fixture.test:PORT/data")).text());
+        return new Response(await (await fetch("https://" + host + ".test:PORT/data")).text());
       } catch (e) {
         return new Response("failed", { status: 502 });
       }

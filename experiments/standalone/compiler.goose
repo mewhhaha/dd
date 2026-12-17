@@ -1,4 +1,4 @@
-// One compiler process per cold artifact. It inherits the request at fork.
+// One compiler process per cold artifact.
 // Return immutable bytes in bounded pieces with one outstanding packet.
 import linux.file;
 import platform.tcp;
@@ -6,11 +6,19 @@ extern fn gl_private(fd: i64, directory: i64) -> i64;
 
 struct CompilerPacket { size: i64, data: u8[>..] }
 struct CompilerCredit { ready: bool }
-var compiler_request: u8[>..] = [];
+struct InputCredit { ready: bool }
+struct CompilerInput { size: i64, data: u8[>..] }
 
 thread_fn compile_artifact() {
     tcp::detach_server_sockets();
-    let request = compiler_request[..];
+    var input: u8[>..] = [];
+    loop {
+        let part = qget<CompilerInput>();
+        input.append(part.data);
+        assert(qput(InputCredit { true }));
+        if input.len == part.size { break; }
+    }
+    let request = input[..];
     let bindings: i64 = get_u32_le(request,65);
     let offset = COMPILER_HEADER + bindings;
     let modules: i64 = get_u32_le(request,offset-4);
@@ -57,7 +65,7 @@ fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], modules
     for pid in core_threads {
         if pid >= 0 { err.append("Scriptw generation is busy"); return false; }
     }
-    compiler_request.clear();
+    var compiler_request: u8[>..] = [];
     compiler_request.append(BUILD_ID);
     compiler_request.push(1);
     put_bytes_u32(compiler_request,bindings);
@@ -77,6 +85,16 @@ fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], modules
     script_cache.compilations += 1;
     data.clear();
     let worker = thread_spawn(compile_artifact);
+    var offset: i64 = 0;
+    while offset < compiler_request.len {
+        let end = min(offset+60000,compiler_request.len);
+        var part = CompilerInput { compiler_request.len, [] };
+        part.data.append(compiler_request[offset..end]);
+        assert(qput(part));
+        let ack = qget<InputCredit>();
+        assert(ack.ready);
+        offset = end;
+    }
     var size: i64 = 0;
     loop {
         let packet = qget<CompilerPacket>();
