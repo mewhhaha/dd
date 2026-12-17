@@ -12,7 +12,7 @@ WTIME_BACKEND=x64
 if [[ "$ARCH" == arm64 || "$ARCH" == aarch64 ]]; then WTIME_BACKEND=aarch64; fi
 
 GOOSE_VERSION="v2026.6-2"
-WTIME_VERSION="v0.17.0"
+WTIME_VERSION="v0.17.3"
 
 fetch_verified() {
   local url="$1" dest="$2" sha256="$3"
@@ -84,15 +84,15 @@ resolve_wtime_aot() {
   case "$OS/$ARCH" in
     Linux/x86_64)
       asset="wtime-aot-${WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-      sha="95f1b4719e15a6dca6deadfea06e6e378e213eca0f757ca92968026745a239d2"
+      sha="b3528e6e16ddd1c759248d9f5816e01b91488a5f46c414644ac92f82cbbde444"
       ;;
     Linux/aarch64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
-      sha="45b998540971f4b39331c07cb285dd169608f1ab98ee2a32c98d63faf4841720"
+      sha="51d09705fa2765178b99e745ba3c1fe4933945ba951805c6a79930b150934d15"
       ;;
     Darwin/arm64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-apple-darwin.tar.gz"
-      sha="7589a8e6a1b5649b81772b6a6a4ddd8088263d4aa2f50e8a769a0651f5361fc1"
+      sha="209b6be3d87dd64f577e7afb93ac46108d93c6e093d25b3edabb535490a2a19f"
       ;;
     *)
       if command -v wtime-aot >/dev/null 2>&1; then
