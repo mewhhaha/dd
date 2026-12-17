@@ -62,7 +62,7 @@ Both `/readyz` endpoints return 503 when restoration fails. The private admin st
 
 #### Wasm and Scriptw
 
-`src/dd_wasm.goose` embeds the Goose interpreter from [wtime #7](https://github.com/mewhhaha/wtime/pull/7) and the Goose compiler from [Scriptw #57](https://github.com/mewhhaha/scriptw/pull/57). [NOTICE](../NOTICE) records the source revisions and licenses.
+`src/dd_wasm.goose` embeds the Goose interpreter from [wtime #7](https://github.com/mewhhaha/wtime/pull/7) and the Goose compiler from [Scriptw v0.2.0-preview.2](https://github.com/mewhhaha/scriptw/releases/tag/v0.2.0-preview.2). [NOTICE](../NOTICE) records the source revisions and licenses.
 
 - Direct and service requests to Wasm workers share the same interpreter and response handling. A pure Wasm module exports `memory`, optionally `dd_alloc(i32) -> i32`, and either `dd_handle(i32, i32) -> i64` or `dd_fetch(i32, i32) -> i64`. The low 32 bits of the return value hold the response pointer and the high 32 bits hold its length.
 - Each Wasm request gets a fresh store. A worker retains the module index and its pool identity. Before compiling another module, dd resets the pool if it holds 16 modules, 500,000 instructions or 16 MiB of module bytes. The next request for an evicted worker recompiles from its saved binary, even if a different worker has reused the index.
@@ -176,7 +176,11 @@ The event loop owns sockets, host policy and SQLite connections. Queues carry co
 
 Deployment waits for validation. When all slots are occupied, the least recently used idle isolate can be evicted. Active streams, service calls, wake callbacks and outbound transfers hold their slots. A request to an evicted deployment waits for module initialization in the new VM. Requests that need a slot when all slots are busy can fail. A WebSocket connection alone does not pin the heap. Store room data in Memory.
 
-[Production HTTP](../src/dd_js_http.goose) schedules both ordinary fetches and default JavaScript WebSocket upgrades. The server buffers the handshake and any early frames until the handler returns the accepted handle. A streamed response gets one read after the previous chunk has passed through compression and drained from the socket. Concurrent readers of a tee share one upstream pull. Production request bodies and outbound HTTP responses are buffered.
+[Production HTTP](../src/dd_js_http.goose) schedules both ordinary fetches and default JavaScript WebSocket upgrades. The server buffers the handshake and any early frames until the handler returns the accepted handle. Production request bodies and outbound HTTP responses are buffered.
+
+For a streamed response, the socket loop grants one pull after the previous write has passed through compression and drained from the socket. That pull also acknowledges the previous write. The development transport still acknowledges each message because it has no pull loop. Concurrent readers of a tee share one upstream pull.
+
+The [response bridge](../src/dd_web_runtime.js) can combine up to 16 adjacent byte views already in the stream queue into one write of up to 32 KiB. It sends a larger chunk on its own and never waits for more bytes to fill a batch. The isolate copies the exact byte range into the host queue. Empty chunks keep the stream open and only a separate end marker finishes it.
 
 [Wake scheduling](../src/dd_wakes.goose) orders events by worker, binding and entity across connections. The queue holds at most 64 events per room, 512 in total and 16 MiB of serialized events. Overload closes the sending socket with code 1013. A failed or expired callback closes its socket with 1011. A default JavaScript wake timeout discards the isolate and rejects late host calls. Other in-flight requests in that isolate can fail. DD leaves committed transactions intact and does not replay the event. The development transport uses the asynchronous default JavaScript path. Scriptw wake events in development still use the synchronous adapter.
 

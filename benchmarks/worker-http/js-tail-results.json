@@ -1,0 +1,58 @@
+{
+  "solid /projects/runtime": {
+    "before": {
+      "requests": 800,
+      "p50_ms": 2.8559285,
+      "p95_ms": 3.469837,
+      "p99_ms": 3.874431
+    },
+    "after": {
+      "requests": 800,
+      "p50_ms": 2.876048,
+      "p95_ms": 3.446276,
+      "p99_ms": 3.836851
+    }
+  },
+  "react-router /projects/runtime": {
+    "before": {
+      "requests": 800,
+      "p50_ms": 13.470556,
+      "p95_ms": 21.444115,
+      "p99_ms": 24.201955
+    },
+    "after": {
+      "requests": 800,
+      "p50_ms": 12.871881,
+      "p95_ms": 20.747952,
+      "p99_ms": 22.161598
+    }
+  },
+  "react-router-rsc /projects/runtime": {
+    "before": {
+      "requests": 800,
+      "p50_ms": 24.8771095,
+      "p95_ms": 35.680972,
+      "p99_ms": 42.158303
+    },
+    "after": {
+      "requests": 800,
+      "p50_ms": 24.348693500000003,
+      "p95_ms": 34.905812,
+      "p99_ms": 42.650927
+    }
+  },
+  "react-router-rsc /projects/runtime.rsc": {
+    "before": {
+      "requests": 800,
+      "p50_ms": 6.551679,
+      "p95_ms": 9.558154,
+      "p99_ms": 10.288076
+    },
+    "after": {
+      "requests": 800,
+      "p50_ms": 6.325457,
+      "p95_ms": 9.041288,
+      "p99_ms": 9.729441
+    }
+  }
+}

@@ -1889,6 +1889,16 @@ export default { async fetch(req) {
       return new Response("unexpected success");
     } catch (e) { return new Response(e === reason ? "same reason" : e.name); }
   }
+  if (req.url.endsWith("/views")) {
+    const bytes = new Uint8Array([99, 0, 255, 128, 77]);
+    return new Response(new ReadableStream({start(c) {
+      c.enqueue(new Uint8Array(0));
+      c.enqueue(new DataView(bytes.buffer, 2, 2));
+      c.enqueue("done");
+      for (let i = 0; i < 20; i++) c.enqueue(bytes.subarray(1, 4));
+      c.close();
+    }}), {headers: {"Content-Type":"text/plain"}});
+  }
   if (req.url.endsWith("/stream")) {
     const enc = new TextEncoder();
     return new Response(new ReadableStream({async start(c) {
@@ -1949,6 +1959,16 @@ export default { async fetch(req) {
             assert b"egress_allow_hosts" in get("offline", "/final")[2]
             assert b"egress_allow_hosts" in get("outbound", "/redirect")[2]
             assert get("outbound", "/tee")[2] == b"donedone"
+            # Preserve binary view boundaries across an empty chunk and EOF.
+            with closing(http.client.HTTPConnection("127.0.0.1", public, timeout=5)) as conn:
+                for codec in ("identity", "gzip"):
+                    conn.request("GET", "/views", headers={"Host": "outbound.example.com", "Accept-Encoding": codec})
+                    response = conn.getresponse()
+                    assert response.status == 200 and response.chunked
+                    data = response.read()
+                    if codec == "gzip":
+                        data = zlib.decompress(data, 31)
+                    assert data == bytes([255, 128]) + b"done" + bytes([0, 255, 128]) * 20, data
             with closing(http.client.HTTPConnection("127.0.0.1", public, timeout=5)) as conn:
                 conn.request("GET", "/stream", headers={"Host": "outbound.example.com", "Accept-Encoding": "gzip"})
                 response = conn.getresponse()

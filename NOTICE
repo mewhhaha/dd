@@ -8,7 +8,7 @@ This repository includes adapted components from the following projects:
   License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
 
 - Scriptw compiler and JavaScript runtime (assembled by scripts/prepare-scriptw.py)
-  https://github.com/mewhhaha/scriptw/commit/cb962733e4f40def15579b6a2e6d3d95ac45300f
+  https://github.com/mewhhaha/scriptw/commit/1238f96f6676a2a218ba57d2a5a98d9e6079c61b
   MIT license in src/scriptw/LICENSE
   Additional notices in src/scriptw/THIRD-PARTY-NOTICES.md
 

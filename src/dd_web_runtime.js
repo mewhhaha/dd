@@ -555,6 +555,25 @@
     return new Uint8Array(src);
   }
 
+  // A single socket pull can drain adjacent byte views that the producer
+  // already queued. Never wait for more data or ask the source to pull.
+  function responseBytes(reader, value) {
+    const first = value ? toUint8Array(value) : new Uint8Array(0);
+    const stream = reader._stream;
+    if (!first.byteLength || !stream || !stream._queue.length) return first;
+    const chunks = [first];
+    let size = first.byteLength;
+    while (stream._queue.length && chunks.length < 16) {
+      const next = stream._queue[0];
+      if (!(next instanceof Uint8Array) || size + next.byteLength > 32768) break;
+      chunks.push(stream._queue.shift());
+      size += next.byteLength;
+    }
+    if (chunks.length === 1) return first;
+    if (stream._closeRequested && !stream._queue.length) stream._close();
+    return concatBytes(chunks);
+  }
+
   function concatBytes(chunks) {
     let total = 0;
     for (let i = 0; i < chunks.length; i++) total += chunks[i].byteLength;
@@ -2582,12 +2601,11 @@
             const chunk = await reader.read();
             if (st.cancelled) break;
             if (chunk.done) {
-              bridge(22, streamId, "", "1", "");
+              bridge(22, streamId, null);
               st.doneSent = true;
               break;
             }
-            const bytes = chunk.value ? toUint8Array(chunk.value) : new Uint8Array(0);
-            bridge(22, streamId, bytesToBase64(bytes), "0", "");
+            bridge(22, streamId, responseBytes(reader, chunk.value));
           }
         } finally {
           st.reader = null;
