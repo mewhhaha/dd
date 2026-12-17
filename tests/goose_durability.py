@@ -128,6 +128,39 @@ def check_outbox_rollback(elf, root, shard, get):
     print("PASS outbox trigger rollback, live schema changes and command replay after restart", flush=True)
 
 
+def check_kv_reads(elf, root, shard, get, scriptw_metrics):
+    def counts():
+        metrics = scriptw_metrics(proc)
+        return tuple(int(metrics["dd_scriptw_" + key]) for key in
+                     ("local_kv_reads", "kv_bridge_reads", "kv_selects", "kv_reply_bytes"))
+
+    with launch(elf, root) as (port, _, proc), closing(sqlite3.connect(root/shard)) as db:
+        # w.KV keys "56" and "key" share a shard. Only one can be the
+        # scheduler's most recent row. An empty value must survive a round trip.
+        assert get(port, "seed-alt") == b""
+        assert get(port, "read") == b"data"
+        assert counts() == (0, 2, 2, 4)
+        assert get(port, "alt") == b""
+        assert get(port, "read") == b"data"
+        assert counts() == (2, 4, 2, 4)
+        with db:
+            db.execute("UPDATE state_floor SET version=version+1 WHERE singleton=1")
+            db.execute("UPDATE worker_kv SET value=?,version=(SELECT version FROM state_floor) WHERE key='key'",
+                       (b"external",))
+        assert get(port, "read") == b"external"
+        assert get(port, "read") == b"external"
+        assert counts() == (3, 6, 3, 12)
+        assert get(port, "delete") == b"null"
+        assert get(port, "read") == b"null"
+        assert get(port, "put") == b"data"
+        assert get(port, "read") == b"data"
+        assert counts() == (4, 10, 6, 16)
+        get(port, "fail", 500)
+        assert get(port, "read") == b"data"
+        assert counts() == (4, 11, 6, 20)
+    print("PASS same-shard KV reuse, empty values, external writes, delete and retirement", flush=True)
+
+
 def check_memory_points(elf, root, shard, get, scriptw_metrics):
     def hits():
         metrics = scriptw_metrics(proc)
@@ -213,6 +246,7 @@ def check_durability(elf, get, scriptw_metrics):
                 deleted_version = version
         print("PASS IPv6 listeners, SIGKILL recovery, versions, multi-page Memory, concurrent updates and command replay", flush=True)
 
+        check_kv_reads(elf, snapshot(root, base/"kv"), wal.with_suffix(".db"), get, scriptw_metrics)
         shard = memory_wal.with_suffix(".db")
         check_memory_points(elf, snapshot(root, base/"points"), shard, get, scriptw_metrics)
         check_outbox_rollback(elf, snapshot(root, base/"trigger"), shard, get)

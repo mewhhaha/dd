@@ -5,7 +5,9 @@ import sqlite.host;
 import runtime.notify;
 
 struct StorageToken {
-    point_id: i64 = 0, // Process lanes can offer a cached value for scheduler validation.
+    // A process lane offers a KV shard generation or a Memory lookup ID.
+    cache_id: i64 = 0,
+    reuse: bool = false, // Only an explicit acknowledgement omits the value.
     observer: i64 = -1,
     version: i64 = -1,  // SQLite data_version sampled before the lookup
     expected: i64 = -1, // entity revision for read-only Memory snapshots
@@ -69,7 +71,7 @@ struct KvRows {
 fn remember_kv(rows: KvRows&, token: StorageToken, query: const u8[:],
     binding_len: i64, value: const u8[:]) {
     let size = query.len + value.len;
-    if token.observer < 0 || size > 16384 { return; }
+    if (token.observer < 0 && token.cache_id == 0) || size > 16384 { return; }
     if rows.count == 8 || rows.bytes.len + size > 16384 {
         rows.count = 0;
         rows.bytes.clear();
@@ -81,13 +83,20 @@ fn remember_kv(rows: KvRows&, token: StorageToken, query: const u8[:],
     rows.bytes.append(value);
 }
 
-fn read_local_kv(rows: const KvRows&, query: const u8[:], binding_len: i64, reply: u8[>..]&) -> bool {
+fn find_kv(rows: const KvRows&, query: const u8[:], binding_len: i64) -> i64 {
     for i in rows.count {
-        let row = rows.entries[rows.count - i - 1];
-        if row.binding_len != binding_len || rows.bytes[row.start..row.split] != query { continue; }
-        if sql_version(row.token.observer) != row.token.version { return false; }
-        reply.append(rows.bytes[row.split..row.end]);
-        return true;
+        let index = rows.count - i - 1;
+        let row = rows.entries[index];
+        if row.binding_len == binding_len && rows.bytes[row.start..row.split] == query { return index; }
     }
-    return false;
+    return -1;
+}
+
+fn read_local_kv(rows: const KvRows&, query: const u8[:], binding_len: i64, reply: u8[>..]&) -> bool {
+    let index = find_kv(rows,query,binding_len);
+    if index < 0 { return false; }
+    let row = rows.entries[index];
+    if row.token.observer < 0 || sql_version(row.token.observer) != row.token.version { return false; }
+    reply.append(rows.bytes[row.split..row.end]);
+    return true;
 }

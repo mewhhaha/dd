@@ -7,7 +7,7 @@ from pathlib import Path
 from plot_readme import chart
 
 LABELS = {"plain": "No storage", "hot": "KV · 32 B", "large": "KV · 8 KiB",
-          "alternating": "KV · two shards", "same-shard": "KV · one shard", "memory": "Memory · 32 B"}
+          "alternating": "KV pair · two shards", "same-shard": "KV pair · same shard", "memory": "Memory · 32 B"}
 
 
 def main():
@@ -21,14 +21,17 @@ def main():
     ref = args.reference
     if ref not in result["binaries"]:
         parser.error("Use storage.py --before to collect a second standalone build")
-    colors = {ref: "#FF623D", "goose": "#176BFF"}
+    target = "after" if ref == "before" else "goose"
+    colors = {ref: "#FF623D", target: "#176BFF"}
+    if target == "after":
+        data.update({k.replace("goose ", "after "): v for k, v in data.items() if k.startswith("goose ")})
     rows = [(label, data, case) for case, label in LABELS.items() if f"goose {case}" in data]
     args.out.mkdir(exist_ok=True, parents=True)
     for metric, title in [("p50_us", "Median HTTP latency"), ("p99_us", "p99 HTTP latency"),
                           ("cpu_us", "Server CPU per request")]:
         values = [data[f"{name} {case}"][metric] for _, _, case in rows for name in colors]
         scale = 10 ** math.floor(math.log10(max(values)/5))
-        step = math.ceil(max(values)/(5*scale))*scale
+        step = math.ceil(max(values)/(5*scale)*2)*scale/2
         chart(args.out / f"storage-{ref}-{metric}.svg", f"{title} (µs)", rows, metric, step, colors)
     for label, _, case in rows:
         a, b = data[f"{ref} {case}"], data[f"goose {case}"]

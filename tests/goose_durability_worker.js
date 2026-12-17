@@ -44,6 +44,8 @@ export default {
     if (path === "/pair") {
       return Response.json(await env.M.get("box").read(tx => [tx.get("count"), tx.get("other")]));
     }
+    if (path === "/seed-alt") await env.KV.put("56", "");
+    if (path === "/alt" || path === "/seed-alt") return new Response(String(await env.KV.get("56")));
     if (path === "/put") await env.KV.put("key", "data");
     if (path === "/delete") await env.KV.delete("key");
     return new Response(String(await env.KV.get("key")));

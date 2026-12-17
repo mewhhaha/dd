@@ -14,7 +14,7 @@ Public CI runs Goose AOT unit tests alongside native CI. The standalone server m
 
 Warm standalone workers now [reuse a Memory value](architecture.md#scriptw-result-reuse) after scheduler validation. On the `/point`, `/point`, `/follow` sequence, local reads increased from zero to four while total point hits stayed at four. The next read after an external SQLite commit observed the new value and counted no hit.
 
-With the launcher, E2E passes the first five groups and the Memory assertions. The next failure is `dd_scriptw_local_kv_reads` after 70 distinct `/fresh/` requests. All returned the expected value. The isolated `check_worker_runtime` passes the cache assertions and stops waiting for a local HTTP upstream connection.
+Warm workers can now reuse [several KV keys on one shard](../benchmarks/worker-http/README.md#storage-read-measurements). With the launcher, E2E passes the first six groups, including the 70 distinct `/fresh/` requests, an external SQLite write and subsequent KV mutations. The next failure is HTTP 500 with `Service binding unavailable` when `multi` calls its bound workers. The isolated `check_worker_runtime` passes the cache assertions and stops waiting for a local HTTP upstream connection.
 
 ## Baseline at DD `6edda03`
 
@@ -87,7 +87,8 @@ Effort estimates assume one engineer familiar with the providers. They describe 
 
 - [x] Match the cache counter sequence and serve compressed and identity requests from the same stored body. Check bypass, variants, restart and redeployment in the [standalone suite](../tests/goose_server.py).
 - [x] Count warm Memory value reuse once per hit. Check follow-up gets, lists, cancellation, worker retirement and invalidation by DD and stock SQLite in the [standalone suite](../tests/goose_durability.py).
-- [ ] Restore local KV reads on warm workers. Run the complete deployment, token, service binding, pure Wasm, WebSocket wake, streaming, compression, drain, timeout, readiness and restoration cases. Exercise replacement with suspended requests and more than eight hot worker identities. The current [staging code](../experiments/standalone/stage.py) can return 503 when reloading an evicted worker under load.
+- [x] Restore local KV reads on warm workers. Check alternating keys on one shard, empty values, external writes, deletes and worker retirement.
+- [ ] Run the complete deployment, token, service binding, pure Wasm, WebSocket wake, streaming, compression, drain, timeout, readiness and restoration cases. Exercise replacement with suspended requests and more than eight hot worker identities. The current [staging code](../experiments/standalone/stage.py) can return 503 when reloading an evicted worker under load.
 - [ ] Compare request, response, log, crypto and outbound size boundaries. The 64 MiB deploy budget coexists with a 512 KiB limit on ordinary request bodies and encoded calls, 60,000-byte transfer messages and 64 KiB crypto inputs. Stream or chunk large payloads and test cancellation and backpressure. Record any intentionally changed public limit before switching.
 - [ ] Resolve the outbound contract. Existing E2E expects local HTTP and redirect following. Standalone fetch requires configured HTTPS and rejects automatic redirects. Either implement the supported behavior with destination checks on every hop or explicitly revise the API and tests. Preserve hostname verification, DNS filtering, address pins and CA rotation.
 

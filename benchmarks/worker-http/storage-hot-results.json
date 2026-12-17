@@ -1,0 +1,162 @@
+{
+  "system": "Linux-7.3.8-1-cachyos-x86_64-with-glibc2.44",
+  "processor": "AMD Ryzen 7 7800X3D 8-Core Processor",
+  "requests": 1500,
+  "warmup": 50,
+  "rounds": 9,
+  "memo": true,
+  "worker_sha256": "1f8945cca22ba2590a2a1db22ec51ba7aae3757a787e7697dd84a356979a08d0",
+  "binaries": {
+    "native": "b63fd4824641d981b47d65424529f34e648c5b5163b6a34bbc054bc3a2247ccd",
+    "goose": "f147464dbd9a038c222fa548f39fff9d5bc1c9ff819045ec20230e0ce0c0548c",
+    "before": "bfdab26aa2c003b639fd2d4e08167a699370a0d10d04a28543f884e1885d259a"
+  },
+  "medians": {
+    "native plain": {"p50_us": 118.36, "p95_us": 176.44, "p99_us": 250.1, "cpu_us": 75.14, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+    "goose plain": {"p50_us": 158.97, "p95_us": 268.91, "p99_us": 1183.66, "cpu_us": 114.28, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+    "before plain": {"p50_us": 148.56, "p95_us": 232.45, "p99_us": 822.48, "cpu_us": 104.91, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+    "native hot": {"p50_us": 141.44, "p95_us": 221.83, "p99_us": 553.48, "cpu_us": 91.89, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+    "goose hot": {"p50_us": 187.25, "p95_us": 303.08, "p99_us": 1025.41, "cpu_us": 151.28, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+    "before hot": {"p50_us": 195.34, "p95_us": 324.89, "p99_us": 1185.7, "cpu_us": 158.96, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+    "native large": {"p50_us": 154.26, "p95_us": 223.37, "p99_us": 693.94, "cpu_us": 108.01, "kv_bridge_reads": 1, "kv_selects": 0, "kv_reply_bytes": 8192, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+    "goose large": {"p50_us": 193.65, "p95_us": 279.33, "p99_us": 631.24, "cpu_us": 163.5, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 8192, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+    "before large": {"p50_us": 207.23, "p95_us": 294.34, "p99_us": 741.59, "cpu_us": 170.36, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 12288000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+    "native alternating": {"p50_us": 133.24, "p95_us": 211.16, "p99_us": 451.94, "cpu_us": 85.74, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+    "goose alternating": {"p50_us": 187.48, "p95_us": 260.64, "p99_us": 548.15, "cpu_us": 154.96, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+    "before alternating": {"p50_us": 185.88, "p95_us": 288.8, "p99_us": 988.58, "cpu_us": 149.25, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+  },
+  "samples": {
+    "native plain": [
+      {"p50_us": 105.79, "p95_us": 164.37, "p99_us": 227.7, "cpu_us": 66.19, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 91.62, "p95_us": 156.91, "p99_us": 250.1, "cpu_us": 59.77, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 118.36, "p95_us": 176.44, "p99_us": 339.29, "cpu_us": 75.14, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 103.25, "p95_us": 157.01, "p99_us": 240.16, "cpu_us": 66.36, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 113.29, "p95_us": 169.37, "p99_us": 225.32, "cpu_us": 72.65, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 173.84, "p95_us": 1903.5, "p99_us": 6002.56, "cpu_us": 99.94, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 132.58, "p95_us": 196.49, "p99_us": 883.46, "cpu_us": 85.98, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 139.83, "p95_us": 334.95, "p99_us": 2358.08, "cpu_us": 91.16, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 132.5, "p95_us": 180.45, "p99_us": 235.55, "cpu_us": 83.05, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+    ],
+    "goose plain": [
+      {"p50_us": 115.22, "p95_us": 175.66, "p99_us": 226.21, "cpu_us": 81.91, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 114.34, "p95_us": 172.96, "p99_us": 248.43, "cpu_us": 80.83, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 138.55, "p95_us": 216.16, "p99_us": 631.38, "cpu_us": 97.17, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 140.5, "p95_us": 205.08, "p99_us": 323.96, "cpu_us": 99.14, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 158.97, "p95_us": 268.91, "p99_us": 2073.91, "cpu_us": 114.28, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 213.11, "p95_us": 1938.31, "p99_us": 4860.43, "cpu_us": 132.86, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 217.4, "p95_us": 2477.99, "p99_us": 4063.66, "cpu_us": 134.02, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 172.32, "p95_us": 457.63, "p99_us": 1790.24, "cpu_us": 120.61, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 166.28, "p95_us": 304.61, "p99_us": 1183.66, "cpu_us": 115.34, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+    ],
+    "before plain": [
+      {"p50_us": 116.07, "p95_us": 169.91, "p99_us": 243.77, "cpu_us": 83.49, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 115.96, "p95_us": 168.91, "p99_us": 237.91, "cpu_us": 81.47, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 128.2, "p95_us": 195.0, "p99_us": 352.99, "cpu_us": 91.99, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 148.56, "p95_us": 232.45, "p99_us": 931.38, "cpu_us": 104.91, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 152.41, "p95_us": 228.06, "p99_us": 572.26, "cpu_us": 106.09, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 139.55, "p95_us": 247.26, "p99_us": 1692.82, "cpu_us": 98.62, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 179.73, "p95_us": 922.67, "p99_us": 2652.12, "cpu_us": 122.55, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 176.08, "p95_us": 670.28, "p99_us": 2082.5, "cpu_us": 121.45, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 157.8, "p95_us": 237.95, "p99_us": 822.48, "cpu_us": 113.01, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+    ],
+    "native hot": [
+      {"p50_us": 116.28, "p95_us": 177.89, "p99_us": 287.93, "cpu_us": 75.54, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 150.99, "p95_us": 221.83, "p99_us": 553.48, "cpu_us": 104.62, "kv_bridge_reads": 1, "kv_selects": 0, "kv_reply_bytes": 32, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 120.3, "p95_us": 181.44, "p99_us": 250.18, "cpu_us": 77.05, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 139.62, "p95_us": 201.63, "p99_us": 384.03, "cpu_us": 91.89, "kv_bridge_reads": 1, "kv_selects": 0, "kv_reply_bytes": 32, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 141.44, "p95_us": 229.08, "p99_us": 1190.84, "cpu_us": 88.3, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 178.1, "p95_us": 681.77, "p99_us": 2241.19, "cpu_us": 115.33, "kv_bridge_reads": 1, "kv_selects": 0, "kv_reply_bytes": 32, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 162.87, "p95_us": 329.18, "p99_us": 1232.16, "cpu_us": 98.43, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 148.92, "p95_us": 240.37, "p99_us": 722.2, "cpu_us": 103.05, "kv_bridge_reads": 1, "kv_selects": 0, "kv_reply_bytes": 32, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 126.43, "p95_us": 183.31, "p99_us": 372.97, "cpu_us": 82.32, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+    ],
+    "goose hot": [
+      {"p50_us": 144.77, "p95_us": 208.29, "p99_us": 308.8, "cpu_us": 120.36, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 179.17, "p95_us": 3797.21, "p99_us": 5880.64, "cpu_us": 158.34, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 32, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 152.58, "p95_us": 303.08, "p99_us": 2678.03, "cpu_us": 126.61, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 184.68, "p95_us": 267.19, "p99_us": 1025.41, "cpu_us": 151.28, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 32, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 189.11, "p95_us": 268.63, "p99_us": 800.63, "cpu_us": 148.25, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 210.85, "p95_us": 324.5, "p99_us": 1150.14, "cpu_us": 174.93, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 32, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 217.79, "p95_us": 442.73, "p99_us": 1793.23, "cpu_us": 166.99, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 210.15, "p95_us": 290.98, "p99_us": 660.67, "cpu_us": 172.14, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 32, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 187.25, "p95_us": 308.35, "p99_us": 929.28, "cpu_us": 148.4, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+    ],
+    "before hot": [
+      {"p50_us": 141.46, "p95_us": 206.97, "p99_us": 275.06, "cpu_us": 116.69, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 264.53, "p95_us": 1205.19, "p99_us": 3097.08, "cpu_us": 192.29, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 168.83, "p95_us": 310.73, "p99_us": 687.04, "cpu_us": 135.79, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 184.25, "p95_us": 361.57, "p99_us": 3346.77, "cpu_us": 149.64, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 195.34, "p95_us": 276.59, "p99_us": 797.55, "cpu_us": 150.41, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 275.8, "p95_us": 1993.12, "p99_us": 4171.63, "cpu_us": 199.31, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 201.83, "p95_us": 340.13, "p99_us": 1185.7, "cpu_us": 158.96, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 204.01, "p95_us": 324.89, "p99_us": 1191.58, "cpu_us": 167.94, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 193.61, "p95_us": 283.92, "p99_us": 1089.21, "cpu_us": 159.42, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+    ],
+    "native large": [
+      {"p50_us": 103.74, "p95_us": 162.45, "p99_us": 218.79, "cpu_us": 79.77, "kv_bridge_reads": 1, "kv_selects": 0, "kv_reply_bytes": 8192, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 122.65, "p95_us": 183.95, "p99_us": 274.77, "cpu_us": 83.5, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 111.46, "p95_us": 187.17, "p99_us": 275.17, "cpu_us": 85.39, "kv_bridge_reads": 1, "kv_selects": 0, "kv_reply_bytes": 8192, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 160.46, "p95_us": 252.03, "p99_us": 857.23, "cpu_us": 105.32, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 162.5, "p95_us": 255.32, "p99_us": 964.33, "cpu_us": 116.68, "kv_bridge_reads": 1, "kv_selects": 0, "kv_reply_bytes": 8192, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 181.59, "p95_us": 351.7, "p99_us": 1311.65, "cpu_us": 119.37, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 156.36, "p95_us": 223.37, "p99_us": 693.94, "cpu_us": 112.92, "kv_bridge_reads": 1, "kv_selects": 0, "kv_reply_bytes": 8192, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 151.83, "p95_us": 211.13, "p99_us": 652.15, "cpu_us": 108.01, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 154.26, "p95_us": 870.0, "p99_us": 1966.27, "cpu_us": 110.51, "kv_bridge_reads": 1, "kv_selects": 0, "kv_reply_bytes": 8192, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+    ],
+    "goose large": [
+      {"p50_us": 156.67, "p95_us": 231.86, "p99_us": 425.18, "cpu_us": 134.92, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 8192, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 214.0, "p95_us": 306.04, "p99_us": 920.11, "cpu_us": 172.53, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 163.36, "p95_us": 261.18, "p99_us": 626.88, "cpu_us": 143.01, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 8192, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 193.41, "p95_us": 273.96, "p99_us": 554.5, "cpu_us": 159.26, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 193.65, "p95_us": 328.49, "p99_us": 2072.41, "cpu_us": 163.5, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 8192, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 244.45, "p95_us": 508.22, "p99_us": 1400.38, "cpu_us": 193.99, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 211.89, "p95_us": 279.33, "p99_us": 693.34, "cpu_us": 186.67, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 8192, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 221.18, "p95_us": 303.97, "p99_us": 631.24, "cpu_us": 183.61, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 182.49, "p95_us": 257.42, "p99_us": 441.49, "cpu_us": 149.38, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 8192, "local_kv_reads": 1499, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+    ],
+    "before large": [
+      {"p50_us": 170.78, "p95_us": 240.38, "p99_us": 380.47, "cpu_us": 149.91, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 12288000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 193.06, "p95_us": 283.32, "p99_us": 741.59, "cpu_us": 158.15, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 12288000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 192.39, "p95_us": 291.33, "p99_us": 970.51, "cpu_us": 165.12, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 12288000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 205.65, "p95_us": 305.14, "p99_us": 1857.1, "cpu_us": 166.99, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 12288000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 207.23, "p95_us": 298.76, "p99_us": 646.4, "cpu_us": 170.36, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 12288000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 224.32, "p95_us": 320.7, "p99_us": 1025.51, "cpu_us": 187.48, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 12288000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 217.44, "p95_us": 285.77, "p99_us": 530.94, "cpu_us": 189.41, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 12288000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 230.02, "p95_us": 309.53, "p99_us": 987.23, "cpu_us": 188.21, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 12288000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 209.57, "p95_us": 294.34, "p99_us": 638.93, "cpu_us": 174.55, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 12288000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+    ],
+    "native alternating": [
+      {"p50_us": 107.9, "p95_us": 155.16, "p99_us": 203.57, "cpu_us": 67.1, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 111.93, "p95_us": 163.33, "p99_us": 232.07, "cpu_us": 73.74, "kv_bridge_reads": 2, "kv_selects": 0, "kv_reply_bytes": 64, "local_kv_reads": 1498, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 125.65, "p95_us": 229.9, "p99_us": 2529.45, "cpu_us": 80.97, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 140.16, "p95_us": 240.49, "p99_us": 2082.57, "cpu_us": 90.6, "kv_bridge_reads": 2, "kv_selects": 0, "kv_reply_bytes": 64, "local_kv_reads": 1498, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 137.83, "p95_us": 210.46, "p99_us": 451.94, "cpu_us": 85.31, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 138.89, "p95_us": 211.16, "p99_us": 383.23, "cpu_us": 95.37, "kv_bridge_reads": 2, "kv_selects": 0, "kv_reply_bytes": 64, "local_kv_reads": 1498, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 133.24, "p95_us": 189.64, "p99_us": 277.22, "cpu_us": 87.77, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 142.26, "p95_us": 300.55, "p99_us": 1437.29, "cpu_us": 100.04, "kv_bridge_reads": 2, "kv_selects": 0, "kv_reply_bytes": 64, "local_kv_reads": 1498, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 131.15, "p95_us": 220.54, "p99_us": 996.49, "cpu_us": 85.74, "kv_bridge_reads": 0, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+    ],
+    "goose alternating": [
+      {"p50_us": 134.51, "p95_us": 195.89, "p99_us": 269.41, "cpu_us": 115.88, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 145.19, "p95_us": 215.28, "p99_us": 339.07, "cpu_us": 121.12, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 64, "local_kv_reads": 1498, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 174.45, "p95_us": 246.57, "p99_us": 367.85, "cpu_us": 138.57, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 191.12, "p95_us": 281.46, "p99_us": 810.59, "cpu_us": 155.44, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 64, "local_kv_reads": 1498, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 194.17, "p95_us": 275.67, "p99_us": 587.67, "cpu_us": 154.96, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 184.68, "p95_us": 249.32, "p99_us": 373.26, "cpu_us": 161.77, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 64, "local_kv_reads": 1498, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 202.35, "p95_us": 303.87, "p99_us": 892.17, "cpu_us": 161.25, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 192.37, "p95_us": 260.64, "p99_us": 548.15, "cpu_us": 164.21, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 64, "local_kv_reads": 1498, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 187.48, "p95_us": 301.98, "p99_us": 1052.01, "cpu_us": 148.96, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 0, "local_kv_reads": 1500, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+    ],
+    "before alternating": [
+      {"p50_us": 149.39, "p95_us": 212.94, "p99_us": 277.89, "cpu_us": 120.82, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 158.24, "p95_us": 214.75, "p99_us": 302.92, "cpu_us": 130.55, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 153.39, "p95_us": 219.68, "p99_us": 306.85, "cpu_us": 120.57, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 185.88, "p95_us": 288.8, "p99_us": 959.47, "cpu_us": 149.25, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 183.52, "p95_us": 314.13, "p99_us": 988.58, "cpu_us": 144.81, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 202.17, "p95_us": 293.49, "p99_us": 1105.96, "cpu_us": 166.34, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 207.71, "p95_us": 459.3, "p99_us": 1878.32, "cpu_us": 163.04, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 192.75, "p95_us": 288.7, "p99_us": 997.15, "cpu_us": 164.16, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0},
+      {"p50_us": 201.36, "p95_us": 398.77, "p99_us": 1442.96, "cpu_us": 159.17, "kv_bridge_reads": 1500, "kv_selects": 0, "kv_reply_bytes": 48000, "local_kv_reads": 0, "local_memory_reads": 0, "memory_point_hits": 0, "reused_results": 0}
+    ]
+  }
+}

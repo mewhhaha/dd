@@ -40,6 +40,7 @@ struct MemoryPoint {
 }
 
 struct HotRow {
+    generation: i64 = 0,
     worker: i64 = -1,
     version: i64 = -1,
     external_version: i64 = -1,
@@ -83,26 +84,41 @@ fn memo_version(shard: i64) -> i64 {
 
 // A different HTTP input still executes JavaScript. If the worker asks
 // for the same row, avoid a second trip through the blocking task pool.
-fn memo_row(job: FetchJob&, binding: const u8[:], key: const u8[:]) -> bool {
+fn memo_row(slot: i64, job: FetchJob&, binding: const u8[:], key: const u8[:]) -> bool {
     if !g_memo.enabled { return false; }
     let row = g_memo.rows[job.shard];
     if row.worker != job.worker || row.version != g_storage.shard_versions[job.shard] ||
-        row.binding_len != binding.len || row.key_end != binding.len + key.len ||
         g_fetch.busy[job.shard] || next_waiter(job.shard) >= 0 { return false; }
+    // A process lane already matched the full binding and key in its own
+    // arena. The scheduler's most recent row may be another key on this shard.
+    let reuse = job.offered_id > 0 && job.offered_id == row.generation;
+    if !reuse && (row.binding_len != binding.len || row.key_end != binding.len + key.len) { return false; }
     job.external_version = memo_version(job.shard);
     if row.external_version != job.external_version { return false; }
     let bytes = pool_slot_slice(g_results, MEMO_COUNT + job.shard);
-    return bytes[..row.binding_len] == binding && bytes[row.binding_len..row.key_end] == key;
+    if !reuse && (bytes[..row.binding_len] != binding || bytes[row.binding_len..row.key_end] != key) { return false; }
+    job.read_version = row.version;
+    g_fetch.jobs[slot] = job;
+    if reuse { submit_kv_read(slot, "", row.generation, true); }
+    else { submit_kv_read(slot, bytes[row.key_end..], row.generation, false); }
+    return true;
 }
 
-fn memo_save_row(job: FetchJob, data: const u8[:], value: const u8[:]) {
-    if !g_memo.enabled || job.external_version < 0 || data.len + value.len > MEMO_OUTPUT { return; }
+fn memo_save_row(job: FetchJob, data: const u8[:], value: const u8[:]) -> i64 {
+    if !g_memo.enabled || job.external_version < 0 || data.len + value.len > MEMO_OUTPUT { return 0; }
+    // Keep an opaque generation only while the same worker, local floor and
+    // SQLite observation apply. No observer or database ID leaves this process.
+    let old = g_memo.rows[job.shard];
+    let version = g_storage.shard_versions[job.shard];
+    let generation = if old.worker == job.worker && old.version == version &&
+        old.external_version == job.external_version { old.generation } else { job.order };
     let i = MEMO_COUNT + job.shard;
     pool_slot_consume(g_results, i, g_results.slots[i].len);
     pool_slot_append(g_results, i, data);
     pool_slot_append(g_results, i, value);
-    g_memo.rows[job.shard] = HotRow { worker: job.worker, version: g_storage.shard_versions[job.shard], external_version: job.external_version,
-        binding_len: job.binding_len, key_end: job.key_end };
+    g_memo.rows[job.shard] = HotRow { generation: generation, worker: job.worker, version: version,
+        external_version: job.external_version, binding_len: job.binding_len, key_end: job.key_end };
+    return generation;
 }
 
 // Called only for the next eligible operation on an idle shard. A hit
@@ -122,11 +138,11 @@ fn memo_memory_point(slot: i64, job: FetchJob, query: const u8[:]) -> bool {
             g_pending.slots[slot].len = job.key_end;
             // Only a validated match can resume without sending the value.
             // That lane reports the hit when it actually uses its copy.
-            if row.point_id > 0 && job.offered_point == row.point_id {
-                submit_fetch_reply(slot, 0, "", 0, row.point_id);
+            if row.point_id > 0 && job.offered_id == row.point_id {
+                submit_fetch_reply(slot, 0, "", 0, row.point_id, true);
             } else {
                 g_memo.point_hits += 1;
-                submit_fetch_reply(slot, 0, data[row.query_len..], 0, row.point_id);
+                submit_fetch_reply(slot, 0, data[row.query_len..], 0, row.point_id, false);
             }
             return true;
         }

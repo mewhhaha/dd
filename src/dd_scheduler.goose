@@ -28,7 +28,7 @@ const FETCH_ENCODING: i64 = 6;
 const FETCH_OUTBOUND: i64 = 7;
 
 struct FetchJob {
-    offered_point: i64 = 0,
+    offered_id: i64 = 0,
     wake_id: i64 = 0,
     worker: i64 = -1,
     conn: i64 = -1,
@@ -221,13 +221,17 @@ fn end_memory(slot: i64) {
 }
 
 fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
-    submit_fetch_reply(slot, module_key, input, status, 0);
+    submit_fetch_reply(slot, module_key, input, status, 0, false);
 }
 
-fn submit_fetch_reply(slot: i64, module_key: i64, input: const u8[:], status: i64, point_id: i64) {
+fn submit_kv_read(slot: i64, input: const u8[:], generation: i64, reuse: bool) {
+    g_fetch.kv_reply_bytes += input.len;
+    submit_fetch_reply(slot, 0, input, 0, generation, reuse);
+}
+
+fn submit_fetch_reply(slot: i64, module_key: i64, input: const u8[:], status: i64, cache_id: i64, reuse: bool) {
     g_fetch.jobs[slot].state = FETCH_RUNNING;
     let job = g_fetch.jobs[slot];
-    if module_key == 0 && job.op == 1 && status == 0 { g_fetch.kv_reply_bytes += input.len; }
     // A queued write releases its place on completion or cancellation,
     // before its continuation can issue another operation.
     if job.write_db >= 0 {
@@ -244,7 +248,8 @@ fn submit_fetch_reply(slot: i64, module_key: i64, input: const u8[:], status: i6
         g_srv.script_idle_ms > 0 && !g_storage.memory_mode {
         token.observer = sql_observer(g_storage.shard_dbs[job.shard]);
         token.version = job.external_version;
-        token.point_id = point_id;
+        token.cache_id = cache_id;
+        token.reuse = reuse;
     }
     var rc = dd_scriptw_submit(slot, module_key, input, status, job.deadline, g_srv.script_idle_ms > 0, token);
     if rc == SCRIPTW_COLD {
@@ -488,19 +493,15 @@ fn handle_bridge(slot: i64, op: i64, transfer: StorageToken, a: const u8[:], b: 
     job.shard = state_shard_index(g_rt.str_buf[w.name_off..w.name_off + w.name_len], a, b);
     g_fetch.sequence += 1;
     job.order = g_fetch.sequence;
-    job.offered_point = transfer.point_id;
+    job.offered_id = transfer.cache_id;
     job.op = op;
     job.same_read = false;
     job.external_version = -1;
     job.binding_len = a.len;
     job.key_end = a.len + b.len;
-    if op == 1 { g_fetch.kv_bridge_reads += 1; }
-    if op == 1 && memo_row(job, a, b) {
-        job.read_version = g_storage.shard_versions[job.shard];
-        g_fetch.jobs[slot] = job;
-        let row = pool_slot_slice(g_results, MEMO_COUNT + job.shard);
-        submit_fetch(slot, 0, row[job.key_end..], 0);
-        return;
+    if op == 1 {
+        g_fetch.kv_bridge_reads += 1;
+        if memo_row(slot, job, a, b) { return; }
     }
     // Register before making the job visible or dropping a lane pin.
     // Keep it registered across all operations until release or failure.
@@ -702,7 +703,7 @@ fn finish_memory(slot: i64, ok: bool, data: const u8[:], expected: i64) {
     let size = g_pending.slots[slot].len;
     if version < 0 { pool_slot_consume(g_pending, slot, size); }
     else { g_pending.slots[slot].len = g_fetch.jobs[slot].key_end; }
-    if ok { submit_fetch_reply(slot, 0, reply[..], 0, point_id); }
+    if ok { submit_fetch_reply(slot, 0, reply[..], 0, point_id, false); }
     else { submit_fetch(slot, 0, "", -3); }
 }
 
@@ -770,6 +771,7 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
     }
     var found = false;
     var encoded: u8[>..] = [];
+    var generation: i64 = 0;
     for i in count {
         let slot = slots[i];
         let job = g_fetch.jobs[slot];
@@ -778,13 +780,13 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
             if found {
                 encoded.clear();
                 kv_reply(sql_cell_bytes(res, 0, 0), sql_cell_bytes(res, 0, 1), encoded);
-                memo_save_row(job, pool_slot_slice(g_pending, slot), encoded[..]);
+                generation = memo_save_row(job, pool_slot_slice(g_pending, slot), encoded[..]);
             }
         }
         pool_slot_consume(g_pending, slot, g_pending.slots[slot].len);
         if found {
             g_fetch.jobs[slots[i]].read_version = g_storage.shard_versions[shard];
-            submit_fetch(slots[i], 0, encoded[..], 0);
+            submit_kv_read(slot, encoded[..], generation, false);
         } else {
             g_fetch.jobs[slots[i]].can_memoize = false;
             submit_fetch(slots[i], 0, "", -2);

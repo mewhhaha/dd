@@ -38,6 +38,18 @@ Each round rotates server order. The JSON includes executable hashes, run settin
 
 Counter deltas are totals per measured batch. `dd_scriptw_kv_bridge_reads` counts authorized KV gets sent to the scheduler. `dd_scriptw_kv_selects` counts SQL selects added to read batches after combining duplicate gets. `dd_scriptw_kv_reply_bytes` counts encoded value bytes returned by the scheduler, excluding queue headers. `dd_scriptw_local_kv_reads` counts reads served from a lane's own value. A local read can still require scheduler validation, so bridge and local counts can overlap.
 
+#### KV results on standalone Goose
+
+The [six-round comparison](storage-results.json) used 1,000 checked requests per case per round on a Ryzen 7 7800X3D. Both standalone builds used `-O2`. The [instrumented baseline](https://github.com/mewhhaha/dd/commit/3a64bf3c97b4cd3f97619d02c8b17b2c377dd4d6) kept only the most recent KV row per shard. Alternating keys on that shard forced 6,000 selects. The new worker cache served all 6,000 reads locally, with no selects. Median latency fell from 600 to 148 µs and server CPU from 564 to 125 µs per request. Native DD took 104 µs at the median.
+
+![Median HTTP latency before and after enabling standalone KV reuse](charts/storage-before-p50_us.svg)
+
+The median of the six same-shard p99s fell from 950 to 324 µs. Single-key results were mixed. Median latency rose 9% for 32 B and 5% for 8 KiB in this run. In a [nine-round follow-up](storage-hot-results.json) with 1,500 requests per case, it fell 4% and 7% respectively. The no-storage control also varied. These runs show no consistent single-key latency gain, even though the 8 KiB case avoided sending 46.9 MiB of values back to workers in the first run.
+
+![HTTP p99 latency before and after enabling standalone KV reuse](charts/storage-before-p99_us.svg)
+
+The standalone scheduler still validates each hit. Removing that round trip would require sharing reservation and invalidation state safely across processes, including updates from other SQLite writers. The [native comparison](charts/storage-native-p50_us.svg) shows the remaining gap. Use `--rounds 6 --requests 1000` for the first workload and `--rounds 9 --requests 1500 --cases plain hot large alternating` for the follow-up.
+
 ### Optional Goose compression
 
 The [paired compression run](codecs-results.json) compared the regular server with [the Goose encoder](../../experiments/dd_encoder.goose) on Linux x86-64. Both served the same 64 KiB of HTML as a cacheable response and as eight 8 KiB chunks. Each pair alternated request order for 50 warm requests per server after four warmups. With Scriptw cedfd15, wtime 906075a and goose-codecs 96d14e9, the Goose server used 14–57% more CPU across these eight cases. CPU time covers all server threads. The client verified every byte with independent decoders and checked 32 more tagged streams per server with eight concurrent clients.

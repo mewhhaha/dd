@@ -157,7 +157,7 @@ def install(work, src, tree, provider, deps, opt):
     dest = tree/"src/guest"
     live_registered.install_workers(dest,src)
     limits(tree)
-    memory_points(tree)
+    storage_replies(tree)
     digest = hashlib.sha256(opt.encode())
     for tool in (goosew, bootstrap):
         digest.update(hashlib.sha256(tool.read_bytes()).digest())
@@ -169,24 +169,33 @@ def install(work, src, tree, provider, deps, opt):
         f.write(f'\nconst BUILD_ID: const u8[:] = "{digest.hexdigest()}";\n')
 
 
-def memory_points(tree):
+def storage_replies(tree):
     # Process lanes cannot use the supervisor's SQLite handles. Exchange an
     # opaque row identity on the same ordered bridge as the read itself.
     path = tree/"src/scriptw/host.goose"
     code = replace(path.read_text(), "    scheduled_read: bool = false,", """    scheduled_read: bool = false,
+    kv: KvRows = KvRows {},
+    kv_index: i64 = -1,
+    kv_binding: i64 = 0,
+    kv_query: u8[>..] = [],
     point_id: i64 = 0,
     point_data: u8[>..] = [],""")
     code = replace(code, "                io.waiting = true;", """                io.waiting = true;
-                if memory && buf[ends[1]] == 'p' { transfer.point_id = io.point_id; }""")
+                if op == 1 { offer_kv(io,buf[..ends[1]],ends[0],transfer); }
+                if memory && buf[ends[1]] == 'p' { transfer.cache_id = io.point_id; }""")
     code = replace(code, "StorageToken { expected: token.expected, .. }",
-                   "StorageToken { point_id: token.point_id, expected: token.expected, .. }")
+                   "StorageToken { cache_id: token.cache_id, reuse: token.reuse, expected: token.expected, .. }")
     code = replace(code, "fn retire_native(io: ScriptIO&) {", """fn retire_native(io: ScriptIO&) {
+    io.kv.count = 0;
+    io.kv.bytes.clear();
+    io.kv_query.clear();
+    io.kv_index = -1;
     io.point_id = 0;
     io.point_data.clear();""")
     code = replace(code, """            io.reply.append(task.data);
             let status = if task.status == 0 { task.data.len } else { task.status };""",
                    "            let status = resume_reply(io,task);")
-    path.write_text(code + "\n" + (HERE/"memory_point.goose").read_text())
+    path.write_text(code + "\n" + (HERE/"storage_reply.goose").read_text())
 
 
 def limits(tree):
