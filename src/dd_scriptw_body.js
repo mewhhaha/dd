@@ -33,6 +33,53 @@
   }
   G.TextEncoder = TextEncoder;
 
+  G.__dd_installPlatform(G, { utf8Decode: G.__dd_utf8 }, value => new TextEncoder().encode(value));
+  delete G.__dd_installPlatform;
+
+  Headers.prototype.entries = function () {
+    return this.pairs.map(pair => pair.slice())[Symbol.iterator]();
+  };
+  Headers.prototype[Symbol.iterator] = Headers.prototype.entries;
+  Headers.prototype.keys = function () { return this.pairs.map(pair => pair[0])[Symbol.iterator](); };
+  Headers.prototype.values = function () { return this.pairs.map(pair => pair[1])[Symbol.iterator](); };
+  Headers.prototype.getSetCookie = function () {
+    return this.pairs.filter(pair => pair[0] === "set-cookie").map(pair => pair[1]);
+  };
+  Headers.prototype.forEach = function (callback, receiver) {
+    for (const [key, value] of this.pairs) callback.call(receiver, value, key, this);
+  };
+
+  function cloneBody(message) {
+    if (message.bodyUsed) throw new TypeError("Body has already been consumed");
+    if (!(message.body instanceof ReadableStream)) return message.body;
+    const [original, copy] = message.body.tee();
+    message.body = original;
+    return copy;
+  }
+  // Incoming requests and constructed requests use the same Wasm prototype.
+  const NativeRequest = G.Request;
+  function Request(input, init = {}) {
+    if (!new.target) throw new TypeError("Request requires new");
+    const from = input instanceof NativeRequest ? input : undefined;
+    if (from && from.bodyUsed && init?.body == null) throw new TypeError("Body has already been consumed");
+    const result = new NativeRequest(from ? from.url : input, {
+      method: init?.method ?? from?.method,
+      headers: init?.headers ?? from?.headers,
+      body: init?.body ?? from?.body,
+    });
+    result._signal = init?.signal ?? from?.signal;
+    return result;
+  }
+  Request.prototype = NativeRequest.prototype;
+  Object.defineProperty(Request.prototype, "constructor", { value: Request, configurable: true, writable: true });
+  Object.defineProperty(Request.prototype, "signal", {
+    configurable: true,
+    get() { return this._signal ??= new AbortSignal(); },
+  });
+  Request.prototype.clone = function () { return new Request(this, { body: cloneBody(this) }); };
+  G.Request = Request;
+  Response.prototype.clone = function () { return new Response(cloneBody(this), this); };
+
   class FormData {
     constructor() { this._fields = new URLSearchParams(); }
     append(name, value) { this._fields.append(name, value); }

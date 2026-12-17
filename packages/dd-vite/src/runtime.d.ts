@@ -1,11 +1,14 @@
-import type { DdDeployConfig, DdInspectorEvent, DdRuntimeCommandResult, DdRuntimeDeployResult, DdRuntimeOptions, DdRuntimeStatsResult, DdWorkerBundleOptions, DdWorkerConsoleEvent } from "./types.js";
+import type { DdDeployConfig, DdServerModuleKind, DdInspectorEvent, DdRuntimeCommandResult, DdRuntimeDeployResult, DdRuntimeOptions, DdRuntimeStatsResult, DdWorkerBundleOptions, DdWorkerConsoleEvent } from "./types.js";
 
 export type * from "./types.js";
 
 export class DdRuntimeClient {
   constructor(options?: DdRuntimeOptions);
   readonly generation: number;
-  deploy(name: string, source: string, config?: DdDeployConfig): Promise<DdRuntimeDeployResult>;
+  deploy(
+    name: string, source: string, config?: DdDeployConfig,
+    serverModules?: readonly { type: DdServerModuleKind; path: string; content_base64: string }[],
+  ): Promise<DdRuntimeDeployResult>;
   workerUrl(name: string): string;
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
   fetch(name: string, input: RequestInfo | URL, init?: RequestInit): Promise<Response>;

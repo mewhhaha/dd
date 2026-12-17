@@ -6,9 +6,10 @@
 +import adapter;
  import ast;
  import generator;
-@@ -2003,4 +2004,5 @@
+@@ -2003,4 +2004,6 @@
      }
 
++    rt.g_dd_context = wm_add_global_i64(wm, true, JS_UNDEF);
 +    dd_imports(wm, rt);
      // 3. Register JS exception tag.
      rt.tag_js_exn = wm_add_tag(wm, rt.ty_exn_tag);
@@ -21,10 +22,14 @@
 
 --- a/lower.goose
 +++ b/lower.goose
-@@ -3263,9 +3263,10 @@
+@@ -3263,9 +3263,14 @@
      if s.kind == STMT_EXPORT_DEFAULT {
          if (s.flags & SF_EXPORT_STMT) != 0 {
 -            low_stmt(lc, m, a, r, ir, ctx, s.a);
++            if a.units.len > 0 {
++                low_stmt(lc, m, a, r, ir, ctx, s.a);
++                return;
++            }
 +            // dd accepts the synthetic const binding for a default expression.
 +            low_expr(lc, m, a, r, ir, ctx, a.var_decls[a.stmts[s.a].a].init);
          } else {
@@ -72,6 +77,16 @@
 +    web_dispatch(b, rt);
      foreign_dispatch(b, wm, rt, m);
      if rt.extended_globals {
+@@ -2276,7 +2276,8 @@
+     w_else(b); w_local_get(b, 10); w_i32_load(b, 28); w_end(b);
+     w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
+-    w_i32_const(b, 2); w_call(b, rt.fn_new_arr);
++    w_i32_const(b, 3); w_call(b, rt.fn_new_arr);
+     w_local_get(b, 17); w_call(b, rt.fn_arr_push);
+     w_local_get(b, 1); w_call(b, rt.fn_arr_push);
++    w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
+     w_call(b, rt.fn_arr_push); w_drop(b);
+     w_local_get(b, 15); w_return(b);
 --- a/rt_calendar.goose
 +++ b/rt_calendar.goose
 @@ -358,5 +358,5 @@
@@ -83,9 +98,10 @@
      emit_pingqi(wm, rt);
 --- a/rt_layout.goose
 +++ b/rt_layout.goose
-@@ -984,4 +984,8 @@
+@@ -984,4 +984,9 @@
 
      // Tag.
++    g_dd_context: i64 = -1,
 +    tag_dd_bridge: i64 = -1,
 +    imp_dd_bridge_read: i64 = -1,
 +    fn_web: i64 = -1,
@@ -166,3 +182,139 @@
 +
  fn wm_emit(wm: const WasmModule&, out: u8[>..]&) {
      // Magic + version 1.
+--- a/modules.goose
++++ b/modules.goose
+@@ -2,5 +2,5 @@
+ // atom and syntax arenas, but has a separate strict lexical environment.
+ import std;
+-import os;
++import manifest;
+ import json;
+ import model;
+@@ -194,5 +194,5 @@
+ }
+
+-fn module_collect(m: Model&, a: Ast&, owner: i64, expr_start: i64) {
++fn module_collect(m: Model&, a: Ast&, owner: i64, expr_start: i64, files: const WorkerManifest&) {
+     let unit = a.units[owner];
+     for i in unit.count {
+@@ -253,4 +253,11 @@
+         }
+     }
++    if computed_js && unit.path >= 0 {
++        // Runtime-computed imports can select only declared private files.
++        for f in files.files {
++            let spec = relative_spec(m, unit.path, f.path);
++            let _target = module_request(m, a, owner, spec, f.format_id);
++        }
++    }
+     if computed {
+         // A computed specifier may originate in a getter, parameter or
+@@ -302,5 +309,5 @@
+ }
+
+-fn discover_modules(m: Model&, a: Ast&, source_name: const u8[:]) {
++fn discover_modules(m: Model&, a: Ast&, source_name: const u8[:], files: const WorkerManifest&) {
+     var needed = a.is_module || a.entry_unit > 0;
+     if !needed {
+@@ -320,10 +327,10 @@
+         a.funcs.push(FuncNode { body_stmt: body, flags: FN_STRICT, source_end: m.src.len });
+         a.units.push(ModuleUnit { has_await: a.entry_await, path: entry, first: a.root_start, count: a.root_len, fid: a.funcs.len });
+-        module_collect(m, a, 1, 0);
++        module_collect(m, a, 1, 0, files);
+         owner = 2;
+     } else {
+         a.units.push(ModuleUnit { path: if a.entry_unit == 0 { entry } else { -1 }, first: a.root_start, count: a.root_len });
+         if a.entry_unit > 0 { a.units.push(ModuleUnit { path: entry }); }
+-        module_collect(m, a, 0, 0);
++        module_collect(m, a, 0, 0, files);
+     }
+     if m.has_error { return; }
+@@ -334,5 +341,7 @@
+         let virtual_source = fmt == MODULE_SOURCE && path >= 0 && path == a.binary_source;
+         let host = fmt == MODULE_JS && module_builtin(m, path);
+-        if path < 0 || (!host && !virtual_source && !read_file(model_atom_bytes(m, path), source)) {
++        if owner == a.entry_unit {
++            source.append("import handler from './worker.js'; globalThis.__dd_handler = handler;");
++        } else if path < 0 || (!host && !virtual_source && !manifest_read(files, path, fmt, source)) {
+             a.units[owner].failure = 5;
+             owner += 1;
+@@ -373,5 +382,5 @@
+             a.units[owner].count = a.root_len;
+             a.is_module = module;
+-            module_collect(m, a, owner, first);
++            module_collect(m, a, owner, first, files);
+         }
+         if m.has_error {
+--- a/rt_extra.goose
++++ b/rt_extra.goose
+@@ -1884,8 +1884,9 @@
+                 w_if(b, WT_VOID);
+                     w_global_get(b, rt.g_microtasks); w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
+-                    w_i32_const(b, 3); w_call(b, rt.fn_new_arr);
++                    w_i32_const(b, 4); w_call(b, rt.fn_new_arr);
+                     w_local_get(b, 0); w_call(b, rt.fn_arr_push);
+                     w_local_get(b, 1); w_call(b, rt.fn_arr_push);
+                     w_local_get(b, 7); w_call(b, rt.fn_arr_push);
++                    w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
+                     w_call(b, rt.fn_arr_push); w_drop(b);
+                     w_local_get(b, 0); w_return(b);
+@@ -1942,8 +1943,9 @@
+         w_else(b); w_local_get(b, 4); w_i32_load(b, 28); w_end(b);
+         w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
+-        w_i32_const(b, 5); w_call(b, rt.fn_new_arr);
++        w_i32_const(b, 6); w_call(b, rt.fn_new_arr);
+         for k in 3 { w_local_get(b, k); w_call(b, rt.fn_arr_push); }
+         w_local_get(b, 5); w_call(b, rt.fn_arr_push);
+         w_local_get(b, 3); w_i64_extend_i32_u(b); w_call(b, rt.fn_arr_push);
++        w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
+         w_call(b, rt.fn_arr_push); w_drop(b);
+         w_local_get(b, 5);
+@@ -1957,4 +1959,6 @@
+         w_global_get(b, rt.g_microtasks); w_local_tee(b, 0); w_i32_eqz(b);
+         w_if(b, WT_VOID); w_return(b); w_end(b);
++        // Preserve the caller's context across a re-entrant drain.
++        w_global_get(b, rt.g_dd_context); w_local_set(b, 17);
+         w_block(b, WT_VOID);
+         w_loop(b, WT_VOID);
+@@ -1985,6 +1989,11 @@
+             w_local_get(b, 2); w_i32_load(b, 32); w_i64_load(b, 0); w_local_set(b, 11);
+             w_local_get(b, 2); w_i32_load(b, 32); w_i64_load(b, 8); w_local_set(b, 12);
+-            // Internal await reaction [promise, async generator].
+-            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 2); w_i32_eq(b);
++            // The final element of every reaction captures the context at
++            // registration, even when a different task resolves its promise.
++            w_local_get(b, 2); w_i32_load(b, 32);
++            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 1); w_i32_sub(b);
++            w_i32_const(b, 3); w_i32_shl(b); w_i32_add(b); w_i64_load(b, 0); w_global_set(b, rt.g_dd_context);
++            // Internal await reaction [promise, async generator, context].
++            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 3); w_i32_eq(b);
+             w_if(b, WT_VOID);
+                 w_global_get(b, rt.g_arg_sp); w_local_tee(b, 6); w_local_get(b, 11); w_i64_store(b, 0);
+@@ -1997,5 +2006,5 @@
+             // Thenable job [target, receiver, then]. The record holds
+             // both arguments needed to create fresh resolving functions.
+-            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 3); w_i32_eq(b);
++            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 4); w_i32_eq(b);
+             w_if(b, WT_VOID);
+                 w_i32_const(b, BI_PROMISE_THENABLE); w_local_get(b, 11);
+@@ -2052,9 +2061,10 @@
+                                 w_else(b); w_local_get(b, 7); w_i32_load(b, 28); w_end(b);
+                                 w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
+-                                w_i32_const(b, 5); w_call(b, rt.fn_new_arr);
++                                w_i32_const(b, 6); w_call(b, rt.fn_new_arr);
+                                 w_local_get(b, 15); w_call(b, rt.fn_arr_push);
+                                 for j in 2 { w_i64_const(b, JS_UNDEF); w_call(b, rt.fn_arr_push); }
+                                 w_local_get(b, 14); w_call(b, rt.fn_arr_push);
+                                 w_i64_const(b, 0); w_call(b, rt.fn_arr_push);
++                                w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
+                                 w_call(b, rt.fn_arr_push); w_drop(b);
+                                 w_br(b, 4);
+@@ -2073,5 +2083,6 @@
+         w_local_get(b, 0); w_i32_const(b, 0); w_i32_store(b, 20);
+         w_local_get(b, 0); w_i32_const(b, 0); w_i32_store(b, 24);
+-        wm_set_func_body(wm, rt.fn_promise_drain, 10, 7, 0, b[..]);
++        w_local_get(b, 17); w_global_set(b, rt.g_dd_context);
++        wm_set_func_body(wm, rt.fn_promise_drain, 10, 8, 0, b[..]);
+     }
+     // rt_await(v: i64) -> i64: drains microtasks; if Promise, returns fulfilled value or throws rejection!

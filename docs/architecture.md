@@ -81,7 +81,7 @@ Both `/readyz` endpoints return 503 when restoration fails. The private admin st
 
 #### Scriptw artifacts
 
-The [artifact loader](../src/dd_artifact.goose) handles deployment, rollback, restart and eviction. Its cache key covers the server build (including the compiler, web helpers, embedding ABI and guest library), native execution mode, ordered binding names and types, and worker source. Identical workers can share the immutable artifact. Each deployment gets its own runtime handles and initializes its own state. The cache contains no live heap, storage connections or request data.
+The [artifact loader](../src/dd_artifact.goose) handles deployment, rollback, restart and eviction. Its cache key covers the server build (including the compiler, web helpers, embedding ABI and guest library), native execution mode, ordered binding names and types, the complete private module manifest and contents, and worker source. Identical workers can share the immutable artifact. Each deployment gets its own runtime handles and initializes its own state. The cache contains no live heap, storage connections or request data.
 
 On a miss the server starts a fresh copy of its own executable using [posix_spawn](../host/native/compiler.c). The child compiles JS, validates Wasm and generates a native image when available. The caller waits for the result. The child exits before the server loads the module, so its compiler allocations go away. The in-memory dev runtime uses the same child without writing a disk cache.
 
@@ -91,7 +91,11 @@ Keep the data directory under trusted operator control. The cache directory must
 
 #### Scriptw integration
 
-The server and dev runtime share one compiler. [The preparation script](../scripts/prepare-scriptw.py) assembles the verified upstream archive and DD's [Goose adapters](../src/scriptw) under `out/scriptw-<revision>/`. It applies [the integration patch](../src/scriptw/upstream.patch), qualifies imports and omits the CLI and filesystem module loader. The [compiler](../src/scriptw/compiler.goose) requires a bundled module and rejects imports, re-exports and top-level await.
+The server and dev runtime share one compiler. [The preparation script](../scripts/prepare-scriptw.py) assembles the verified upstream archive and DD's [Goose adapters](../src/scriptw) under `out/scriptw-<revision>/`. It applies [the integration patch](../src/scriptw/upstream.patch) and replaces the CLI's filesystem loader with a [manifest of uploaded files](../src/scriptw/manifest.goose). The compiler resolves relative imports at deployment. Computed imports can select declared files at runtime. Each linked module gets a compiled initializer and live export bindings. Concurrent imports share its evaluation promise and namespace within the instance.
+
+The graph shares a JavaScript heap, a Wasm module and a native image. Changing a private file invalidates the deployment artifact. Static dependencies initialize before the importing module. Dynamic dependencies initialize on demand. The entry and its static dependencies must finish synchronously.
+
+Scriptw-generated Wasm includes the runtime and application. The compiler allows up to 4 million instructions, 4 million units of type validation work and 131,072 locals per generated module. Direct Wasm uploads retain the original limits. The per-request fuel, memory and stack limits are unchanged.
 
 The [adapter](../src/scriptw/adapter.goose) drains Scriptw's promise jobs and uses Wasm stack switching for the host bridge. Snapshots save and restore mutable globals only. Scriptw's immutable primitive constants retain their initial values.
 

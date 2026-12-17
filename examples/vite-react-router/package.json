@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
+    "build:scriptw": "vite build --mode scriptw",
     "typecheck": "tsc -p tsconfig.json",
     "browser": "vitest --config vitest.browser.config.ts run",
     "smoke": "node smoke.mjs"

@@ -157,6 +157,20 @@ taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py --workerd "$workerd" \
   --frameworks --rounds 6 --requests 100 > out/workerd-frameworks.json
 ```
 
+To compare the native Scriptw builds of both React examples, run the following
+after building Solid and installing workerd as above.
+
+```sh
+pnpm --filter dd-vite-react-router-example --filter dd-vite-react-router-rsc-example build:scriptw
+taskset -c 4-7 python3 -B benchmarks/worker-http/edge.py --workerd "$workerd" \
+  --frameworks --rounds 6 --requests 100 > out/workerd-scriptw-frameworks.json
+```
+
+The runner reads each generated `dd.deploy.json`, supplies the same private
+JavaScript chunks to both engines and requires native execution for cases
+labeled `dd scriptw`. Solid keeps its normal runtime. Use the regular `build`
+command for the React examples to repeat the VM comparison.
+
 ## Edge workloads
 
 [The edge benchmark](edge.py) measures a server restart, the first request after readiness, warm latency, and resident memory. Each case runs alone with one deployed worker. The [December 16 run](edge-results.json) used [dd at `ca6dff2`](https://github.com/mewhhaha/dd/commit/ca6dff2f2a5a09cafd2ce8e27f53ab5fccdcbeae) on Linux x86-64, a Ryzen 7 7800X3D, and an ext4 filesystem on local NVMe. Other CPU-intensive jobs shared the host, so scheduling delays are part of these results.

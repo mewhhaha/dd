@@ -1260,10 +1260,10 @@ fn js_init_heap(vm: Es&) -> bool {
     var path: u8[>..] = [];
     var key: u8[32] = [0;32];
     let cache = bytecode_key(vm, false, path, key);
-    if !cache || !load_bytecode(vm, boot, path[..], key, 4) {
+    if !cache || !load_bytecode(vm, boot, path[..], key, 5) {
         let before = image_start(vm);
         if !compile_boot(vm, boot, URL_JS) || !compile_boot(vm, boot, READABLE_JS) || !compile_boot(vm, boot, STRUCTURED_JS) ||
-            !compile_boot(vm, boot, WEB_RUNTIME_JS) { return false; }
+            !compile_boot(vm, boot, PLATFORM_JS) || !compile_boot(vm, boot, WEB_RUNTIME_JS) { return false; }
         if cache { save_bytecode(vm, before, boot[..], path[..], key); }
     }
     vm.quiet_tmpls = vm.tmpls.len;
@@ -1446,15 +1446,15 @@ fn rt_prepare_worker(
     var wasm_module: wrt::ModuleHandle = wrt::ModuleHandle {};
     var scriptw_id: i64 = 0;
     if scriptw {
-        if server_modules_json.len > 2 || is_wasm {
-            err_out.append("Scriptw expects a single bundled JavaScript worker");
+        if is_wasm {
+            err_out.append("Scriptw expects a JavaScript entrypoint");
             return false;
         }
         var unused: u8[>..] = [];
         // Never reuse an ID, even if initialization or persistence fails.
         scriptw_id = g_rt.next_scriptw_id;
         g_rt.next_scriptw_id += 1;
-        if !scriptw_prepare(scriptw_id, source, binding_names[..], err_out) { return false; }
+        if !scriptw_prepare(scriptw_id, source, binding_names[..], server_modules_json, err_out) { return false; }
         if !scriptw_run(scriptw_id, -1, "", unused, err_out) {
             script_forget(scriptw_id);
             return false;

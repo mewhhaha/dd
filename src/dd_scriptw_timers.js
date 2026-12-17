@@ -1,6 +1,7 @@
 // Each invocation owns its timers. Once microtasks have drained, the
 // Wasm driver asks for one timer at a time while fetch or waitUntil is pending.
 (function (G) {
+  const context = G.__dd_context;
   let timers = [];
   G.__dd_clearTimers = function () { timers = []; };
   let next = 1;
@@ -8,7 +9,7 @@
     if (typeof callback !== "function") throw new TypeError("Expected a timer callback");
     const id = next++;
     const due = Date.now() + Math.max(0, Number(delay) | 0);
-    timers.push({ id, due, callback, args });
+    timers.push({ id, due, callback, args, context: context() });
     return id;
   };
   G.clearTimeout = function (id) {
@@ -27,7 +28,13 @@
     const delay = timer.due - Date.now();
     if (delay > 0) G.__dd_delay(delay);
     const callback = timer.callback;
-    callback(...timer.args);
+    const previous = context();
+    context(timer.context);
+    try {
+      callback(...timer.args);
+    } finally {
+      context(previous);
+    }
     return true;
   };
 })(globalThis);

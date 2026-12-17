@@ -301,9 +301,16 @@ try {
     }, "build");
     assert(inlineConfig.environments.partial_config_worker, "inline configs may omit the schema version");
   }
-  // Scriptw requires a single bundle. Keep this separate from the
-  // private server module fixture above.
-  const scriptw = { ...partialConfig, name: "scriptw", config: { runtime: "scriptw" } };
+  // Only the deployment worker needs the private dynamic chunk. The browser
+  // bundle must not contain either the module or its contents.
+  await writeFile(join(root, "src/lazy.ts"), 'export const message = "private-lazy-value";');
+  await writeFile(join(root, "src/graph.ts"), `
+    export default { async fetch() {
+      const { message } = await import("./lazy");
+      return new Response(message);
+    } };
+  `);
+  const scriptw = { ...partialConfig, entrypoint: "src/graph.ts", name: "scriptw", config: { runtime: "scriptw" } };
   await buildApp({
     root, configFile: false, logLevel: "silent",
     build: { outDir: "scriptw-build", rollupOptions: { input: join(root, "src/client.ts") } },
@@ -317,13 +324,19 @@ try {
     ]);
     const request = JSON.parse(stdout);
     assert.equal(request.config.runtime, "scriptw");
-    assert.deepEqual(request.server_modules, []);
+    assert.equal(request.server_modules.length, 1);
+    const [chunk] = request.server_modules;
+    assert.equal(chunk.type, "ESModule");
+    assert.match(chunk.path, /^server-modules\/lazy-.*\.js$/);
+    assert.match(Buffer.from(chunk.content_base64, "base64").toString(), /private-lazy-value/);
+    assert(!request.assets.some(asset => asset.path.includes("lazy-") ||
+      Buffer.from(asset.content_base64, "base64").toString().includes("private-lazy-value")));
     const runtime = createDdRuntime();
     try {
-      await runtime.deploy(request.name, request.source, request.config);
+      await runtime.deploy(request.name, request.source, request.config, request.server_modules);
       const response = await runtime.fetch(request.name, "http://config.test/");
       assert.equal(response.status, 200);
-      assert.equal(await response.text(), "ok");
+      assert.equal(await response.text(), "private-lazy-value");
     } finally {
       await runtime.close();
     }

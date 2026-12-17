@@ -21,10 +21,25 @@ WARMUP = 10
 PAUSE = 0.003
 
 
-def configure_workerd(work, source, stateful, rsc):
+def framework_chunks(source):
+    # Both servers must receive the private modules from the same Vite build.
+    config = json.loads(source.with_name("dd.deploy.json").read_text())
+    for module in config.get("server_modules", []):
+        path = Path(module["path"])
+        if (module["type"] != "ESModule" or module["file"] != str(path)
+                or path.parts[:1] != ("server-modules",) or ".." in path.parts):
+            raise ValueError(f"Expected a generated Vite server chunk, got {module}")
+        yield str(path), (source.parent / path).resolve()
+
+
+def configure_workerd(work, source, stateful, rsc, chunks=()):
     work = Path(work)
     shutil.copyfile(source, work / "worker.js")
     modules = ["worker.js"]
+    for name, file in chunks:
+        (work / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(file, work / name)
+        modules.append(name)
     storage = ""
     if stateful:
         (work / "state").mkdir()
@@ -40,7 +55,7 @@ def configure_workerd(work, source, stateful, rsc):
         shutil.copy(WORKER.with_name("workerd-context.js"), work)
         shim = work / "workerd-store.js"
         shim.write_text('import "./workerd-context.js";\n' + shim.read_text())
-    entries = ", ".join(f'(name = "{name}", esModule = embed "{name}")' for name in modules)
+    entries = ", ".join(f'(name = {json.dumps(name)}, esModule = embed {json.dumps(name)})' for name in modules)
     disk = ', (name = "data", disk = (path = "state", writable = true))' if stateful else ''
     flags = 'compatibilityFlags = ["nodejs_als"],' if rsc else ''
     (work / "config.capnp").write_text(f"""
@@ -142,13 +157,20 @@ def measure(args, work, runtime, route, source, bindings, workerd=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("DD_")}
     env["DD_PRIVATE_TOKEN"] = secrets.token_hex(24)
     flags = list(bindings)
-    if runtime == "scriptw":
+    chunks = []
+    compiled = runtime.startswith("scriptw ")
+    if compiled:
+        runtime = runtime.removeprefix("scriptw ")
+        chunks = list(framework_chunks(source))
+        for name, file in chunks:
+            flags.extend(["--server-module", f"ESModule:{name}={file}"])
+    if runtime == "scriptw" or compiled:
         env["DD_SCRIPTW_NATIVE"] = "required"
         flags.append("--scriptw")
     headers = {"Host": "edge.example.com"}
     # Deploy and seed outside the timed process. Restart with the same database.
     if workerd:
-        configure_workerd(work, source, bool(bindings), runtime == "react-router-rsc")
+        configure_workerd(work, source, bool(bindings), runtime == "react-router-rsc", chunks)
     if not workerd or route in ("/read", "/increment"):
         with server(work, env, workerd, bool(args.workerd)) as (client, private, _, _):
             if not workerd:
@@ -205,11 +227,18 @@ def workloads(args):
         router = Path("examples/vite-react-router/dist/vite-react-router/worker.js")
         rsc = Path("examples/vite-react-router-rsc/dist/vite-react-router-rsc/worker.js")
         solid = WORKER.parent / "solid/dist/worker.js"
+        def framework(name, source):
+            path = source.with_name("dd.deploy.json")
+            if path.exists() and json.loads(path.read_text())["config"].get("runtime") == "scriptw":
+                return "scriptw " + name
+            return name
+        router_name = framework("react-router", router)
+        rsc_name = framework("react-router-rsc", rsc)
         return [
             ("solid", product, solid, bindings),
-            ("react-router", product, router, bindings),
-            ("react-router-rsc", product, rsc, bindings),
-            ("react-router-rsc", product + ".rsc", rsc, bindings),
+            (router_name, product, router, bindings),
+            (rsc_name, product, rsc, bindings),
+            (rsc_name, product + ".rsc", rsc, bindings),
         ]
     cases = [(runtime, *case) for runtime in ("default", "scriptw") for case in [
         ("/products/42", Path("examples/router.js"), []),
@@ -243,7 +272,10 @@ def main():
                 engines.reverse()
             for engine in engines:
                 prefix = ("workerd " if engine else "dd ") if args.workerd else ""
-                name = prefix + " ".join(case[:2])
+                runtime, route = case[:2]
+                if engine:
+                    runtime = runtime.removeprefix("scriptw ")
+                name = prefix + runtime + " " + route
                 with tempfile.TemporaryDirectory(dir="out") as work:
                     row = measure(args, work, *case, workerd=engine)
                 print(i + 1, name, row, file=sys.stderr, flush=True)

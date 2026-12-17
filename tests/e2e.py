@@ -1623,6 +1623,79 @@ export default {async fetch(r, env) {
             assert clone == expected, (name, body)
 
 
+def check_scriptw_modules(cli, directory, private, token, public):
+    site = directory / "scriptw-graph"
+    site.mkdir()
+    config = site / "dd.json"
+    modules = [
+        {"type": "ESModule", "path": "lib/lazy.js", "file": "lazy.js"},
+        {"type": "Json", "path": "config.json"},
+        {"type": "Text", "path": "message.txt"},
+        {"type": "Data", "path": "data.bin"},
+    ]
+    spec = {"name": "graph", "entrypoint": "app.js", "config": {"public": True, "runtime": "scriptw"},
+            "server_modules": modules}
+    (site / "app.js").write_text("""
+const key = {};
+const context = globalThis.__dd_async_context;
+function branch(value, delay) {
+  return context.runWithAsyncLocalStore(key, value, async () => {
+    await Promise.resolve();
+    const before = context.getAsyncLocalStore(key);
+    const during = await new Promise(resolve => {
+      setTimeout(() => resolve(context.getAsyncLocalStore(key)), delay);
+    });
+    return before + during + context.getAsyncLocalStore(key);
+  });
+}
+export default { async fetch(req) {
+  const path = new URL(req.url).pathname;
+  if (path === "/state") return new Response(String(globalThis.evaluations || 0));
+  if (path === "/context") {
+    const values = await Promise.all([branch("A", 2), branch("B", 0)]);
+    return Response.json([...values, context.getAsyncLocalStore(key) === undefined]);
+  }
+  if (path !== "/read") return new Response("private", {status:404});
+  const name = req.headers.get("x-module");
+  try {
+    const [a,b] = await Promise.all([import(name), import("./lib/lazy.js")]);
+    return Response.json([a === b, a.answer, globalThis.evaluations]);
+  } catch { return new Response("missing", {status:404}); }
+}};
+""")
+    (site / "config.json").write_text('{"value":40}')
+    (site / "message.txt").write_text("ok")
+    (site / "data.bin").write_bytes(bytes([0, 255]))
+    (site / "lazy.js").write_text("""
+import cfg from "../config.json" with {type:"json"};
+import message from "../message.txt" with {type:"text"};
+import data from "../data.bin" with {type:"bytes"};
+globalThis.evaluations = (globalThis.evaluations || 0) + 1;
+export const answer = [cfg.value, message, data[1]];
+""")
+    def get(path, module="./lib/lazy.js"):
+        status, _, body = http_req(public, "GET", path, {"Host": "graph.example.com", "x-module": module})
+        return status, body
+
+    config.write_text(json.dumps(spec))
+    for value in (40, 41):
+        (site / "config.json").write_text(json.dumps({"value": value}))
+        run_cli(cli, private, token, ["deploy-config", str(config)])
+        assert get("/state") == (200, b"0")
+        assert get("/lib/lazy.js") == (404, b"private")
+        assert get("/read", "../app.js") == (404, b"missing")
+        for _ in range(2):
+            status, body = get("/read")
+            assert status == 200 and json.loads(body) == [True, [value, "ok", 255], 1], (status, body)
+    status, body = get("/context")
+    assert status == 200 and json.loads(body) == ["AAA", "BBB", True], (status, body)
+    modules.append({"type": "Text", "path": "./message.txt"})
+    config.write_text(json.dumps(spec))
+    result = run_cli(cli, private, token, ["deploy-config", str(config)], expect_ok=False)
+    assert result.returncode and "duplicate Scriptw module" in result.stdout, result
+    assert get("/read")[0] == 200
+
+
 def check_config_modules(cli, directory, private, token, public):
     site = directory / "modules"
     site.mkdir()
@@ -3114,6 +3187,7 @@ export default {
             print("PASS 6/10: wtime Wasm ABI, Scriptw async fetch, KV, and deployment validation")
 
             check_config_modules(args.cli, tmp_path, priv_url, admin_token, pub_port)
+            check_scriptw_modules(args.cli, tmp_path, priv_url, admin_token, pub_port)
             # 7. ES multi-module graph (ESModule + Json + Text + Data + CompiledWasm) + Service bindings (JS->JS & JS->Wasm)
             helper_js = tmp_path / "helper.js"
             helper_js.write_text("export function greet(x) { return 'hi:' + x; }\n")
@@ -3445,6 +3519,9 @@ export default {
             restores = b"dd_scriptw_artifact_hits"
             assert scriptw_metric(builds) == 0
             assert scriptw_metric(restores) > 0
+            status, _, body = http_req(pub_port, "GET", "/read", {
+                "Host": "graph.example.com", "x-module": "./lib/lazy.js"})
+            assert status == 200 and json.loads(body) == [True, [41, "ok", 255], 1], (status, body)
             assert state("/once") == b"9" and state("/inc") == b"10"
             assert json.loads(state("/read")) == ["tea", 255, "blue", True]
             st, _, body = http_req(pub_port, "POST", "/after", compiled_host, b"fourth")

@@ -15,13 +15,14 @@ import wtime.decode.module;
 import wtime.runtime.engine;
 
 const READABLE_JS: const u8[:] = embed_file("dd_readable.js");
+const PLATFORM_JS: const u8[:] = embed_file("dd_platform.js");
 const STRUCTURED_JS: const u8[:] = embed_file("dd_structured.js");
 const MEMORY_JS: const u8[:] = embed_file("dd_scriptw_memory.js");
 const URL_JS: const u8[:] = embed_file("dd_url.js");
 
 const ARTIFACT_LIMIT: i64 = 128 << 20;
-// Request layout: build ID (64 hex bytes), native flag, binding length.
-const COMPILER_HEADER: i64 = 64 + 1 + 4;
+// Request layout: build ID (64 hex bytes), native flag, length-prefixed bindings and private modules, then source.
+const COMPILER_HEADER: i64 = 64 + 1 + 4 + 4;
 // Artifact layout: request SHA-256, Wasm length, bridge tag, Wasm, native
 // image (optional) and a final SHA-256 over all preceding bytes.
 const ARTIFACT_HEADER: i64 = 32 + 4 + 8;
@@ -43,7 +44,7 @@ fn scriptw_artifact_dir(dir: const u8[:]) {
     }
 }
 
-fn scriptw_emit(source: const u8[:], bindings: const u8[:], use_native: bool,
+fn scriptw_emit(source: const u8[:], bindings: const u8[:], modules: const u8[:], use_native: bool,
                 out: u8[>..]&, err: u8[>..]&) -> bool {
     var bytes: u8[>..] = [];
     var model = sw::Model {};
@@ -66,6 +67,7 @@ fn scriptw_emit(source: const u8[:], bindings: const u8[:], use_native: bool,
     model.src.append(URL_JS);
     model.src.append(embed_file("dd_scriptw_timers.js"));
     model.src.append(READABLE_JS);
+    model.src.append(PLATFORM_JS);
     model.src.append(embed_file("dd_scriptw_body.js"));
     if memory {
         model.src.append(STRUCTURED_JS);
@@ -73,13 +75,11 @@ fn scriptw_emit(source: const u8[:], bindings: const u8[:], use_native: bool,
     }
     model.src.push('\n');
     model.source_start = model.src.len;
-    model.src.append(source);
-    if !sw::compile_dd_worker_js(model, bytes, err) { return false; }
+    if !sw::compile_dd_worker_js(model, source, modules, bytes, err) { return false; }
     if bytes.len > SCRIPT_CODE_LIMIT { err.append("Scriptw module too large"); return false; }
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
-    var cfg = wtype::config_untrusted_worker();
-    cfg.features.stack_switching = true;
+    let cfg = scriptw_config();
     let _init = wrt::engine_init(eng,cfg);
     let module, e = wrt::engine_compile_module(eng,bytes);
     if !wtype::err_is_ok(e) { wtype::format_error(err,e); return false; }
@@ -123,11 +123,14 @@ fn scriptw_compiler_main() -> bool {
     if request.len < COMPILER_HEADER { return true; }
     let n: i64 = get_u32_le(request[..],65);
     if n > request.len - COMPILER_HEADER { return true; }
+    let start = COMPILER_HEADER + n;
+    let size: i64 = get_u32_le(request[..],start-4);
+    if size > request.len - start { return true; }
     var out: u8[>..] = [1];
     out.resize(33,0);
     if !webcrypto::digest(2,request[..],out[1..]) { return true; }
     var err: u8[>..] = [];
-    if !scriptw_emit(request[COMPILER_HEADER+n..],request[COMPILER_HEADER..COMPILER_HEADER+n],request[64] != 0,out,err) {
+    if !scriptw_emit(request[start+size..],request[COMPILER_HEADER-4..start-4],request[start..start+size],request[64] != 0,out,err) {
         out.clear();
         out.push(0);
         out.append(err[..]);
@@ -163,14 +166,14 @@ fn scriptw_install(key: i64, id: const u8[:], data: const u8[:], required: bool,
     return true;
 }
 
-fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], err: u8[>..]&) -> bool {
-    let ok = scriptw_load_artifact(key,source,bindings,err);
+fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], modules: const u8[:], err: u8[>..]&) -> bool {
+    let ok = scriptw_load_artifact(key,source,bindings,modules,err);
     // Drop the input and serialized image pages after the loader returns.
     let _trimmed = trim_memory();
     return ok;
 }
 
-fn scriptw_load_artifact(key: i64, source: const u8[:], bindings: const u8[:], err: u8[>..]&) -> bool {
+fn scriptw_load_artifact(key: i64, source: const u8[:], bindings: const u8[:], modules: const u8[:], err: u8[>..]&) -> bool {
     var mode: u8[>..] = [];
     let _mode = env("DD_SCRIPTW_NATIVE",mode);
     let required = mode[..] == "required";
@@ -179,6 +182,7 @@ fn scriptw_load_artifact(key: i64, source: const u8[:], bindings: const u8[:], e
     dd_artifact_id(request[..]);
     request.push(if mode[..] == "0" { 0 } else { 1 });
     put_bytes_u32(request,bindings);
+    put_bytes_u32(request,modules);
     request.append(source);
     var id: u8[32] = [0;32];
     if !webcrypto::digest(2,request[..],id) { err.append("Scriptw digest failed"); return false; }

@@ -43,7 +43,7 @@ Return `Cache-Control: no-transform` to skip compression for a response. Set `DD
 curl -H 'Host: router.example.com' --data 'hello' http://127.0.0.1:8080/echo
 ```
 
-The equivalent deployment setting is `"config": { "runtime": "scriptw" }`. This experimental option accepts one bundled module with a default object export and a `fetch` method. It supports text, JSON, byte buffers, form fields, streaming HTTP responses, headers, URL parsing, async handlers, text KV, transactional Memory and WebSocket rooms. Use `--memory-binding EXAMPLE_MEMORY` or declare `{"type":"memory","binding":"EXAMPLE_MEMORY"}` in the configuration’s bindings array.
+The equivalent deployment setting is `"config": { "runtime": "scriptw" }`. This experimental option accepts a JavaScript entry with a default object export and a `fetch` method. Declare its private dependencies in [`server_modules`](development.md#private-server-modules). It supports text, JSON, byte buffers, form fields, streaming HTTP responses, headers, URL parsing, async handlers, text KV, transactional Memory and WebSocket rooms. Use `--memory-binding EXAMPLE_MEMORY` or declare `{"type":"memory","binding":"EXAMPLE_MEMORY"}` in the configuration’s bindings array.
 
 A Memory stub supports `read` and `atomic`. Keep the callback synchronous and await the returned promise. dd persists structured values in SQLite and orders updates to the same entity. The following worker increments a durable counter.
 
@@ -86,7 +86,7 @@ Scriptw supports `crypto.randomUUID()`, `setTimeout` and `clearTimeout`. Pending
 
 Warm workers run every fetch, including byte-identical GETs. In isolated mode, dd can reuse a deterministic Scriptw result for byte-identical public GET requests. A KV read requires the same shard version and an idle shard. A repeated put or delete still takes a new version and waits for a full-sync commit. Set `DD_SCRIPTW_MEMO=0` to disable both [result and row reuse](architecture.md#scriptw-result-reuse). The private metric `dd_scriptw_reused_results` counts reused responses and mutation plans. The [storage bridge](../src/scriptw/storage.goose) lets a warm worker reuse one KV row and one Memory lookup after checking for queued writes and SQLite commits. The private counters `dd_scriptw_local_kv_reads` and `dd_scriptw_local_memory_reads` record reads that skipped a scheduler round trip. `dd_scriptw_memory_point_hits` also includes hits in the scheduler’s per-shard cache.
 
-Use the default JavaScript runtime for module graphs, outbound fetch, service clients and the Cache API. Scriptw buffers incoming bodies and requires a buffered response for service calls and the front cache. Default workers can call Scriptw workers through service bindings. A failed Scriptw compilation rejects the deployment and leaves the active version in place.
+Use the default JavaScript runtime for `CompiledWasm` imports, outbound fetch, service clients and the Cache API. Scriptw buffers incoming bodies and requires a buffered response for service calls and the front cache. Default workers can call Scriptw workers through service bindings. A failed Scriptw compilation rejects the deployment and leaves the active version in place.
 
 ### Unicode and number formatting
 

@@ -43,12 +43,13 @@ export class DdRuntimeClient {
     return this.#generation;
   }
 
-  async deploy(name, source, config = {}) {
+  async deploy(name, source, config = {}, serverModules = []) {
     const result = await this.request(
       {
         op: "deploy",
         name,
         source,
+        server_modules: serverModules,
         config: normalizeRuntimeConfig(config, `worker ${name} config`),
       },
       { timeoutMs: this.options.deployTimeoutMs },

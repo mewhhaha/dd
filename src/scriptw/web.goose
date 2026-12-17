@@ -5,6 +5,7 @@ import scriptw.http;
 import scriptw.wasm_enc;
 import scriptw.rt_layout;
 import scriptw.rt_core;
+import scriptw.rt_utf8;
 import scriptw.rt_builtins;
 
 // Both Scriptw versions use the same builtin ABI. The compiler emits these
@@ -24,7 +25,9 @@ const WEB_RAW: i64 = 4107;
 const WEB_DELAY: i64 = 4108;
 const WEB_UUID: i64 = 4109;
 const WEB_WRITE: i64 = 4110;
-const WEB_STORAGE: i64 = 4111; // three method slots per binding
+const WEB_CONTEXT: i64 = 4111;
+const WEB_UTF8: i64 = 4112;
+const WEB_STORAGE: i64 = 4113; // three method slots per binding
 
 struct WebRealm {
     headers: i64 = -1,
@@ -73,9 +76,11 @@ fn web_install(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
         }
     }
     w_def_builtin(b, wm, rt, m, 0, "__dd_bytes", WEB_BYTES, 2);
+    w_def_builtin(b, wm, rt, m, 0, "__dd_utf8", WEB_UTF8, 3);
     w_def_builtin(b, wm, rt, m, 0, "__dd_raw", WEB_RAW, 3);
     w_def_builtin(b, wm, rt, m, 0, "__dd_write", WEB_WRITE, 3);
 
+    w_def_builtin(b, wm, rt, m, 0, "__dd_context", WEB_CONTEXT, 1);
     w_def_builtin(b, wm, rt, m, 0, "__dd_delay", WEB_DELAY, 1);
     w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_i32_wrap_i64(b); w_local_set(b, 1);
     w_def_builtin(b, wm, rt, m, 1, "randomUUID", WEB_UUID, 0);
@@ -322,6 +327,12 @@ fn emit_messages(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&, web: cons
         w_local_get(b, 16); w_call(b, rt.fn_to_num); w_f64_const(b, 300.0); w_f64_lt(b);
         w_i32_and(b); w_select(b); w_local_set(b, 17);
         web_field(b, wm, rt, m, 15, "ok", 17);
+        w_i64_const(b, JS_UNDEF); w_local_set(b, 17);
+        web_nullish(b, 13); w_i32_eqz(b);
+        w_if(b, WT_VOID); web_get(b, wm, rt, m, 13, "statusText"); w_local_set(b, 17); w_end(b);
+        web_nullish(b, 17); w_if(b, WT_I64); w_push_static_str(b, wm, rt, m, "");
+        w_else(b); w_local_get(b, 17); w_call(b, rt.fn_to_str); w_end(b); w_local_set(b, 17);
+        web_field(b, wm, rt, m, 15, "statusText", 17);
 
         w_bi_case(b, WEB_JSON_RESPONSE);
             web_builtin(b, rt, BI_JSON_STRINGIFY, -1, 12, -1); w_local_set(b, 12);
@@ -466,6 +477,7 @@ fn emit_web_bytes(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
         w_local_get(b, 8); w_f64_convert_i32_u(b); w_call(b, rt.fn_box_f64); w_return(b);
     w_end(b);
     w_local_get(b, 0); w_i32_const(b, WEB_RAW); w_i32_eq(b);
+    w_local_get(b, 0); w_i32_const(b, WEB_UTF8); w_i32_eq(b); w_i32_or(b);
     w_local_get(b, 0); w_i32_const(b, WEB_WRITE); w_i32_eq(b); w_i32_or(b);
     w_if(b, WT_VOID);
         w_bi_arg(b, 0); w_local_set(b, 12);
@@ -477,6 +489,23 @@ fn emit_web_bytes(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
         w_if(b, WT_VOID); web_error(b, wm, rt, m, "Invalid byte range"); w_end(b);
         w_local_get(b, 6); w_i32_load(b, 28); w_local_get(b, 7); w_i32_add(b);
         w_local_set(b, 6);
+        // TextDecoder passes complete chunks. Validate UTF-8 in Wasm and
+        // leave malformed sequences to the shared replacement/fatal policy.
+        let step = emit_utf8_step(wm, rt);
+        w_bi_case(b, WEB_UTF8);
+            w_local_get(b, 6); w_local_set(b, 7);
+            w_local_get(b, 8); w_local_set(b, 9);
+            w_block(b, WT_VOID); w_loop(b, WT_VOID);
+                w_local_get(b, 9); w_i32_eqz(b); w_br_if(b, 1);
+                w_local_get(b, 7); w_local_get(b, 9); w_call(b, step); w_local_tee(b, 10);
+                w_i32_const(b, 0); w_i32_lt_s(b);
+                w_if(b, WT_VOID); w_i64_const(b, JS_NULL); w_return(b); w_end(b);
+                w_local_get(b, 7); w_local_get(b, 10); w_i32_add(b); w_local_set(b, 7);
+                w_local_get(b, 9); w_local_get(b, 10); w_i32_sub(b); w_local_set(b, 9);
+                w_br(b, 0);
+            w_end(b); w_end(b);
+            w_local_get(b, 6); w_local_get(b, 8); w_call(b, rt.fn_str_alloc); w_return(b);
+        w_end(b);
         w_bi_case(b, WEB_RAW);
             w_local_get(b, 6); w_local_get(b, 8); w_call(b, rt.fn_str_alloc); w_return(b);
         w_end(b);
@@ -505,6 +534,12 @@ fn emit_web_methods(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm
         w_i64_const(b, JS_UNDEF); w_return(b);
     w_end(b);
 
+    w_bi_case(b, WEB_CONTEXT);
+        w_local_get(b, 3); w_if(b, WT_VOID);
+            w_bi_arg(b, 0); w_global_set(b, rt.g_dd_context);
+        w_end(b);
+        w_global_get(b, rt.g_dd_context); w_return(b);
+    w_end(b);
     w_bi_case(b, WEB_DELAY);
         w_i32_const(b, 0);
         w_bi_arg(b, 0); w_call(b, rt.fn_to_num); w_i32_trunc_sat_f64_u(b);
@@ -581,6 +616,7 @@ fn emit_worker_fetch(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebReal
     let response_root = wm_add_global_i64(wm, true, JS_UNDEF);
     // 0..1 = input frame, 2 = length then sp, 3 = task index,
     // 4 = request, 5 = headers, 6 = handler, 7 = response, 8..9 = scratch.
+    w_i64_const(b, JS_UNDEF); w_global_set(b, rt.g_dd_context);
     emit_http_request(b, wm, rt, m, web);
     w_local_get(b, 4); w_global_set(b, request_root);
     // Each invocation owns its context, task list and binding objects.

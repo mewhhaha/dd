@@ -18,6 +18,18 @@ import wtime.runtime.engine;
 import wtime.runtime.store;
 import wtime.runtime.exec;
 
+// Scriptw emits both the JS runtime and application. Bound their combined
+// code separately from direct Wasm uploads, preserving the per-fetch fuel,
+// memory and stack limits.
+fn scriptw_config() -> wtype::Config {
+    var cfg = wtype::config_untrusted_worker();
+    cfg.features.stack_switching = true;
+    cfg.limits.max_instructions = 4000000;
+    cfg.limits.max_type_work = 4000000;
+    cfg.limits.max_total_locals = 131072;
+    return cfg;
+}
+
 const SCRIPTW_COLD: i64 = -5;
 const SCRIPTW_EVICT: i64 = -2;
 const SCRIPTW_STREAM_START: i64 = 6;
@@ -680,8 +692,7 @@ thread_fn script_core(core: i64, pin: i64) {
     if pin != 0 { let _ = posix_pin_cpu(core); }
     var pool = wdec::Module {};
     var eng = wrt::Engine { pool: pool, .. };
-    var cfg = wtype::config_untrusted_worker();
-    cfg.features.stack_switching = true;
+    let cfg = scriptw_config();
     let _init = wrt::engine_init(eng,cfg);
     var store = wrt::Store {};
     // Goose root owners have independent resizable fields and must be locals.
@@ -726,8 +737,7 @@ thread_fn script_thread(lane: i64) {
         let key = task.key;
         var pool = wdec::Module {};
         var eng = wrt::Engine { pool: pool, .. };
-        var cfg = wtype::config_untrusted_worker();
-        cfg.features.stack_switching = true;
+        let cfg = scriptw_config();
         let _init = wrt::engine_init(eng,cfg);
         let native = task.native;
         var module = wrt::ModuleHandle {};

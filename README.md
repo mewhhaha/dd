@@ -49,7 +49,7 @@ curl -X POST -H 'Host: counter.example.com' 'http://127.0.0.1:8080/inc?user=ada'
 
 - Use [KV](examples/wait-until-kv.js) for lookups, [Memory](examples/memory.js) for atomic updates and [WebSockets](examples/chat-worker/) for live rooms. Service bindings let workers call each other.
 - The default JavaScript runtime supports ES modules, outbound fetch and the Cache API. To allow outbound requests to a host, add `--egress-allow-host api.example.com` at deployment.
-- Deploy a WebAssembly worker with `./out/dd deploy hello worker.wasm --public`. To compile a bundled JavaScript worker to Wasm, try [Scriptw](docs/runtime.md#run-a-javascript-worker-with-scriptw) with `--scriptw`.
+- Deploy a WebAssembly worker with `./out/dd deploy hello worker.wasm --public`. To compile a JavaScript worker and its private modules to Wasm, try [Scriptw](docs/runtime.md#run-a-javascript-worker-with-scriptw) with `--scriptw`.
 - For local development, see the [Vite and Vitest guide](docs/development.md#vite-and-vitest-worker-development). For production, see [deployment settings, resource limits and maintenance](docs/runtime.md).
 
 ## Benchmarks
@@ -86,7 +86,7 @@ The runs include host contention and exclude TLS, internet latency and browser r
 
 `dd` is written in [Goose](https://github.com/mewhhaha/goose-to-wasm). The [server](src/dd_server.goose) routes requests by hostname and exposes a private control API for the [CLI](src/dd_cli.goose). The [development runtime](src/dd_dev_runtime.goose) runs workers locally for Vite and Vitest.
 
-- The [default JavaScript runtime](src/dd_worker.goose) runs ES modules and provides [Web APIs](src/dd_web_runtime.js). [Goose wtime](src/dd_wasm.goose) runs WebAssembly workers. The optional [Scriptw compiler](https://github.com/mewhhaha/scriptw) compiles bundled JavaScript to WebAssembly.
+- The [default JavaScript runtime](src/dd_worker.goose) runs ES modules and provides [Web APIs](src/dd_web_runtime.js). [Goose wtime](src/dd_wasm.goose) runs WebAssembly workers. The optional [Scriptw compiler](https://github.com/mewhhaha/scriptw) compiles JavaScript and [private server modules](docs/development.md#private-server-modules) to WebAssembly.
 - The [storage layer](src/dd_storage.goose) keeps deployments in `control.db`, the Cache API in `cache.db`, and KV and Memory in 32 SQLite shards. KV versions remain monotonic across restarts.
 - The [architecture guide](docs/architecture.md) covers HTTP and WebSocket handling, worker scheduling, durability, and the native libraries used by the Goose runtime.
 

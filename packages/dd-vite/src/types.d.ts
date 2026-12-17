@@ -271,6 +271,8 @@ export interface DdFrameworkOptions {
 }
 
 export interface DdGeneratedDeploymentConfigOptions {
+  /** Compile the deployed worker with Scriptw while keeping the Vite dev runtime unchanged. */
+  runtime?: "scriptw";
   enabled?: boolean;
   input?: string | URL | Partial<DdProjectConfig> | (() => Partial<DdProjectConfig> | Promise<Partial<DdProjectConfig>>);
   output?: string;

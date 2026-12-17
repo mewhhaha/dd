@@ -139,7 +139,13 @@ fn dev_handle_command(line: const u8[:]) {
 
         var dep_id: u8[>..] = [];
         var derr: u8[>..] = [];
-        let rc = rt_deploy(norm[..], source, cfg_json[..], "[]", "[]", false, "", false, dep_id, derr);
+        var modules: u8[>..] = [];
+        let files = json::member(root, "server_modules");
+        if files {
+            if !json_is_arr(files) { dev_reply_err(id_s, ERR_BAD_REQUEST, "server_modules must be array"); return; }
+            json_serialize_node(files, modules);
+        } else { modules.append("[]"); }
+        let rc = rt_deploy(norm[..], source, cfg_json[..], "[]", modules[..], false, "", false, dep_id, derr);
         dev_flush_console_events();
         if rc != ERR_OK {
             dev_reply_err(id_s, rc, derr[..]);

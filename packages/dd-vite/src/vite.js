@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { rm, stat } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bundleWorkerEntry, createDdRuntime, formatInspectorEvent, formatWorkerConsole, printWorkerConsole } from "./runtime.js";
 import { createWorkerTestRuntime } from "./vitest.js";
@@ -646,6 +646,11 @@ export function ddVitePlugin(options = {}) {
     return Object.fromEntries(entries);
   }
 
+  function splitPrivateChunks(worker) {
+    return viteCommand === "build" && worker?.role === "entry" && deploymentConfig.enabled &&
+      (deploymentConfig.runtime ?? worker.config.runtime) === "scriptw";
+  }
+
   function workerBuildEnvironmentOptions(worker, baseOutDir) {
     const entry = worker.entry;
     if (viteCommand === "build" && !entry) {
@@ -654,11 +659,14 @@ export function ddVitePlugin(options = {}) {
     const environmentBase = ddEnvironmentBaseOptions({
       optimizeDepsEntries: entry ? [optimizeDepsEntryForFile(entry, rootHint ?? process.cwd())] : [],
     });
+    const { workerFile } = workerDeploymentFiles(worker);
     const output = {
-      entryFileNames: workerDeploymentFiles(worker).workerFile,
-      chunkFileNames: "assets/[name]-[hash].js",
+      entryFileNames: workerFile,
+      chunkFileNames: splitPrivateChunks(worker)
+        ? join(dirname(workerFile), "server-modules/[name]-[hash].js").replaceAll("\\", "/")
+        : "assets/[name]-[hash].js",
       assetFileNames: "assets/[name]-[hash][extname]",
-      codeSplitting: false,
+      codeSplitting: splitPrivateChunks(worker),
     };
     return mergeConfig(
       {
@@ -743,8 +751,22 @@ export function ddVitePlugin(options = {}) {
           configFile,
           clientAssetsRel,
         });
+        if (worker.role === "entry" && deploymentConfig.runtime) {
+          config.config.runtime = deploymentConfig.runtime;
+        }
         const configOutDir = dirname(join(workerOutDir, configFile));
         await stageDeploymentServerModules(config, source.dir, configOutDir);
+        // Rollup has already written private chunks beside the entry. Only
+        // hand-authored modules need copying from the project directory.
+        for (const file of worker.privateChunks ?? []) {
+          const path = relative(dirname(workerFile), file).replaceAll("\\", "/");
+          config.server_modules ??= [];
+          config.server_modules.push({
+            type: "ESModule",
+            path: normalizeOutputPath(path, "private chunk"),
+            file: relative(dirname(configFile), file).replaceAll("\\", "/"),
+          });
+        }
         await writeOutputFile(workerOutDir, configFile, `${JSON.stringify(config, null, 2)}\n`);
       }
       manifestWorkers.push({
@@ -1024,6 +1046,29 @@ export function ddVitePlugin(options = {}) {
       async handler(builder) {
         await buildDdApp(builder);
       },
+    },
+    generateBundle(_output, bundle) {
+      const worker = currentResolvedWorkerByEnvironment(this.environment?.name);
+      if (!splitPrivateChunks(worker)) return;
+      worker.privateChunks = Object.values(bundle)
+        .filter(file => file.type === "chunk" && !file.isEntry)
+        .map(file => file.fileName);
+    },
+    transform(code, id) {
+      if (
+        viteCommand !== "build" ||
+        !framework ||
+        currentResolvedWorkerByEnvironment(this.environment?.name)?.role !== "entry" ||
+        !code.includes("getKeyedPrefetchLinks")
+      ) {
+        return;
+      }
+      const ssrEntry = resolve(dirname(frameworkServerEntry(framework, resolveFrameworkRoot())), "__ssr_build/index.js");
+      if (!id.endsWith("/react-router/dist/production/lib/dom/ssr/components.js") &&
+          (framework.name !== REACT_ROUTER_RSC_FRAMEWORK || resolve(id) !== ssrEntry)) {
+        return;
+      }
+      return stripRoutePrefetchEffect(code, this.parse(code));
     },
     async closeBundle() {
       if (viteCommand === "serve") return;
@@ -1444,6 +1489,28 @@ function frameworkClientAssetsDir(framework) {
       ? buildDirectory.slice("dist/".length)
       : buildDirectory;
   return joinConfigRelativePath(relativeBuildDirectory, "client");
+}
+
+// React Router's prefetch hook loads browser chunks from the client manifest.
+// Effects never run during SSR. Keep the hook call and dependencies intact
+// and let the bundler remove the loader only if it has no other callers.
+function stripRoutePrefetchEffect(code, program) {
+  const hook = program.body.find(node =>
+    node.type === "FunctionDeclaration" && node.id?.name === "useKeyedPrefetchLinks");
+  if (!hook) return;
+  for (const statement of hook.body.body) {
+    const call = statement.expression;
+    if (call?.type !== "CallExpression" || call.callee.property?.name !== "useEffect") continue;
+    const callback = call.arguments[0];
+    if (callback?.type !== "ArrowFunctionExpression" || callback.body.type !== "BlockStatement") continue;
+    const { start, end, body } = callback.body;
+    const prefetch = body[1]?.expression?.callee;
+    if (body.length !== 3 || prefetch?.property?.name !== "then" ||
+        prefetch.object?.callee?.name !== "getKeyedPrefetchLinks") continue;
+    // Preserve offsets for source maps, including the braces.
+    const empty = code.slice(start + 1, end - 1).replace(/[^\r\n]/g, " ");
+    return { code: code.slice(0, start + 1) + empty + code.slice(end - 1), map: null };
+  }
 }
 
 function frameworkServerEntry(framework, root) {

@@ -39,6 +39,7 @@ check:
   bash scripts/check_public_memory_naming.sh
   node --check src/dd_web_runtime.js
   node --check src/dd_readable.js
+  node --check src/dd_platform.js
   node --check src/dd_scriptw_body.js
   node --check src/dd_structured.js
   node --check src/dd_scriptw_memory.js

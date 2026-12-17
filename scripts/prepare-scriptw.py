@@ -14,8 +14,7 @@ def main(archive, revision):
     stage = Path("out") / f"scriptw-{revision}"
     compiler = stage / "scriptw"
     compiler.mkdir(parents=True, exist_ok=True)
-    # Copy only compiler sources. Worker imports must never resolve against
-    # the server filesystem, so omit the CLI and its module loader.
+    # Keep the linker, replacing its filesystem loader with the deployment manifest.
     prefix = f"scriptw-{revision}/"
     sources = []
     with tarfile.open(archive, "r:gz") as tar:
@@ -25,7 +24,7 @@ def main(archive, revision):
             name = member.name.removeprefix(prefix)
             if name in {"LICENSE", "THIRD-PARTY-NOTICES.md"}:
                 path = compiler / name
-            elif re.fullmatch(r"src/\w+\.goose", name) and name not in {"src/main.goose", "src/modules.goose"}:
+            elif re.fullmatch(r"src/\w+\.goose", name) and name != "src/main.goose":
                 path = compiler / Path(name).name
                 sources.append(path)
             else:
@@ -33,6 +32,9 @@ def main(archive, revision):
             path.write_bytes(tar.extractfile(member).read())
 
     subprocess.run(["git", "apply", f"--directory={compiler}", adapters / "upstream.patch"], check=True)
+    linker = (compiler / "modules.goose").read_text()
+    if "read_file(" in linker or "import os;" in linker or "manifest_read(" not in linker:
+        raise RuntimeError("Scriptw must resolve imports from the deployment manifest only")
     for path in sources:
         # The CLI puts everything in one namespace. Isolate that namespace
         # and qualify local imports without changing stdlib import paths.

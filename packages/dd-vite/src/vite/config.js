@@ -77,6 +77,9 @@ export function normalizeDeploymentConfigOptions(value) {
   }
   if (value != null) {
     assertConfigObject(value, "deploymentConfig");
+    if (value.runtime !== undefined && value.runtime !== "scriptw") {
+      throw new Error("ddVitePlugin deploymentConfig.runtime must be scriptw");
+    }
     if (value.enabled !== undefined && typeof value.enabled !== "boolean") {
       throw new Error("Invalid dd config deploymentConfig.enabled: enabled must be a boolean");
     }

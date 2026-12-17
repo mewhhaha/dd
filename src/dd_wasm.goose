@@ -190,7 +190,8 @@ fn wasm_copy_out(s: const wrt::Store&, mem: u32, packed: u64, out: u8[>..]&, err
 fn scriptw_rebuild(worker: i64, err: u8[>..]&) -> bool {
     let w = g_rt.workers[worker];
     return scriptw_prepare(w.scriptw_id, g_rt.str_buf[w.code_off..w.code_off + w.code_len],
-        g_rt.str_buf[w.bindings_off..w.bindings_off + w.bindings_len], err);
+        g_rt.str_buf[w.bindings_off..w.bindings_off + w.bindings_len],
+        g_rt.str_buf[w.modules_off..w.modules_off + w.modules_len], err);
 }
 
 // The guest suspends for host operations. Keep binding authorization and

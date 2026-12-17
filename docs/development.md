@@ -76,7 +76,7 @@ Runtime fields at the top level of `dd.json` replace the corresponding nested
 `bindings: []` clears nested bindings. An explicit Vite plugin `config` replaces
 the resolved project runtime configuration.
 
-The default JavaScript worker uses the Goose ES VM with `src/dd_web_runtime.js`. For single-module workers, `--scriptw` selects the optional compiler and Goose wtime interpreter. See [runtime architecture](architecture.md) for the execution and database boundaries.
+The default JavaScript worker uses the Goose ES VM with `src/dd_web_runtime.js`. For JavaScript workers, `--scriptw` selects the optional Scriptw compiler and Goose wtime runtime. Linux x86-64 uses native execution by default. See [runtime architecture](architecture.md) for the execution and database boundaries.
 
 ## Build targets and tests
 
@@ -231,6 +231,15 @@ Omit `config.runtime` to use the default JS VM. Set `"config": { "runtime": "scr
 in `dd.json` to select Scriptw. A plugin `config` replaces the project settings,
 so include the runtime there when overriding the project.
 
+To select Scriptw only for deployment, pass `deploymentConfig: { runtime: "scriptw" }`
+to the Vite plugin. This keeps the Vite development server on its usual runtime.
+The plugin writes the entry, private JavaScript chunks and a manifest. Deploy
+the generated `dd.deploy.json` with `dd deploy-config` so dd receives all three.
+Scriptw compiles the worker at deployment. The browser continues to receive
+JavaScript from the client directory for hydration, navigation and prefetching.
+
+## Private server modules
+
 Server-only module assets can be listed in `server_modules`. These files are
 uploaded with the worker, are not served as public static assets, and can be
 imported from the worker module graph:
@@ -249,6 +258,13 @@ imported from the worker module graph:
 File paths are relative to the source config directory. Vite stages the private
 files into `dist/<entry-worker>/server-modules/` and rewrites the generated
 config, so the worker output can be moved without retaining the source tree.
+
+Scriptw accepts `ESModule`, `Json`, `Text` and `Data`. The default JavaScript VM
+also accepts `CompiledWasm`. Resolve modules with relative specifiers such as
+`await import("./lib/report.js")`. A dynamically selected module must be in the
+manifest. Scriptw compiles its initializer at deployment and runs it once per
+instance on first import. Static dependencies of the worker entry cannot use
+top-level await. A changed module causes the server to rebuild the linked image.
 
 Use import attributes for JSON, text, and bytes modules, for example
 `import config from "./data/config.json" with { type: "json" }`. `CompiledWasm`
