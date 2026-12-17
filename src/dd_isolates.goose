@@ -121,6 +121,7 @@ fn js_get_answer(slot: i64) -> JsPacket {
 
 // Thread-private state. The VM never reads the server's runtime globals.
 var js_self: i64 = -1;
+var js_dev_mode: bool = false;
 
 // Only JS owns the decoded packet text. Native queues keep their own
 // UTF-8 bytes, never a VM string id. Interned names stay on the native path.
@@ -138,7 +139,19 @@ fn js_rpc(es: Es&, op: i64, a: Val, b: Val, c: Val, d: Val) -> Val {
     js_val_to_utf8(es, c, msg.data); msg.third = msg.data.len;
     js_val_to_utf8(es, d, msg.data);
     assert(qput(msg));
+    return js_host_result(es, op);
+}
+
+// Production streams already wait for the next pull after each write.
+// The packet is owned by the queue and precedes the turn completion.
+// Development streams push without waiting for pulls and still need replies.
+fn js_needs_answer(op: i64, dev: bool) -> bool {
+    return dev || (op != 21 && op != 22);
+}
+
+fn js_host_result(es: Es&, op: i64) -> Val {
     dd_notify();
+    if !js_needs_answer(op, js_dev_mode) { return v_undef(); }
     let result = js_get_answer(js_self);
     if result.kind == VK_STR { return js_packet_text(es, result.data[..]); }
     if result.kind == VK_BOOL { return v_bool(result.id != 0); }
@@ -190,6 +203,7 @@ fn js_call(vm: Es&, dev: bool, msg: const JsPacket&) -> bool {
 
 thread_fn js_thread(slot: i64, dev: bool, limit: i64, depth: i64) {
     js_self = slot;
+    js_dev_mode = dev;
     var vm = Es {};
     let ready = js_init_heap(vm);
     vm.heap_limit = limit;
@@ -506,7 +520,7 @@ fn js_pump() {
         if msg.op > 0 {
             var answer = JsPacket {};
             if !js_slots[slot].aborted { js_bridge(msg, answer); }
-            js_send_answer(slot, answer);
+            if js_needs_answer(msg.op, g_rt.dev_mode) { js_send_answer(slot, answer); }
             continue;
         }
         js_slots[slot].queued -= 1;

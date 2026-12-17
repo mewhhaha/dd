@@ -807,6 +807,24 @@ recursive fn native_host(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i64
         if a1.k == VK_OBJ && es.realms[realm].hooks < 0 { es.realms[realm].hooks = a1.r; }
         return v_undef(), true;
     }
+    if op == 22 {
+        // Copy just the Uint8Array view into the queue. An empty view is
+        // a real chunk and still needs another pull. Only null means EOF.
+        var chunk = JsPacket { op: op, slot: js_self, id: a1.n as! i64, .. };
+        if a2.k == VK_NULL { chunk.num = 1; }
+        else {
+            if a2.k != VK_OBJ || es.objs[a2.r].cls != OC_HOST || es.objs[a2.r].a != TK_U8 {
+                return v_undef(), throw_type(es, "Invalid response byte view");
+            }
+            let n = typed_len(es, a2.r);
+            if n > 0 {
+                let start = typed_at(es, a2.r, 0);
+                chunk.data.append(es.bytes[start..start + n]);
+            }
+        }
+        assert(qput(chunk));
+        return js_host_result(es, op), true;
+    }
     return js_rpc(es, op, a1, a2, a3, a4), true;
 }
 
@@ -1176,22 +1194,12 @@ fn js_bridge(msg: const JsPacket&, reply: JsPacket&) {
         return;
     }
     if op == 22 {
-        // Streaming response body chunk: (streamId, chunk_b64, done_str)
-        let sid = msg.id;
-        let b64 = field2;
-        let done_s = field3;
-        if done_s[..] == "1" {
-            g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: 3, data_off: 0, data_len: 0 });
-        } else if b64.len == 0 && !g_rt.dev_mode {
-            g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: 2, data_off: 0, data_len: 0 });
-        } else if b64.len > 0 {
-            var raw: u8[>..] = [];
-            let _ok = base64::decode(raw, b64[..]);
-            if raw.len > 0 {
-                let off = g_rt.stream_out_buf.len;
-                g_rt.stream_out_buf.append(raw[..]);
-                g_rt.stream_out.push(StreamOutAction { stream_id: sid, kind: 2, data_off: off, data_len: raw.len });
-            }
+        if msg.num == 1 {
+            g_rt.stream_out.push(StreamOutAction { stream_id: msg.id, kind: 3, data_off: 0, data_len: 0 });
+        } else if msg.data.len > 0 || !g_rt.dev_mode {
+            let off = g_rt.stream_out_buf.len;
+            g_rt.stream_out_buf.append(msg.data[..]);
+            g_rt.stream_out.push(StreamOutAction { stream_id: msg.id, kind: 2, data_off: off, data_len: msg.data.len });
         }
         return;
     }
