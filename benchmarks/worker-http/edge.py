@@ -153,6 +153,32 @@ def check_session(response, headers, route, i):
             headers["Cookie"] = cookie.split(";", 1)[0]
 
 
+def restart_pair(work, env, binary, workerd, runtime, route, headers):
+    """Time one checked response on each of two consecutive process launches."""
+    result = {}
+    for i, phase in enumerate(("first", "reopen"), 1):
+        headers["X-Request-ID"] = str(i)
+        expected = expected_body(runtime, route, i)
+        with server(work, env, workerd, paired=True, binary=binary) as (client, private, _, start):
+            before = time.perf_counter_ns()
+            response, _ = fetch(client, route, headers, expected)
+            end = time.perf_counter_ns()
+            check_session(response, headers, route, i)
+            result[f"{phase}_listen_ms"] = (before - start) / 1e6
+            result[f"{phase}_http_ms"] = (end - before) / 1e6
+            result[f"{phase}_total_ms"] = (end - start) / 1e6
+            if not workerd:
+                # Reject recompilation and missing artifacts outside the timed interval.
+                with closing(http.client.HTTPConnection("127.0.0.1", private, timeout=5)) as admin:
+                    token = env["DD_PRIVATE_TOKEN"]
+                    admin.request("GET", "/metrics", headers={"Authorization": f"Bearer {token}"})
+                    metrics = admin.getresponse().read().splitlines()
+                if b"dd_scriptw_artifact_hits 1" not in metrics or b"dd_scriptw_compilations 0" not in metrics:
+                    raise RuntimeError(f"{runtime} {route} did not restore exactly one compiled artifact")
+                result[f"{phase}_shards"] = len(list(Path(work).rglob("shard-*.db")))
+    return result
+
+
 def measure(args, work, runtime, route, source, bindings, workerd=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith("DD_")}
     env["DD_PRIVATE_TOKEN"] = secrets.token_hex(24)
@@ -167,7 +193,7 @@ def measure(args, work, runtime, route, source, bindings, workerd=None):
     if workerd:
         configure_workerd(work, source, bool(bindings), runtime == "react-router-rsc", chunks)
     if not workerd or route in ("/read", "/increment"):
-        with server(work, env, workerd, bool(args.workerd)) as (client, private, _, _):
+        with server(work, env, workerd, bool(args.workerd), binary=args.server) as (client, private, _, _):
             if not workerd:
                 subprocess.run([Path("out/dd").resolve(), "--server", f"http://127.0.0.1:{private}",
                                 "deploy", "edge", source.resolve(), "--public", *flags],
@@ -178,9 +204,12 @@ def measure(args, work, runtime, route, source, bindings, workerd=None):
                 for i in range(12):
                     fetch(client, f"/seed/{i}", headers, b"ok")
 
+    if args.restart_pair:
+        return restart_pair(work, env, args.server, workerd, runtime, route, headers)
+
     samples = []
     sizes = []
-    with server(work, env, workerd, bool(args.workerd)) as (client, _, pid, start):
+    with server(work, env, workerd, bool(args.workerd), binary=args.server) as (client, _, pid, start):
         # Linux process CPU clock includes all threads in this server, excluding the client.
         cpu_clock = (~pid << 3) | 2
         for index in range(1 + WARMUP + args.requests):
@@ -242,7 +271,11 @@ def workloads(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=7)
-    parser.add_argument("--requests", type=int, default=200)
+    parser.add_argument("--server", type=Path, default=Path("out/dd_server"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--requests", type=int, default=200)
+    mode.add_argument("--restart-pair", action="store_true",
+                      help="compare two cold processes sharing the same deployment and storage")
     parser.add_argument("--workerd", type=Path, help="pair each case with this local workerd binary")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--hono-worker", type=Path)
@@ -268,7 +301,11 @@ def main():
                 results.setdefault(name, []).append(row)
     medians = {name: {key: statistics.median(row[key] for row in rows) for key in rows[0]}
                for name, rows in results.items()}
-    report = {"requests": args.requests, "medians": medians, "rounds": results}
+    report = {"medians": medians, "rounds": results}
+    if args.restart_pair:
+        report["mode"] = "restart-pair"
+    else:
+        report = {"requests": args.requests, **report}
     if args.workerd:
         report["workerd"] = subprocess.check_output([args.workerd.resolve(), "--version"],
                                                      text=True, stderr=subprocess.STDOUT).strip()

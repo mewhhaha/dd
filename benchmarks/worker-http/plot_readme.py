@@ -144,6 +144,14 @@ def main():
     ]
     output = ROOT / "charts"
     output.mkdir(exist_ok=True)
+    restarts = medians("restart-edge") | medians("restart-framework")
+    phases = {"First": "#FF663D", "Reopen": "#176BFF"}
+    measured = {f"{phase} {case}": {"restart_ms": restarts[f"dd {case}"][f"{phase.lower()}_total_ms"]}
+                for _, _, case in workloads + pages for phase in phases}
+    step = math.ceil(max(row["restart_ms"] for row in measured.values()) / 50) * 10
+    chart(output / "restart-pair.svg", "dd launch to first response (ms)",
+          [(name, measured, case) for name, _, case in workloads + pages], "restart_ms", step, phases)
+
     samples = json.loads((ROOT / "aot-reuse-results.json").read_text())["rounds"]
     cpu = "cpu_us_per_request"
     comparison = {}

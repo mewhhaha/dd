@@ -56,7 +56,7 @@ curl -X POST -H 'Host: counter.example.com' 'http://127.0.0.1:8080/inc?user=ada'
 
 We compared dd’s default Linux server with [Cloudflare’s workerd](https://github.com/cloudflare/workerd) on nine workloads. Both ran the same worker bundles and private modules on a shared Ryzen 7 7800X3D. Each bar shows the median of three paired rounds. **Lower is better** on all six graphs.
 
-Warm latency is the median of 60 requests per round on one persistent connection. Cold start runs from process launch to the first complete response with a worker already deployed. Memory is the server’s proportional set size (PSS) 250 ms after disconnect.
+Warm latency is the median of 60 requests per round on one persistent connection. Cold start runs from process launch to the first complete response with a worker already deployed. For storefronts this includes [creating storage and loading the catalog](benchmarks/worker-http/README.md#where-cold-start-time-goes). Memory is the server’s proportional set size (PSS) 250 ms after disconnect.
 
 ### Edge workloads
 

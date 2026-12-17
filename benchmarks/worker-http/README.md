@@ -16,6 +16,40 @@ python3 -B benchmarks/worker-http/edge.py --workerd "$WORKERD" --rounds 3 --requ
 python3 benchmarks/worker-http/plot_readme.py
 ```
 
+### Where cold start time goes
+
+The [README comparison](../../README.md#benchmarks) times a process restart through the first complete response. That includes two distinct costs. First dd loads and validates the deployed worker before opening the public port. Then the first request gets its own worker instance and may have to create storage. The cart and product pages also [populate a catalog](../../examples/vite-react-router/app/storefront.ts) on first use.
+
+To separate those costs, we ran the [edge workers](restart-edge-results.json) and [framework workers](restart-framework-results.json) again on the same host at [`f9244f0`](https://github.com/mewhhaha/dd/commit/f9244f0cea4ffbefbd780d5bfe2c92ac7ebe1e91). Each round deployed once, started a process for one checked response (**First**), then restarted it with the same storage and session for a second checked response (**Reopen**). Both processes started cold. All 54 measured dd launches restored one compiled artifact and recorded zero compilations. The KV and counter workers already had seed data before both starts.
+
+![dd process launch through first response. Reopening storage saves 78–90 ms for the five storefront workloads and changes the four simpler workloads by at most 2 ms.](charts/restart-pair.svg)
+
+- **URL routing** took 30.9 ms to reach the public port on dd and 17.7 ms on workerd. The HTTP step took about 6 ms on both. Reopening storage barely changed either result.
+- **Hono cart** took 134 ms on dd with fresh storage and 56 ms on restart. The HTTP step alone fell from 92 to 15 ms. On workerd it fell from 22 to 15 ms. The [workerd adapter](workerd-store.js) uses one SQLite-backed Durable Object. dd opened seven state shards in the median run.
+- **RSC document** took 204 ms on dd with fresh storage and 118 ms on restart. The HTTP step fell from 132 to 52 ms. Even on restart, dd took 67 ms to reach the port, compared with 19 ms for workerd.
+
+These are separate medians from three paired rounds. The totals need not equal the sum of the phase medians. The listen interval includes process launch, TCP polling and client setup. The HTTP interval includes the new connection and response check. The two launches differ in all persisted application state, including the cart session. Host load varied between experiments.
+
+#### What the traces showed
+
+In a separate three-round instrumented dd build, the first Hono request spent a median 18 ms opening shard databases and 53 ms setting up their schemas and restoring version floors. On a restart those costs fell to 1.7 and 0.6 ms. [Shard initialization](../../src/dd_storage.goose) issues six table definitions and one version-floor insert. On new SQLite databases each commits separately under [full synchronization](../../src/sqlite/host.goose).
+
+A small native experiment wrapped those seven statements in one immediate transaction per shard, rolling back failures and keeping full synchronization. A seven-shard Hono trace recorded 42 fewer WAL `fdatasync` calls across the process lifetime. In a separate three-round comparison rotating server order, the median first HTTP step fell from 94 to 53 ms for Hono and from 158 to 113 ms for the RSC document. URL routing had no such gain. This is the lowest-effort improvement for fresh storage. The experiment used disposable builds. The standalone Goose SQLite provider handles schema checks outside its write transactions and would need to retain that behavior.
+
+The remaining pre-listen cost grows with the compiled module. On the RSC document, the instrumented build spent about 7 ms preparing and reading the [artifact](../../src/dd_artifact.goose), 11 ms hashing it, 31 ms opening the native image and 24 ms [validating startup](../../src/dd_worker.goose). Validation included 22 ms [instantiating the guest](../../src/guest/driver.goose). The first fetch spent another 15 ms instantiating a separate guest. A longer-term option is to share immutable mapped code and copy-on-write initial memory between validation and fetch. That would address both launches but requires wtime support, private mutable state and fresh execution of time-dependent initialization. Savings from this design remain unmeasured.
+
+#### Reproduce the restart pairs
+
+Use the builds and native `WORKERD` path above. Each run checks response content and session counters. dd also has to report an artifact hit and zero compilations after each response. Use `--server PATH` to test another dd binary.
+
+```sh
+python3 -B benchmarks/worker-http/edge.py --workerd "$WORKERD" --rounds 3 --restart-pair \
+  --hono-worker out/bench/store.js > benchmarks/worker-http/restart-edge-results.json
+python3 -B benchmarks/worker-http/edge.py --workerd "$WORKERD" --rounds 3 --restart-pair \
+  --frameworks > benchmarks/worker-http/restart-framework-results.json
+python3 benchmarks/worker-http/plot_readme.py
+```
+
 ### Storage read measurements
 
 [storage.py](storage.py) starts both Linux servers in separate temporary directories, deploys the [same worker](storage.js) and verifies every response. It measures one outstanding request on a warm loopback HTTP connection. Unique request IDs force fresh worker runs. The no-storage and Memory routes help distinguish general request costs from KV work. Two pairs of keys exercise alternating reads on different shards and on one shard.
