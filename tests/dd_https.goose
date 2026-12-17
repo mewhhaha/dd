@@ -6,7 +6,51 @@ import platform.http;
 import https;
 import codecs.stream;
 import codecs.decode;
+import codecs.br.reader;
+import codecs.br_decode;
+import codecs.zr.blocks;
+import codecs.zs_read;
 import fixture;
+
+// Keep the fixture's result private until the complete frame, including
+// the checksum when present, has been accepted within both limits.
+fn decode_body<T>(decoder: T&, input: const u8[:], res: client::Response&) -> bool {
+    var plain: u8[4096] = [0; 4096];
+    let used, made, rc = codecs::decode(decoder, input, plain);
+    if rc != codecs::END || used != input.len || codecs::finish(decoder) != 0 { return false; }
+    res.body.append(plain[..made]);
+    res.decoded = true;
+    return true;
+}
+
+fn receive_body(res: client::Response&, input: const u8[:]) -> bool {
+    let h = client::final_headers(res);
+    var pos: i64 = 0;
+    var coding: u8[>..] = [];
+    loop {
+        let name, value = client::next_header(h, pos, false);
+        if name.len == 0 { break; }
+        if !ascii_eq_ignore_case(name, "content-encoding") { continue; }
+        if coding.len != 0 || value.len == 0 { return false; }
+        coding.append(value);
+    }
+    if coding.len == 0 || ascii_eq_ignore_case(coding[..], "identity") {
+        res.body.append(input);
+        return true;
+    }
+    if ascii_eq_ignore_case(coding[..], "br") {
+        var br = brread::Reader { wire_left: 4096, room: 4096, .. };
+        return decode_body(br, input, res);
+    }
+    if ascii_eq_ignore_case(coding[..], "zstd") {
+        var zs = zsread::Reader { wire_left: 4096, room: 4096, .. };
+        return decode_body(zs, input, res);
+    }
+    let gzip = ascii_eq_ignore_case(coding[..], "gzip");
+    if !gzip && !ascii_eq_ignore_case(coding[..], "deflate") { return false; }
+    var decoder = codecs::decoder(if gzip { codecs::GZIP } else { codecs::ZLIB }, 4096, 4096);
+    return decode_body(decoder, input, res);
+}
 
 fn main() {
     var roots: u8[4096] = [0; 4096];
@@ -47,19 +91,7 @@ fn main() {
     assert(c.state == https::COMPLETE);
     var res = client::Response { status: c.response.status, .. };
     res.headers.append(c.response.headers[..]);
-    // This fixture accepts a single small gzip member. Check the trailer
-    // before exposing either the plaintext or the filtered response headers.
-    if client::has_encoding(client::final_headers(res)) {
-        var decoder = codecs::decoder(codecs::GZIP, 4096, 4096);
-        var plain: u8[4096] = [0; 4096];
-        let used, made, rc = codecs::decode(decoder, c.response.body[..], plain);
-        if rc != codecs::END || used != c.response.body.len || codecs::finish(decoder) != 0 {
-            report("decode error");
-            return;
-        }
-        res.body.append(plain[..made]);
-        res.decoded = true;
-    } else { res.body.append(c.response.body[..]); }
+    if !receive_body(res, c.response.body[..]) { report("decode error"); return; }
     var reply: u8[>..] = [];
     format_int(reply, res.status);
     let h = client::final_headers(res);

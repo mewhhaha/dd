@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="558" viewBox="0 0 880 558" role="img" aria-labelledby="title description">
+<title id="title">Compressed response body (bytes)</title>
+<desc id="description">Lower is better. Each pair shows Native above Goose.</desc>
+<rect width="100%" height="100%" rx="14" fill="#F7F9FD"/>
+<g font-family="Arial, Helvetica, sans-serif" fill="#14233D">
+<text x="24" y="37" text-anchor="start" font-size="23" font-weight="700">Compressed response body (bytes)</text>
+<rect x="646" y="22" width="16" height="16" rx="4" fill="#FF663D"/>
+<text x="670" y="36" text-anchor="start" font-size="17" font-weight="700">Native</text>
+<rect x="748" y="22" width="16" height="16" rx="4" fill="#176BFF"/>
+<text x="772" y="36" text-anchor="start" font-size="17" font-weight="700">Goose</text>
+<text x="206" y="69" text-anchor="middle" font-size="14" font-weight="400">0</text>
+<path d="M206 78V542" stroke="#D8E1EF"/>
+<text x="322" y="69" text-anchor="middle" font-size="14" font-weight="400">600</text>
+<path d="M322 78V542" stroke="#D8E1EF"/>
+<text x="438" y="69" text-anchor="middle" font-size="14" font-weight="400">1200</text>
+<path d="M438 78V542" stroke="#D8E1EF"/>
+<text x="554" y="69" text-anchor="middle" font-size="14" font-weight="400">1800</text>
+<path d="M554 78V542" stroke="#D8E1EF"/>
+<text x="670" y="69" text-anchor="middle" font-size="14" font-weight="400">2400</text>
+<path d="M670 78V542" stroke="#D8E1EF"/>
+<text x="786" y="69" text-anchor="middle" font-size="14" font-weight="400">3000</text>
+<path d="M786 78V542" stroke="#D8E1EF"/>
+<text x="24" y="110" text-anchor="start" font-size="16" font-weight="600">gzip · buffer</text>
+<rect x="206" y="87" width="529.54" height="15" rx="4" fill="#FF663D"/>
+<text x="745" y="100" text-anchor="start" font-size="16" font-weight="700">2739</text>
+<rect x="206" y="107" width="510.01" height="15" rx="4" fill="#176BFF"/>
+<text x="725" y="120" text-anchor="start" font-size="16" font-weight="700">2638</text>
+<text x="24" y="168" text-anchor="start" font-size="16" font-weight="600">gzip · stream</text>
+<rect x="206" y="145" width="517.17" height="15" rx="4" fill="#FF663D"/>
+<text x="732" y="158" text-anchor="start" font-size="16" font-weight="700">2675</text>
+<rect x="206" y="165" width="546.36" height="15" rx="4" fill="#176BFF"/>
+<text x="761" y="178" text-anchor="start" font-size="16" font-weight="700">2826</text>
+<text x="24" y="226" text-anchor="start" font-size="16" font-weight="600">deflate · buffer</text>
+<rect x="206" y="203" width="527.22" height="15" rx="4" fill="#FF663D"/>
+<text x="742" y="216" text-anchor="start" font-size="16" font-weight="700">2727</text>
+<rect x="206" y="223" width="507.69" height="15" rx="4" fill="#176BFF"/>
+<text x="723" y="236" text-anchor="start" font-size="16" font-weight="700">2626</text>
+<text x="24" y="284" text-anchor="start" font-size="16" font-weight="600">deflate · stream</text>
+<rect x="206" y="261" width="514.85" height="15" rx="4" fill="#FF663D"/>
+<text x="730" y="274" text-anchor="start" font-size="16" font-weight="700">2663</text>
+<rect x="206" y="281" width="544.04" height="15" rx="4" fill="#176BFF"/>
+<text x="759" y="294" text-anchor="start" font-size="16" font-weight="700">2814</text>
+<text x="24" y="342" text-anchor="start" font-size="16" font-weight="600">br · buffer</text>
+<rect x="206" y="319" width="119.09" height="15" rx="4" fill="#FF663D"/>
+<text x="334" y="332" text-anchor="start" font-size="16" font-weight="700">616</text>
+<rect x="206" y="339" width="258.87" height="15" rx="4" fill="#176BFF"/>
+<text x="474" y="352" text-anchor="start" font-size="16" font-weight="700">1339</text>
+<text x="24" y="400" text-anchor="start" font-size="16" font-weight="600">br · stream</text>
+<rect x="206" y="377" width="136.11" height="15" rx="4" fill="#FF663D"/>
+<text x="351" y="390" text-anchor="start" font-size="16" font-weight="700">704</text>
+<rect x="206" y="397" width="568.98" height="15" rx="4" fill="#176BFF"/>
+<text x="784" y="410" text-anchor="start" font-size="16" font-weight="700">2943</text>
+<text x="24" y="458" text-anchor="start" font-size="16" font-weight="600">zstd · buffer</text>
+<rect x="206" y="435" width="137.27" height="15" rx="4" fill="#FF663D"/>
+<text x="352" y="448" text-anchor="start" font-size="16" font-weight="700">710</text>
+<rect x="206" y="455" width="159.11" height="15" rx="4" fill="#176BFF"/>
+<text x="374" y="468" text-anchor="start" font-size="16" font-weight="700">823</text>
+<text x="24" y="516" text-anchor="start" font-size="16" font-weight="600">zstd · stream</text>
+<rect x="206" y="493" width="166.85" height="15" rx="4" fill="#FF663D"/>
+<text x="382" y="506" text-anchor="start" font-size="16" font-weight="700">863</text>
+<rect x="206" y="513" width="174.97" height="15" rx="4" fill="#176BFF"/>
+<text x="390" y="526" text-anchor="start" font-size="16" font-weight="700">905</text>
+</g></svg>

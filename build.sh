@@ -136,9 +136,13 @@ prepare_scriptw() {
 
 build_native() {
   local guest="" source="$1"
-  if [[ "$2" == dd_server || "$2" == dd_dev_runtime ]]; then
+  if [[ "$2" == dd_server || "$2" == dd_server_codecs || "$2" == dd_dev_runtime ]]; then
     if [[ -z "$SCRIPTW_SRC" ]]; then prepare_scriptw; fi
     source="$SCRIPTW_SRC/${1##*/}"
+    if [[ "$2" == dd_server_codecs ]]; then
+      python3 scripts/prepare-codecs.py "$SCRIPTW_SRC"
+      source="$SCRIPTW_SRC-codecs/${1##*/}"
+    fi
   fi
   if [[ "$OS/$ARCH" == Linux/x86_64 && "$2" =~ ^dd_(server|dev_runtime) && "${DD_BUILD_NATIVE_GUEST:-1}" != 0 ]]; then
     prepare_wtime
@@ -195,6 +199,14 @@ for target in "${TARGETS[@]}"; do
     server)
       build_native src/dd_server.goose dd_server
       ;;
+    server-codecs)
+      build_native src/dd_server.goose dd_server_codecs
+      ;;
+    test-goose-host)
+      if [[ -z "$SCRIPTW_SRC" ]]; then prepare_scriptw; fi
+      python3 scripts/prepare-codecs.py "$SCRIPTW_SRC"
+      python3 -B tests/goose_host.py "$GOOSEW_BIN" "$SCRIPTW_SRC-codecs"
+      ;;
     test-https)
       prepare_test_aot dd_test
       PATH="$(dirname "$GOOSEW_BIN"):$(dirname "$TEST_AOT"):$PATH" python3 -B tests/goose_https.py
@@ -224,7 +236,7 @@ for target in "${TARGETS[@]}"; do
       build_standalone_test
       ;;
     *)
-      echo "unknown target: $target (expected: all, server, scriptw-preview, wtime-preview, dev, cli, test, test-https, test-bootstrap, storage-bench)" >&2
+      echo "unknown target: $target (expected: all, server, server-codecs, scriptw-preview, wtime-preview, dev, cli, test, test-https, test-goose-host, test-bootstrap, storage-bench)" >&2
       exit 1
       ;;
   esac

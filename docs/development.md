@@ -98,11 +98,36 @@ The server embeds the decoder, validator and interpreter from the [pinned wtime 
 
 On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, which builds `out/dd_test`. Other hosts use the release compiler directly. Run `./build.sh test-bootstrap && ./out/dd_test_bootstrap` to check the release compiler separately.
 
-### Optional Goose HTTPS test
+### Experimental Goose providers
 
-On Linux x86-64, run `GOOSE_HTTPS=/path/to/goose-https ./build.sh test-https` with an existing checkout of `mewhhaha/goose-https`. The default path is `../goose-https`. The test reads a pinned commit with Git, fetches its pinned Goose dependencies, and uses the OpenSSL command line to create a temporary certificate authority. It requires Python 3, Git, patch and tar.
+These Linux x86-64 targets use private sibling repositories. The default paths are `../goose-codecs`, `../goose-https`, `../goose-linux` and `../goose-sqlite`. To use different checkouts set `GOOSE_CODECS`, `GOOSE_HTTPS`, `GOOSE_LINUX` and `GOOSE_SQLITE`. Use full Git histories so the pinned commits are available. Normal builds and CI do not need these repositories.
 
-The AOT client uses dd’s header helpers, Goose TLS and the copy of goose-codecs pinned by goose-https. A local Python TLS peer checks an HTTP/1.1 POST, repeated headers, gzip, redirects, truncation and certificate failures. The fixture uses a socket pair and explicit roots. Production transfers still use libcurl for DNS, connection pooling, trust and cancellation. Normal builds and CI do not need access to the private repository.
+#### Response compression
+
+```sh
+./build.sh server cli server-codecs
+python3 -B tests/e2e.py --server "$PWD/out/dd_server_codecs"
+python3 -B benchmarks/worker-http/compare-codecs.py --requests 50
+```
+
+`out/dd_server_codecs` runs the current server with Goose encoders for gzip, deflate, Brotli and Zstandard. Two encoder threads own separate histories. Each fetch slot always returns to the same thread, and the next stream resets the previous state even after a disconnect. The build omits `host/native/encoding.c` and its direct codec dependencies. Other dependencies, including libcurl, may still load those libraries. The server still builds through Goose’s C backend.
+
+The [paired measurements](../benchmarks/worker-http/README.md#optional-goose-compression) explain why the regular server keeps native compression. The alternate binary is for local evaluation. The private dependency and its release checks are separate from dd distribution builds.
+
+#### HTTPS
+
+`./build.sh test-https` compiles dd’s header helpers with Goose TLS and the copy of goose-codecs pinned by goose-https. It needs Python 3, Git, patch, tar and the OpenSSL command line. A local Python TLS peer checks an HTTP/1.1 POST, repeated headers, four response codings, malformed and oversized results, redirects, truncation and certificate failures. The fixture uses a socket pair and a temporary certificate authority. Production transfers still use libcurl for DNS, connection pooling, trust and cancellation.
+
+For the upstream loopback and connection reuse tests, run `sh scripts/toolchain.sh` in the goose-https checkout. Put its `build/tools/goose-to-wasm-v2026.6-5-linux-x64/bin` and `build/tools` first on `PATH`. Run `python3 -B tests/dd/compare.py --profile release` and `python3 -B tests/dd/serial.py --profile release` there. Those tests use the provider’s pinned dd snapshot, libcurl 8.14.1 and the Debian 13 CA fixture.
+
+#### Linux host and SQLite
+
+`./build.sh test-goose-host` needs all four repositories, Python 3.11+, Git, curl, tar, patch, binutils, wabt, strace, dpkg-deb, OpenSSL and the provider’s fixture versions of Node (24.22.3 with OpenSSL 3.5.9), Brotli (1.1.0) and Zstandard (1.5.7). It downloads additional pinned build tools and SQLite reference packages. All database work uses disposable fixtures. Never point the experimental pager at live data.
+
+The command performs two separate checks.
+
+1. Compile the current server with Goose compression, the Linux socket, polling, signal and completion adapters, and 22 Goose SQLite bindings. Inspect the imports in `out/dd_host_preview.wasm`. This memory64 module requires further host integration. The standalone linker still needs file access, threading, guest execution, compiler, HTTP and WebCrypto support.
+2. Build and execute the Linux provider’s **older dd fixture** at `ca6dff2` as a static ELF with all four providers. It exercises authenticated deployment, gzip, KV and Memory recovery, rollback, restart and stock SQLite integrity. Its 12,288-byte deployment limit, fixture-specific network permissions and bounded SQLite implementation preclude using it as a production server.
 
 ## Distribution builds
 

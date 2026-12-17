@@ -8,10 +8,7 @@ import dd_http;
 import http_encoding;
 import runtime.notify;
 import platform.tcp;
-
-extern fn encoder_new(codec: i64) -> i64 = "dd_encoder_new";
-extern fn encoder_write(ctx: i64, data: const u8[:], output: u8[:], finish: i64) -> i64 = "dd_encoder_write";
-extern fn encoder_drop(ctx: i64) = "dd_encoder_drop";
+import dd_encoder;
 
 const ENCODE_MIN: i64 = 1024;
 const ENCODE_LIMIT: i64 = 16;
@@ -55,16 +52,14 @@ struct EncodingPool {
 
 var g_encoding = EncodingPool {};
 
-fn encode_work(job: const EncodeJob&, result: Encoded&) {
+fn encode_work<T>(job: const EncodeJob&, state: T&) {
     let finish = job.slot < 0;
-    let ctx = if job.encoder == 0 { encoder_new(job.codec) } else { job.encoder };
     let body = job.bytes[job.offset..];
     var data: u8[>..] = [];
     // Space for an incompressible frame and codec flush overhead.
     data.resize(body.len + body.len / 8 + 1024, 0);
-    let n = encoder_write(ctx, body, data[..], if finish { 1 } else { 0 });
-    if finish || n < 0 { encoder_drop(ctx); }
-    else { result.encoder = ctx; }
+    var result = Encoded { sid: job.sid, slot: job.slot, conn: job.conn, handle: job.handle, size: job.bytes.len, .. };
+    let n = encode_chunk(state, job, body, data[..], result);
     if job.slot == ENCODE_BODY {
         let headers = job.bytes[..job.offset];
         var fields: u8[>..] = [];
@@ -85,25 +80,15 @@ fn encode_work(job: const EncodeJob&, result: Encoded&) {
         http_write_chunk(data[..n], result.wire);
         if finish { http_write_chunk_end(result.wire); }
     }
-}
-
-thread_fn encoding_worker() {
-    loop {
-        let job = qget<EncodeJob>();
-        if job.slot == ENCODE_STOP { return; }
-        var result = Encoded { sid: job.sid, slot: job.slot, conn: job.conn, handle: job.handle, size: job.bytes.len, .. };
-        encode_work(job, result);
-        assert(qput(result));
-        dd_notify();
-    }
+    assert(qput(result));
+    dd_notify();
 }
 
 fn reserve_encoding() -> bool {
     if !g_encoding.enabled || g_encoding.reserved >= ENCODE_LIMIT { return false; }
     if g_encoding.threads.len == 0 {
-        qlimit<EncodeJob>(ENCODE_LIMIT);
         qlimit<Encoded>(ENCODE_LIMIT);
-        for _ in 2 { g_encoding.threads.push(thread_spawn(encoding_worker)); }
+        start_encoders();
     }
     g_encoding.reserved += 1;
     return true;
@@ -139,11 +124,9 @@ fn prepare_buffered(cidx: i64, choice: EncodingChoice, status: i64, headers: con
         g_encoding.buffered + headers.len + body.len <= ENCODE_BYTES && reserve_encoding() {
         var job = EncodeJob { conn: cidx, handle: g_pool.conns[cidx].handle, codec: codec,
             status: status, head: head, keep: keep, required: choice.required, vary: vary, offset: headers.len, .. };
-        job.bytes.append(headers);
-        job.bytes.append(body);
-        g_encoding.buffered += job.bytes.len;
+        g_encoding.buffered += headers.len + body.len;
         track_encoding(cidx, ENCODE_BODY);
-        assert(qput(job));
+        submit_encode(job, headers, body);
         return true;
     }
     if codec < 0 || (codec > 0 && choice.required) {
@@ -170,9 +153,8 @@ fn send_worker_response(cidx: i64, req: const HttpRequest&, status: i64, headers
 fn queue_stream_encoding(slot: i64, job: FetchJob, data: const u8[:]) {
     var work = EncodeJob { slot: slot, conn: job.conn, handle: job.stream_handle,
         codec: job.codec, encoder: job.encoder, keep: job.keep, .. };
-    work.bytes.append(data);
     track_encoding(job.conn, slot);
-    assert(qput(work));
+    submit_encode(work, "", data);
 }
 
 fn pump_encodings() {
@@ -218,6 +200,6 @@ fn stop_encodings() {
         let _n = tcp::wait(poll, 250);
         let _fd = tcp::completion_fd();
     }
-    for _ in g_encoding.threads { assert(qput(EncodeJob { slot: ENCODE_STOP, .. })); }
+    stop_encoders();
     for thread in g_encoding.threads { thread_wait(thread); }
 }

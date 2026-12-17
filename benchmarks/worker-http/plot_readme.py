@@ -46,7 +46,7 @@ def chart(path, title, rows, key, step, colors=COLORS):
             if key in ("warm_p50_us", "cpu_us_per_request"):
                 value /= 1000
                 label = f"{value:.2f}" if value < 10 else f"{value:.1f}"
-            elif key == "restart_ms":
+            elif key in ("restart_ms", "bytes"):
                 label = str(round(value))
             else:
                 label = f"{value:.1f}"
@@ -97,6 +97,15 @@ def main():
         ("Property and call loop", measured, "dispatch /dispatch"),
         *((name, measured, route) for name, _, route in pages),
     ], cpu, 12, pair)
+    codecs = json.loads((ROOT / "codecs-results.json").read_text())
+    colors = {"Native": "#FF663D", "Goose": "#176BFF"}
+    measured = {f"{label} {route}": {cpu: data[label.lower()]["cpu_ms"] * 1000,
+                                    "bytes": data[label.lower()]["bytes"]}
+                for route, data in codecs.items() for label in colors}
+    rows = [(f"{coding} · {mode}", measured, f"/{mode} {coding}")
+            for coding in ("gzip", "deflate", "br", "zstd") for mode in ("buffer", "stream")]
+    chart(output / "codecs-cpu.svg", "Server CPU per 64 KiB response (ms)", rows, cpu, 0.25, colors)
+    chart(output / "codecs-size.svg", "Compressed response body (bytes)", rows, "bytes", 600, colors)
     for group, rows, cold, warm, memory in [
         ("edge", workloads, 26, 0.5, 16),
         ("framework", pages, 45, 8, 30),

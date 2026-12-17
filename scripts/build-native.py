@@ -23,6 +23,8 @@ targets = {
     "dd_server": ([*runtime, "encoding"], [*dependencies, "libbrotlienc", "libzstd >= 1.4", "zlib"]),
 }
 names, packages = targets[Path(source).stem]
+if Path(output).name == "dd_server_codecs":
+    names, packages = runtime, dependencies
 adapters = [Path("host/native") / f"{name}.c" for name in names]
 libraries = shlex.split(sp.check_output(["pkg-config", "--cflags", "--libs", *packages], text=True))
 cache = Path("out/native") / Path(output).name / ("fast" if fast else "optimized")
