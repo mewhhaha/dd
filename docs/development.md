@@ -120,13 +120,21 @@ The [paired measurements](../benchmarks/worker-http/README.md#optional-goose-com
 
 For the upstream loopback and connection reuse tests, run `sh scripts/toolchain.sh` in the goose-https checkout. Put its `build/tools/goose-to-wasm-v2026.6-5-linux-x64/bin` and `build/tools` first on `PATH`. Run `python3 -B tests/dd/compare.py --profile release` and `python3 -B tests/dd/serial.py --profile release` there. Those tests use the provider’s pinned dd snapshot, libcurl 8.14.1 and the Debian 13 CA fixture.
 
+#### Static Scriptw worker
+
+Run `./build.sh test-goose-worker` on Linux x86-64 with the goose-linux checkout and strace. Set `GOOSE_OPT=-O0` for the fast profile. The default is `-O2`. This target uses the current dd compiler, HTTP parser, Scriptw fetch queues and guest driver. Goose Linux stages these in a temporary tree and supplies the listener, process workers and static linker. The build checks the compiler trace and ELF headers before running HTTP requests.
+
+The target saves `out/dd_worker_preview.wasm` and the linked executable `out/dd_worker_preview`. Run the executable to print a loopback address, then send a GET or POST to that address. The embedded worker echoes the method, path and body. Each request starts with fresh globals. Stop it with SIGTERM or Ctrl+C.
+
+This preview compiles one fixed worker at startup. It tests a corrupt image checksum, request isolation, rejected outbound fetch, subsequent recovery and clean shutdown. It has no deployment API, disk cache, storage or outbound service. The full server still uses native adapters.
+
 #### Linux host and SQLite
 
 `./build.sh test-goose-host` needs all four repositories, Python 3.11+, Git, curl, tar, patch, binutils, wabt, strace, dpkg-deb, OpenSSL and the provider’s fixture versions of Node (24.22.3 with OpenSSL 3.5.9), Brotli (1.1.0) and Zstandard (1.5.7). It downloads additional pinned build tools and SQLite reference packages. All database work uses disposable fixtures. Never point the experimental pager at live data.
 
 The command performs two separate checks.
 
-1. Compile the current server with Goose compression, the Linux socket, polling, signal and completion adapters, and 22 Goose SQLite bindings. Inspect the imports in `out/dd_host_preview.wasm`. This memory64 module requires further host integration. The standalone linker still needs file access, threading, guest execution, compiler, HTTP and WebCrypto support.
+1. Compile the current server with Goose compression, the Linux socket, polling, signal and completion adapters, and 22 Goose SQLite bindings. Inspect the imports in `out/dd_host_preview.wasm`. This memory64 module requires further host integration. The full server still needs the worker preview’s linker and executor integration, a compiler process, artifact storage, outbound HTTP and WebCrypto.
 2. Build and execute the Linux provider’s **older dd fixture** at `ca6dff2` as a static ELF with all four providers. It exercises authenticated deployment, gzip, KV and Memory recovery, rollback, restart and stock SQLite integrity. Its 12,288-byte deployment limit, fixture-specific network permissions and bounded SQLite implementation preclude using it as a production server.
 
 ## Distribution builds

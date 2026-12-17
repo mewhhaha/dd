@@ -202,6 +202,10 @@ for target in "${TARGETS[@]}"; do
     server-codecs)
       build_native src/dd_server.goose dd_server_codecs
       ;;
+    test-goose-worker)
+      if [[ -z "$SCRIPTW_SRC" ]]; then prepare_scriptw; fi
+      python3 -B tests/goose_host.py "$GOOSEW_BIN" "$SCRIPTW_SRC" "$WTIME_SRC" "$(resolve_wtime_aot)"
+      ;;
     test-goose-host)
       if [[ -z "$SCRIPTW_SRC" ]]; then prepare_scriptw; fi
       python3 scripts/prepare-codecs.py "$SCRIPTW_SRC"
@@ -236,7 +240,7 @@ for target in "${TARGETS[@]}"; do
       build_standalone_test
       ;;
     *)
-      echo "unknown target: $target (expected: all, server, server-codecs, scriptw-preview, wtime-preview, dev, cli, test, test-https, test-goose-host, test-bootstrap, storage-bench)" >&2
+      echo "unknown target: $target (expected: all, server, server-codecs, scriptw-preview, wtime-preview, dev, cli, test, test-https, test-goose-worker, test-goose-host, test-bootstrap, storage-bench)" >&2
       exit 1
       ;;
   esac

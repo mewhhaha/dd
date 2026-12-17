@@ -1,4 +1,4 @@
-"""Check the current server's imports and the separate static DD reference host."""
+"""Check current DD worker execution, full server imports and the older static reference."""
 from pathlib import Path
 import os
 import shutil
@@ -8,6 +8,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 LINUX = "74d0c86e5b2b7b0c3b5f0f12458ff75671b1d721"
+WORKER_LINUX = "8cbbf034ae017fab35025a4292c6b7ccb37ded3c"
 OUT = ROOT / "out"
 
 
@@ -51,18 +52,37 @@ def current(goosew, source, work, sqlite):
     print("Remaining imports", *sorted(imports), flush=True)
 
 
+def worker(stage, goosew, source, wtime, bootstrap):
+    # The provider tests its own embedded worker against this checkout's
+    # compiler and guest driver. Publish only the two verified artifacts.
+    from test_artifact_guest import run
+
+    with tempfile.TemporaryDirectory(dir=stage) as tmp:
+        work = Path(tmp)
+        run(work, source, wtime, goosew, bootstrap, os.environ.get("GOOSE_OPT", "-O2"))
+        (work / "worker.wasm").replace(OUT / "dd_worker_preview.wasm")
+        (work / "worker.elf").replace(OUT / "dd_worker_preview")
+
+
 def main():
     if not __debug__:
         sys.exit("Enable Python assertions for provider checks")
-    goosew, source = sys.argv[1:]
-    linux, sqlite, codecs, https = map(checkout, ("linux", "sqlite", "codecs", "https"))
-    os.environ.update(GOOSEW_DAEMON="0", GOOSE_OPT="-O2", TMPDIR=str(OUT))
+    goosew, source, *tools = sys.argv[1:]
+    linux = checkout("linux")
+    os.environ.update(GOOSEW_DAEMON="0", TMPDIR=str(OUT))
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         stage = Path(tmp)
-        data = subprocess.check_output(["git", "-C", linux, "archive", LINUX])
+        revision = WORKER_LINUX if tools else LINUX
+        data = subprocess.check_output(["git", "-C", linux, "archive", revision])
         subprocess.run(["tar", "-xf", "-", "-C", stage], input=data, check=True)
         (stage / "build").mkdir()
         sys.path.insert(0, str(stage / "integration"))
+        if tools:
+            wtime, bootstrap = tools
+            worker(stage, goosew, source, wtime, bootstrap)
+            return
+        os.environ["GOOSE_OPT"] = "-O2"
+        sqlite, codecs, https = map(checkout, ("sqlite", "codecs", "https"))
         with tempfile.TemporaryDirectory(dir=stage) as work:
             current(goosew, Path(source), Path(work), sqlite)
         print("Running the separate pinned DD deployment fixture", flush=True)
