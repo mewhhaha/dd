@@ -16,6 +16,28 @@ python3 -B benchmarks/worker-http/edge.py --workerd "$WORKERD" --rounds 3 --requ
 python3 benchmarks/worker-http/plot_readme.py
 ```
 
+### Storage read measurements
+
+[storage.py](storage.py) starts both Linux servers in separate temporary directories, deploys the [same worker](storage.js) and verifies every response. It measures one outstanding request on a warm loopback HTTP connection. Unique request IDs force fresh worker runs. The no-storage and Memory routes help distinguish general request costs from KV work. Two pairs of keys exercise alternating reads on different shards and on one shard.
+
+Build the native and [standalone servers](../../docs/development.md#experimental-goose-providers) with the storage counters. To compare a change, save the original standalone binary before rebuilding it.
+
+```sh
+./build.sh server server-goose
+cp out/dd_server_goose out/goose-before
+# After changing the code
+./build.sh server server-goose
+python3 -B benchmarks/worker-http/storage.py --before out/goose-before > out/storage.json
+python3 -B benchmarks/worker-http/plot_storage.py out/storage.json --reference before
+python3 -B benchmarks/worker-http/plot_storage.py out/storage.json --reference native
+```
+
+Omit `--before` for a native versus standalone run. Use `--cases hot same-shard --rounds 1 --requests 100` for a quick diagnostic. Repeat with `--no-memo` to force the SQL path. Use longer runs for tail latency. The comparison prints relative changes and writes separate SVGs to `out/storage-charts`.
+
+Each round rotates server order. The JSON includes executable hashes, run settings, per-round measurements and their medians. HTTP latency includes the Python client and response check. CPU time comes from Linux task scheduling counters across the server process tree, including standalone workers. The tool rejects a change in the task set during a timed batch. It samples private metrics outside timing and rejects whole-response reuse.
+
+Counter deltas are totals per measured batch. `dd_scriptw_kv_bridge_reads` counts authorized KV gets sent to the scheduler. `dd_scriptw_kv_selects` counts SQL selects added to read batches after combining duplicate gets. `dd_scriptw_kv_reply_bytes` counts encoded value bytes returned by the scheduler, excluding queue headers. `dd_scriptw_local_kv_reads` counts reads served from a lane's own value. A local read can still require scheduler validation, so bridge and local counts can overlap.
+
 ### Optional Goose compression
 
 The [paired compression run](codecs-results.json) compared the regular server with [the Goose encoder](../../experiments/dd_encoder.goose) on Linux x86-64. Both served the same 64 KiB of HTML as a cacheable response and as eight 8 KiB chunks. Each pair alternated request order for 50 warm requests per server after four warmups. With Scriptw cedfd15, wtime 906075a and goose-codecs 96d14e9, the Goose server used 14–57% more CPU across these eight cases. CPU time covers all server threads. The client verified every byte with independent decoders and checked 32 more tagged streams per server with eight concurrent clients.

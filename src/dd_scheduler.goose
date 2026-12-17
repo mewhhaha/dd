@@ -75,6 +75,9 @@ root struct FetchQueue {
     buffered: i64[>..] = [],
     input_bytes: i64 = 0,
     parallel_requests: i64 = 0,
+    kv_bridge_reads: i64 = 0,
+    kv_selects: i64 = 0,
+    kv_reply_bytes: i64 = 0,
     local_reads: i64 = 0,
     local_points: i64 = 0,
 }
@@ -224,6 +227,7 @@ fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
 fn submit_fetch_reply(slot: i64, module_key: i64, input: const u8[:], status: i64, point_id: i64) {
     g_fetch.jobs[slot].state = FETCH_RUNNING;
     let job = g_fetch.jobs[slot];
+    if module_key == 0 && job.op == 1 && status == 0 { g_fetch.kv_reply_bytes += input.len; }
     // A queued write releases its place on completion or cancellation,
     // before its continuation can issue another operation.
     if job.write_db >= 0 {
@@ -490,6 +494,7 @@ fn handle_bridge(slot: i64, op: i64, transfer: StorageToken, a: const u8[:], b: 
     job.external_version = -1;
     job.binding_len = a.len;
     job.key_end = a.len + b.len;
+    if op == 1 { g_fetch.kv_bridge_reads += 1; }
     if op == 1 && memo_row(job, a, b) {
         job.read_version = g_storage.shard_versions[job.shard];
         g_fetch.jobs[slot] = job;
@@ -659,6 +664,7 @@ fn start_batch(shard: i64) -> bool {
             }
             sql_batch_add(batch, KV_UPSERT_SQL, p);
         } else {
+            g_fetch.kv_selects += 1;
             sql_batch_add(batch, "SELECT value, encoding FROM worker_kv WHERE worker = ? AND binding = ? AND key = ? AND deleted = 0", p);
         }
     }

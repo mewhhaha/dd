@@ -280,6 +280,12 @@ fn write_metrics_text(out: u8[>..]&) {
     format_int(out, g_fetch.parallel_requests);
     out.append("\n# TYPE dd_scriptw_reused_results counter\ndd_scriptw_reused_results ");
     format_int(out, g_memo.hits);
+    out.append("\n# TYPE dd_scriptw_kv_bridge_reads counter\ndd_scriptw_kv_bridge_reads ");
+    format_int(out, g_fetch.kv_bridge_reads);
+    out.append("\n# TYPE dd_scriptw_kv_selects counter\ndd_scriptw_kv_selects ");
+    format_int(out, g_fetch.kv_selects);
+    out.append("\n# TYPE dd_scriptw_kv_reply_bytes counter\ndd_scriptw_kv_reply_bytes ");
+    format_int(out, g_fetch.kv_reply_bytes);
     out.append("\n# TYPE dd_scriptw_local_kv_reads counter\ndd_scriptw_local_kv_reads ");
     format_int(out, g_fetch.local_reads);
     out.append("\n# TYPE dd_scriptw_memory_point_hits counter\ndd_scriptw_memory_point_hits ");
