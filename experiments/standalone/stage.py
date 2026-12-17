@@ -158,6 +158,7 @@ def install(work, src, tree, provider, deps, opt):
     live_registered.install_workers(dest,src)
     limits(tree)
     storage_replies(tree)
+    services(tree)
     digest = hashlib.sha256(opt.encode())
     for tool in (goosew, bootstrap):
         digest.update(hashlib.sha256(tool.read_bytes()).digest())
@@ -167,6 +168,30 @@ def install(work, src, tree, provider, deps, opt):
             digest.update(hashlib.sha256(module.read_bytes()).digest())
     with (dest/"dd_artifact.goose").open("a") as f:
         f.write(f'\nconst BUILD_ID: const u8[:] = "{digest.hexdigest()}";\n')
+
+
+def services(tree):
+    # Only a cold synchronous call needs a private template. Deploys and
+    # ordinary cache misses still publish to the shared eight-module set.
+    path = tree/"src/guest/dd_wasm.goose"
+    code = replace(path.read_text(), "fn scriptw_rebuild(worker: i64, err: u8[>..]&)",
+                   "fn scriptw_rebuild(worker: i64, err: u8[>..]&, service: bool = false)")
+    code = replace(code, "w.modules_off + w.modules_len], err);", "w.modules_off + w.modules_len], err, service);")
+    code = replace(code, "if !scriptw_rebuild(worker, err)", "if !scriptw_rebuild(worker, err, lane == SYNC_LANE)")
+    path.write_text(code)
+    path = tree/"src/guest/dd_artifact.goose"
+    code = replace(path.read_text(), "required: bool, fresh: bool)", "required: bool, fresh: bool, service: bool)")
+    code = replace(code, "    script_publish(key,data[ARTIFACT_HEADER..ARTIFACT_HEADER+n],native,tag);",
+                   """    if service { start_service_executor(key,native,tag); }
+    else { script_publish(key,data[ARTIFACT_HEADER..ARTIFACT_HEADER+n],native,tag); }""")
+    path.write_text(code)
+    path = tree/"src/scriptw/host.goose"
+    code = replace(path.read_text(), "var inherited: Template[8] = [Template {};8];",
+                   "var inherited: Template[SCRIPT_MODULES+1] = [Template {};SCRIPT_MODULES+1];")
+    code = replace(code, "    inherited = [Template {};8];", "    inherited = [Template {};SCRIPT_MODULES+1];")
+    code = cut(code, "        let stop = ScriptTask { key: -1, .. };\n        script_send(SYNC_LANE,stop);",
+               "    }\n    script_unpack(reply.message", "        stop_sync_executor();\n")
+    path.write_text(code + "\n" + (HERE/"service.goose").read_text())
 
 
 def storage_replies(tree):

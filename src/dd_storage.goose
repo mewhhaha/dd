@@ -660,11 +660,13 @@ fn sql_batch_add(batch: u8[>..]&, sql: const u8[:], p: SqlParams&) {
     put_bytes_u32(batch, sqlp_finish(p));
 }
 
+const KV_RESERVE_SQL: const u8[:] = "UPDATE state_floor SET version = MAX(version, ?) + ? WHERE singleton = 1";
+
 fn kv_batch_begin(batch: u8[>..]&, floor: i64, count: i64) {
     var p = SqlParams {};
     sqlp_i64(p, floor);
     sqlp_i64(p, count);
-    sql_batch_add(batch, "UPDATE state_floor SET version = MAX(version, ?) + ? WHERE singleton = 1", p);
+    sql_batch_add(batch, KV_RESERVE_SQL, p);
 }
 
 fn kv_batch_end(batch: u8[>..]&) {
@@ -675,9 +677,12 @@ fn kv_batch_end(batch: u8[>..]&) {
 fn kv_group_write(st: DdStorage&, group: KvGroup&, worker: const u8[:], binding: const u8[:],
     key: const u8[:], val: const u8[:], enc: const u8[:], deleted: bool) {
     if group.failed { return; }
-    let ver = shard_bump_floor(st, group.shard, group.db);
-    if ver < 0 { group.failed = true; return; }
+    // Service calls use the same KV reservation as scheduled writes.
+    // The Memory floor update starts a different transaction in Goose SQLite.
     var p = SqlParams {};
+    sqlp_i64(p, st.shard_versions[group.shard]);
+    sqlp_i64(p, 1);
+    if dd_db_exec(group.db, KV_RESERVE_SQL, sqlp_finish(p)) != 1 { group.failed = true; return; }
     kv_params(p, worker, binding, key);
     kv_write_params(p, val, enc, deleted, 0);
     let changed = dd_db_exec(group.db, KV_UPSERT_SQL, sqlp_finish(p));
@@ -688,10 +693,15 @@ fn kv_group_write(st: DdStorage&, group: KvGroup&, worker: const u8[:], binding:
 fn kv_group_finish(st: DdStorage&, group: KvGroup) -> bool {
     if group.db < 0 { return false; }
     var p = SqlParams {};
-    if group.failed || dd_db_exec(group.db, "COMMIT", sqlp_finish(p)) < 0 {
+    // Read the reserved floor while the transaction still owns the shard.
+    // An external writer may have advanced it beyond the cached hint.
+    var res = SqlResult {};
+    if group.failed || !sql_query(group.db, "SELECT version FROM state_floor WHERE singleton = 1", p, res) ||
+        res.row_count != 1 || dd_db_exec(group.db, "COMMIT", sqlp_finish(p)) < 0 {
         let _r = dd_db_exec(group.db, "ROLLBACK", sqlp_finish(p));
         return false;
     }
+    st.shard_versions[group.shard] = sql_cell_i64(res, 0, 0);
     st.committed_commands += group.count;
     if group.count > 1 { st.group_commits += 1; }
     return true;

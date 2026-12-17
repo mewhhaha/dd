@@ -61,12 +61,14 @@ fn read_artifact(dir: const linux::Directory&, name: const u8[:], data: u8[>..]&
     return ok;
 }
 
-fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], modules: const u8[:], err: u8[>..]&) -> bool {
-    for pid in core_threads {
-        if pid >= 0 { err.append("Scriptw generation is busy"); return false; }
+fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], modules: const u8[:], err: u8[>..]&, service: bool = false) -> bool {
+    if !service {
+        for pid in core_threads {
+            if pid >= 0 { err.append("Scriptw generation is busy"); return false; }
+        }
     }
-    // A surviving synchronous worker inherited the previous module set.
-    if script_threads[SYNC_LANE] >= 0 { join_script_executors(); }
+    // A suspended service caller still owns its core and continuation.
+    stop_sync_executor();
     var compiler_request: u8[>..] = [];
     compiler_request.append(BUILD_ID);
     compiler_request.push(1);
@@ -81,7 +83,7 @@ fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], modules
     var data: u8[>..] = [];
     var dir = linux::Directory {};
     let cache = linux::directory(".",dir) == 0 && gl_private(dir.handle-1,1) == 1;
-    let hit = cache && read_artifact(dir,path[..],data) && scriptw_install(key,id,data,true,false);
+    let hit = cache && read_artifact(dir,path[..],data) && scriptw_install(key,id,data,true,false,service);
     if dir.handle != 0 { let _ = linux::close(dir); }
     if hit { script_cache.artifact_hits += 1; return true; }
     script_cache.compilations += 1;
@@ -111,7 +113,7 @@ fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], modules
     }
     thread_wait(worker);
     if err.len > 0 { return false; }
-    if !scriptw_install(key,id,data,true,true) { err.append("invalid Scriptw image"); return false; }
+    if !scriptw_install(key,id,data,true,true,service) { err.append("invalid Scriptw image"); return false; }
     if cache && !write_file_atomic(path,data) { write_stderr("dd: artifact persistence failed\n"); }
     return true;
 }

@@ -176,6 +176,10 @@ First use of a shard still opens the database and restores its floor on the serv
 
 The [platform adapter](../src/dd_scriptw_platform.js) compiles into the guest. The host resolves bindings and egress policy from the active deployment. [Outbound transfers](../src/dd_outbound.goose) run on a bounded thread pool. The event loop resumes the owning lane and cancels outstanding transfers on a reset or deadline. A service call enters a separate synchronous store. The callee cannot chain another service call.
 
+On standalone Goose, running cores inherit a fixed set of up to eight Scriptw templates. If a service target has been evicted, the [synchronous executor](../experiments/standalone/service.goose) receives one extra template when the server forks it. The parent releases its temporary copy after the fork. The caller retains its suspended frame and the other cores keep their snapshots. Repeated calls to the same target can reuse its instance. Switching between evicted targets can require another artifact load and fork.
+
+Service calls wait for outstanding storage batches before entering the target. KV puts and deletes reserve versions using the same SQL as scheduled writes. The synchronous path reads the reserved version inside the transaction and publishes it to the scheduler after commit.
+
 [WebSocket wakes](../src/dd_wakes.goose) preserve order per room. Independent rooms use the same execution slots as direct HTTP requests. Upgrades transfer connection ownership synchronously after outstanding SQLite batches return.
 
 ### 4. Platform and host boundaries

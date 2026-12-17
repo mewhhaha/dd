@@ -393,11 +393,85 @@ def check_response_cache(elf):
     print("PASS response cache bypass, variants, encoded hits, restart and redeployment", flush=True)
 
 
+def check_services(elf):
+    from e2e import build_pure_wasm_fetch_worker
+    from live_registered import launch
+
+    def deploy(name, source, bindings=(), modules=()):
+        config = dict(public=name == "caller", bindings=bindings)
+        if source:
+            config["runtime"] = "scriptw"
+        post("/v1/deploy", dict(name=name, source=source, assets=[], temporary=False,
+                                server_modules=modules, config=config))
+
+    target = """
+let calls = 0;
+export default { async fetch(req, env) {
+  const old = await env.KV.get("key");
+  const body = await req.text();
+  if (body === "delete") await env.KV.delete("key");
+  else await env.KV.put("key", body);
+  return Response.json([++calls, old, req.method, new URL(req.url).pathname, req.headers.get("x-test")],
+                       {status: 202, headers: {"x-origin": "target"}});
+}};
+"""
+    caller = """
+let calls = 0;
+export default { async fetch(req, env) {
+  const n = ++calls;
+  const body = new URL(req.url).pathname.slice(1);
+  const r = await env.TARGET.fetch("http://internal/inbox", {
+    method: "POST", headers: {"x-test": "sent"}, body
+  });
+  const wasm = await env.WASM.fetch("http://internal/wasm");
+  return Response.json([n, r.status, r.headers.get("x-origin"), await r.json(),
+                        wasm.status, wasm.headers.get("x-wasm"), await wasm.text()]);
+}};
+"""
+
+    def call(body, n, old):
+        assert json.loads(get(port, body, worker="caller")) == [
+            n, 202, "target", [n, old, "POST", "/inbox", "sent"], 201, "yes", "wasm-fetch-ok"]
+
+    with tempfile.TemporaryDirectory() as tmp, launch(elf, Path(tmp)) as (port, post, proc):
+        deploy("target", target, [dict(type="kv", binding="KV")])
+        wasm = base64.b64encode(build_pure_wasm_fetch_worker()).decode()
+        deploy("wasm", "", modules=[dict(path="worker.wasm", type="CompiledWasm", content_base64=wasm)])
+        services = [dict(type="service", binding="TARGET", service="target"),
+                    dict(type="service", binding="WASM", service="wasm")]
+        deploy("caller", caller, services)
+        call("first", 1, None)
+        call("second", 2, "first")
+        # Evict both scripts, then reload only the caller. The target must
+        # load while that caller is suspended, without restarting its fetch.
+        for i in range(8):
+            deploy(f"filler{i}", 'export default { fetch() { return new Response("ok"); } };')
+        hits, builds = cache_counts(proc)
+        call("delete", 1, "second")
+        call("last", 2, None)
+        assert cache_counts(proc) == (hits+2, builds)
+
+        # A new deployment must retire the private template and resolve the
+        # same binding to the replacement with its own storage permissions.
+        deploy("target", """
+export default { async fetch(req, env) {
+  const box = env.M.get("box");
+  await box.atomic(tx => tx.put("n", (tx.get("n") || 0) + 1));
+  return Response.json(await box.read(tx => tx.get("n")));
+}};
+""", [dict(type="memory", binding="M")])
+        for n in (1, 2):
+            assert json.loads(get(port, "new", worker="caller")) == [
+                n, 200, None, n, 201, "yes", "wasm-fetch-ok"]
+    print("PASS private Scriptw and Wasm services, storage, cold targets and replacement", flush=True)
+
+
 def exercise(elf):
     from goose_durability import check_durability
     exercise_family(elf, socket.AF_INET, "127.0.0.1")
     exercise_family(elf, socket.AF_INET6, "::1")
     check_response_cache(elf)
+    check_services(elf)
     check_durability(elf, get, scriptw_metrics)
 
 
