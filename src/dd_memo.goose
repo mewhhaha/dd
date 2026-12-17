@@ -29,6 +29,7 @@ struct MemoEntry {
 }
 
 struct MemoryPoint {
+    point_id: i64 = 0,
     worker: i64 = -1,
     binding_len: i64 = 0,
     entity_end: i64 = 0,
@@ -116,11 +117,17 @@ fn memo_memory_point(slot: i64, job: FetchJob, query: const u8[:]) -> bool {
         row.entity_end == job.key_end && row.query_len == query.len {
         let data = pool_slot_slice(g_results, MEMO_COUNT + STATE_SHARDS + job.shard);
         if data[..row.query_len] == query {
-            g_memo.point_hits += 1;
             g_fetch.jobs[slot].expected = row.revision;
             g_fetch.jobs[slot].external_version = version;
             g_pending.slots[slot].len = job.key_end;
-            submit_fetch(slot, 0, data[row.query_len..], 0);
+            // Only a validated match can resume without sending the value.
+            // That lane reports the hit when it actually uses its copy.
+            if row.point_id > 0 && job.offered_point == row.point_id {
+                submit_fetch_reply(slot, 0, "", 0, row.point_id);
+            } else {
+                g_memo.point_hits += 1;
+                submit_fetch_reply(slot, 0, data[row.query_len..], 0, row.point_id);
+            }
             return true;
         }
     }
@@ -130,16 +137,19 @@ fn memo_memory_point(slot: i64, job: FetchJob, query: const u8[:]) -> bool {
     return false;
 }
 
-fn memo_save_point(job: FetchJob, query: const u8[:], data: const u8[:]) {
+fn memo_save_point(job: FetchJob, query: const u8[:], data: const u8[:]) -> i64 {
     if !g_memo.enabled || job.external_version < 0 || job.expected < 0 ||
-        query.len + data.len > MEMO_OUTPUT { return; }
+        query.len + data.len > MEMO_OUTPUT { return 0; }
     let idx = MEMO_COUNT + STATE_SHARDS + job.shard;
     pool_slot_consume(g_results, idx, g_results.slots[idx].len);
     pool_slot_append(g_results, idx, query);
     pool_slot_append(g_results, idx, data);
-    g_memo.points[job.shard] = MemoryPoint { worker: job.worker, binding_len: job.binding_len,
+    // The scheduler assigns a unique order to every lookup. Different keys
+    // can have the same entity revision, even within a single transaction.
+    g_memo.points[job.shard] = MemoryPoint { point_id: job.order, worker: job.worker, binding_len: job.binding_len,
         entity_end: job.key_end, query_len: query.len, revision: job.expected,
         external_version: job.external_version, floor: g_storage.shard_versions[job.shard] };
+    return job.order;
 }
 
 fn memo_eligible(req: const HttpRequest&, size: i64) -> bool {

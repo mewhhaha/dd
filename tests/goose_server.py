@@ -135,9 +135,13 @@ def admin_get(proc, path, status=200):
         return reply.read()
 
 
-def cache_counts(proc):
+def scriptw_metrics(proc):
     rows = admin_get(proc, "/metrics").decode().splitlines()
-    metrics = dict(row.split() for row in rows if row.startswith("dd_scriptw_"))
+    return dict(row.split() for row in rows if row.startswith("dd_scriptw_"))
+
+
+def cache_counts(proc):
+    metrics = scriptw_metrics(proc)
     return int(metrics["dd_scriptw_artifact_hits"]), int(metrics["dd_scriptw_compilations"])
 
 
@@ -394,7 +398,7 @@ def exercise(elf):
     exercise_family(elf, socket.AF_INET, "127.0.0.1")
     exercise_family(elf, socket.AF_INET6, "::1")
     check_response_cache(elf)
-    check_durability(elf, get)
+    check_durability(elf, get, scriptw_metrics)
 
 
 if __name__ == "__main__":

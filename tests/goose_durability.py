@@ -128,7 +128,49 @@ def check_outbox_rollback(elf, root, shard, get):
     print("PASS outbox trigger rollback, live schema changes and command replay after restart", flush=True)
 
 
-def check_durability(elf, get):
+def check_memory_points(elf, root, shard, get, scriptw_metrics):
+    def hits():
+        metrics = scriptw_metrics(proc)
+        return int(metrics["dd_scriptw_memory_point_hits"]), int(metrics["dd_scriptw_local_memory_reads"])
+
+    with launch(elf, root) as (port, _, proc), closing(sqlite3.connect(root/shard)) as db:
+        assert get(port, "point") == b"5"
+        assert hits() == (0, 0)
+        assert get(port, "point") == b"5"
+        assert hits() == (1, 1)
+        assert get(port, "pair") == b"[5,15]"
+        assert get(port, "follow") == b"[5,30]"
+        assert hits() == (4, 4)
+        # A different item in the same entity must replace the lane's copy.
+        assert get(port, "large") == b"a"*5000
+        assert get(port, "large") == b"a"*5000
+        assert get(port, "point") == b"5"
+        assert hits() == (5, 5)
+
+        # A commit outside DD must invalidate the offer before it is counted.
+        with db:
+            db.execute("UPDATE state_floor SET version=version+1 WHERE singleton=1")
+            revision, = db.execute("SELECT version FROM state_floor WHERE singleton=1").fetchone()
+            db.execute("UPDATE memory_meta SET max_version=? WHERE entity_key='box'", (revision,))
+            db.execute("UPDATE memory_state SET value=?,version=? WHERE entity_key='box' AND item_key='count'",
+                       (b'{"$dd":1,"o":[],"r":71}', revision))
+        assert get(port, "point") == b"71"
+        assert hits() == (5, 5)
+        assert get(port, "point") == b"71"
+        assert hits() == (6, 6)
+        assert get(port, "increment") == b"72"
+        assert get(port, "point") == b"72"
+        assert hits() == (6, 6)
+        # After retirement only the scheduler still holds the row.
+        get(port, "fail", 500)
+        assert get(port, "point") == b"72"
+        assert hits() == (7, 6)
+        assert get(port, "point") == b"72"
+        assert hits() == (8, 7)
+    print("PASS local Memory point hits, follow-up reads, cancellation and write invalidation", flush=True)
+
+
+def check_durability(elf, get, scriptw_metrics):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
         root = base/"server"
@@ -171,7 +213,9 @@ def check_durability(elf, get):
                 deleted_version = version
         print("PASS IPv6 listeners, SIGKILL recovery, versions, multi-page Memory, concurrent updates and command replay", flush=True)
 
-        check_outbox_rollback(elf, snapshot(root, base/"trigger"), memory_wal.with_suffix(".db"), get)
+        shard = memory_wal.with_suffix(".db")
+        check_memory_points(elf, snapshot(root, base/"points"), shard, get, scriptw_metrics)
+        check_outbox_rollback(elf, snapshot(root, base/"trigger"), shard, get)
         data = (root/wal).read_bytes()
         assert len(data) > 32+47
         for mode in ("intact", "torn", "corrupt"):

@@ -12,7 +12,9 @@ Public CI runs Goose AOT unit tests alongside native CI. The standalone server m
 
 [Goose SQLite 0ab9799](https://github.com/mewhhaha/goose-sqlite/commit/0ab979907b23aec2619040a25dc16e4b53a198ed) stores cache bodies up to 512 KiB. The old 12 KiB limit excluded the 28,672-byte encoding fixture. Separately, the server stopped the synchronous worker on every completion. Keeping it warm across successful fetches restores the native counter sequence `1,2,3,1,4` in the cache case below.
 
-With the launcher, E2E now passes the first five groups including `check_encodings`. The next assertion expects `dd_scriptw_local_memory_reads` to increase after `/follow`. The response values match. The isolated `check_worker_runtime` passes the cache assertions and stops waiting for a local HTTP upstream connection.
+Warm standalone workers now [reuse a Memory value](architecture.md#scriptw-result-reuse) after scheduler validation. On the `/point`, `/point`, `/follow` sequence, local reads increased from zero to four while total point hits stayed at four. The next read after an external SQLite commit observed the new value and counted no hit.
+
+With the launcher, E2E passes the first five groups and the Memory assertions. The next failure is `dd_scriptw_local_kv_reads` after 70 distinct `/fresh/` requests. All returned the expected value. The isolated `check_worker_runtime` passes the cache assertions and stops waiting for a local HTTP upstream connection.
 
 ## Baseline at DD `6edda03`
 
@@ -84,7 +86,8 @@ Effort estimates assume one engineer familiar with the providers. They describe 
 ### 4. Close server behavior gaps · weeks
 
 - [x] Match the cache counter sequence and serve compressed and identity requests from the same stored body. Check bypass, variants, restart and redeployment in the [standalone suite](../tests/goose_server.py).
-- [ ] Trace the local Memory read metric. Run the complete deployment, token, service binding, pure Wasm, WebSocket wake, streaming, compression, drain, timeout, readiness and restoration cases. Exercise replacement with suspended requests and more than eight hot worker identities. The current [staging code](../experiments/standalone/stage.py) can return 503 when reloading an evicted worker under load.
+- [x] Count warm Memory value reuse once per hit. Check follow-up gets, lists, cancellation, worker retirement and invalidation by DD and stock SQLite in the [standalone suite](../tests/goose_durability.py).
+- [ ] Restore local KV reads on warm workers. Run the complete deployment, token, service binding, pure Wasm, WebSocket wake, streaming, compression, drain, timeout, readiness and restoration cases. Exercise replacement with suspended requests and more than eight hot worker identities. The current [staging code](../experiments/standalone/stage.py) can return 503 when reloading an evicted worker under load.
 - [ ] Compare request, response, log, crypto and outbound size boundaries. The 64 MiB deploy budget coexists with a 512 KiB limit on ordinary request bodies and encoded calls, 60,000-byte transfer messages and 64 KiB crypto inputs. Stream or chunk large payloads and test cancellation and backpressure. Record any intentionally changed public limit before switching.
 - [ ] Resolve the outbound contract. Existing E2E expects local HTTP and redirect following. Standalone fetch requires configured HTTPS and rejects automatic redirects. Either implement the supported behavior with destination checks on every hop or explicitly revise the API and tests. Preserve hostname verification, DNS filtering, address pins and CA rotation.
 

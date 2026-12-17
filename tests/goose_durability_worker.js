@@ -25,6 +25,18 @@ export default {
          path === "/effects" ? { idempotencyKey: "retry" } : {});
       return new Response(String(result));
     }
+    if (path === "/fail") throw new Error("retire this instance");
+    if (path === "/point") {
+      return Response.json(await env.M.get("box").read(tx => tx.get("count")));
+    }
+    if (path === "/follow") {
+      const box = env.M.get("box");
+      const list = await box.read(tx => [tx.get("count"), tx.list({ prefix: "k" }).length]);
+      try {
+        await box.read(tx => { tx.get("count"); throw new Error("cancel"); });
+      } catch (e) { if (e.message !== "cancel") throw e; }
+      return Response.json(list);
+    }
     if (path === "/large") {
       const value = await env.M.get("box").read(tx => tx.get("huge"));
       return new Response(String(value));

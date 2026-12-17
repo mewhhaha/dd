@@ -5,6 +5,7 @@ import sqlite.host;
 import runtime.notify;
 
 struct StorageToken {
+    point_id: i64 = 0, // Process lanes can offer a cached value for scheduler validation.
     observer: i64 = -1,
     version: i64 = -1,  // SQLite data_version sampled before the lookup
     expected: i64 = -1, // entity revision for read-only Memory snapshots

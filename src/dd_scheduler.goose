@@ -28,6 +28,7 @@ const FETCH_ENCODING: i64 = 6;
 const FETCH_OUTBOUND: i64 = 7;
 
 struct FetchJob {
+    offered_point: i64 = 0,
     wake_id: i64 = 0,
     worker: i64 = -1,
     conn: i64 = -1,
@@ -217,6 +218,10 @@ fn end_memory(slot: i64) {
 }
 
 fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
+    submit_fetch_reply(slot, module_key, input, status, 0);
+}
+
+fn submit_fetch_reply(slot: i64, module_key: i64, input: const u8[:], status: i64, point_id: i64) {
     g_fetch.jobs[slot].state = FETCH_RUNNING;
     let job = g_fetch.jobs[slot];
     // A queued write releases its place on completion or cancellation,
@@ -235,6 +240,7 @@ fn submit_fetch(slot: i64, module_key: i64, input: const u8[:], status: i64) {
         g_srv.script_idle_ms > 0 && !g_storage.memory_mode {
         token.observer = sql_observer(g_storage.shard_dbs[job.shard]);
         token.version = job.external_version;
+        token.point_id = point_id;
     }
     var rc = dd_scriptw_submit(slot, module_key, input, status, job.deadline, g_srv.script_idle_ms > 0, token);
     if rc == SCRIPTW_COLD {
@@ -478,6 +484,7 @@ fn handle_bridge(slot: i64, op: i64, transfer: StorageToken, a: const u8[:], b: 
     job.shard = state_shard_index(g_rt.str_buf[w.name_off..w.name_off + w.name_len], a, b);
     g_fetch.sequence += 1;
     job.order = g_fetch.sequence;
+    job.offered_point = transfer.point_id;
     job.op = op;
     job.same_read = false;
     job.external_version = -1;
@@ -669,6 +676,7 @@ fn start_batch(shard: i64) -> bool {
 }
 
 fn finish_memory(slot: i64, ok: bool, data: const u8[:], expected: i64) {
+    var point_id: i64 = 0;
     let version = if ok { expected } else { -1 };
     g_fetch.jobs[slot].expected = version;
     var reply: u8[>..] = [];
@@ -678,7 +686,7 @@ fn finish_memory(slot: i64, ok: bool, data: const u8[:], expected: i64) {
         let w = g_rt.workers[job.worker];
         let args = pool_slot_slice(g_pending, slot);
         let kind = args[job.key_end];
-        if kind == 'p' { memo_save_point(job, args, data); }
+        if kind == 'p' { point_id = memo_save_point(job, args, data); }
         if kind == 'b' || kind == 'u' || kind == 'c' {
             scriptw_memory_reply(g_rt.str_buf[w.name_off..w.name_off + w.name_len], args[..job.binding_len],
                 args[job.binding_len..job.key_end], version, reply, false);
@@ -688,7 +696,7 @@ fn finish_memory(slot: i64, ok: bool, data: const u8[:], expected: i64) {
     let size = g_pending.slots[slot].len;
     if version < 0 { pool_slot_consume(g_pending, slot, size); }
     else { g_pending.slots[slot].len = g_fetch.jobs[slot].key_end; }
-    if ok { submit_fetch(slot, 0, reply[..], 0); }
+    if ok { submit_fetch_reply(slot, 0, reply[..], 0, point_id); }
     else { submit_fetch(slot, 0, "", -3); }
 }
 

@@ -157,6 +157,7 @@ def install(work, src, tree, provider, deps, opt):
     dest = tree/"src/guest"
     live_registered.install_workers(dest,src)
     limits(tree)
+    memory_points(tree)
     digest = hashlib.sha256(opt.encode())
     for tool in (goosew, bootstrap):
         digest.update(hashlib.sha256(tool.read_bytes()).digest())
@@ -166,6 +167,26 @@ def install(work, src, tree, provider, deps, opt):
             digest.update(hashlib.sha256(module.read_bytes()).digest())
     with (dest/"dd_artifact.goose").open("a") as f:
         f.write(f'\nconst BUILD_ID: const u8[:] = "{digest.hexdigest()}";\n')
+
+
+def memory_points(tree):
+    # Process lanes cannot use the supervisor's SQLite handles. Exchange an
+    # opaque row identity on the same ordered bridge as the read itself.
+    path = tree/"src/scriptw/host.goose"
+    code = replace(path.read_text(), "    scheduled_read: bool = false,", """    scheduled_read: bool = false,
+    point_id: i64 = 0,
+    point_data: u8[>..] = [],""")
+    code = replace(code, "                io.waiting = true;", """                io.waiting = true;
+                if memory && buf[ends[1]] == 'p' { transfer.point_id = io.point_id; }""")
+    code = replace(code, "StorageToken { expected: token.expected, .. }",
+                   "StorageToken { point_id: token.point_id, expected: token.expected, .. }")
+    code = replace(code, "fn retire_native(io: ScriptIO&) {", """fn retire_native(io: ScriptIO&) {
+    io.point_id = 0;
+    io.point_data.clear();""")
+    code = replace(code, """            io.reply.append(task.data);
+            let status = if task.status == 0 { task.data.len } else { task.status };""",
+                   "            let status = resume_reply(io,task);")
+    path.write_text(code + "\n" + (HERE/"memory_point.goose").read_text())
 
 
 def limits(tree):
