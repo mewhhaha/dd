@@ -1,6 +1,18 @@
 export default {
   async fetch(req, env) {
     const path = new URL(req.url).pathname;
+    if (path.startsWith("/peer/")) {
+      const room = env.M.get(path.slice(6));
+      return Response.json(await room.read(tx => tx.get("hot")));
+    }
+    if (path === "/hot") {
+      const result = await env.M.get("box").atomic(tx => {
+        const next = (tx.get("hot") || 0) + 1;
+        tx.put("hot", next);
+        return next;
+      });
+      return Response.json(result);
+    }
     if (path === "/allowed") {
       await env.M.get("box").atomic(tx => tx.emit("allowed", 1));
       return new Response("ok");

@@ -556,3 +556,6 @@ recursive fn json_serialize_node(n: const json::Node&, out: u8[>..]&) {
         },
     }
 }
+
+// Default admission budget for the public Scriptw scheduler.
+var fetch_slots: i64 = 8;

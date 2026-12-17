@@ -276,6 +276,10 @@ fn write_metrics_text(out: u8[>..]&) {
     format_int(out, g_storage.group_commits);
     out.append("\n# TYPE dd_memory_group_commits counter\ndd_memory_group_commits ");
     format_int(out, g_storage.memory_group_commits);
+    out.append("\ndd_memory_largest_commit "); format_int(out,g_fetch.max_group);
+    out.append("\ndd_memory_parallel_reads "); format_int(out,g_fetch.parallel_reads);
+    out.append("\ndd_memory_snapshot_hits "); format_int(out,g_fetch.snapshot_hits);
+    out.append("\ndd_memory_pipelined "); format_int(out,g_fetch.pipelined);
     out.append("\n# TYPE dd_scriptw_parallel_requests counter\ndd_scriptw_parallel_requests ");
     format_int(out, g_fetch.parallel_requests);
     out.append("\n# TYPE dd_scriptw_reused_results counter\ndd_scriptw_reused_results ");

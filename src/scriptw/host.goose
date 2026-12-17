@@ -36,7 +36,10 @@ const SCRIPTW_STREAM_START: i64 = 6;
 const SCRIPTW_STREAM_CHUNK: i64 = 7;
 // Internal queue message, outside the guest operation range.
 const SCRIPTW_RELEASE_READ: i64 = 8;
-const SYNC_LANE: i64 = 8;
+// Native cores multiplex suspended instances. CPU permits stay independent
+// of the number of outstanding durable operations.
+const SYNC_LANE: i64 = 128;
+const CORE_LANES: i64 = 16;
 
 struct ScriptTask {
     lane: i64 = 0,
@@ -83,7 +86,7 @@ fn script_send(lane: i64, msg: const ScriptTask&) {
     if lane == 5 { assert(qput(Inbox5 { copy(msg) })); return; }
     if lane == 6 { assert(qput(Inbox6 { copy(msg) })); return; }
     if lane == 7 { assert(qput(Inbox7 { copy(msg) })); return; }
-    if lane == 8 { assert(qput(Inbox8 { copy(msg) })); return; }
+    if lane == SYNC_LANE { assert(qput(Inbox8 { copy(msg) })); return; }
     assert(false);
 }
 
@@ -661,6 +664,9 @@ fn retire_native(io: ScriptIO&) {
 // and globals live in the lane's own guest. Save fuel at every suspension.
 fn native_turn(eng: wrt::Engine&, store: wrt::Store&, io: ScriptIO&, task: const ScriptTask&) {
     if task.key == SCRIPTW_EVICT {
+        io.waiting = false;
+        io.scheduled_read = false;
+        io.fuel = 0;
         dd_guest_close(io.native);
         io.native = 0;
         retire_native(io);
@@ -709,17 +715,35 @@ thread_fn script_core(core: i64, pin: i64) {
     var lane5 = ScriptIO { multiplex: true, .. };
     var lane6 = ScriptIO { multiplex: true, .. };
     var lane7 = ScriptIO { multiplex: true, .. };
+    var lane8 = ScriptIO { multiplex: true, .. };
+    var lane9 = ScriptIO { multiplex: true, .. };
+    var lane10 = ScriptIO { multiplex: true, .. };
+    var lane11 = ScriptIO { multiplex: true, .. };
+    var lane12 = ScriptIO { multiplex: true, .. };
+    var lane13 = ScriptIO { multiplex: true, .. };
+    var lane14 = ScriptIO { multiplex: true, .. };
+    var lane15 = ScriptIO { multiplex: true, .. };
     loop {
         let task = core_receive(core);
         if task.key == -1 { break; }
-        if task.lane == 0 { native_turn(eng,store,lane0,task); }
-        if task.lane == 1 { native_turn(eng,store,lane1,task); }
-        if task.lane == 2 { native_turn(eng,store,lane2,task); }
-        if task.lane == 3 { native_turn(eng,store,lane3,task); }
-        if task.lane == 4 { native_turn(eng,store,lane4,task); }
-        if task.lane == 5 { native_turn(eng,store,lane5,task); }
-        if task.lane == 6 { native_turn(eng,store,lane6,task); }
-        if task.lane == 7 { native_turn(eng,store,lane7,task); }
+        let local = task.lane / script_core_count;
+        assert(local < CORE_LANES);
+        if local == 0 { native_turn(eng,store,lane0,task); }
+        if local == 1 { native_turn(eng,store,lane1,task); }
+        if local == 2 { native_turn(eng,store,lane2,task); }
+        if local == 3 { native_turn(eng,store,lane3,task); }
+        if local == 4 { native_turn(eng,store,lane4,task); }
+        if local == 5 { native_turn(eng,store,lane5,task); }
+        if local == 6 { native_turn(eng,store,lane6,task); }
+        if local == 7 { native_turn(eng,store,lane7,task); }
+        if local == 8 { native_turn(eng,store,lane8,task); }
+        if local == 9 { native_turn(eng,store,lane9,task); }
+        if local == 10 { native_turn(eng,store,lane10,task); }
+        if local == 11 { native_turn(eng,store,lane11,task); }
+        if local == 12 { native_turn(eng,store,lane12,task); }
+        if local == 13 { native_turn(eng,store,lane13,task); }
+        if local == 14 { native_turn(eng,store,lane14,task); }
+        if local == 15 { native_turn(eng,store,lane15,task); }
     }
     dd_guest_close(lane0.native);
     dd_guest_close(lane1.native);
@@ -729,6 +753,14 @@ thread_fn script_core(core: i64, pin: i64) {
     dd_guest_close(lane5.native);
     dd_guest_close(lane6.native);
     dd_guest_close(lane7.native);
+    dd_guest_close(lane8.native);
+    dd_guest_close(lane9.native);
+    dd_guest_close(lane10.native);
+    dd_guest_close(lane11.native);
+    dd_guest_close(lane12.native);
+    dd_guest_close(lane13.native);
+    dd_guest_close(lane14.native);
+    dd_guest_close(lane15.native);
 }
 
 thread_fn script_thread(lane: i64) {
@@ -782,15 +814,17 @@ thread_fn script_thread(lane: i64) {
 var script_core_count: i64 = 1;
 var script_pin: i64 = 0;
 var core_threads: i64[8] = [-1; 8];
-var script_owners: i64[9] = [-1; 9];
-var script_threads: i64[9] = [-1; 9];
-var script_keys: i64[9] = [0; 9];
+var script_owners: i64[SYNC_LANE+1] = [-1; SYNC_LANE+1];
+var script_threads: i64[SYNC_LANE+1] = [-1; SYNC_LANE+1];
+var script_keys: i64[SYNC_LANE+1] = [0; SYNC_LANE+1];
 
 fn dd_scriptw_submit(lane: i64, key: i64, data: const u8[:], status: i64, deadline: i64, warm: bool, token: StorageToken) -> i64 {
     var msg = ScriptTask { lane: lane, key: key, status: status, warm: warm, deadline: deadline, token: token, .. };
     if key != 0 {
         let resident = script_keys[lane] == key;
         if !script_load(msg, resident) && !resident { return SCRIPTW_COLD; }
+        // The extra slots are native continuations only.
+        if !resident && lane >= 8 && lane != SYNC_LANE && msg.native == 0 { return -1; }
         if !resident {
             script_evict(lane);
             if msg.native != 0 && lane != SYNC_LANE {
@@ -844,14 +878,14 @@ fn script_evict(lane: i64) {
 
 fn script_shutdown() {
     while script_cache.modules.len > 0 { script_remove(script_cache.modules.len-1); }
-    for core in SYNC_LANE {
+    for core in core_threads.len {
         if core_threads[core] < 0 { continue; }
         let stop = ScriptTask { key: -1, .. };
         core_send(core,stop);
         thread_wait(core_threads[core]);
         core_threads[core] = -1;
     }
-    for lane in 9 {
+    for lane in script_keys.len {
         script_keys[lane] = 0;
         script_owners[lane] = -1;
         if script_threads[lane] < 0 { continue; }

@@ -146,6 +146,55 @@ def deployment(src):
     path.write_text(code)
 
 
+def process_storage(src):
+    # The process host has eight guest lanes plus its synchronous lane.
+    path = src/"scriptw/host.goose"
+    code = replace(path.read_text(), "const SYNC_LANE: i64 = 128;", "const SYNC_LANE: i64 = 8;")
+    path.write_text(code)
+    path = src/"dd_scheduler.goose"
+    code = cut(path.read_text(), "    // Native admission", "    g_fetch.fd = tcp::completion_fd();", "")
+    # The process SQL owner supplies its own dispatch and recovery protocol.
+    code = replace(code, "WRITE_GROUP_BYTES: i64 = 1 << 20", "WRITE_GROUP_BYTES: i64 = 49152")
+    path.write_text(replace(code, "!enqueue_sql(copy(request))", "!qput(request)"))
+    path = src/"dd_storage.goose"
+    code = cut(path.read_text(), "        if job.token >= STATE_SHARDS {", "        var rows: u8[>..] = [];", "")
+    path.write_text(replace(code, "return if enqueue_sql(SqlJob", "return if qput(SqlJob"))
+
+
+def process_receipts(dest):
+    # The provider applies each command to a private page set and rejects
+    # unsupported triggers. Its allocated revision is known before pages
+    # are published. Transfer it only inside a successful sealed receipt.
+    path = dest/"dd_storage.goose"
+    code = path.read_text()
+    start = code.index("        // A trigger may", code.index("fn commit_step("))
+    end = code.index("        // Only a freshly committed", start)
+    code = code[:start] + """        st.verified_revision = st.shard_versions[state_shard_index(worker,binding,entity)];
+""" + code[end:]
+    code = replace(code, "    for _ in job.group_count {\n        if b.len-pos < 24",
+                   "    for pos_index in job.group_count {\n        if b.len-pos < 24")
+    code = replace(code, "        if get_i64_le(b,pos+16) < 0 { return false; }",
+                   """        let expected = get_i64_le(b,pos+16);
+        if expected == -1 || expected < -1-pos_index { return false; }""")
+    code = replace(code, "    if ok { buf.append(data); }", """    if ok && result.committed > 0 {
+        for j in SCRIPTW_SLOTS { put_i64_le(buf,result.revisions[j]); }
+    }
+    if ok { buf.append(data); }""")
+    code = replace(code, "        out.append(buf[40..]);", """        var start = 40;
+        if token >= 0 && memory.committed > 0 {
+            assert(buf.len >= start + SCRIPTW_SLOTS*8);
+            for j in SCRIPTW_SLOTS {
+                memory.revisions[j] = get_i64_le(buf,start);
+                start += 8;
+            }
+        }
+        out.append(buf[start..]);""")
+    code = replace(code, "            return -2-lost.token;", "            return completion_token(i,-2-lost.token);")
+    code = replace(code, "        sql_intents[i].bytes.clear();\n        return token;",
+                   "        sql_intents[i].bytes.clear();\n        return completion_token(i,token);")
+    path.write_text(code + "\n" + (HERE/"readers.goose").read_text())
+
+
 def install(work, src, tree, provider, deps, opt):
     sql_registration.register(work,src,work/"out/dd-sql")
     dd.bind_server_platform(src)
@@ -153,6 +202,7 @@ def install(work, src, tree, provider, deps, opt):
     outbound(src,provider,deps)
     compiler(src)
     deployment(src)
+    process_storage(src)
     live_registered.install(src, fault_controls=False)
     live_registered.watch_sql(src)
     native_build.prepare_driver(src,tree)
@@ -161,6 +211,7 @@ def install(work, src, tree, provider, deps, opt):
     artifact_guest.cache_binding(tree)
     dest = tree/"src/guest"
     live_registered.install_workers(dest,src)
+    process_receipts(dest)
     listener_reuse(tree)
     limits(tree)
     storage_replies(tree)

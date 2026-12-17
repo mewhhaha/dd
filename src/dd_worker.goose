@@ -1327,10 +1327,10 @@ fn rt_write_worker_stats_json(worker_idx: i64, out: u8[>..]&) {
     out.append(",\"memory_candidate_rejected_owner_lease_count\":0,\"memory_candidate_rejected_isolate_state_count\":0");
     out.append(",\"memory_candidate_heads_inspected_count\":0,\"memory_dispatch_no_ready_candidate_count\":0");
     out.append(",\"runtime_ready_work_budget_exhausted_count\":0,\"runtime_max_ready_work_batch_size\":64");
-    out.append(",\"global_isolate_budget\":"); format_int(out, script_keys.len);
+    out.append(",\"global_isolate_budget\":"); format_int(out, fetch_slots + 1);
     out.append(",\"global_isolates_total\":"); format_int(out, warm);
     out.append(",\"global_isolates_starting\":0,\"global_internal_rescue_isolates\":0,\"global_isolate_slots_available\":");
-    format_int(out, script_keys.len - warm);
+    format_int(out, fetch_slots + 1 - warm);
     out.append(",\"scale_up_waiting_pools\":0,\"scale_up_budget_denied_count\":0");
     out.append(",\"memory_outbox_claim_batch_count\":0,\"memory_outbox_claim_row_count\":0,\"memory_outbox_saturated_batch_count\":0");
     out.append(",\"memory_outbox_delivery_success_count\":0,\"memory_outbox_delivery_retry_count\":0,\"memory_outbox_terminal_drop_count\":0");

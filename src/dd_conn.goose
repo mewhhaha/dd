@@ -22,6 +22,7 @@ struct ConnEntry {
     mode: i64 = CONN_HTTP,
     close_after_write: bool = false,
     fetch_pending: bool = false,
+    last_lane: i64 = -1,
     encoding_pending: bool = false,
     fetch_deferred: bool = false,
     eof: bool = false,

@@ -164,6 +164,8 @@ root struct DdStorage {
     group_commits: i64 = 0,
     memory_group_commits: i64 = 0,
     grouping_memory: bool = false,
+    verify_point: bool = false,
+    verified_revision: i64 = -1,
     storage_retries: i64 = 0,
 }
 
@@ -260,10 +262,7 @@ fn create_state_shard_schema(db: i64) -> bool {
     return true;
 }
 
-fn ensure_state_shard(st: DdStorage&, idx: i64) -> i64 {
-    if idx < 0 || idx >= STATE_SHARDS { return -1; }
-    if st.shard_dbs[idx] >= 0 { return st.shard_dbs[idx]; }
-    var path: u8[>..] = [];
+fn shard_file(st: const DdStorage&, idx: i64, path: u8[>..]&) {
     if st.memory_mode {
         path.append(":memory:");
     } else {
@@ -276,6 +275,13 @@ fn ensure_state_shard(st: DdStorage&, idx: i64) -> i64 {
         format_int(path, idx);
         path.append(".db");
     }
+}
+
+fn ensure_state_shard(st: DdStorage&, idx: i64) -> i64 {
+    if idx < 0 || idx >= STATE_SHARDS { return -1; }
+    if st.shard_dbs[idx] >= 0 { return st.shard_dbs[idx]; }
+    var path: u8[>..] = [];
+    shard_file(st,idx,path);
     let db = dd_db_open(path[..]);
     if db < 0 { return -1; }
     if !init_state_shard_schema(db) {
@@ -1279,15 +1285,48 @@ fn memory_point(db: i64, read_only: bool, worker: const u8[:], binding: const u8
         if !sql_cell_is_null(rows, 0, 1) { reply.append(sql_cell_bytes(rows, 0, 1)); }
         return true;
     }
+    update_snapshot(key,sql_cell_bytes(rows,0,1),reply);
+    return true;
+}
+
+fn update_snapshot(key: const u8[:], value: const u8[:], reply: u8[>..]&) {
     reply.append("{\"partial\":true,\"items\":[");
-    if !sql_cell_is_null(rows, 0, 1) {
+    if value.len > 0 {
         reply.append("{\"k\":");
-        json::format_string(reply, key);
+        json::format_string(reply,key);
         reply.append(",\"v\":");
-        json::format_string(reply, sql_cell_bytes(rows, 0, 1));
+        json::format_string(reply,value);
         reply.push('}');
     }
     reply.append("]}");
+}
+
+// Only an ordinary single-key update can lend its value to another
+// callback. Replays, socket actions and emitted effects stay serialized.
+fn staged_point(root: const json::Node&, key: u8[>..]&, value: u8[>..]&) -> bool {
+    let ops = json::member(root,"ops");
+    let actions = json::member(root,"actions");
+    let outbox = json::member(root,"outbox");
+    let idem = json::member(root,"idem_key");
+    if !ops || !actions || actions.first ||
+       !outbox || outbox.first || !idem { return false; }
+    let id, valid = json::as_string(idem);
+    if !valid || id.len > 0 { return false; }
+    let item = ops.first;
+    if !item || item.next { return false; }
+    let kind = json::member(item,"op");
+    let k = json::member(item,"k");
+    if !kind || !k { return false; }
+    let name, ok = json::as_string(k);
+    let operation, good = json::as_string(kind);
+    if !ok || !good { return false; }
+    key.append(name);
+    if operation == "del" { return true; }
+    let v = json::member(item,"v");
+    if operation != "put" || !v { return false; }
+    let bytes, encoded = json::as_string(v);
+    if !encoded || bytes.len == 0 { return false; }
+    value.append(bytes);
     return true;
 }
 
@@ -1329,6 +1368,21 @@ fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity
         if rc == -1 { reply.append("{\"conflict\":true}"); return true; }
         if rc == 0 { return false; }
         if rc == 2 { memory_replay(reply, replay[..]); return true; }
+        // A trigger may transform or suppress a write. Only confirm a
+        // predicted value if SQLite actually stored it at this revision.
+        if st.verify_point && payload.len <= 16384 {
+            var point: u8[>..] = [];
+            var predicted: u8[>..] = [];
+            if staged_point(root,point,predicted) {
+                let idx = state_shard_index(worker,binding,entity);
+                var actual: u8[>..] = [];
+                var revision: i64 = -1;
+                if memory_point(st.shard_dbs[idx],true,worker,binding,entity,point[..],revision,actual) &&
+                    revision == st.shard_versions[idx] && actual[..] == predicted[..] {
+                    st.verified_revision = revision;
+                }
+            }
+        }
         // Only a freshly committed transaction can publish socket actions.
         if actions && actions.first { json_serialize_node(actions, reply); }
         else { reply.append("{}"); }
@@ -1370,10 +1424,13 @@ fn memory_replay(reply: u8[>..]&, data: const u8[:]) {
 
 struct SqlJob {
     db: i64, token: i64, write: bool,
-    group_count: i64 = 0, memory: bool = false, floor: i64 = 0, expected: i64 = -1,
+    reader_shard: i64 = -1, group_count: i64 = 0, memory: bool = false, floor: i64 = 0, expected: i64 = -1,
     name_len: i64 = 0, binding_len: i64 = 0, key_end: i64 = 0, batch: u8[>..],
 }
-struct MemoryResult { expected: i64 = -1, floor: i64 = 0, committed: i64 = 0 }
+struct MemoryResult {
+    expected: i64 = -1, floor: i64 = 0, committed: i64 = 0,
+    revisions: i64[128] = [-1; 128],
+}
 struct SqlDone { token: i64, memory: MemoryResult, data: u8[>..] }
 
 // Only adjacent commits with a reserved entity enter this envelope.
@@ -1391,11 +1448,12 @@ fn add_memory_commit(batch: u8[>..]&, worker: const u8[:], args: const u8[:],
 // A stale version or a rejected mutation fails only that caller. Failure
 // of the enclosing transaction discards every result, including actions.
 fn apply_memory_group(job: const SqlJob&, result: MemoryResult&, rows: u8[>..]&) -> bool {
-    var st = DdStorage { grouping_memory: true, .. };
+    if job.group_count > result.revisions.len { return false; }
+    var st = DdStorage { grouping_memory: true, verify_point: true, .. };
     st.shard_dbs[job.token] = job.db;
     st.shard_versions[job.token] = job.floor;
     var off: i64 = 0;
-    for _ in job.group_count {
+    for pos in job.group_count {
         let n = get_u32_le(job.batch,off) as i64;
         let binding = get_u32_le(job.batch,off+4) as i64;
         let key = get_u32_le(job.batch,off+8) as i64;
@@ -1406,10 +1464,20 @@ fn apply_memory_group(job: const SqlJob&, result: MemoryResult&, rows: u8[>..]&)
         off += n;
         let args = job.batch[off..off+len];
         off += len;
+        // Negative references resolve only to earlier verified commands
+        // in this transaction. Never bypass the entity revision check.
+        if expected < -1 {
+            let parent = -2 - expected;
+            if parent < 0 || parent >= pos { return false; }
+            expected = result.revisions[parent];
+            if expected < 0 { put_u32_le(rows,0xffffffff); continue; }
+        }
+        st.verified_revision = -1;
         let floor = st.shard_versions[job.token];
         var reply: u8[>..] = [];
         if dd_db_exec(job.db,"SAVEPOINT dd_item","") < 0 { return false; }
         if memory_step(st,worker,args[..binding],args[binding..key],args[key..],expected,reply) {
+            result.revisions[pos] = st.verified_revision;
             put_u32_le(rows,reply.len as! u32);
             rows.append(reply);
         } else {
@@ -1430,13 +1498,17 @@ thread_fn sql_worker() {
     loop {
         let job = qget<SqlJob>();
         if job.db == 0 { return; }
+        if job.token >= STATE_SHARDS {
+            run_reader(job);
+            continue;
+        }
         var rows: u8[>..] = [];
         var ok = false;
         var memory = MemoryResult {};
         if job.memory {
             // Borrow this shard exclusively for one operation. Only the
             // event loop publishes its new floor after the commit.
-            var st = DdStorage {};
+            var st = DdStorage { verify_point: true, .. };
             st.shard_dbs[job.token] = job.db;
             st.shard_versions[job.token] = job.floor;
             memory.expected = job.expected;
@@ -1445,6 +1517,7 @@ thread_fn sql_worker() {
                 data[job.binding_len..job.key_end], data[job.key_end..], memory.expected, rows);
             memory.floor = st.shard_versions[job.token];
             memory.committed = st.committed_commands;
+            memory.revisions[0] = st.verified_revision;
         } else if !job.write || dd_db_exec(job.db, "BEGIN IMMEDIATE", "") >= 0 {
             if job.group_count > 1 { ok = apply_memory_group(job,memory,rows); }
             else { ok = db_batch(job.db, job.write, job.batch[..], rows); }
@@ -1462,24 +1535,89 @@ thread_fn sql_worker() {
 
 var db_threads: i64[>..] = [];
 
+// Each open shard has an exclusive writer connection. Give every busy
+// shard a worker even if other writers are stalled in fsync. Threads
+// grow only with concurrency, and are reused when ownership changes.
+const EXTRA_READERS: i64 = 8;
+var sql_outstanding: i64 = 0;
+var reader_count: i64 = 0;
+var reader_dbs: i64[64] = [-1; 64];
+var reader_busy: bool[64] = [false; 64];
+
 fn start_sql_workers() {
     if db_threads.len == 0 {
-        qlimit<SqlJob>(8);
-        qlimit<SqlDone>(8);
-        for _ in 4 { db_threads.push(thread_spawn(sql_worker)); }
+        qlimit<SqlJob>(STATE_SHARDS + EXTRA_READERS);
+        qlimit<SqlDone>(STATE_SHARDS + EXTRA_READERS);
     }
+    if sql_outstanding == db_threads.len { db_threads.push(thread_spawn(sql_worker)); }
+}
+
+fn enqueue_sql(job: SqlJob) -> bool {
+    start_sql_workers();
+    if !qput(job) { return false; }
+    sql_outstanding += 1;
+    return true;
+}
+
+fn borrow_reader(st: const DdStorage&, shard: i64) -> i64 {
+    if reader_count >= EXTRA_READERS { return -1; }
+    for i in 2 {
+        let id = shard * 2 + i;
+        if reader_busy[id] { continue; }
+        if reader_dbs[id] < 0 {
+            var path: u8[>..] = [];
+            shard_file(st,shard,path);
+            let handle = sql_open(path[..]);
+            if handle <= 0 { return -1; }
+            if dd_db_exec(handle,"PRAGMA query_only=ON","") < 0 {
+                dd_db_close(handle);
+                return -1;
+            }
+            reader_dbs[id] = handle;
+        }
+        reader_count += 1;
+        reader_busy[id] = true;
+        return id;
+    }
+    return -1;
+}
+
+fn release_reader(id: i64) {
+    reader_busy[id] = false;
+    reader_count -= 1;
+}
+
+fn submit_reader(reader: i64, slot: i64, shard: i64, expected: i64, name_len: i64,
+    binding: i64, end: i64, data: const u8[:]) -> bool {
+    var msg = SqlJob { db: reader_dbs[reader], token: STATE_SHARDS + slot, write: false,
+        reader_shard: shard, expected: expected, name_len: name_len, binding_len: binding, key_end: end, batch: [], .. };
+    msg.batch.append(data);
+    return enqueue_sql(copy(msg));
+}
+
+fn run_reader(job: const SqlJob&) {
+    var st = DdStorage {};
+    st.shard_dbs[job.reader_shard] = job.db;
+    var rows: u8[>..] = [];
+    var memory = MemoryResult { expected: job.expected, .. };
+    let args = job.batch[job.name_len..];
+    let ok = memory_step(st,job.batch[..job.name_len],args[..job.binding_len],
+        args[job.binding_len..job.key_end],args[job.key_end..],memory.expected,rows);
+    let token = if ok { job.token } else { -2 - job.token };
+    assert(qput(SqlDone { token, memory, copy(rows) }));
+    dd_notify();
 }
 
 fn dd_db_submit(db: i64, token: i64, write: i64, batch: const u8[:]) -> i64 {
-    start_sql_workers();
     var owned: u8[>..] = [];
     owned.append(batch);
-    return if qput(SqlJob { db: db, token: token, write: write != 0, batch: copy(owned), .. }) { 0 } else { -1 };
+    return if enqueue_sql(SqlJob { db: db, token: token, write: write != 0, batch: copy(owned), .. }) { 0 } else { -1 };
 }
 
 fn dd_db_poll(out: u8[>..]&, memory: MemoryResult&) -> i64 {
     let done, ok = qpoll<SqlDone>();
     if !ok { return -1; }
+    sql_outstanding -= 1;
     memory = done.memory;
     out.append(done.data);
     return done.token;
@@ -1489,4 +1627,7 @@ fn db_drain_workers() {
     for _ in db_threads { assert(qput(SqlJob { db: 0, token: 0, write: false, batch: [], .. })); }
     for tid in db_threads { thread_wait(tid); }
     db_threads.clear();
+    for db, i in reader_dbs {
+        if db >= 0 { dd_db_close(db); reader_dbs[i] = -1; }
+    }
 }

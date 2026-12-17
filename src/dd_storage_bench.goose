@@ -125,6 +125,36 @@ fn check_memory_group() -> bool {
         && sql_cell_i64(res, 0, 0) == 2;
 }
 
+// Exercise the full admission limit, then a group in which an early
+// rejection cancels its descendants and an independent object commits.
+fn check_memory_chain() -> bool {
+    let shard = state_shard_index("parallel", "ROOMS", "126");
+    let db = ensure_state_shard(store, shard);
+    if db < 0 { return false; }
+    let floor = memory_version(db,"parallel","ROOMS","122");
+    let command = "c{\"ops\":[{\"op\":\"put\",\"k\":\"n\",\"v\":\"1\"}],\"actions\":[],\"outbox\":[],\"idem_key\":\"\",\"idem_result\":\"\"}";
+    for pass in 2 {
+        var job = SqlJob { db: db, token: shard, write: true, group_count: 128, floor: floor + 128*pass, batch: [], .. };
+        for i in job.group_count {
+            var args: u8[>..] = [];
+            args.append("ROOMS");
+            let independent = pass == 1 && i == 127;
+            args.append(if independent { "165" } else { "126" });
+            args.append(command);
+            // The first command of the second group has a stale revision.
+            add_memory_commit(job.batch,"parallel",args,5,8,if independent || i == 0 { 0 } else { -1-i });
+        }
+        var rows: u8[>..] = [];
+        var result = MemoryResult {};
+        if dd_db_exec(db,"BEGIN IMMEDIATE","") < 0 || !apply_memory_group(job,result,rows)
+            || dd_db_exec(db,"COMMIT","") < 0 { return false; }
+        if result.committed != (if pass == 0 { 128 } else { 1 }) ||
+           result.floor != floor + 128 + pass || result.revisions[127] != result.floor ||
+           memory_version(db,"parallel","ROOMS","126") != floor + 128 { return false; }
+    }
+    return memory_version(db,"parallel","ROOMS","165") == floor + 129;
+}
+
 fn benchmark() -> bool {
     if !storage_init(store, "", true) { return false; }
     if !state_kv_put(store, "worker", "STORE", "key", VALUE, "text") { return false; }
@@ -194,7 +224,7 @@ fn main() {
     let db = dd_db_open(":memory:");
     let schema_ok = db >= 0 && check_schema_rollback(db);
     if db >= 0 { dd_db_close(db); }
-    let ok = schema_ok && benchmark() && check_memory_revision() && check_memory_group();
+    let ok = schema_ok && benchmark() && check_memory_revision() && check_memory_group() && check_memory_chain();
     storage_close(store);
     if !ok {
         write_stderr("Storage value or version check failed\n");

@@ -4,9 +4,9 @@
 #include "bytes.h"
 #include <stdatomic.h>
 
-// Stable, aligned interrupt words for the eight scheduler slots. Only
+// Stable, aligned interrupt words for the native scheduler slots. Only
 // the event loop writes these. wtime polls them at calls and loop headers.
-static _Atomic uint32_t interrupts[8];
+static _Atomic uint32_t interrupts[128];
 _Bool dd_guest_enabled(void) {
 #ifdef DD_GUEST
     return 1;
@@ -16,7 +16,7 @@ _Bool dd_guest_enabled(void) {
 }
 
 void dd_guest_interrupt(int64_t lane, int64_t expired) {
-    if ((uint64_t)lane < 8) atomic_store(&interrupts[lane], expired ? 0x7fff0002 : 0);
+    if ((uint64_t)lane < sizeof interrupts / sizeof interrupts[0]) atomic_store(&interrupts[lane], expired ? 0x7fff0002 : 0);
 }
 
 #ifdef DD_GUEST
@@ -112,7 +112,7 @@ void dd_guest_close(int64_t handle) {
 
 int64_t dd_guest_reset(int64_t h, int64_t lane, uint64_t fuel, uint64_t pages) {
 #ifdef DD_GUEST
-    void *word = (uint64_t)lane < 8 ? (void *)&interrupts[lane] : NULL;
+    void *word = (uint64_t)lane < sizeof interrupts / sizeof interrupts[0] ? (void *)&interrupts[lane] : NULL;
     Guest *g = (Guest *)h;
     return g->dispatch(g->guest, 2, fuel, pages, word, 0);
 #else

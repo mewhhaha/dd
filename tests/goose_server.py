@@ -146,7 +146,7 @@ def admin_get(proc, path, status=200):
 
 def scriptw_metrics(proc):
     rows = admin_get(proc, "/metrics").decode().splitlines()
-    return dict(row.split() for row in rows if row.startswith("dd_scriptw_"))
+    return dict(row.split() for row in rows if row.startswith(("dd_scriptw_", "dd_memory_")))
 
 
 def cache_counts(proc):

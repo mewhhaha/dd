@@ -47,6 +47,8 @@ def chart(path, title, rows, key, step, colors=COLORS):
             if key in ("warm_p50_us", "cpu_us_per_request"):
                 value /= 1000
                 label = f"{value:.2f}" if value < 10 else f"{value:.1f}"
+            elif key == "wave_ms":
+                label = f"{value:.2f}"
             elif key in ("restart_ms", "bytes"):
                 label = str(round(value))
             else:
@@ -161,6 +163,16 @@ def main():
     chart(output / "schema-batch.svg", "First HTTP response after listen (ms)",
           [(name, measured, case) for name, _, case in workloads + pages],
           "first_http_ms", step, {"Main": "#FF663D", "Batched": "#176BFF"})
+
+    memory = json.loads((ROOT / "memory-8-results.json").read_text())["results"]
+    names = [("One object", "hot"), ("One shard", "shared"), ("Eight shards", "spread")]
+    for op in ("write", "read"):
+        measured = {f"{label} {key}": {"wave_ms": median(r[f"{key} {op}"]["wave_ms"] for r in memory[build])}
+                    for _, key in names for label, build in (("Main", "baseline"), ("New", "candidate"))}
+        step = math.ceil(max(item["wave_ms"] for item in measured.values()) * 20) / 100
+        chart(output / f"memory-{op}.svg", f"Time for eight concurrent Memory {op}s (ms)",
+              [(name, measured, key) for name, key in names], "wave_ms", step,
+              {"Main": "#FF663D", "New": "#176BFF"})
 
     samples = json.loads((ROOT / "aot-reuse-results.json").read_text())["rounds"]
     cpu = "cpu_us_per_request"

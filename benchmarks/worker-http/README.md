@@ -87,6 +87,41 @@ compare_schema_startup --memory-shards > benchmarks/worker-http/schema-memory-re
 python3 -B benchmarks/worker-http/plot_readme.py
 ```
 
+### Concurrent Memory updates
+
+The [Memory load benchmark](memory-load.py) times a complete wave of loopback HTTP requests. Each connection issues one request, and the wave ends when the client has checked every response. One object receives all increments in the first case. The other cases give each connection its own object, either on one shard or on separate shards. The client checks every returned count, including the complete sequence for concurrent increments, and reads all objects back after each workload.
+
+![Time to finish eight durable increments. One object went from 12.31 to 2.78 ms, independent objects on one shard from 4.10 to 2.69 ms and objects spread across eight shards from 4.37 to 2.52 ms.](charts/memory-write.svg)
+
+At the default eight slots, the median wave of increments to one object took **77% less time**. The median of the per-round p95s went from 21.95 to 4.01 ms. The candidate finished faster in all six paired rounds for both one object and independent objects sharing a shard, and in five of six for the spread case. The [scheduler](../../docs/architecture.md#scheduling-and-durable-kv-commits) overlaps eligible point updates and waits for a full-sync commit before releasing results. The [durability probe](../../scripts/verify-durable-state.py) checks this by stalling a commit and by rejecting a write with dependent operations.
+
+![Time to finish eight reads. One object went from 0.43 to 0.42 ms, one shard from 0.55 to 0.40 ms and eight shards from 0.48 to 0.41 ms.](charts/memory-read.svg)
+
+The chart uses the [eight-client results](memory-8-results.json). Each bar is the median of six round medians, with 64 waves per round. Each workload warms up for four waves first. The runner alternates two native Linux builds, [main at 2ee9304](https://github.com/mewhhaha/dd/commit/2ee9304f0a3d877faef578594060a46b8b577e1a) and the candidate. Each starts from its own temporary directory on ext4 on NVMe with WAL and full synchronization. Both use a single execution permit. Other work ran on the same Ryzen 7 7800X3D, so small differences can be noise. The raw files include hashes, per-round wave medians, p95s, requests per second and counter deltas. The largest commit metric is a running maximum for each server.
+
+For a [single client](memory-1-results.json), the first write case was nearly flat at 1.24 vs 1.25 ms. Its p95 rose from 1.99 to 2.83 ms. In a [longer repeat](memory-single-check.json) under heavier host load, that p95 fell from 9.02 to 7.34 ms. With only one connection all three cases exercise a single object, and the final read case in the repeat had a worse p95, rising from 0.62 to 2.52 ms. These runs give no consistent evidence of a single-client improvement.
+
+At 32 clients, the [higher concurrency run](memory-32-results.json) compares main's fixed eight slots with `DD_SCRIPTW_SLOTS=32` on the candidate. Median write waves fell from 24.58 to 4.57 ms for one object, 16.84 to 4.06 ms for independent objects on one shard and 14.77 to 3.96 ms across shards. Reads of one object rose from 1.31 to 1.53 ms and reads across shards from 1.24 to 1.38 ms. Each additional lane can also retain a guest heap. Eight slots remain the default.
+
+A [128-client capacity check](memory-128-results.json) saw 108 commands share a commit. This short run checked every increment and had no baseline. The [storage bench](../../src/dd_storage_bench.goose) exercises all 128 commands in one transaction. These limits apply to the native server. Standalone Goose keeps eight lanes.
+
+To reproduce, build the original server with `./build.sh server cli`, save `out/dd_server` as `out/main-2ee9304`, then build the candidate with the same dependencies.
+
+```sh
+memory_load() {
+  python3 -B benchmarks/worker-http/memory-load.py --baseline out/main-2ee9304 \
+    --server out/dd_server --rounds 6 "$@"
+}
+memory_load --clients 1 --waves 96 > benchmarks/worker-http/memory-1-results.json
+memory_load --clients 8 --waves 64 > benchmarks/worker-http/memory-8-results.json
+memory_load --clients 32 --slots 32 --waves 24 > benchmarks/worker-http/memory-32-results.json
+python3 -B benchmarks/worker-http/memory-load.py --baseline out/main-2ee9304 \
+  --clients 1 --rounds 8 --waves 256 > benchmarks/worker-http/memory-single-check.json
+python3 -B benchmarks/worker-http/memory-load.py --clients 128 --slots 128 \
+  --rounds 1 --waves 4 > benchmarks/worker-http/memory-128-results.json
+python3 -B benchmarks/worker-http/plot_readme.py
+```
+
 ### Storage read measurements
 
 [storage.py](storage.py) starts both Linux servers in separate temporary directories, deploys the [same worker](storage.js) and verifies every response. It measures one outstanding request on a warm loopback HTTP connection. Unique request IDs force fresh worker runs. The no-storage and Memory routes help distinguish general request costs from KV work. Two pairs of keys exercise alternating reads on different shards and on one shard.

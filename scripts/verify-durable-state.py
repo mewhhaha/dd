@@ -69,6 +69,9 @@ export default {
         });
         return Response.json({ value });
       }
+      if (req.url.endsWith("/point-key")) {
+        return Response.json({ value: await env.ROOMS.get(key).read(tx => tx.get("count")) });
+      }
       if (req.url.endsWith("/point")) {
         return Response.json({ value: await env.ROOMS.get("shared").read(tx => tx.get("count")) });
       }
@@ -172,7 +175,7 @@ def grouped_memory(public, private, directory, write):
             assert metrics(private)["dd_memory_group_commits"] > before
 
 
-def blocked_commit(public, directory):
+def blocked_commit(public, private, directory):
     # For parallel.STATE, key 1 is on another shard than key 0. Warm both.
     with ExitStack() as stack:
         def send(key, value=None, path="/"):
@@ -208,6 +211,55 @@ def blocked_commit(public, directory):
             waiting.unlink()
         check(writer, 1)
         check(reader, 1)
+
+        def wait_pipeline(start, count):
+            deadline = time.monotonic() + 1
+            while metrics(private)["dd_memory_pipelined"] < start + count:
+                assert time.monotonic() < deadline, "dependent callbacks did not run during the stall"
+                time.sleep(0.002)
+
+        # The next four increments should execute while sync is held.
+        # Neither the writers nor a same-object reader can publish yet.
+        start = metrics(private)["dd_memory_pipelined"]
+        (directory / "hold-sync").touch()
+        leader = send("shared", path="/increment")
+        deadline = time.monotonic() + 1
+        while not waiting.exists():
+            assert time.monotonic() < deadline, "leader did not reach sync"
+            time.sleep(0.001)
+        try:
+            followers = [send("shared", path="/increment") for _ in range(4)]
+            wait_pipeline(start, len(followers))
+            reader = send("0", path="/point")
+            # Object 11 is independent but on the same shard as shared.
+            check(send("11", path="/point-key"), None)
+            assert not select.select([c.sock for c in [leader, *followers, reader]], [], [], 0.02)[0]
+        finally:
+            waiting.unlink()
+        check(leader, 2)
+        assert sorted(json.loads(c.getresponse().read())["value"] for c in followers) == [3, 4, 5, 6]
+        check(reader, 6)
+
+        # Hold SQLite's writer lock long enough to queue the chain. A
+        # rejected first write must discard all predicted values and free
+        # the warm lanes, including continuations still running on a core.
+        with closing(sqlite3.connect(directory / "data/state/shard-00.db")) as db:
+            db.execute("""CREATE TRIGGER reject_leader BEFORE INSERT ON memory_meta
+                       WHEN NEW.entity_key='shared' BEGIN SELECT RAISE(ABORT,'test'); END""")
+            db.execute("BEGIN IMMEDIATE")
+            start = metrics(private)["dd_memory_pipelined"]
+            try:
+                chain = [send("shared", path="/increment") for _ in range(5)]
+                wait_pipeline(start, len(chain) - 1)
+            finally:
+                db.rollback()
+            for client in chain:
+                response = client.getresponse()
+                assert response.status == 500, (response.status, response.read())
+                response.read()
+            db.execute("DROP TRIGGER reject_leader")
+        check(send("0", path="/point"), 6)
+        check(send("shared", path="/increment"), 7)
 
         # Repeat a write and then overwrite it. The repeated request
         # must commit again before it can return its earlier result.
@@ -364,7 +416,7 @@ export default {
                         parallel_round(directory, public_port, private_port, "GET", False)
                         parallel_round(directory, public_port, private_port, "PUT", True)
                         if sync_env:
-                            blocked_commit(public_port, Path(directory))
+                            blocked_commit(public_port, private_port, Path(directory))
                             grouped_memory(public_port, private_port, Path(directory), True)
                     elif generation == 1:
                         if sync_env:
