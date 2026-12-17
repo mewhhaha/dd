@@ -184,9 +184,14 @@
           if (write) {
             const ops = [];
             staged.forEach(op => ops.push(op));
-            // An observation with no effects is complete at the snapshot.
-            // Release the entity in finally without a durable write.
-            if (!ops.length && !actions.length && !outbox.length && !idem) return result;
+            if (!ops.length && !actions.length && !outbox.length && !idem) {
+              // No snapshot exists if the callback never accessed the entity.
+              if (release) {
+                release = false;
+                binding.call(entity, "v");
+              }
+              return result;
+            }
             const payload = JSON.stringify({ ops, actions, outbox, idem_key: idem, idem_result: idem ? encode(result) : "" });
             release = false;
             const committed = JSON.parse(binding.call(entity, "c" + payload));

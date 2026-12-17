@@ -122,6 +122,14 @@ fn js_get_answer(slot: i64) -> JsPacket {
 // Thread-private state. The VM never reads the server's runtime globals.
 var js_self: i64 = -1;
 
+// Only JS owns the decoded packet text. Native queues keep their own
+// UTF-8 bytes, never a VM string id. Interned names stay on the native path.
+fn js_packet_text(vm: Es&, bytes: const u8[:]) -> Val {
+    let start = vm.units.len;
+    utf8_to_units(vm.units, bytes);
+    return v_str(js_tail(vm, start));
+}
+
 fn js_rpc(es: Es&, op: i64, a: Val, b: Val, c: Val, d: Val) -> Val {
     var msg = JsPacket { op: op, slot: js_self, .. };
     if a.k == VK_NUM { msg.id = a.n as! i64; }
@@ -132,7 +140,7 @@ fn js_rpc(es: Es&, op: i64, a: Val, b: Val, c: Val, d: Val) -> Val {
     assert(qput(msg));
     dd_notify();
     let result = js_get_answer(js_self);
-    if result.kind == VK_STR { return v_str(str_new(es, result.data[..])); }
+    if result.kind == VK_STR { return js_packet_text(es, result.data[..]); }
     if result.kind == VK_BOOL { return v_bool(result.id != 0); }
     if result.kind == VK_NUM { return v_int(result.id); }
     if result.kind == VK_NULL { return v_null(); }
@@ -158,18 +166,18 @@ fn js_call(vm: Es&, dev: bool, msg: const JsPacket&) -> bool {
     push(vm, v_undef());
     if msg.kind != JS_LOAD { push(vm, v_int(msg.id)); }
     if msg.kind == JS_SIGNAL {
-        if b.len > 0 { push(vm, v_str(str_new(vm, b))); }
+        if b.len > 0 { push(vm, js_packet_text(vm, b)); }
     } else {
-        push(vm, v_str(str_new(vm, a)));
+        push(vm, if msg.kind == JS_SERVICE || msg.kind == JS_TRANSFER { js_packet_text(vm, a) } else { v_str(str_new(vm, a)) });
         if msg.kind == JS_SERVICE { push(vm, v_int(msg.num)); }
         else if msg.kind != JS_TRANSFER {
-            push(vm, v_str(str_new(vm, b)));
+            push(vm, if msg.kind == JS_LOAD { v_str(str_new(vm, b)) } else { js_packet_text(vm, b) });
             if msg.kind == JS_FETCH {
                 push(vm, v_bool(msg.num != 0));
                 push(vm, v_bool(dev));
             } else {
-                push(vm, v_str(str_new(vm, c)));
-                push(vm, v_str(str_new(vm, d)));
+                push(vm, if msg.kind == JS_LOAD { v_str(str_new(vm, c)) } else { js_packet_text(vm, c) });
+                push(vm, if msg.kind == JS_LOAD { v_str(str_new(vm, d)) } else { js_packet_text(vm, d) });
             }
         }
     }
@@ -180,11 +188,12 @@ fn js_call(vm: Es&, dev: bool, msg: const JsPacket&) -> bool {
     return ok;
 }
 
-thread_fn js_thread(slot: i64, dev: bool, limit: i64) {
+thread_fn js_thread(slot: i64, dev: bool, limit: i64, depth: i64) {
     js_self = slot;
     var vm = Es {};
     let ready = js_init_heap(vm);
     vm.heap_limit = limit;
+    if depth > 0 { vm.max_call_stack_depth = depth; }
     var gc_ns: i64 = 0;
     var loading = false;
     loop {
@@ -225,7 +234,7 @@ thread_fn js_thread(slot: i64, dev: bool, limit: i64) {
             event.data.append("worker heap budget exhausted");
         }
         event.second = gc_ns;
-        event.third = compact_timers(vm);
+        event.third = next_timer_due(vm);
         assert(qput(event));
         dd_notify();
     }
@@ -265,6 +274,7 @@ struct JsStream { id: i64, slot: i64, upgrade: i64 }
 var js_live: JsStream[>..] = [];
 var js_evictions: i64 = 0;
 var js_serial: i64 = 0;
+var js_stack_depth: i64 = 0;
 var js_limit: i64 = 134217728;
 var js_instance: i64 = 0;
 var js_validating: i64 = -1;
@@ -335,7 +345,7 @@ fn js_reserve(w: WorkerEntry) -> i64 {
     if slot < 0 { return -1; }
     if js_slots[slot].realm > 0 { js_evict(slot); js_evictions += 1; }
     js_instance += 1;
-    js_slots[slot] = JsSlot { thread: thread_spawn(js_thread, slot, g_rt.dev_mode, js_limit),
+    js_slots[slot] = JsSlot { thread: thread_spawn(js_thread, slot, g_rt.dev_mode, js_limit, js_stack_depth),
         realm: w.realm, loading_until: clock_ns() + 30000000000, instance: js_instance,
         name_off: w.name_off, name_len: w.name_len, rules_off: w.rules_off, rules_len: w.rules_len, .. };
     return slot;

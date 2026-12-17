@@ -562,6 +562,7 @@ function validateServerModules(value, path) {
 export function normalizeRuntimeConfig(value = {}, path = "runtime") {
   validateRuntimeConfig(value, path);
   return {
+    ...(value.runtime === undefined ? {} : { runtime: value.runtime }),
     egress_allow_hosts: value.egress_allow_hosts ?? [],
     public: value.public ?? false,
     cache: { enabled: value.cache?.enabled ?? false },
@@ -577,7 +578,10 @@ export function normalizeRuntimeConfig(value = {}, path = "runtime") {
 
 export function validateRuntimeConfig(value, path) {
   assertConfigObject(value, path);
-  rejectUnknownConfigFields(value, new Set(["public", "cache", "bindings", "internal", "egress_allow_hosts"]), path);
+  rejectUnknownConfigFields(value, new Set(["runtime", "public", "cache", "bindings", "internal", "egress_allow_hosts"]), path);
+  if (value.runtime !== undefined && value.runtime !== "scriptw") {
+    throw new Error(`Invalid dd config ${path}: runtime must be scriptw`);
+  }
   if (value.public !== undefined && typeof value.public !== "boolean") {
     throw new Error(`Invalid dd config ${path}: public must be a boolean`);
   }

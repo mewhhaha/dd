@@ -52,12 +52,24 @@ fn check_memory_revision() -> bool {
     let seed = "[{\"op\":\"put\",\"k\":\"a\"},{\"op\":\"put\",\"k\":\"b\"},{\"op\":\"put\",\"k\":\"c\"},{\"op\":\"put\",\"k\":\"d\"},{\"op\":\"put\",\"k\":\"z\",\"v\":\"old\"}]";
     if state_mem_commit(store, "worker", "M", "id", seed, false, "", "", "[]", reply, -1) != 1 { return false; }
     if !memory_step(store, "worker", "M", "id", "r", version, reply) || version < 0 { return false; }
+    let writes = store.committed_commands;
+    let shard = state_shard_index("worker", "M", "id");
+    let floor = store.shard_versions[shard];
+    for _ in 100 {
+        if state_mem_commit(store, "worker", "M", "id", "[]", false, "", "", "[]", reply, version) != 1 { return false; }
+        var observed = version;
+        if !memory_step(store, "worker", "M", "id", "v", observed, reply) || observed != -1 { return false; }
+    }
+    if store.committed_commands != writes || store.shard_versions[shard] != floor
+        || memory_version(store.shard_dbs[shard], "worker", "M", "id") != version { return false; }
     let change = "[{\"op\":\"put\",\"k\":\"z\",\"v\":\"new\"}]";
     if state_mem_commit(store, "worker", "M", "id", change, false, "", "", "[]", reply, -1) != 1 { return false; }
     reply.clear();
     if memory_step(store, "worker", "M", "id", "gz", version, reply) { return false; }
     if memory_step(store, "worker", "M", "id", "lz", version, reply) { return false; }
-    return reply.len == 0;
+    if state_mem_commit(store, "worker", "M", "id", "[]", false, "", "", "[]", reply, version) != -1 { return false; }
+    if memory_step(store, "worker", "M", "id", "v", version, reply) || version != -1 { return false; }
+    return store.committed_commands == writes + 1 && reply.len == 0;
 }
 
 // Exercise a stale revision and a constraint failure after a row has

@@ -537,7 +537,7 @@ struct OpenI { box: i64, x: f64, shift: f64, cont: bool = false }
 // Where a line is: its box's content edges, its baseline and extent.
 struct LineAt { x0: f64, y0: f64, y: f64, base: f64, a: f64, d: f64, xh: f64, asc: f64, desc: f64 }
 
-struct HostTimer { async_context: i64 = -1, id: i64, due: i64, fn_v: Val, interval: i64, live: bool, realm: i64 = 0, args: i64 = -1 }
+struct HostTimer { async_context: i64 = -1, id: i64, due: i64, fn_v: Val, interval: i64, realm: i64 = 0, args: i64 = -1 }
 
 root struct Es {
     fuel: i64 = -1,
@@ -645,6 +645,7 @@ root struct Es {
     sp: i64 = 0,
     frames: Frame[>..] = [],
     fp: i64 = 0,
+    max_call_stack_depth: i64 = 2000,
     handlers: Handler[>..] = [],
     hp: i64 = 0,
     susp: Suspended[>..] = [],
@@ -661,6 +662,7 @@ root struct Es {
     global_lex: dictionary<i64, i64> = dictionary<i64, i64> {},
     global_lex_env: i64 = -1,
     timers: HostTimer[>..] = [],
+    timer_positions: dictionary<i64, i64> = dictionary<i64, i64> {},
     timer_seq: i64 = 0,
     no_timers: bool = false,
     now_ms: i64 = 0,

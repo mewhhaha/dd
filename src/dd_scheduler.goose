@@ -431,7 +431,7 @@ fn handle_bridge(slot: i64, op: i64, transfer: StorageToken, a: const u8[:], b: 
     var job = g_fetch.jobs[slot];
     if job.expected >= 0 {
         let held = pool_slot_slice(g_pending, slot);
-        if op != 4 || c.len == 0 || (c[0] != 'c' && c[0] != 'a' && c[0] != 'g' && c[0] != 'l') ||
+        if op != 4 || c.len == 0 || (c[0] != 'c' && c[0] != 'v' && c[0] != 'a' && c[0] != 'g' && c[0] != 'l') ||
             (job.read_only && c[0] == 'c') ||
             held[..job.binding_len] != a || held[job.binding_len..] != b {
             submit_fetch(slot, 0, "", -3);

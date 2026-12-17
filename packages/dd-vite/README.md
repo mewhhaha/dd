@@ -87,10 +87,9 @@ export default defineConfig({
 });
 ```
 
-`inspect: true` (or `inspect: "host:port"`) lets Chrome DevTools debug the
-workers: open `chrome://inspect`, or one of the `devtools://` URLs the plugin
-logs as worker isolates start. See "Debugging workers" in the repository's
-`docs/development.md`.
+Use `runtimeOptions.onConsole` for worker logs. The default JS runtime accepts
+`runtimeOptions.maxCallStackDepth` (16–2000 frames, default 2000). Omit this
+option for Scriptw. The native runtime does not provide a DevTools inspector.
 
 Advanced integrations can set `mount` to place the worker behind a subpath.
 Options such as `name`, `entry`, `config`, `viteEnvironment`, and

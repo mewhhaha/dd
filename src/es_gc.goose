@@ -378,7 +378,6 @@ fn gc_roots(es: Es&) {
     gc_mark(es, es.async_context);
     for i in es.timers.len {
         let t = es.timers[i];
-        if !t.live { continue; }
         gc_mark(es, t.async_context);
         gc_val(es, t.fn_v);
         gc_mark(es, t.args);

@@ -20,6 +20,8 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 24
+      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
+      - run: pnpm install --frozen-lockfile
       - name: Install native dependencies
         run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev pkg-config
       - name: Cache goosew and wtime-aot toolchains
@@ -28,16 +30,19 @@ jobs:
           path: toolchain
           key: toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.sh') }}
       - run: bash scripts/check_public_memory_naming.sh
-      - run: node --check src/dd_web_runtime.js
-      - run: node --check src/dd_url.js
+      - run: pnpm check:worker-js
       - name: Build all Goose binaries via goosew + wtime-aot
-        run: ./build.sh all storage-bench
+        run: ./build.sh all storage-bench vm-bench
+      - name: Check CLI profile switches and source invalidation
+        run: python3 tests/native-build.py
       - name: Run standalone tests compiled with Goose wtime-aot
         run: ./out/dd_test
       - name: Check the same tests with the bootstrap release
         run: |
           ./build.sh test-bootstrap
           ./out/dd_test_bootstrap
+      - name: Verify request collection and timer scheduling
+        run: ./out/dd_vm_bench
       - name: Verify KV values and version ordering
         run: ./out/dd_storage_bench
       - name: Test native Scriptw and interpreter fallback
@@ -50,7 +55,9 @@ jobs:
         run: node scripts/check-dd-dev-transport.mjs
       - name: Run runtime client and JS package checks
         run: |
-          node --test scripts/runtime-client.test.mjs
+          node --test scripts/runtime-client.test.mjs scripts/runtime-native.test.mjs
+          node scripts/check-runtime-contract.mjs
+          DD_CLI_BIN="$PWD/out/dd" node scripts/check-dd-vite-config.mjs
           node --check scripts/check-dd-dev-transport.mjs
           node --check packages/dd-vite/src/index.js
           node --check packages/dd-vite/src/memory.js

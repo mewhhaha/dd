@@ -33,7 +33,6 @@ export class DdRuntimeClient {
       timeoutMs: DEFAULT_TIMEOUT_MS,
       deployTimeoutMs: options.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS,
       closeTimeoutMs: DEFAULT_CLOSE_TIMEOUT_MS,
-      allowCodeGeneration: true,
       onConsole: printWorkerConsole,
       onInspector: printInspectorEvent,
       ...options,
@@ -431,24 +430,17 @@ export async function bundleWorkerEntry(entry, options = {}) {
 
 function runtimeCommand(options) {
   const args = ["--stdio"];
-  if (options.allowCodeGeneration !== false) {
-    args.push("--allow-code-generation");
-  }
-  const inspect = inspectArgument(options.inspect);
-  if (inspect) {
-    args.push(inspect);
-  }
-  const numericFlags = [
-    ["maxCallStackDepth", "--max-call-stack-depth"],
-    ["wtimeMaxBlocksPerFn", "--wtime-max-blocks-per-fn"],
-    ["wtimeMaxIrValsPerFn", "--wtime-max-ir-vals-per-fn"],
-    ["wtimeMaxValPoolPerFn", "--wtime-max-val-pool-per-fn"],
-  ];
-  for (const [optionName, flag] of numericFlags) {
-    const arg = positiveIntegerFlagArgument(optionName, flag, options[optionName]);
-    if (arg) {
-      args.push(arg);
+  for (const name of ["inspect", "allowCodeGeneration", "wtimeMaxBlocksPerFn", "wtimeMaxIrValsPerFn", "wtimeMaxValPoolPerFn"]) {
+    if (options[name] !== undefined) {
+      throw new TypeError(`Unsupported dd runtime option ${name}. The default JS VM supports maxCallStackDepth (16–2000).`);
     }
+  }
+  const depth = options.maxCallStackDepth;
+  if (depth !== undefined) {
+    if (!Number.isInteger(depth) || depth < 16 || depth > 2000) {
+      throw new TypeError("dd runtime option maxCallStackDepth must be an integer from 16 to 2000");
+    }
+    args.push(`--max-call-stack-depth=${depth}`);
   }
   if (options.binary) {
     return { command: options.binary, args, cwd: options.cwd ?? process.cwd() };
@@ -485,29 +477,6 @@ function runtimeCommand(options) {
   throw new Error(
     "No dd dev runtime binary found. Install @mewhhaha/dd, set DD_DEV_RUNTIME_BIN, or run inside a dd source checkout.",
   );
-}
-
-function inspectArgument(inspect) {
-  if (inspect == null || inspect === false) {
-    return undefined;
-  }
-  if (inspect === true) {
-    return "--inspect";
-  }
-  if (typeof inspect === "string" && inspect.trim() !== "") {
-    return `--inspect=${inspect.trim()}`;
-  }
-  throw new TypeError('dd runtime option inspect must be true or a "host:port" string');
-}
-
-function positiveIntegerFlagArgument(optionName, flag, value) {
-  if (value == null) {
-    return undefined;
-  }
-  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1) {
-    return `${flag}=${value}`;
-  }
-  throw new TypeError(`dd runtime option ${optionName} must be a positive integer`);
 }
 
 function packagedRuntimeBinary() {

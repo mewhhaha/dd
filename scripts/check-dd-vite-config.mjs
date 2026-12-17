@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { createDdRuntime } from "../packages/dd-vite/src/runtime.js";
 import { ddVitePlugin } from "../packages/dd-vite/src/vite.js";
 import { shouldBypassViteRequest } from "../packages/dd-vite/src/vite/dev.js";
 
@@ -300,6 +301,34 @@ try {
     }, "build");
     assert(inlineConfig.environments.partial_config_worker, "inline configs may omit the schema version");
   }
+  // Scriptw requires a single bundle. Keep this separate from the
+  // private server module fixture above.
+  const scriptw = { ...partialConfig, name: "scriptw", config: { runtime: "scriptw" } };
+  await buildApp({
+    root, configFile: false, logLevel: "silent",
+    build: { outDir: "scriptw-build", rollupOptions: { input: join(root, "src/client.ts") } },
+    plugins: [ddVitePlugin({ middleware: false, deploymentConfig: { input: scriptw } })],
+  });
+  const scriptwPath = join(root, "scriptw-build/scriptw/dd.deploy.json");
+  assert.deepEqual(JSON.parse(await readFile(scriptwPath, "utf8")).config, scriptw.config);
+  if (process.env.DD_CLI_BIN) {
+    const { stdout } = await runFile(process.env.DD_CLI_BIN, [
+      "package-deploy-config", scriptwPath, "--allow-outside-config-root",
+    ]);
+    const request = JSON.parse(stdout);
+    assert.equal(request.config.runtime, "scriptw");
+    assert.deepEqual(request.server_modules, []);
+    const runtime = createDdRuntime();
+    try {
+      await runtime.deploy(request.name, request.source, request.config);
+      const response = await runtime.fetch(request.name, "http://config.test/");
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), "ok");
+    } finally {
+      await runtime.close();
+    }
+  }
+
   const invalidInputFile = join(root, "invalid-input.json");
   for (const [invalid, expectedError] of [
     [{ ...inputConfig, publik: true }, /unknown field publik/],

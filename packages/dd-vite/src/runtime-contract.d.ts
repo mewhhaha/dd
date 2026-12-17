@@ -1,4 +1,4 @@
-// Generated from serialized Rust structs. Run node scripts/generate-runtime-types.mjs.
+// Public runtime contracts. Check native stdio responses with pnpm check:runtime-contract.
 
 export interface DdRuntimeWorkerStats {
   generation: number;

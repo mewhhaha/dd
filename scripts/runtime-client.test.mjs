@@ -114,12 +114,12 @@ test("worker console events reach onConsole instead of the protocol", async () =
   assert.equal(formatWorkerConsole("app", "careful\nnow"), "[dd:app] careful\n         now");
 });
 
-test("inspect becomes the runtime's --inspect flag and its events reach onInspector", async () => {
+test("custom runtime inspector events reach onInspector", async () => {
   const events = [];
-  const runtime = client({ inspect: "127.0.0.1:9339", onInspector: event => events.push(event) });
+  const runtime = client({ onInspector: event => events.push(event) });
   const { pid, args } = await runtime.request({ op: "inspect" });
   pids.add(pid);
-  assert.ok(args.includes("--inspect=127.0.0.1:9339"), args.join(" "));
+  assert.deepEqual(args, ["--stdio"]);
   assert.deepEqual(events.map(event => event.worker), ["app"]);
   assert.equal(
     formatInspectorEvent(events[0]),
@@ -127,9 +127,10 @@ test("inspect becomes the runtime's --inspect flag and its events reach onInspec
   );
   assert.match(formatInspectorEvent({ event: "inspector", address: "127.0.0.1:9229" }), /chrome:\/\/inspect/);
 
-  const plain = client({ inspect: true });
-  const { pid: plainPid, args: plainArgs } = await plain.request({ op: "ping" });
-  pids.add(plainPid);
-  assert.ok(plainArgs.includes("--inspect"), plainArgs.join(" "));
-  await assert.rejects(client({ inspect: 9229 }).request({ op: "ping" }), /inspect must be true or a "host:port" string/);
+  for (const key of ["inspect", "allowCodeGeneration", "wtimeMaxBlocksPerFn", "wtimeMaxIrValsPerFn", "wtimeMaxValPoolPerFn"]) {
+    await assert.rejects(client({ [key]: true }).request({ op: "ping" }), new RegExp(key));
+  }
+  for (const depth of [2, 16.5, 2001, "32", null]) {
+    await assert.rejects(client({ maxCallStackDepth: depth }).request({ op: "ping" }), /maxCallStackDepth/);
+  }
 });
