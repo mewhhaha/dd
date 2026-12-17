@@ -66,11 +66,11 @@ fn requests(vm: Es&) {
     thread_wait(thread);
 }
 
-// Fusing adjacent loads must charge exactly the same work, including
+// Fusing loads, stores and conditional branches must charge exactly the same work, including
 // when the budget runs out between them or crosses a heap checkpoint.
 fn check_hot_budget(vm: Es&) {
     begin_turn(vm, 1);
-    let add, compiled = run_script_text(vm, "(function(a,b){let sum=a+b;if(sum>1)return sum+a;return b})");
+    let add, compiled = run_script_text(vm, "(function(a,b){let sum=a+b;if(typeof sum==='number' && sum>1 && a!==b)return sum+a;return b})");
     assert(compiled && add.k == VK_OBJ);
     var cost: i64 = 0;
     for i in HOT_CALLS + 8 {
@@ -81,6 +81,10 @@ fn check_hot_budget(vm: Es&) {
         assert(cost > 1 && 1025 - vm.fuel == cost);
     }
     for budget in cost {
+        // Put a heap checkpoint between each pair of instructions.
+        vm.fuel = 1024 + budget;
+        let result, valid = call2(vm, add, v_undef(), v_int(2), v_int(3));
+        assert(valid && result.k == VK_NUM && result.n == 7.0 && vm.fuel == 1024 + budget - cost);
         vm.fuel = budget;
         let _result, ok = call2(vm, add, v_undef(), v_int(2), v_int(3));
         assert(!ok && vm.fuel == 0 && vm.fp == 0 && vm.sp == 0);

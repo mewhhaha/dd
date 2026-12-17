@@ -1726,6 +1726,50 @@ def check_worker_runtime(cli, directory, private, token, public):
     def get(name, path="/", **headers):
         return http_req(public, "GET", path, {"Host": name + ".example.com", **headers})
 
+    deploy("native-views", """
+export default { fetch() {
+  function failure(f) {
+    try { f(); return "no error"; } catch (e) { return e.name; }
+  }
+  class Words extends Uint16Array {}
+  const b = new ArrayBuffer(8, {maxByteLength: 16});
+  const fixed = new Words(b, 2, 2);
+  const tracking = new Words(b, 2);
+  const start = [fixed instanceof Words, fixed instanceof Uint16Array,
+    fixed.buffer === b, fixed.byteOffset, fixed.byteLength, tracking.length];
+  b.resize(4);
+  const shrunk = [fixed.byteOffset, fixed.byteLength, fixed.length, tracking.length,
+    failure(() => fixed.set([]))];
+  b.resize(10);
+  const grown = [fixed.length, tracking.length, tracking.byteLength];
+  const bytes = new Uint8Array([0, 1, 2, 3, 4]);
+  bytes.set(bytes.subarray(0, 4), 1);
+  const copy = new Uint8Array(bytes);
+  bytes.set(bytes.subarray(1), 0);
+  const shared = new Uint8Array([10, 11, 12, 13, 14, 15, 16, 17]);
+  const wide = new Uint16Array(shared.buffer);
+  wide.set(shared.subarray(0, 4));
+  const detached = new Uint8Array(2);
+  const errors = [failure(() => detached.set([1], {valueOf() { detached.buffer.transfer(); return 0; }})),
+    failure(() => bytes.set(new BigUint64Array(0))), failure(() => new Words(b, 1)),
+    failure(() => new Uint8Array(detached)), failure(() => bytes.set([1], Infinity)),
+    failure(() => Uint8Array(1))];
+  let reads = 0;
+  const iter = { get [Symbol.iterator]() { reads++; return () => [257, 2].values(); } };
+  const made = new Uint8Array(iter);
+  made.set({length: 1, 0: 258}, 1);
+  return Response.json([start, shrunk, grown, Array.from(copy), Array.from(bytes),
+    Array.from(wide), errors, reads, Array.from(made)]);
+}};
+""")
+    st, _, body = get("native-views")
+    assert st == 200 and json.loads(body) == [
+        [True, True, True, 2, 4, 3], [0, 0, 0, 1, "TypeError"], [2, 4, 8],
+        [0, 0, 1, 2, 3], [0, 1, 2, 3, 3], [10, 11, 12, 13],
+        ["TypeError", "TypeError", "RangeError", "TypeError", "RangeError", "TypeError"],
+        1, [1, 2],
+    ], body
+
     # Each worker gets its own global and web constructors. A pair of
     # overlapping service calls must keep independent Cache API namespaces.
     for name in ("left", "right"):

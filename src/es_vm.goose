@@ -1638,6 +1638,9 @@ recursive fn get_iterator(es: Es&, v: Val) -> Val, Val, bool {
     }
     let m, ok = get(es, v, key_sym(SYM_ITERATOR));
     if !ok { return v_undef(), v_undef(), false; }
+    return iterator_from_method(es, v, m);
+}
+recursive fn iterator_from_method(es: Es&, v: Val, m: Val) -> Val, Val, bool {
     if !is_callable(es, m) {
         var b: u8[>..] = [];
         describe_for_error(es, v, b);
@@ -1808,8 +1811,12 @@ recursive fn iterable_to_array(es: Es&, v: Val) -> i64, bool {
     }
     let it, nx, ok = get_iterator(es, v);
     if !ok { return -1, false; }
+    return collect_iterator(es, it, nx);
+}
+recursive fn collect_iterator(es: Es&, it: Val, nx: Val) -> i64, bool {
     let a = array_new(es);
     loop {
+        if !charge_step(es) { return -1, false; }
         let x, done, ok2 = iter_step(es, it, nx);
         if !ok2 { return -1, false; }
         if done { break; }
@@ -2097,6 +2104,43 @@ recursive fn for_in_keys(es: Es&, v: Val) -> i64 {
 // The interpreter loop. Returns 0 on return (value pushed), 1 on throw,
 // 2 on yield/await suspension (value pushed for yield), 3 on await.
 
+// Native loops can grow the heap without re-entering the interpreter.
+inline fn charge_step(es: Es&) -> bool {
+    if es.fuel < 0 { return true; }
+    if es.fuel == 0 { return false; }
+    if es.heap_limit > 0 && (es.fuel & 1023) == 0 && js_heap_bytes(es) > es.heap_limit {
+        es.heap_exceeded = true;
+        es.fuel = 0;
+        return false;
+    }
+    es.fuel -= 1;
+    return true;
+}
+
+// A combined instruction must leave the next budget or heap checkpoint
+// to the main loop, including when a turn runs out of fuel mid-expression.
+inline fn take_ops(es: Es&, count: i64) -> bool {
+    if es.fuel < 0 { return true; }
+    if (es.fuel & 1023) < count { return false; }
+    es.fuel -= count;
+    return true;
+}
+
+// A comparison often feeds a conditional jump. The short-circuit forms
+// retain the boolean only on the taken path.
+inline fn compare_result(es: Es&, pc: i64, base: i64, result: bool) -> i64 {
+    let branch = es.code[pc];
+    if branch < OP_JF || branch > OP_JT_KEEP || !take_ops(es, 1) {
+        es.stack[es.sp - 1] = v_bool(result);
+        return pc;
+    }
+    let taken = result == (branch == OP_JT || branch == OP_JT_KEEP);
+    if taken && branch >= OP_JF_KEEP { es.stack[es.sp - 1] = v_bool(result); }
+    else { es.sp -= 1; }
+    if taken { return base + code_operand(es, pc + 1); }
+    return pc + 2;
+}
+
 recursive fn run(es: Es&, floor: i64) -> i64 {
     var fi = es.fp - 1;
     var pc = es.frames[fi].pc;
@@ -2112,20 +2156,13 @@ recursive fn run(es: Es&, floor: i64) -> i64 {
     loop {
         // A depleted turn must leave the interpreter even when the
         // program catches ordinary exceptions. Restore the caller's frame.
-        if es.fuel >= 0 {
-            if es.heap_limit > 0 && (es.fuel & 1023) == 0 && js_heap_bytes(es) > es.heap_limit {
-                es.heap_exceeded = true;
-                es.fuel = 0;
-            }
-            if es.fuel == 0 {
-                es.exc = v_str(atom(es, "worker execution budget exhausted"));
-                let fr = es.frames[floor];
-                es.sp = fr.args - 2;
-                es.hp = fr.hbase;
-                es.fp = floor;
-                return 1;
-            }
-            es.fuel -= 1;
+        if !charge_step(es) {
+            es.exc = v_str(atom(es, "worker execution budget exhausted"));
+            let fr = es.frames[floor];
+            es.sp = fr.args - 2;
+            es.hp = fr.hbase;
+            es.fp = floor;
+            return 1;
         }
         var op = es.code[pc];
         pc += 1;
@@ -2138,10 +2175,7 @@ recursive fn run(es: Es&, floor: i64) -> i64 {
             while hops > 0 { e = es.envs[e].parent; hops -= 1; }
             push(es, es.env_vals[es.envs[e].start + (op & HOT_SLOT_MASK)]);
             pc += 2;
-            if es.fuel >= 0 {
-                if (es.fuel & 1023) == 0 { break; }
-                es.fuel -= 1;
-            }
+            if !take_ops(es, 1) { break; }
             op = es.code[pc];
             pc += 1;
         }
@@ -2209,6 +2243,7 @@ recursive fn run(es: Es&, floor: i64) -> i64 {
                 while h > 0 { e = es.envs[e].parent; h -= 1; }
                 es.env_vals[es.envs[e].start + code_operand(es, pc + 1)] = es.stack[es.sp - 1];
                 pc += 2;
+                if es.code[pc] == OP_POP && take_ops(es, 1) { es.sp -= 1; pc += 1; }
             },
             OP_INIT_THIS => {
                 var e = env;
@@ -2346,6 +2381,9 @@ recursive fn run(es: Es&, floor: i64) -> i64 {
                 if b.k == VK_OBJ && es.objs[b.r].cls == OC_PLAIN {
                     let p = cached_field(es, pc, b.r, key);
                     if p >= 0 && (es.props[p].flags & PF_ACCESSOR) == 0 { v = es.props[p].v; hit = true; }
+                } else if key == A_LENGTH && b.k == VK_STR {
+                    v = v_int(es.strs[b.r].len);
+                    hit = true;
                 } else if key == A_LENGTH && b.k == VK_OBJ && es.objs[b.r].cls == OC_ARRAY {
                     v = v_int(es.objs[b.r].el_len);
                     hit = true;
@@ -2603,15 +2641,16 @@ recursive fn run(es: Es&, floor: i64) -> i64 {
                     if op == OP_EQ { es.stack[es.sp - 1] = v_bool(r); } else { es.stack[es.sp - 1] = v_bool(!r); }
                 } else { ok = false; }
             },
-            OP_SEQ => { let b = pop(es); let a = es.stack[es.sp - 1]; es.stack[es.sp - 1] = v_bool(strict_eq(es, a, b)); },
-            OP_SNE => { let b = pop(es); let a = es.stack[es.sp - 1]; es.stack[es.sp - 1] = v_bool(!strict_eq(es, a, b)); },
+            OP_SEQ, OP_SNE => {
+                let b = pop(es);
+                let result = strict_eq(es, es.stack[es.sp - 1], b) == (op == OP_SEQ);
+                pc = compare_result(es, pc, code_base, result);
+            },
             OP_LT, OP_GT, OP_LE, OP_GE => {
                 let b = pop(es);
                 let a = es.stack[es.sp - 1];
-                if a.k == VK_NUM && b.k == VK_NUM && es.code[pc] == OP_JF {
-                    es.sp -= 1;
-                    if number_compare(op, a.n, b.n) { pc += 2; }
-                    else { pc = code_base + code_operand(es, pc + 1); }
+                if a.k == VK_NUM && b.k == VK_NUM {
+                    pc = compare_result(es, pc, code_base, number_compare(op, a.n, b.n));
                 } else {
                     es.frames[fi].pc = pc;
                     let r, ok2 = op_compare(es, op, a, b);
@@ -2705,7 +2744,16 @@ recursive fn run(es: Es&, floor: i64) -> i64 {
                 else if n.k == VK_BIG { let one = atom(es, "-1"); let r = big_add(es, one, n.r, true); es.stack[es.sp - 1] = r; }
                 else { es.stack[es.sp - 1] = v_int(~to_int32(n.n)); }
             },
-            OP_TYPEOF => { let a = es.stack[es.sp - 1]; es.stack[es.sp - 1] = v_str(typeof_atom(es, a)); },
+            OP_TYPEOF => {
+                let kind = typeof_atom(es, es.stack[es.sp - 1]);
+                // Both operands are strings. Compare their interned names
+                // directly, without pushing the literal or coercing values.
+                if es.code[pc] == OP_STR && es.code[pc + 2] >= OP_EQ && es.code[pc + 2] <= OP_SNE && take_ops(es, 2) {
+                    let cmp = es.code[pc + 2];
+                    let result = (kind == code_operand(es, pc + 1)) == (cmp == OP_EQ || cmp == OP_SEQ);
+                    pc = compare_result(es, pc + 3, code_base, result);
+                } else { es.stack[es.sp - 1] = v_str(kind); }
+            },
             OP_INC, OP_DEC => {
                 let a = es.stack[es.sp - 1];
                 if a.k == VK_BIG { let one = big_one(es); let r = big_add(es, a.r, one, op == OP_DEC); es.stack[es.sp - 1] = r; }
