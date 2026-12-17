@@ -135,7 +135,7 @@ prepare_scriptw() {
 
 build_native() {
   local guest="" source="$1"
-  if [[ "$2" == dd_server || "$2" == dd_dev_runtime ]]; then
+  if [[ "$2" == dd_server || "$2" == dd_dev_runtime || "$2" == dd_vm_bench ]]; then
     if [[ -z "$SCRIPTW_SRC" ]]; then prepare_scriptw; fi
     source="$SCRIPTW_SRC/${1##*/}"
   fi
@@ -207,6 +207,9 @@ for target in "${TARGETS[@]}"; do
     cli)
       build_native src/dd_cli.goose dd
       ;;
+    vm-bench)
+      build_native src/dd_vm_bench.goose dd_vm_bench
+      ;;
     storage-bench)
       build_native src/dd_storage_bench.goose dd_storage_bench
       ;;
@@ -214,7 +217,7 @@ for target in "${TARGETS[@]}"; do
       build_standalone_test
       ;;
     *)
-      echo "unknown target: $target (expected: all, server, scriptw-preview, wtime-preview, dev, cli, test, test-bootstrap, storage-bench)" >&2
+      echo "unknown target: $target (expected: all, server, scriptw-preview, wtime-preview, dev, cli, test, test-bootstrap, storage-bench, vm-bench)" >&2
       exit 1
       ;;
   esac

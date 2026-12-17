@@ -1,8 +1,7 @@
 # Memory scaling benchmarks
 
-State storage uses 4 fixed shards. Each shard has one durable writer and eight
-pooled readers. Memory transactions execute synchronous callbacks in the caller
-isolate and hold an entity lease through commit. A successful write response
+State storage uses 32 fixed shards. Memory transactions execute synchronous
+callbacks in the caller isolate and check the entity revision at commit. A successful write response
 means the transaction committed.
 
 The matrix varies isolate count, key placement, and transaction workload:

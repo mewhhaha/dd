@@ -8,4 +8,12 @@ export default [{
     globals: globals.node,
   },
   rules: { "no-undef": "error" },
+}, {
+  files: ["src/dd_*.js"],
+  languageOptions: {
+    ecmaVersion: "latest",
+    sourceType: "script",
+    globals: globals.worker,
+  },
+  rules: { "no-undef": "error" },
 }];

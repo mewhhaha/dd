@@ -873,6 +873,15 @@ def check_memory_effects(cli, directory, private, admin, public, data_dir):
 export default {async fetch(r, env) {
   const room = env.M.get("box");
   if (r.url.endsWith("/read")) return Response.json(await room.read(tx => tx.get("count")));
+  if (r.url.endsWith("/observe")) {
+    let n = 0;
+    for (let i = 0; i < 100; ++i) n += await room.atomic(tx => tx.get("count"));
+    return new Response(String(n));
+  }
+  if (r.url.endsWith("/delete")) {
+    await room.atomic(tx => tx.delete("missing"));
+    return new Response("ok");
+  }
   if (r.url.endsWith("/only")) {
     await room.atomic(tx => tx.emit("only", 7));
     return new Response("ok");
@@ -907,6 +916,15 @@ export default {async fetch(r, env) {
                 assert rows[0][2] == rows[1][2] < rows[2][2]
                 assert json.loads(rows[0][3])["r"] == 1 and json.loads(rows[2][3])["r"] == 7
                 assert json.loads(rows[1][3])["o"][0]["e"] == [["n", 1]]
+                def revision():
+                    return db.execute("SELECT max_version FROM memory_meta WHERE worker=? AND entity_key='box'",
+                                      (name,)).fetchone()[0]
+
+                before = revision()
+                changes = db.execute("PRAGMA data_version").fetchone()
+                assert get("/observe") == (200, b"100")
+                assert revision() == before and db.execute("PRAGMA data_version").fetchone() == changes
+                assert get("/delete") == (200, b"ok") and revision() > before
                 # Force failure after the first insert. State, command replay
                 # and both effects must roll back together.
                 db.execute("CREATE TRIGGER reject_test_effect BEFORE INSERT ON memory_outbox "
@@ -1366,6 +1384,43 @@ def check_storage_values(cli, directory, private, token, public, data_dir):
     worker = directory / "storage-values.js"
     worker.write_text("""
 export default {async fetch(r, env) {
+  if (r.url.endsWith("/pages")) {
+    const kv = env.PAGES;
+    for (const key of ["", "a", "π", "πa", "πb", "π😀", "😀", "\U0010ffff"]) await kv.put(key, key);
+    await kv.delete("πb");
+    const keys = [];
+    let cursor;
+    for (let i = 0; i < 9; i++) {
+      const [row] = await kv.list({cursor, limit: 1});
+      if (!row) break;
+      keys.push(row.key);
+      cursor = row.key;
+    }
+    const after = async cursor => (await kv.list({prefix: "π", cursor})).map(row => row.key);
+    return Response.json([keys, await after("a"), await after("π"), await after("πb"),
+      await after("😀"), await kv.list({prefix: "\U0010ffff"})]);
+  }
+  if (r.url.endsWith("/partial")) {
+    const entity = env.M.get("partial");
+    await entity.atomic(tx => {
+      for (let i = 0; i < 32; ++i) tx.put("k" + i, {n:i});
+      tx.put("huge", "a".repeat(5000));
+    });
+    let expired, nested;
+    const checks = [];
+    try { await entity.read(view => { expired = view; view.get("k9"); throw Error("stop"); }); }
+    catch (e) { checks.push(e.message); }
+    try { expired.get("k9"); } catch (e) { checks.push(e.message); }
+    try { await entity.read(async view => view.get("k9")); } catch (e) { checks.push(e.message); }
+    const page = await entity.read(view => {
+      nested = entity.read(v => v.get("k9")).catch(e => e.message);
+      const n = view.get("k9");
+      n.n = -1;
+      return [view.get("k9").n, view.get("missing"), view.get("missing"), view.get("huge").length,
+        view.list({prefix:"k2", reverse:true, limit:2}).map(row => row.value.n), view.list().length];
+    });
+    return Response.json([checks, await nested, page]);
+  }
   if (r.url.endsWith("/list")) {
     const kv = env.KV;
     await kv.put("r:d", new Uint8Array([9, 255]).buffer);
@@ -1419,8 +1474,18 @@ export default {async fetch(r, env) {
 }};
 """)
     run_cli(cli, private, token, ["deploy", "storage-values", str(worker), "--public",
-                                 "--kv-binding", "KV", "--memory-binding", "M"])
+                                 "--kv-binding", "KV", "--kv-binding", "PAGES", "--memory-binding", "M"])
     headers = {"Host": "storage-values.example.com"}
+    st, _, body = http_req(public, "GET", "/pages", headers)
+    assert st == 200 and json.loads(body) == [
+        ["", "a", "π", "πa", "π😀", "😀", "\U0010ffff"], ["π", "πa", "π😀"], ["πa", "π😀"], ["π😀"],
+        [], [{"key": "\U0010ffff", "value": "\U0010ffff"}],
+    ], (st, body)
+    st, _, body = http_req(public, "GET", "/partial", headers)
+    assert st == 200 and json.loads(body) == [
+        ["stop", "memory snapshot handle has expired", "memory.read callback must be synchronous"],
+        "nested memory transactions are not allowed", [9, None, None, 5000, [29, 28], 33],
+    ], (st, body)
     first = {"key": "a", "value": {"n": 1}}
     st, _, body = http_req(public, "POST", "/", headers)
     assert st == 200 and json.loads(body) == [first, {"key": "b", "value": 2}], (st, body)

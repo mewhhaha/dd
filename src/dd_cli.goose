@@ -324,8 +324,9 @@ fn deployment_field(root: json::Node?, key: const u8[:]) -> json::Node? {
 
 fn package_runtime_config(root: json::Node?, out: u8[>..]&) -> bool {
     let nested = json::member(root, "config");
-    if nested && !json_is_obj(nested) {
-        write_stderr("dd deploy-config: config must be an object\n");
+    var nested_error: u8[>..] = [];
+    if !validate_deploy_config_json(nested, nested_error) {
+        write_stderr("dd deploy-config: "); write_stderr(nested_error[..]); write_stderr("\n");
         return false;
     }
     let runtime = json::member(nested, "runtime");

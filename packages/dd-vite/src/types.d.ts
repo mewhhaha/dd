@@ -23,6 +23,7 @@ export type DdBinding =
   | { type: "service"; binding: string; service: string };
 
 export interface DdDeployConfig {
+  runtime?: "scriptw";
   egress_allow_hosts?: string[];
   public?: boolean;
   cache?: DdCacheConfig;
@@ -63,7 +64,7 @@ export interface DdKvNamespace {
   get<T = unknown>(key: string): Promise<T | null>;
   put(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<void>;
-  list<T = unknown>(options?: { prefix?: string; limit?: number }): Promise<Array<{ key: string; value: T }>>;
+  list<T = unknown>(options?: { prefix?: string; limit?: number; cursor?: string }): Promise<Array<{ key: string; value: T }>>;
 }
 
 export interface DdCacheNamespace {
@@ -85,7 +86,7 @@ export interface DdMemoryListEntry<T = unknown> {
 
 export interface DdMemorySnapshot {
   get<T = unknown>(key: string): T | null;
-  list<T = unknown>(options?: { prefix?: string; limit?: number }): Array<DdMemoryListEntry<T>>;
+  list<T = unknown>(options?: { prefix?: string; limit?: number; reverse?: boolean }): Array<DdMemoryListEntry<T>>;
 }
 
 export interface DdMemoryTransaction extends DdMemorySnapshot {
@@ -175,27 +176,14 @@ export interface DdRuntimeOptions {
   env?: Record<string, string>;
   timeoutMs?: number;
   closeTimeoutMs?: number;
-  allowCodeGeneration?: boolean;
-  /** Maximum nested JS source-body call depth per isolate (1..=16384, default 1024). */
+  /** Default JS VM frame limit, including runtime frames (16–2000, default 2000). */
   maxCallStackDepth?: number;
-  /** Per-function x86-64 AOT basic-block cap for wtime (default 262144). */
-  wtimeMaxBlocksPerFn?: number;
-  /** Per-function x86-64 AOT SSA IR value cap for wtime (default 1048576). */
-  wtimeMaxIrValsPerFn?: number;
-  /** Per-function x86-64 AOT SSA value-pool cap for wtime (default 2097152). */
-  wtimeMaxValPoolPerFn?: number;
-  /** Serves Chrome DevTools for every worker isolate: `true` on
-   * 127.0.0.1:9229, or a `"host:port"` (a host name must be loopback). */
-  inspect?: DdInspectOption;
   /** Receives every worker `console` call. Defaults to printing it on this
    * process's stdout (stderr for warnings and errors). */
   onConsole?: (event: DdWorkerConsoleEvent) => void;
-  /** Receives where DevTools attaches: once for the listener, then once per
-   * worker isolate. Defaults to printing it on this process's stderr. */
+  /** Routes inspector events from custom runtime binaries. */
   onInspector?: (event: DdInspectorEvent) => void;
 }
-
-export type DdInspectOption = boolean | string;
 
 export interface DdInspectorEvent {
   event: "inspector";
@@ -294,10 +282,6 @@ export interface DdGeneratedDeploymentConfigOptions {
 }
 
 export interface DdVitePluginOptions extends DdWorkerRuntimeOptions {
-  /** Debug workers in Chrome DevTools: `true` serves the inspector on
-   * 127.0.0.1:9229, a `"host:port"` string elsewhere. Ignored with a
-   * `runtime` of your own. */
-  inspect?: DdInspectOption;
   mount?: string;
   middleware?: boolean;
   environment?: boolean;

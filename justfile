@@ -30,9 +30,10 @@ test-dev:
 
 # Run all Goose, host, end-to-end, crash-recovery, and dev-runtime checks.
 test:
-  ./build.sh all storage-bench
+  ./build.sh all storage-bench vm-bench
   ./out/dd_test
   ./out/dd_storage_bench
+  ./out/dd_vm_bench
   python3 tests/e2e.py
   python3 scripts/verify-durable-state.py --server out/dd_server
   node scripts/check-dd-dev-transport.mjs
@@ -52,7 +53,10 @@ check:
 
 # Check JS integration, dd-vite packages, and runtime client tests.
 check-js:
-  node --test scripts/runtime-client.test.mjs
+  node --test scripts/runtime-client.test.mjs scripts/runtime-native.test.mjs
+  pnpm check:worker-js
+  node scripts/check-runtime-contract.mjs
+  DD_CLI_BIN="$PWD/out/dd" node scripts/check-dd-vite-config.mjs
   node --check scripts/check-dd-dev-transport.mjs
   node --check packages/dd-vite/src/index.js
   node --check packages/dd-vite/src/memory.js

@@ -1570,15 +1570,16 @@ recursive fn native_global(es: Es&, id: i64, f: i64, this: Val, ab: i64, argc: i
                 extra = array_new(es);
                 for i in 2..argc { el_push(es, extra, es.stack[ab + i]); }
             }
-            es.timers.push(HostTimer { async_context: es.async_context, id: tid, due: es.now_ms + delay, fn_v: fv,
-                interval: interval, live: true, realm: realm_now(es), args: extra });
+            schedule_timer(es, HostTimer { async_context: es.async_context, id: tid, due: es.now_ms + delay, fn_v: fv,
+                interval: interval, realm: realm_now(es), args: extra });
             return v_int(tid), true;
         },
         712, 714 => {
             let n, ok = to_number(es, a0);
             if n == n {
                 let tid = n as! i64;
-                for i in es.timers.len { if es.timers[i].id == tid { es.timers[i].live = false; } }
+                let index = es.timer_positions.get(tid);
+                if index { remove_timer(es, index); }
             }
             return v_undef(), true;
         },

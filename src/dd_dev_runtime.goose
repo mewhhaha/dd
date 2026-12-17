@@ -130,6 +130,10 @@ fn dev_handle_command(line: const u8[:]) {
             dev_reply_err(id_s, ERR_BAD_REQUEST, cfg_err[..]);
             return;
         }
+        if js_stack_depth > 0 && json::member(cfg_n, "runtime") {
+            dev_reply_err(id_s, ERR_BAD_REQUEST, "--max-call-stack-depth requires the default JS runtime. Omit the option for Scriptw.");
+            return;
+        }
         var cfg_json: u8[>..] = [];
         if cfg_n { json_serialize_node(cfg_n, cfg_json); } else { cfg_json.append("{}"); }
 
@@ -455,10 +459,23 @@ fn main() {
     for i in 1..argc {
         var a: u8[>..] = [];
         arg(i, a);
-        if a[..] == "--help" || a[..] == "-h" {
-            write_stderr("Usage: dd_dev_runtime --stdio [--allow-code-generation] [--max-call-stack-depth=<N>] [--inspect[=[host:]port]]\n");
-            return;
+        let usage = "Usage: dd_dev_runtime --stdio [--max-call-stack-depth=16..2000 (default JS only)]\n";
+        if a[..] == "--help" || a[..] == "-h" { write_stderr(usage); return; }
+        if a[..] == "--stdio" { continue; }
+        let prefix = "--max-call-stack-depth=";
+        if ascii_starts_with(a[..], prefix) && js_stack_depth == 0 {
+            let digits = a[prefix.len..];
+            var valid = digits.len > 0 && digits.len <= 4;
+            for digit in digits { if digit < '0' || digit > '9' { valid = false; } }
+            if valid {
+                let depth, ok = parse_i64_decimal(digits);
+                if ok && depth >= 16 && depth <= 2000 { js_stack_depth = depth; continue; }
+            }
         }
+        write_stderr("Invalid or unsupported dd_dev_runtime option: ");
+        write_stderr(a[..]); write_stderr("\n"); write_stderr(usage);
+        process::exit(2);
+        return;
     }
     if !rt_init("", true, true) {
         write_stderr("dd_dev_runtime: failed to initialize runtime\n");

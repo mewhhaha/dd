@@ -1042,7 +1042,7 @@ recursive fn enter_frame(es: Es&, f: i64, argbase: i64, argc: i64, construct: bo
         es.frames[es.fp] = Frame { world: es.objs[f].pv.r, fobj: f, tmpl: t, pc: tm.code_start, base: es.sp, env: env, entry_env: env, argc: argc, args: argbase, hbase: es.hp, construct: construct, newtarget: newtarget, thisv: thisv, stop: stop };
     }
     es.fp += 1;
-    if es.fp > 2000 {
+    if es.fp > es.max_call_stack_depth {
         es.fp -= 1;
         return throw_range(es, "Maximum call stack size exceeded");
     }

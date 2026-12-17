@@ -879,6 +879,7 @@ fn js_bridge(msg: const JsPacket&, reply: JsPacket&) {
         let opts = field3;
         var prefix: u8[>..] = [];
         var cursor: u8[>..] = [];
+        var has_cursor = false;
         var limit: i64 = 1000;
         var doc: json::Node[>..] = [];
         var dec: u8[>..] = [];
@@ -887,12 +888,12 @@ fn js_bridge(msg: const JsPacket&, reply: JsPacket&) {
             let pn = json::member(root, "prefix");
             if pn { let s, ok = json::as_string(pn); if ok { prefix.append(s); } }
             let cn = json::member(root, "cursor");
-            if cn { let s, ok = json::as_string(cn); if ok { cursor.append(s); } }
+            if cn { let s, ok = json::as_string(cn); if ok { cursor.append(s); has_cursor = true; } }
             let ln = json::member(root, "limit");
             if ln { let n, ok = json::as_i64(ln); if ok { limit = n; } }
         }
         var out: u8[>..] = [];
-        if !state_kv_list_json(g_storage, w[..], b[..], prefix[..], limit, cursor[..], out) {
+        if !state_kv_list_json(g_storage, w[..], b[..], prefix[..], limit, has_cursor, cursor[..], out) {
             reply.kind = VK_NULL; return;
         }
         reply.kind = VK_STR; reply.data.append(out[..]); return;
@@ -903,7 +904,24 @@ fn js_bridge(msg: const JsPacket&, reply: JsPacket&) {
         let b = field2;
         let e = field3;
         var out: u8[>..] = [];
-        if !state_mem_load_snapshot_json(g_storage, w[..], b[..], e[..], out) {
+        if field4.len > 0 {
+            // d opens a capped snapshot. Subsequent requests encode
+            // g<revision>:<key> or l<revision>:<prefix>.
+            let kind = field4[0];
+            var expected: i64 = -1;
+            var start: i64 = 1;
+            if kind == 'g' || kind == 'l' {
+                while start < field4.len && field4[start] != ':' { start += 1; }
+                let version, valid = parse_i64_decimal(field4[1..start]);
+                if !valid || start == field4.len || version < 0 { reply.kind = VK_NULL; return; }
+                expected = version;
+                start += 1;
+            } else if kind != 'd' { reply.kind = VK_NULL; return; }
+            let db = ensure_state_shard(g_storage, state_shard_index(w, b, e));
+            if db < 0 || !memory_items(db, w, b, e, kind, field4[start..], expected, out) {
+                reply.kind = VK_NULL; return;
+            }
+        } else if !state_mem_load_snapshot_json(g_storage, w[..], b[..], e[..], out) {
             reply.kind = VK_NULL; return;
         }
         reply.kind = VK_STR; reply.data.append(out[..]); return;
@@ -945,9 +963,11 @@ fn js_bridge(msg: const JsPacket&, reply: JsPacket&) {
         if irn { let s, ok = json::as_string(irn); if ok { idem_res.append(s); } }
 
         var replay: u8[>..] = [];
-        let st = state_mem_commit_nodes(g_storage, w[..], b[..], e[..], ops, idem_key.len > 0, idem_key[..], idem_res[..], json::member(root, "outbox"), replay, expected);
+        let actions = json::member(root, "actions");
+        let accepted = json::member(root, "accepted");
+        let socket_effect = (actions && actions.first) || accepted;
+        let st = state_mem_commit_nodes(g_storage, w[..], b[..], e[..], ops, idem_key.len > 0, idem_key[..], idem_res[..], json::member(root, "outbox"), socket_effect, replay, expected);
         if st == 1 {
-            let actions = json::member(root, "actions");
             if actions && json_is_arr(actions) { ws_apply_actions(w, b, e, actions, false); }
         }
         var out: u8[>..] = [];
@@ -1265,8 +1285,13 @@ fn check_turn(vm: Es&, realm: i64, sid: i64) {
     begin_turn(vm, realm);
     let fn_v, found = realm_hook(vm, realm, "__dd_limit");
     if found { let _v, _ok = call1(vm, fn_v, v_undef(), v_int(sid)); }
-    for i in vm.timers.len {
-        if vm.timers[i].realm == realm { vm.timers[i].live = false; }
+    var cancelled: i64[>..] = [];
+    for timer in vm.timers {
+        if timer.realm == realm { cancelled.push(timer.id); }
+    }
+    for id in cancelled {
+        let index = vm.timer_positions.get(id);
+        if index { remove_timer(vm, index); }
     }
 }
 

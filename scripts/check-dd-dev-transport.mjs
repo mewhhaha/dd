@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkResponse } from "./runtime-response.mjs";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -92,12 +93,9 @@ const timeout = setTimeout(() => {
 try {
   const deployed = await runtime.deploy(name, source, { bindings: [{ type: "memory", binding: "SOCKETS" }] });
   assert.equal(runtime.workerUrl(name), deployed.url);
-  const workerStatsTypes = await readFile(new URL("../packages/dd-vite/src/runtime-contract.d.ts", import.meta.url), "utf8");
-  const workerStatsContract = /^export interface DdRuntimeWorkerStats \{\n([\s\S]*?)^\}/m.exec(workerStatsTypes);
-  assert(workerStatsContract, "the generated contract must declare dev worker stats");
-  const statsFields = [...workerStatsContract[1].matchAll(/^  (\w+): /gm)].map(match => match[1]).sort();
+  checkResponse("DdRuntimeDeployResult", deployed);
   const { stats } = await runtime.stats(name);
-  assert.deepEqual(Object.keys(stats).sort(), statsFields, "native dev stats must match the generated TypeScript contract");
+  checkResponse("DdRuntimeWorkerStats", stats);
   assert.equal(stats.temporary, false);
   assert.equal(stats.expires_at_ms, null);
   assert.equal(stats.active_memory_leases, 0);

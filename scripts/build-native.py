@@ -12,15 +12,21 @@ import tempfile
 goosew, source, output = sys.argv[1:]
 cc = shlex.split(os.environ.get("CC", "clang"))
 version = sp.check_output([*cc, "--version"])
-flags = ["-pthread", "-fwrapv", "-fno-strict-aliasing", "-w", "-O0" if os.environ.get("DD_FAST") == "1" else "-O2"]
-packages = ["sqlite3 >= 3.35", "libcurl >= 7.85", "libcrypto >= 3.0"]
-adapters = sorted(Path("host/native").glob("*.c"))
-if Path(source).name == "dd_server.goose":
-    packages.extend(["libbrotlienc", "libzstd >= 1.4", "zlib"])
-else:
-    adapters.remove(Path("host/native/encoding.c"))
+fast = os.environ.get("DD_FAST") == "1"
+flags = ["-pthread", "-fwrapv", "-fno-strict-aliasing", "-w", "-O0" if fast else "-O2"]
+runtime = ["posix", "curl", "sqlite", "crypto", "compiler", "guest"]
+dependencies = ["sqlite3 >= 3.35", "libcurl >= 7.85", "libcrypto >= 3.0"]
+targets = {
+    "dd_cli": (["posix", "curl"], ["libcurl >= 7.85"]),
+    "dd_storage_bench": (["posix", "sqlite"], ["sqlite3 >= 3.35"]),
+    "dd_vm_bench": (runtime, dependencies),
+    "dd_dev_runtime": (runtime, dependencies),
+    "dd_server": ([*runtime, "encoding"], [*dependencies, "libbrotlienc", "libzstd >= 1.4", "zlib"]),
+}
+names, packages = targets[Path(source).stem]
+adapters = [Path("host/native") / f"{name}.c" for name in names]
 libraries = shlex.split(sp.check_output(["pkg-config", "--cflags", "--libs", *packages], text=True))
-cache = Path("out/native") / Path(output).name
+cache = Path("out/native") / Path(output).name / ("fast" if fast else "optimized")
 cache.mkdir(parents=True, exist_ok=True)
 units = 16
 
@@ -62,8 +68,8 @@ with tempfile.TemporaryDirectory(dir=cache) as tmp:
         # Include the translated compiler, embedded helpers, host ABI and
         # actual native guest image in the persistent module cache key.
         abi = sha256(program.read_bytes())
-        abi.update(version + repr(flags).encode())
-        for path in adapters:
+        abi.update(version + repr((cc, flags, libraries)).encode())
+        for path in [*adapters, *sorted(Path("host/native").glob("*.h"))]:
             abi.update(sha256(path.read_bytes()).digest())
         if guest:
             abi.update(sha256(Path(guest).read_bytes()).digest())

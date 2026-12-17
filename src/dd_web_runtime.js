@@ -1977,7 +1977,7 @@
         const payload = JSON.stringify({
           prefix: opts && opts.prefix ? String(opts.prefix) : "",
           limit: opts && opts.limit ? Number(opts.limit) : 1000,
-          cursor: opts && opts.cursor ? String(opts.cursor) : "",
+          cursor: opts && opts.cursor != null ? String(opts.cursor) : undefined,
         });
         const raw = bridge(4, worker, binding, payload, "");
         if (!raw) throw new Error("KV list failed");
@@ -2002,8 +2002,8 @@
   }
 
   function makeMemoryBinding(worker, binding) {
-    function loadSnapshot(entityKey) {
-      const raw = bridge(5, worker, binding, entityKey, "");
+    function loadSnapshot(entityKey, query = "") {
+      const raw = bridge(5, worker, binding, entityKey, query);
       if (!raw) throw new Error("memory snapshot load failed");
       return JSON.parse(raw);
     }
@@ -2019,19 +2019,41 @@
         async read(cb) {
           if (typeof cb !== "function") throw new TypeError("memory.read callback must be a function");
           if (activeMemoryTxDepth > 0) throw new Error("nested memory transactions are not allowed");
-          const items = loadSnapshot(entityKey).items;
+          const snapshot = loadSnapshot(entityKey, "d");
           const map = new Map();
-          for (const it of items) map.set(it.k, it.v);
+          for (const it of snapshot.items) map.set(it.k, it.v);
+          const missing = new Set();
+          const ranges = [];
+          let points = 0;
           let alive = true;
+          function covered(key) {
+            return !snapshot.partial || ranges.some(prefix => key.startsWith(prefix));
+          }
+          function fetchItems(kind, key) {
+            const rows = loadSnapshot(entityKey, kind + snapshot.version + ":" + key).items;
+            for (const row of rows) map.set(row.k, row.v);
+            if (kind === "l") {
+              if (key) ranges.push(key);
+              else snapshot.partial = false;
+            } else if (!rows.length) missing.add(key);
+          }
           const view = {
             get(k) {
               if (!alive) throw new Error("memory snapshot handle has expired");
-              const raw = map.get(String(k));
+              const key = String(k);
+              if (!map.has(key) && !missing.has(key) && !covered(key)) {
+                // Bound round trips for callbacks walking the entire entity.
+                if (points++ < 16) fetchItems("g", key);
+                else fetchItems("l", "");
+              }
+              const raw = map.get(key);
               return raw === undefined ? null : decodeStructured(raw);
             },
             list(opts = {}) {
               if (!alive) throw new Error("memory snapshot handle has expired");
-              return memoryEntries(map, opts);
+              const prefix = opts && opts.prefix ? String(opts.prefix) : "";
+              if (!covered(prefix)) fetchItems("l", prefix);
+              return memoryEntries(map, { prefix, limit: opts?.limit, reverse: opts?.reverse });
             },
           };
           activeMemoryTxDepth++;
@@ -2044,6 +2066,9 @@
           } finally {
             alive = false;
             activeMemoryTxDepth--;
+            map.clear();
+            missing.clear();
+            snapshot.items.length = ranges.length = 0;
           }
         },
         async atomic(cb, opts = {}) {
@@ -2062,6 +2087,7 @@
           for (const it of items) map.set(it.k, it.v);
           const staged = new Map(); // key -> {op:"put", v} | {op:"del"}
           const socketActions = [];
+          let accepted = false;
           const outbox = [];
           let alive = true;
           const tx = {
@@ -2110,6 +2136,7 @@
                 }
               }
               if (!handle) throw new TypeError("Expected a pending WebSocket upgrade");
+              accepted = true;
               const resp = new Response(null, { status: 101, _wsHandle: handle });
               return { handle, response: resp };
             },
@@ -2162,6 +2189,7 @@
             version: snapshot.version,
             ops,
             actions: socketActions,
+            accepted: accepted || undefined,
             idem_key: idemKey,
             idem_result: resultBlob,
             outbox,

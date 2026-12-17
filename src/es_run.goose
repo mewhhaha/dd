@@ -172,6 +172,52 @@ recursive fn report_uncaught(es: Es&, v: Val) {
     emit_console(es, mark);
 }
 
+// Indexed binary min-heap. Moving a timer updates its cancellation
+// handle. No dead slots or callback roots survive cancellation.
+fn timer_before(a: HostTimer, b: HostTimer) -> bool {
+    return a.due < b.due || (a.due == b.due && a.id < b.id);
+}
+
+fn timer_place(es: Es&, i: i64, t: HostTimer) {
+    es.timers[i] = t;
+    es.timer_positions.update(t.id, i) { it = i; };
+}
+
+fn timer_repair(es: Es&, index: i64, t: HostTimer) {
+    var i = index;
+    while i > 0 {
+        let parent = (i - 1) / 2;
+        if !timer_before(t, es.timers[parent]) { break; }
+        timer_place(es, i, es.timers[parent]);
+        i = parent;
+    }
+    if i == index {
+        while 2 * i + 1 < es.timers.len {
+            var child = 2 * i + 1;
+            if child + 1 < es.timers.len && timer_before(es.timers[child + 1], es.timers[child]) { child += 1; }
+            if !timer_before(es.timers[child], t) { break; }
+            timer_place(es, i, es.timers[child]);
+            i = child;
+        }
+    }
+    timer_place(es, i, t);
+}
+
+fn schedule_timer(es: Es&, t: HostTimer) {
+    es.timers.push(t);
+    timer_repair(es, es.timers.len - 1, t);
+}
+
+fn remove_timer(es: Es&, i: i64) {
+    es.timer_positions.remove(es.timers[i].id);
+    let last = es.timers.pop();
+    if i < es.timers.len { timer_repair(es, i, last); }
+}
+
+fn next_timer_due(es: const Es&) -> i64 {
+    return if es.timers.len == 0 { -1 } else { es.timers[0].due };
+}
+
 // Run timers due within budget_ms of now, advancing the virtual clock.
 recursive fn run_event_loop(es: Es&, budget_ms: i64) {
     let limit = es.now_ms + budget_ms;
@@ -179,17 +225,13 @@ recursive fn run_event_loop(es: Es&, budget_ms: i64) {
     loop {
         run_microtasks(es);
         if es.fuel == 0 { break; }
-        var best: i64 = -1;
-        for t, i in es.timers {
-            if !t.live { continue; }
-            if best < 0 || t.due < es.timers[best].due || (t.due == es.timers[best].due && t.id < es.timers[best].id) { best = i; }
-        }
-        if best < 0 { break; }
-        let tm = es.timers[best];
-        if tm.due > limit { break; }
+        if es.timers.len == 0 || es.timers[0].due > limit { break; }
+        var tm = es.timers[0];
         if tm.due > es.now_ms { es.now_ms = tm.due; }
-        if tm.interval >= 0 { es.timers[best].due = es.now_ms + tm.interval; }
-        else { es.timers[best].live = false; }
+        if tm.interval >= 0 {
+            tm.due = es.now_ms + tm.interval;
+            timer_repair(es, 0, tm);
+        } else { remove_timer(es, 0); }
         loop_guard += 1;
         if loop_guard > 100000 { break; }
         if tm.fn_v.k != VK_OBJ { continue; }
@@ -208,22 +250,6 @@ recursive fn run_event_loop(es: Es&, budget_ms: i64) {
         if !ok { let e = es.exc; host_report(es, e); }
         es.sp = base;
     }
-}
-
-// A request can cancel the last timer without another event-loop wakeup.
-// Retire dead slots as part of scheduling the next wakeup after each turn.
-fn compact_timers(es: Es&) -> i64 {
-    var due: i64 = -1;
-    var w: i64 = 0;
-    for i in es.timers.len {
-        let t = es.timers[i];
-        if !t.live { continue; }
-        if due < 0 || t.due < due { due = t.due; }
-        if w != i { es.timers[w] = t; }
-        w += 1;
-    }
-    es.timers.resize(w);
-    return due;
 }
 
 // Run a script then drain microtasks. Reports uncaught errors to console.

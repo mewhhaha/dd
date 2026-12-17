@@ -7,6 +7,11 @@ Contributor-focused notes moved here so the root README can stay product- and us
 - [Native toolchain and libraries](../README.md#quickstart) for `./build.sh`
 - Node.js 24 or newer and the pnpm version declared in `package.json`
 
+Run `pnpm install --frozen-lockfile` and `./build.sh cli dev` before
+`pnpm check:runtime-contract`. This checks the schema and shared config
+fixtures against native packaging, Vite generation and stdio responses.
+Use `DD_CLI_BIN="$PWD/out/dd" pnpm check:dd-vite-config` for the full bundle test.
+
 ## Local run
 
 `./out/dd_server` defaults to:
@@ -198,6 +203,10 @@ config keys are rejected against `schema/dd.schema.json`. The plugin
 also writes `_headers` in the client output directory with an immutable cache policy for Vite's
 fingerprinted build assets, such as `/assets/*`.
 
+Omit `config.runtime` to use the default JS VM. Set `"config": { "runtime": "scriptw" }`
+in `dd.json` to select Scriptw. A plugin `config` replaces the project settings,
+so include the runtime there when overriding the project.
+
 Server-only module assets can be listed in `server_modules`. These files are
 uploaded with the worker, are not served as public static assets, and can be
 imported from the worker module graph:
@@ -296,10 +305,7 @@ On the first startup after upgrading, recognized `workers/*.json` and
 `tokens.json` stores are imported transactionally. Unknown formats stop startup
 instead of being skipped.
 
-`dd_dev_runtime` is explicitly a debug/dev surface. The JS client starts it with
-`--allow-code-generation` by default so worker code using `eval` or
-`new Function` can run during local test/dev. Do not expose this binary as a
-production control plane.
+`dd_dev_runtime` is for local development and testing. Keep it off production networks.
 
 For faster startup outside this source checkout, build the bridge once and point
 the JS client at it:
@@ -318,59 +324,17 @@ To produce the package runtime binary for the current host, run the package help
 That writes the binary into the matching `packages/dd-runtime-*/bin` directory.
 
 
-### Debugging workers
+### Development runtime options
 
-The development runtime can serve Chrome DevTools for every worker isolate:
-breakpoints, stepping, scopes, the console with inspectable objects, and
-pausing a busy loop. Turn it on in the Vite plugin:
+The client starts `dd_dev_runtime --stdio`. For the default JS VM,
+`createDdRuntime({ maxCallStackDepth: 128 })` adds `--max-call-stack-depth=128`.
+Vite accepts the same setting through `dd({ runtimeOptions: { maxCallStackDepth: 128 } })`.
+The limit counts active JavaScript frames including runtime code. It accepts
+integers from 16 to 2000 and defaults to 2000. Omit it for Scriptw workers.
 
-```js
-export default defineConfig({
-  plugins: [dd({ inspect: true })],
-});
-```
-
-`inspect: true` listens on `127.0.0.1:9229`; `inspect: "127.0.0.1:9339"` picks
-another address. The same option works on `createDdRuntime({ inspect: true })`,
-and the runtime itself takes `dd_dev_runtime --stdio --inspect[=[host:]port]`.
-Vite's log then shows where the debugger listens and, as each worker isolate
-starts, a `devtools://` URL that opens DevTools on it.
-
-To attach, open `chrome://inspect` in Chrome. Each isolate is listed as
-`<worker> (isolate <n>)`; click **inspect**. **Open dedicated DevTools for
-Node** keeps one window that reattaches by itself whenever a new isolate
-starts. For an address other than `127.0.0.1:9229`, add it under **Configure**
-first. Pasting a printed `devtools://` URL into the address bar works too. The
-endpoints are Chrome's usual ones: `/json/list` (one target per isolate, with a
-random WebSocket path), `/json/version`, and the WebSocket itself.
-
-While inspecting, the runtime keeps one isolate per worker running, so the
-isolate you attached to is the one that serves requests, and it drops the
-request wall-time, queue-wait and startup limits, so a request paused at a
-breakpoint waits for you instead of being terminated. A redeploy starts a new
-isolate, which is a new target; DevTools keeps breakpoints by script URL and
-sets them again when it reattaches. Inline workers appear as
-`file:///dd/worker.js`, module graphs under `dd-module://graph/...`; bundling
-with `sourcemap: "inline"` lets DevTools show the original sources.
-
-Console calls still print in the terminal. While a DevTools session is
-attached they also appear in DevTools at the worker's call site, with objects
-you can expand; calls from before you attached are not replayed.
-
-Top-level module code runs as soon as an isolate starts, before you can set a
-breakpoint. `dd_dev_runtime --inspect-wait` holds each isolate's worker
-evaluation until a debugger attaches and lets it run: DevTools does so right
-after setting its breakpoints, so breakpoints it remembers by URL hold in
-top-level code too. Stopping the runtime still ends a paused or waiting
-isolate; after a redeploy, a request paused in the old isolate finishes once
-you resume it.
-
-The inspector runs any code it is sent. It binds to loopback by default and
-refuses a host name that resolves anywhere else; listening beyond this machine
-takes an explicit IP address (`--inspect=0.0.0.0:9229`) and prints a warning.
-Requests whose `Host` is not an IP address or `localhost` are refused, which
-keeps web pages from reaching it through DNS rebinding. `dd_server` never
-creates an inspector.
+Use `onConsole` for worker logs. The native runtime rejects inspector,
+code generation and wtime tuning flags. Run `out/dd_dev_runtime --help` for
+the supported flags.
 
 ## Raw deploy/invoke API
 

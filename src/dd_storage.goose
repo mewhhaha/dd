@@ -732,9 +732,18 @@ fn append_kv_value_fields(out: u8[>..]&, value: const u8[:], encoding: const u8[
     json::format_string(out, encoding);
 }
 
-fn state_kv_list_json(st: DdStorage&, worker: const u8[:], binding: const u8[:], prefix: const u8[:], limit: i64, cursor: const u8[:], out: u8[>..]&) -> bool {
+fn state_kv_list_json(st: DdStorage&, worker: const u8[:], binding: const u8[:], prefix: const u8[:], limit: i64, has_cursor: bool, cursor: const u8[:], out: u8[>..]&) -> bool {
     var lim = limit;
     if lim <= 0 || lim > 1000 { lim = 1000; }
+    // BINARY compares UTF-8 bytes. FF sorts beyond every possible next
+    // byte, including after U+10FFFF. An empty prefix has no upper bound.
+    let seek = has_cursor && cmp_bytes(cursor, prefix) >= 0;
+    if seek && !ascii_starts_with(cursor, prefix) { out.append("[]"); return true; }
+    var query: u8[>..] = [];
+    query.append("SELECT key FROM worker_kv WHERE worker=?1 AND binding=?2 AND deleted=0 AND key");
+    query.append(if seek { ">?3" } else { ">=?3" });
+    if prefix.len > 0 { query.append(" AND key<(?5||x'ff')"); }
+    query.append(" ORDER BY key LIMIT ?4");
     var next_key: i64[STATE_SHARDS] = [0; STATE_SHARDS];
     var ends: i64[STATE_SHARDS] = [0; STATE_SHARDS];
     var kbuf: u8[>..] = [];
@@ -759,16 +768,13 @@ fn state_kv_list_json(st: DdStorage&, worker: const u8[:], binding: const u8[:],
         sqlp_reset(p);
         sqlp_text(p, worker);
         sqlp_text(p, binding);
-        sqlp_text(p, prefix);
-        sqlp_text(p, cursor);
+        sqlp_text(p, if seek { cursor } else { prefix });
         sqlp_i64(p, lim);
-        if !sql_query(db, "SELECT key FROM worker_kv WHERE worker = ?1 AND binding = ?2 AND deleted = 0 AND key >= ?3 AND (?4 = '' OR key > ?4) ORDER BY key LIMIT ?5", p, res) {
-            return false;
-        }
+        if prefix.len > 0 { sqlp_text(p, prefix); }
+        if !sql_query(db, query[..], p, res) { return false; }
         next_key[s] = keys.len;
         for r in res.row_count {
             let k = sql_cell_bytes(res, r, 0);
-            if !ascii_starts_with(k, prefix) { break; }
             let off = kbuf.len;
             kbuf.append(k);
             keys.push(KeySpan { off: off, len: k.len });
@@ -889,7 +895,7 @@ fn state_mem_commit(
     let outbox, oerr = json::parse(outbox_json, odoc, odec);
     if oerr.len > 0 || !outbox { return 0; }
     return state_mem_commit_nodes(st, worker, binding, entity_key, ops, has_idem,
-        idem_key, idem_result_blob, outbox, replay_out, expected);
+        idem_key, idem_result_blob, outbox, false, replay_out, expected);
 }
 
 fn state_mem_commit_nodes(
@@ -902,6 +908,7 @@ fn state_mem_commit_nodes(
     idem_key: const u8[:],
     idem_result_blob: const u8[:],
     outbox: const json::Node?,
+    socket_effect: bool,
     replay_out: u8[>..]&,
     expected: i64,
 ) -> i64 {
@@ -909,6 +916,12 @@ fn state_mem_commit_nodes(
     let db = ensure_state_shard(st, idx);
     if db < 0 { return 0; }
 
+    if !json_is_arr(ops) || (outbox && !json_is_arr(outbox)) { return 0; }
+    if !ops.first && !has_idem && !socket_effect && !(outbox && outbox.first) {
+        let actual = memory_version(db, worker, binding, entity_key);
+        if actual < 0 { return 0; }
+        return if expected < 0 || actual == expected { 1 } else { -1 };
+    }
     if !st.grouping_memory && dd_db_exec(db, "BEGIN IMMEDIATE", "") < 0 { return 0; }
     let floor = st.shard_versions[idx];
     let rc = apply_memory_nodes(st, worker, binding, entity_key, ops, has_idem, idem_key,
@@ -1221,7 +1234,16 @@ fn memory_items(db: i64, worker: const u8[:], binding: const u8[:], entity: cons
         reply.push('}');
     }
     reply.push(']');
-    if partial { reply.append(",\"partial\":true"); }
+    if partial {
+        reply.append(",\"partial\":true");
+        // The default VM echoes this token on each lookup. No host lease
+        // or database transaction remains open while user code runs.
+        if kind == 'd' {
+            reply.append(",\"version\":\"");
+            format_int(reply, expected);
+            reply.push('"');
+        }
+    }
     reply.push('}');
     if kind == 'r' && !partial { expected = -1; }
     return true;
@@ -1259,7 +1281,8 @@ fn memory_point(db: i64, read_only: bool, worker: const u8[:], binding: const u8
 
 // The synchronous service lane and scheduled fetches use the same protocol.
 // p = read at key, u = begin update at key.
-// r = read, b = begin with an optional idempotency key, c = commit, a = abort.
+// r = read, b = begin with an optional idempotency key, c = commit,
+// v = validate and release an observation, a = abort.
 // A partial snapshot may request g + key or l + prefix under its lease.
 fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity: const u8[:],
     request: const u8[:], expected: i64&, reply: u8[>..]&) -> bool {
@@ -1286,17 +1309,23 @@ fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity
         let v, valid = json::as_string(result);
         if !ok || !valid { return false; }
         var replay: u8[>..] = [];
-        let rc = state_mem_commit_nodes(st, worker, binding, entity, ops, k.len > 0, k, v, json::member(root, "outbox"), replay, version);
+        let actions = json::member(root, "actions");
+        let socket_effect = actions && actions.first;
+        let rc = state_mem_commit_nodes(st, worker, binding, entity, ops, k.len > 0, k, v, json::member(root, "outbox"), socket_effect, replay, version);
         if rc <= 0 { return false; }
         if rc == 2 { memory_replay(reply, replay[..]); return true; }
         // Only a freshly committed transaction can publish socket actions.
-        let actions = json::member(root, "actions");
         if actions && actions.first { json_serialize_node(actions, reply); }
         else { reply.append("{}"); }
         return true;
     }
     let db = ensure_state_shard(st, state_shard_index(worker, binding, entity));
     if db < 0 { return false; }
+    if kind == 'v' {
+        let version = expected;
+        expected = -1;
+        return version >= 0 && memory_version(db, worker, binding, entity) == version;
+    }
     if kind == 'g' || kind == 'l' {
         return memory_items(db, worker, binding, entity, kind, payload, expected, reply);
     }
