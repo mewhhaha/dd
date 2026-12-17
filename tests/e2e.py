@@ -3440,12 +3440,17 @@ export default {
             run_cli(args.cli, priv_url, admin_token, deploy_copy)
             visit("copy", 16, 1)
             assert scriptw_metric(builds) == compiled_count
-            cache_dir = data_dir / "scriptw-artifacts"
-            old_files = set(cache_dir.iterdir())
+
+            def artifact_files():
+                if args.standalone:
+                    return set(data_dir.glob("scriptw-*"))
+                return set((data_dir / "scriptw-artifacts").iterdir())
+
+            old_files = artifact_files()
             deploy_bound = deploy_copy + ["--kv-binding", "STORE"]
             run_cli(args.cli, priv_url, admin_token, deploy_bound)
             assert scriptw_metric(builds) == compiled_count + 1
-            artifact, = set(cache_dir.iterdir()) - old_files
+            artifact, = artifact_files() - old_files
             # Corrupt the payload without changing the filename or length.
             # The next deployment repairs it, and the repaired copy loads.
             with artifact.open("r+b") as f:
@@ -3565,7 +3570,8 @@ export default { async fetch(req, env) {
             assert http_req(pub_port, "GET", "/read", host)[2] == b"0"
 
             # This module loads now, then fails initialization on the next boot.
-            cutoff = int(time.time() * 1000) + 1500
+            # Leave time for a cold standalone AOT build before the cutoff.
+            cutoff = int(time.time() * 1000) + (5000 if args.standalone else 1500)
             startup = tmp_path / "startup.js"
             startup.write_text(f'if (Date.now() >= {cutoff}) throw new Error("offline");\n'
                                'export default { fetch() { return new Response("ok"); } }')

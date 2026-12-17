@@ -30,9 +30,11 @@ The [standalone tests](../tests/goose_server.py) run the same [worker](../tests/
 
 ### Current E2E result
 
-Run `python3 -B tests/e2e.py --standalone` after building the CLI and standalone server. The launcher grants a temporary directory, forwards the test settings and adds one static HTTP route. Native DD passes all ten groups. Standalone passes groups 1 through 9 and the restart checks in group 10. The listeners use the same address reuse setting as native DD so an immediate restart can bind while closed connections remain in `TIME_WAIT`.
+Run `python3 -B tests/e2e.py --standalone` after building the CLI and standalone server. The launcher grants a temporary directory, forwards the test settings and adds one static HTTP route. Native DD and standalone Goose both pass all ten groups on Linux x86-64. The listeners use the same address reuse setting as native DD so an immediate restart can bind while closed connections remain in `TIME_WAIT`.
 
-The first remaining failure is the warm worker counter in group 10. Two calls to worker A return 1 and 2. After deploying worker B, native A returns 3 and standalone A returns 1. [Standalone staging](../experiments/standalone/stage.py) retires all executors before deployment because each process inherits its module set at fork. The next step is to preserve unaffected workers when publishing a new module.
+In group 10, calling A twice, deploying B and calling A again used to return `1, 2, 1` on standalone. Both builds now return `1, 2, 3`. [Compiled images](../experiments/standalone/image_transfer.goose) reach running executors without restarting them. A separate comparison found zero unexpected resets across the eight deployment and rollback cases that previously reset A. Replacing A itself still starts its counter at 1.
+
+The [standalone transfer test](../tests/goose_server.py) stops an executor during deployment and kills a replacement before rollback. It checks that failed publication leaves the route unchanged, a healthy core keeps its counter and a retry succeeds. A cold request can still receive HTTP 503 if another request is active and both its template and instance have been evicted.
 
 ## Baseline at DD `6edda03`
 
@@ -109,7 +111,8 @@ Effort estimates assume one engineer familiar with the providers. They describe 
 - [x] Run the multi-module service binding case with Scriptw and pure Wasm targets, including eviction and caller resumption.
 - [x] Deploy `cws` after cumulative writes exceed 256 MiB. Exercise explicit budget exhaustion, the active route and restart.
 - [x] Match native AES-GCM tag lengths and reject tampered tags at every length.
-- [ ] Run the remaining deployment, token, pure Wasm, WebSocket wake, streaming, compression, drain, timeout, readiness and restoration cases. Exercise replacement with suspended requests and more than eight hot worker identities. The current [staging code](../experiments/standalone/stage.py) can return 503 when reloading an evicted worker under load.
+- [x] Run all ten E2E groups, including deployment, token, pure Wasm, WebSocket wake, streaming, compression, drain, timeout, readiness and restoration cases. Exercise replacement with suspended requests and eviction with more than eight worker identities.
+- [ ] Allow a cold worker to reload while another request is active. The current [staging code](../experiments/standalone/stage.py) returns 503 in this case.
 - [ ] Compare request, response, log, crypto and outbound size boundaries. The 64 MiB deploy budget coexists with a 512 KiB limit on ordinary request bodies and encoded calls, 60,000-byte transfer messages and 64 KiB crypto inputs. Stream or chunk large payloads and test cancellation and backpressure. Record any intentionally changed public limit before switching.
 - [x] Check HTTPS fetches, redirects, gzip and per-hop egress checks from both ordinary and WebSocket wake handlers.
 - [x] Support HTTP via explicit static routes for hostnames and IP literals. Keep HTTPS routes separate and retain destination checks on every hop.

@@ -118,7 +118,7 @@ GOOSE_OPT=-O0 ./build.sh test-goose-server  # faster compiler profile
 python3 -B tests/e2e.py --standalone  # same suite and CLI as native DD
 ```
 
-The full E2E comparison currently stops at [worker reuse in group 10](goose-parity.md#current-e2e-result). The standalone server checks exercise HTTP and HTTPS independently.
+See the [E2E comparison](goose-parity.md#current-e2e-result) for deployment and worker reuse results. The standalone server checks exercise HTTP and HTTPS independently.
 
 The build produces `out/dd_server_goose.wasm` and `out/dd_server_goose`. Run the latter, a static executable built from the memory64 module by the wtime AOT toolchain. The module uses Linux-specific host imports. A generic WASI runtime cannot run it. The build checks the SQLite ABI, traces compiler inputs and inspects the ELF headers. The test publishes its outputs only after the HTTP checks pass.
 
@@ -138,7 +138,9 @@ export DD_PRIVATE_TOKEN="$(openssl rand -hex 24)"
 
 Each listener accepts one loopback address. For IPv6 use `--bind-public-addr '[::1]:8080' --bind-private-addr '[::1]:8081'`. You can choose IPv4 and IPv6 independently. Use the private API on port 8081 for authenticated deployment. Send worker requests to port 8080 with `Host: <worker>.example.com`. Stop with Ctrl+C. Reuse the same directory to test restart. The directory holds databases and executable worker artifacts. Keep it private to the server user. The cache checks ownership, permissions, build identity and checksums before loading an image.
 
-Scriptw compiles a cold deployment in a separate process. The server installs its AOT image before publishing the new route. A private deployment or rollback waits up to two seconds for active requests to drain. The executor processes inherit up to eight resident modules. Reloading an evicted module needs an idle generation, so a request for one while another worker is active returns HTTP 503. Retry after the active request finishes.
+A private deployment or rollback waits up to two seconds for active requests to drain. Scriptw compiles cold deployments in a separate process. DD then gives all running fetch executors a further two seconds to acknowledge the compiled image before publishing the route. An unsuccessful transfer returns HTTP 503 and leaves the previous route active. Only a failed executor loses its warm instances. DD replaces it on demand.
+
+The server caches up to eight compiled templates. A warm instance can serve requests after its template leaves the cache. If both are gone and another request is active, DD returns HTTP 503. Retry after the active request finishes.
 
 By default the standalone server has no cumulative byte limit for writing deployment objects and Scriptw images. Individual objects are limited to 64 MiB and images to 128 MiB. To cap these writes for the lifetime of the process, pass `--output-limit BYTES` before `--`. An image that exceeds the remaining budget can still run from memory. If the server cannot save a required deployment object, it returns HTTP 503 and keeps the previous route active. Restarting resets the counter. This setting also affects wtime file reads and directory listings. It does not bound SQLite growth or total disk use.
 

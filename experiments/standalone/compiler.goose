@@ -62,13 +62,15 @@ fn read_artifact(dir: const linux::Directory&, name: const u8[:], data: u8[>..]&
 }
 
 fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], modules: const u8[:], err: u8[>..]&, service: bool = false) -> bool {
+    if !service { watch_executors(); }
+    let ok = prepare_image(key,source,bindings,modules,err,service);
     if !service {
-        for pid in core_threads {
-            if pid >= 0 { err.append("Scriptw generation is busy"); return false; }
-        }
+        for id,core in core_threads { if id >= 0 { release_executor(core,false); } }
     }
-    // A suspended service caller still owns its core and continuation.
-    stop_sync_executor();
+    return ok;
+}
+
+fn prepare_image(key: i64, source: const u8[:], bindings: const u8[:], modules: const u8[:], err: u8[>..]&, service: bool) -> bool {
     var compiler_request: u8[>..] = [];
     compiler_request.append(BUILD_ID);
     compiler_request.push(1);
@@ -85,6 +87,7 @@ fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], modules
     let cache = linux::directory(".",dir) == 0 && gl_private(dir.handle-1,1) == 1;
     let hit = cache && read_artifact(dir,path[..],data) && scriptw_install(key,id,data,true,false,service);
     if dir.handle != 0 { let _ = linux::close(dir); }
+    if !service && image_failed { err.append("Scriptw executor failed to acknowledge image"); return false; }
     if hit { script_cache.artifact_hits += 1; return true; }
     script_cache.compilations += 1;
     data.clear();
@@ -113,7 +116,11 @@ fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], modules
     }
     thread_wait(worker);
     if err.len > 0 { return false; }
-    if !scriptw_install(key,id,data,true,true,service) { err.append("invalid Scriptw image"); return false; }
+    if !scriptw_install(key,id,data,true,true,service) {
+        if !service && image_failed { err.append("Scriptw executor failed to acknowledge image"); }
+        else { err.append("invalid Scriptw image"); }
+        return false;
+    }
     if cache && !write_file_atomic(path,data) { write_stderr("dd: artifact persistence failed\n"); }
     return true;
 }

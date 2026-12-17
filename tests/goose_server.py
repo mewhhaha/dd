@@ -14,6 +14,7 @@ import select
 import shutil
 import sqlite3
 import shlex
+import signal
 import socket
 import socketserver
 import ssl
@@ -316,12 +317,16 @@ def check_server(elf, root, peer, dns):
     with launch(wrapper, root) as (port, post, proc):
         assert get(port, "") == b"first"
         assert cache_counts(proc) == (0, 1)
-        # Eight further identities fill the template registry. Serve a warm
-        # worker first so the process has inherited the newer generation.
+        # Losing a template does not invalidate the live instance. Then
+        # occupy all eight lanes to exercise an actual cold miss under load.
         for i in range(8):
             item = deployment("second", peer.server_port)
             item["name"] = f"copy{i}"
             post("/v1/deploy", item)
+        assert get(port, "") == b"first"
+        assert cache_counts(proc) == (8, 1)
+        for i in range(8):
+            assert get(port, "", worker=f"copy{i}") == b"second"
         shutil.copyfile(root/"ca.pem", root/"roots.pem")
         peer.started.clear()
         peer.release.clear()
@@ -415,6 +420,87 @@ def check_http(elf):
     print("PASS standalone HTTP routes, worker grants, WebSocket wake, redirects, headers and gzip", flush=True)
 
 
+def check_module_transfer(elf):
+    from live_registered import launch
+
+    def deployment(name, version):
+        source = ('let n = 0; export default { fetch() { return new Response("'
+                  + version + '/" + (++n)); } };')
+        return dict(name=name, source=source, assets=[], server_modules=[], temporary=False,
+                    config=dict(public=True, runtime="scriptw"))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        wrapper = root/"test-server"
+        wrapper.write_text(f'#!/bin/sh\nexport DD_SCRIPTW_THREADS=2\nexec {shlex.quote(str(elf))} '
+                           '--allow-env DD_SCRIPTW_THREADS "$@"\n')
+        wrapper.chmod(0o700)
+        with launch(wrapper, root) as (port, post, proc):
+            def children():
+                path = Path(f"/proc/{proc.pid}/task/{proc.pid}/children")
+                return set(map(int, path.read_text().split()))
+
+            def visit(name, expected):
+                value = get(port, "", worker=name)
+                assert value == expected, (name, value, expected)
+
+            first = deployment("a", "old")
+            original = post("/v1/deploy", first)["deployment_id"]
+            before = children()
+            visit("a", b"old/1")
+            healthy, = children() - before
+            post("/v1/deploy", deployment("b", "other"))
+            visit("a", b"old/2")
+            before = children()
+            visit("b", b"other/1")
+            stalled, = children() - before
+            assert healthy in children()
+            post("/v1/deploy", dict(first, source="export default { broken( "), 400)
+            visit("a", b"old/3")
+            visit("b", b"other/2")
+
+            # A stopped recipient must neither freeze the supervisor nor
+            # publish a partial replacement. The other core retains its heap.
+            os.kill(stalled, signal.SIGSTOP)
+            start = time.monotonic()
+            failed = post("/v1/deploy", deployment("a", "other"), 503)
+            elapsed = time.monotonic()-start
+            assert b"acknowledge" in failed and elapsed < 5, (elapsed, failed)
+            assert stalled not in children() and healthy in children()
+            visit("a", b"old/4")
+            before = children()
+            visit("b", b"other/1")
+            replacement, = children() - before
+            post("/v1/deploy", deployment("a", "other"))
+            visit("a", b"other/1")
+            visit("b", b"other/2")
+
+            # An executor lost before a rollback cannot leave an old
+            # acknowledgment or a pending install for its successor.
+            os.kill(replacement, signal.SIGKILL)
+            rollback = dict(worker="a", deployment_id=original)
+            post("/v1/admin/rollback", rollback, 503)
+            visit("a", b"other/2")
+            visit("b", b"other/1")
+            post("/v1/admin/rollback", rollback)
+            visit("a", b"old/1")
+            visit("b", b"other/2")
+            assert healthy in children()
+
+            # A request can itself trigger distribution after eviction.
+            # Refuse it once, then allow an explicit retry on a new core.
+            for i in range(8):
+                name = f"copy{i}"
+                post("/v1/deploy", deployment(name, "other"))
+                visit(name, b"other/1")
+            os.kill(healthy, signal.SIGSTOP)
+            get(port, "", 503, worker="a")
+            assert healthy not in children()
+            visit("a", b"old/1")
+            visit("a", b"old/2")
+    print("PASS warm module transfer, failed compilation, stalled and dead executor recovery, rollback", flush=True)
+
+
 def check_response_cache(elf):
     from live_registered import launch
 
@@ -467,7 +553,7 @@ def check_services(elf):
     from live_registered import launch
 
     def deploy(name, source, bindings=(), modules=()):
-        config = dict(public=name == "caller", bindings=bindings)
+        config = dict(public=name not in ("target", "wasm"), bindings=bindings)
         if source:
             config["runtime"] = "scriptw"
         post("/v1/deploy", dict(name=name, source=source, assets=[], temporary=False,
@@ -515,6 +601,8 @@ export default { async fetch(req, env) {
         # load while that caller is suspended, without restarting its fetch.
         for i in range(8):
             deploy(f"filler{i}", 'export default { fetch() { return new Response("ok"); } };')
+        for i in range(8):
+            assert get(port, "", worker=f"filler{i}") == b"ok"
         hits, builds = cache_counts(proc)
         call("delete", 1, "second")
         call("last", 2, None)
@@ -531,7 +619,7 @@ export default { async fetch(req, env) {
 """, [dict(type="memory", binding="M")])
         for n in (1, 2):
             assert json.loads(get(port, "new", worker="caller")) == [
-                n, 200, None, n, 201, "yes", "wasm-fetch-ok"]
+                n+2, 200, None, n, 201, "yes", "wasm-fetch-ok"]
     print("PASS private Scriptw and Wasm services, storage, cold targets and replacement", flush=True)
 
 
@@ -571,6 +659,7 @@ def exercise(elf):
     exercise_family(elf, socket.AF_INET, "127.0.0.1")
     exercise_family(elf, socket.AF_INET6, "::1")
     check_http(elf)
+    check_module_transfer(elf)
     check_response_cache(elf)
     check_services(elf)
     check_output_limit(elf)

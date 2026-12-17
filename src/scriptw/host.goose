@@ -109,16 +109,20 @@ struct CoreInbox5 { task: ScriptTask }
 struct CoreInbox6 { task: ScriptTask }
 struct CoreInbox7 { task: ScriptTask }
 
+fn try_core_send(lane: i64, msg: const ScriptTask&) -> bool {
+    if lane == 0 { return qput(CoreInbox0 { copy(msg) }); }
+    if lane == 1 { return qput(CoreInbox1 { copy(msg) }); }
+    if lane == 2 { return qput(CoreInbox2 { copy(msg) }); }
+    if lane == 3 { return qput(CoreInbox3 { copy(msg) }); }
+    if lane == 4 { return qput(CoreInbox4 { copy(msg) }); }
+    if lane == 5 { return qput(CoreInbox5 { copy(msg) }); }
+    if lane == 6 { return qput(CoreInbox6 { copy(msg) }); }
+    if lane == 7 { return qput(CoreInbox7 { copy(msg) }); }
+    return false;
+}
+
 fn core_send(lane: i64, msg: const ScriptTask&) {
-    if lane == 0 { assert(qput(CoreInbox0 { copy(msg) })); return; }
-    if lane == 1 { assert(qput(CoreInbox1 { copy(msg) })); return; }
-    if lane == 2 { assert(qput(CoreInbox2 { copy(msg) })); return; }
-    if lane == 3 { assert(qput(CoreInbox3 { copy(msg) })); return; }
-    if lane == 4 { assert(qput(CoreInbox4 { copy(msg) })); return; }
-    if lane == 5 { assert(qput(CoreInbox5 { copy(msg) })); return; }
-    if lane == 6 { assert(qput(CoreInbox6 { copy(msg) })); return; }
-    if lane == 7 { assert(qput(CoreInbox7 { copy(msg) })); return; }
-    assert(false);
+    assert(try_core_send(lane,msg));
 }
 
 fn core_receive(lane: i64) -> ScriptTask {

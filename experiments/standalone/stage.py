@@ -162,6 +162,7 @@ def install(work, src, tree, provider, deps, opt):
     limits(tree)
     storage_replies(tree)
     services(tree)
+    image_transfer(tree)
     digest = hashlib.sha256(opt.encode())
     for tool in (goosew, bootstrap):
         digest.update(hashlib.sha256(tool.read_bytes()).digest())
@@ -199,7 +200,13 @@ def services(tree):
     path = tree/"src/guest/dd_artifact.goose"
     code = replace(path.read_text(), "required: bool, fresh: bool)", "required: bool, fresh: bool, service: bool)")
     code = replace(code, "    script_publish(key,data[ARTIFACT_HEADER..ARTIFACT_HEADER+n],native,tag);",
-                   """    if service { start_service_executor(key,native,tag); }
+                   """    if !service && !distribute_template(key,tag,data[ARTIFACT_HEADER+n..end]) {
+        image_failed = true;
+        dd_guest_close(native);
+        return false;
+    }
+    stop_sync_executor();
+    if service { start_service_executor(key,native,tag); }
     else { script_publish(key,data[ARTIFACT_HEADER..ARTIFACT_HEADER+n],native,tag); }""")
     path.write_text(code)
     path = tree/"src/scriptw/host.goose"
@@ -209,6 +216,47 @@ def services(tree):
     code = cut(code, "        let stop = ScriptTask { key: -1, .. };\n        script_send(SYNC_LANE,stop);",
                "    }\n    script_unpack(reply.message", "        stop_sync_executor();\n")
     path.write_text(code + "\n" + (HERE/"service.goose").read_text())
+
+
+def image_transfer(tree):
+    path = tree/"src/scriptw/host.goose"
+    code = replace(path.read_text(), "    for pid in core_threads { assert(pid < 0); }", "")
+    code = replace(code, "        let task = core_receive(core);", """        let task = core_receive(core);
+        if task.key == SCRIPTW_INSTALL { receive_template(task); continue; }
+        if task.key == SCRIPTW_DISCARD { discard_template(task.status); continue; }""")
+    path.write_text(code + "\n" + (HERE/"image_transfer.goose").read_text())
+
+    path = tree/"src/guest/dd_worker.goose"
+    # Reset the transient error even when validation fails before compilation.
+    code = replace(path.read_text(), "    var is_wasm = false;", "    image_failed = false;\n    var is_wasm = false;")
+    code = replace(code, "        return ERR_BAD_REQUEST;\n    }\n    if !ctrl_save_deployment(",
+                   "        return if image_failed { ERR_OVERLOADED } else { ERR_BAD_REQUEST };\n    }\n    if !ctrl_save_deployment(")
+    code = replace(code, "        return ERR_RUNTIME;\n    }\n    let rc = ctrl_rollback(",
+                   "        return if image_failed { ERR_OVERLOADED } else { ERR_RUNTIME };\n    }\n    let rc = ctrl_rollback(")
+    path.write_text(code)
+
+    aot = tree/"src/aot"
+    path = aot/"x64_process.goose"
+    imports = ("target", "watch", "write", "read", "ack", "wait", "finish")
+    selectors = "".join(f'name == "dd_image_{name}" || ' for name in imports)
+    path.write_text(replace(path.read_text(), 'name == "gl_interrupt" ||', selectors + 'name == "gl_interrupt" ||'))
+    path = aot/"support/runner.goose"
+    code = replace(path.read_text(), "alloc_shared_buffer(GL_BASE+GL_QUEUES*GL_RING)",
+                   "alloc_shared_buffer(DD_IMAGE_BASE+DD_IMAGE_LIMIT)")
+    code = replace(code, "fn gl_reap(slot: i64, blocking: bool) {", """fn gl_reap(slot: i64, blocking: bool) {
+    if buffer_get(slot+24) != 0 { return; }""")
+    code = replace(code, "fn gl_lock(base: i64, key: i64)", "fn gl_lock(base: i64, key: i64, inbox: i64 = 0)")
+    code = replace(code, "        if buffer_cas(q+8,0,1) != 0 {",
+                   "        if inbox != 0 { buffer_set(inbox,q); }\n        if buffer_cas(q+8,0,1) != 0 {")
+    code = replace(code, "                if view_now()-start > 5000000000 { host_fail(); }",
+                   """                if inbox != 0 && view_now()-start > 25000000 { return 0; }
+                if view_now()-start > 5000000000 { host_fail(); }""")
+    code = replace(code, "    let q = gl_lock(gl_state(),key);\n    let count = buffer_get(q+32);",
+                   """    let base = gl_state();
+    let q = gl_lock(base,key,dd_take_target(base));
+    if q == 0 { return 0; }
+    let count = buffer_get(q+32);""")
+    path.write_text(code + "\n" + (HERE/"image_runner.goose").read_text())
 
 
 def storage_replies(tree):
@@ -311,29 +359,24 @@ def limits(tree):
         process::exit(1);
         return;
     }''')
-    # Public tokens are validated by the handler. Retire only after authorization.
-    code = replace(code, "    if rotating { retire_executors(); }",
-                   '    if rotating && path == "/v1/admin/rollback" { retire_executors(); }')
-    code = replace(code, "    let rc = rt_deploy(", """    retire_executors();
-    let rc = rt_deploy(""")
-    path.write_text(code)
+    # Keep admission and draining. Only the synchronous validation lane
+    # needs a new snapshot when a module is published.
+    path.write_text(replace(code, "    if rotating { retire_executors(); }", ""))
 
-    # A fork inherits a snapshot of the eight resident modules. On eviction
-    # the first job needs new executors before it can use the reloaded image.
     path = tree/"src/guest/dd_scheduler.goose"
     code = replace(path.read_text(), "    if rc == SCRIPTW_COLD {", """    if rc == SCRIPTW_COLD {
         if g_fetch.active > 1 {
             g_fetch.jobs[slot].refused = 503;
             complete_fetch(slot, -1, "", "", "", true);
             return;
-        }
-        join_script_executors();""")
+        }""")
     # The parser still owns the current request on a synchronous admission
     # failure. Requeueing those bytes would retry the same request forever.
     code = replace(code, "logs: const u8[:], errors: const u8[:]) {\n    let job = g_fetch.jobs[slot];",
                    "logs: const u8[:], errors: const u8[:], admitting: bool = false) {\n    let job = g_fetch.jobs[slot];")
     code = replace(code, 'complete_fetch(slot, -1, err[..], "", "");',
-                   'complete_fetch(slot, -1, err[..], "", "", true);')
+                   '''if image_failed { g_fetch.jobs[slot].refused = 503; }
+            complete_fetch(slot, -1, err[..], "", "", true);''')
     code = replace(code, 'complete_fetch(slot, -1, "Scriptw worker unavailable", "", "");',
                    'complete_fetch(slot, -1, "Scriptw worker unavailable", "", "", module_key != 0);')
     code = replace(code, "    if conn.active && !conn.close_after_write &&",
