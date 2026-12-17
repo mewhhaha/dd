@@ -58,6 +58,8 @@ We compared dd’s default Linux server with [Cloudflare’s workerd](https://gi
 
 Warm latency is the median of 60 requests per round on one persistent connection. Cold start runs from process launch to the first complete response with a worker already deployed. For storefronts this includes [creating storage and loading the catalog](benchmarks/worker-http/README.md#where-cold-start-time-goes). Memory is the server’s proportional set size (PSS) 250 ms after disconnect.
 
+The graphs below predate [SQLite schema batching](benchmarks/worker-http/README.md#sqlite-schema-batching), which removed six WAL syncs per new state shard.
+
 ### Edge workloads
 
 A hot KV read took 143 µs on dd and 303 µs on workerd. Both servers took about 1.28 ms to increment a durable counter. Across all five workloads, workerd started faster and dd used less memory.

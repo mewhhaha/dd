@@ -46,6 +46,8 @@ The [HTTP policy](../src/http_encoding.goose) selects a representation for each 
 - Uses SQLite in WAL mode for disk databases with a 500 ms busy timeout, `PRAGMA synchronous = FULL`, `PRAGMA foreign_keys = ON`, and 8-attempt bounded backoff retries on busy/locked conflicts.
 - `control.db`: persists deployments, active worker pointers, temporary expiration metadata, and scoped deploy tokens (SHA-256 hashed secrets).
 - `state/shard-00.db` through `state/shard-31.db`: 32 fixed state shards routed deterministically via SHA-256 of `(worker, binding, key)`.
+  - Shards open on demand. The native server creates the six tables and the initial version floor in one immediate transaction. It rolls back on failure and publishes the handle only after initialization succeeds. The standalone Goose SQLite provider provisions its own schema.
+  - Memory routes by entity key, so all items, revisions, command results and outbox records of one object share a transaction boundary. Objects on the same shard can share a commit. Objects on different shards can write independently, even within one worker. See the [schema and concurrency measurements](../benchmarks/worker-http/README.md#sqlite-schema-batching).
   - Persisted `state_floor` table enforces a monotonic version floor across crashes and restarts.
   - KV implements write-last semantics with monotonic versions and TTL expiration.
   - Keyed Memory implements atomic transactions (`atomic` / `read`), structured value persistence (`Date`, `Map`, `Set`, `RegExp`, `BigInt`, `Uint8Array`, `ArrayBuffer`, cyclic graphs), idempotency key replay, and outbox/socket effect persistence.

@@ -239,6 +239,15 @@ fn init_cache_schema(db: i64) -> bool {
 }
 
 fn init_state_shard_schema(db: i64) -> bool {
+    // A new shard needs six tables and one floor row. Commit them together
+    // so the first request pays for one durable commit and sees all or none.
+    if dd_db_exec(db, "BEGIN IMMEDIATE", "") < 0 { return false; }
+    if create_state_shard_schema(db) && dd_db_exec(db, "COMMIT", "") >= 0 { return true; }
+    let _ = dd_db_exec(db, "ROLLBACK", "");
+    return false;
+}
+
+fn create_state_shard_schema(db: i64) -> bool {
     var p = SqlParams {};
     sqlp_reset(p);
     if dd_db_exec(db, "CREATE TABLE IF NOT EXISTS state_floor (singleton INTEGER PRIMARY KEY, version INTEGER NOT NULL)", sqlp_finish(p)) < 0 { return false; }

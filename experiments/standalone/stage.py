@@ -106,7 +106,10 @@ def deployment(src):
     let body_start = req.consumed;""")
     path.write_text(code)
     path = src/"dd_storage.goose"
-    code = path.read_text()
+    # Goose SQLite provisions the shard in the provider. Its schema checks
+    # run outside write transactions, which accept only data mutations.
+    code = cut(path.read_text(), "fn init_state_shard_schema(", "fn create_state_shard_schema(", "")
+    code = replace(code, "fn create_state_shard_schema(", "fn init_state_shard_schema(")
     start = code.index("    let now_ms = now_unix_ms();", code.index("fn ctrl_save_deployment("))
     end = code.index("    sqlp_i64(p, now_ms);", start)
     code = code[:start] + """    let now_ms = now_unix_ms();

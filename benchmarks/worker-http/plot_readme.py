@@ -152,6 +152,16 @@ def main():
     chart(output / "restart-pair.svg", "dd launch to first response (ms)",
           [(name, measured, case) for name, _, case in workloads + pages], "restart_ms", step, phases)
 
+    cases = {}
+    for group in ("edge", "framework"):
+        cases.update(json.loads((ROOT / f"schema-{group}-results.json").read_text())["cases"])
+    measured = {f"{label} {case}": data["medians"][build] for case, data in cases.items()
+                for label, build in (("Main", "baseline"), ("Batched", "candidate"))}
+    step = math.ceil(max(row["first_http_ms"] for row in measured.values()) / 50) * 10
+    chart(output / "schema-batch.svg", "First HTTP response after listen (ms)",
+          [(name, measured, case) for name, _, case in workloads + pages],
+          "first_http_ms", step, {"Main": "#FF663D", "Batched": "#176BFF"})
+
     samples = json.loads((ROOT / "aot-reuse-results.json").read_text())["rounds"]
     cpu = "cpu_us_per_request"
     comparison = {}

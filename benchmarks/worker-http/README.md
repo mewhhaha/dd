@@ -32,9 +32,7 @@ These are separate medians from three paired rounds. The totals need not equal t
 
 #### What the traces showed
 
-In a separate three-round instrumented dd build, the first Hono request spent a median 18 ms opening shard databases and 53 ms setting up their schemas and restoring version floors. On a restart those costs fell to 1.7 and 0.6 ms. [Shard initialization](../../src/dd_storage.goose) issues six table definitions and one version-floor insert. On new SQLite databases each commits separately under [full synchronization](../../src/sqlite/host.goose).
-
-A small native experiment wrapped those seven statements in one immediate transaction per shard, rolling back failures and keeping full synchronization. A seven-shard Hono trace recorded 42 fewer WAL `fdatasync` calls across the process lifetime. In a separate three-round comparison rotating server order, the median first HTTP step fell from 94 to 53 ms for Hono and from 158 to 113 ms for the RSC document. URL routing had no such gain. This is the lowest-effort improvement for fresh storage. The experiment used disposable builds. The standalone Goose SQLite provider handles schema checks outside its write transactions and would need to retain that behavior.
+In a separate three-round instrumented dd build, the first Hono request spent a median 18 ms opening shard databases and 53 ms setting up their schemas and restoring version floors. On a restart those costs fell to 1.7 and 0.6 ms. Before batching, [shard initialization](../../src/dd_storage.goose) committed six table definitions and one version-floor insert separately under [full synchronization](../../src/sqlite/host.goose). The [batching measurements](#sqlite-schema-batching) below isolate the cost of those extra commits.
 
 The remaining pre-listen cost grows with the compiled module. On the RSC document, the instrumented build spent about 7 ms preparing and reading the [artifact](../../src/dd_artifact.goose), 11 ms hashing it, 31 ms opening the native image and 24 ms [validating startup](../../src/dd_worker.goose). Validation included 22 ms [instantiating the guest](../../src/guest/driver.goose). The first fetch spent another 15 ms instantiating a separate guest. A longer-term option is to share immutable mapped code and copy-on-write initial memory between validation and fetch. That would address both launches but requires wtime support, private mutable state and fresh execution of time-dependent initialization. Savings from this design remain unmeasured.
 
@@ -48,6 +46,45 @@ python3 -B benchmarks/worker-http/edge.py --workerd "$WORKERD" --rounds 3 --rest
 python3 -B benchmarks/worker-http/edge.py --workerd "$WORKERD" --rounds 3 --restart-pair \
   --frameworks > benchmarks/worker-http/restart-framework-results.json
 python3 benchmarks/worker-http/plot_readme.py
+```
+
+#### SQLite schema batching
+
+The native server now opens a shard with one `BEGIN IMMEDIATE` transaction for all six tables and the initial version floor. A failure rolls back the whole initialization. Existing shards keep their data and version floors. Both builds used WAL with `synchronous=FULL`. The standalone Goose SQLite provider already provisions the schema and still runs its schema checks outside write transactions.
+
+On two separately traced Hono launches per build, batching cut the number of WAL syncs across seven new shards **from 69 to 27** per process. That saves six `fdatasync` calls per shard. Reopening the same storage took three WAL syncs on both builds. These counts include the whole server process. The timings below were collected without tracing.
+
+![First HTTP response on main and with batched SQLite initialization. All five storefronts improved.](charts/schema-batch.svg)
+
+Across ten alternating rounds, batching cut median launch-to-response time by **19–33%** for the five storefronts. Hono went from 164.5 to 110.6 ms and the RSC document went from 196.0 to 157.9 ms. All 50 first responses finished sooner with batching. The four control workloads took 0.9–3.9 ms longer to launch and respond. After the port opened, their response times changed by less than 0.5 ms. On reopening existing storage, the storefront launch medians changed by at most 2.6 ms.
+
+We compared the same Linux release build settings at [main `14daa1f`](https://github.com/mewhhaha/dd/commit/14daa1fc992a661122c0d75e1073c503f2598929) and with batching on a shared Ryzen 7 7800X3D, using CPUs 4–7 and ext4 on NVMe. The runner alternated which build ran first between rounds. Each server started from a fresh copy of its own deployed directory, served one checked response, then restarted with the same storage and session. Every measured launch had one artifact hit and zero compilations. The graph shows medians after the public port opened. The [edge](schema-edge-results.json) and [framework](schema-framework-results.json) samples also include launch time, shard counts and the second response after restart.
+
+Only the five storefronts create multiple new shards on the first request. The router and JSON workers never open state shards. The KV and counter workers already have seed data. Host load varied enough to move even these controls, so use the paired measurements for this change and avoid comparing absolute times across runs with workerd.
+
+The [Memory benchmark](schema-memory-results.json) uses one object per shard. On each launch it warms the worker and HTTP connection with one increment, then times 31 serial increments on the other shards. It checks all 32 counters, including their progression from 1 to 2 across restart. Each sample is the mean time per checked HTTP write in that round. The median fell from **11.89 to 6.30 ms** on fresh storage and from 2.90 to 2.86 ms on reopen.
+
+In [ten earlier rounds under heavier load](schema-contention-results.json), the first write fell from 21.91 to 13.42 ms. The storefront HTTP step was faster in 46 of 50 pairs. We kept these samples separate because launch time was highly variable even on routes without storage.
+
+##### Why keep multiple shards?
+
+We also tried routing every object and KV key of a single worker to one file. This reduced the number of files opened by Hono from seven to one. In the [blocked commit test](../../scripts/verify-durable-state.py), a second object timed out while the first object's disk sync was stalled. With separate shards the second write completed during the stall and a reader of the first object correctly waited. SQLite [allows one writer per WAL](https://sqlite.org/wal.html#concurrency). Sharing one WAL per worker would couple independent writers.
+
+In [celld v0.6.3](https://github.com/denoland/celld/blob/8702f6d186c77698dbfb30cf29e3b1922a88f008/README.md), each object had its own SQLite database. dd keeps the file count bounded by routing each complete object to one of 32 shared shards. If individual objects need to move between shards, a future design could transfer the object's rows, revision, replay records and pending effects under an ownership handoff. That would add migration and recovery work. Its performance is unmeasured.
+
+##### Reproduce the comparison
+
+Build `./build.sh server cli` at `14daa1f` and save `out/dd_server` as `out/main-14daa1f`. Rebuild on the candidate with the same dependencies and prepare the bundles described above. Run from the repository root on a persistent filesystem.
+
+```sh
+compare_schema_startup() {
+  taskset -c 4-7 python3 -B benchmarks/worker-http/compare-startup.py \
+    --baseline-server out/main-14daa1f --server out/dd_server --rounds 10 "$@"
+}
+compare_schema_startup --hono-worker out/bench/store.js > benchmarks/worker-http/schema-edge-results.json
+compare_schema_startup --frameworks > benchmarks/worker-http/schema-framework-results.json
+compare_schema_startup --memory-shards > benchmarks/worker-http/schema-memory-results.json
+python3 -B benchmarks/worker-http/plot_readme.py
 ```
 
 ### Storage read measurements

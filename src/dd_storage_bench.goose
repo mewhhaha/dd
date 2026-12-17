@@ -17,6 +17,25 @@ fn report(label: const u8[:], start: i64, operations: i64) {
     write_stdout(line[..]);
 }
 
+// A name collision on the last schema statement must leave no partial
+// tables or floor. Removing it must allow a retry on the same connection.
+fn check_schema_rollback(db: i64) -> bool {
+    if dd_db_exec(db, "CREATE TABLE existing(id INTEGER)", "") < 0 ||
+       dd_db_exec(db, "CREATE INDEX memory_outbox ON existing(id)", "") < 0 ||
+       init_state_shard_schema(db) { return false; }
+    var params = SqlParams {};
+    var res = SqlResult {};
+    sqlp_reset(params);
+    return sql_query(db, "SELECT name FROM sqlite_schema WHERE type = 'table' AND name != 'existing'", params, res)
+        && res.row_count == 0
+        && dd_db_exec(db, "DROP INDEX memory_outbox", "") >= 0
+        && init_state_shard_schema(db)
+        && dd_db_exec(db, "UPDATE state_floor SET version = 42 WHERE singleton = 1", "") == 1
+        && init_state_shard_schema(db)
+        && sql_query(db, "SELECT version FROM state_floor WHERE singleton = 1", params, res)
+        && res.row_count == 1 && sql_cell_i64(res, 0, 0) == 42;
+}
+
 // Exercise the asynchronous transaction path independently of HTTP. A
 // stale second mutation must roll the entire batch and the floor back.
 fn check_batch(db: i64, shard: i64, floor: i64) -> bool {
@@ -172,7 +191,10 @@ fn benchmark() -> bool {
 }
 
 fn main() {
-    let ok = benchmark() && check_memory_revision() && check_memory_group();
+    let db = dd_db_open(":memory:");
+    let schema_ok = db >= 0 && check_schema_rollback(db);
+    if db >= 0 { dd_db_close(db); }
+    let ok = schema_ok && benchmark() && check_memory_revision() && check_memory_group();
     storage_close(store);
     if !ok {
         write_stderr("Storage value or version check failed\n");

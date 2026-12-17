@@ -62,7 +62,7 @@ export default {
         }));
       }
       if (req.url.endsWith("/increment")) {
-        const value = await env.ROOMS.get("shared").atomic(tx => {
+        const value = await env.ROOMS.get(key).atomic(tx => {
           const n = (tx.get("count") ?? 0) + 1;
           tx.put("count", n);
           return n;
@@ -193,13 +193,16 @@ def blocked_commit(public, directory):
         # returning its previously cached miss.
         waiting = directory / "sync-waiting"
         (directory / "hold-sync").touch()
-        writer = send("0", path="/increment")
+        writer = send("shared", path="/increment")
         deadline = time.monotonic() + 5
         while not waiting.exists():
             assert time.monotonic() < deadline, "Memory commit did not reach sync"
             time.sleep(0.001)
         try:
             reader = send("0", path="/point")
+            # Two objects in parallel.ROOMS on shards 0 and 19. The stalled
+            # commit blocks its own reader but must not block another writer.
+            check(send("independent", path="/increment"), 1)
             assert not select.select([reader.sock], [], [], 0.05)[0]
         finally:
             waiting.unlink()

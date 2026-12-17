@@ -127,8 +127,8 @@ def expected_body(runtime, route, count):
             "/api/cart": b"No prints selected"}[route]
 
 
-def fetch(client, path, headers, expected):
-    client.request("GET", path, headers=headers)
+def fetch(client, path, headers, expected, *, method="GET"):
+    client.request(method, path, headers=headers)
     response = client.getresponse()
     body = response.read()
     if path.startswith("/projects/"):
@@ -153,6 +153,16 @@ def check_session(response, headers, route, i):
             headers["Cookie"] = cookie.split(";", 1)[0]
 
 
+def check_artifact(private, env, runtime, route):
+    # Reject recompilation and missing artifacts outside the timed interval.
+    with closing(http.client.HTTPConnection("127.0.0.1", private, timeout=5)) as admin:
+        token = env["DD_PRIVATE_TOKEN"]
+        admin.request("GET", "/metrics", headers={"Authorization": f"Bearer {token}"})
+        metrics = admin.getresponse().read().splitlines()
+    if b"dd_scriptw_artifact_hits 1" not in metrics or b"dd_scriptw_compilations 0" not in metrics:
+        raise RuntimeError(f"{runtime} {route} did not restore exactly one compiled artifact")
+
+
 def restart_pair(work, env, binary, workerd, runtime, route, headers):
     """Time one checked response on each of two consecutive process launches."""
     result = {}
@@ -168,18 +178,12 @@ def restart_pair(work, env, binary, workerd, runtime, route, headers):
             result[f"{phase}_http_ms"] = (end - before) / 1e6
             result[f"{phase}_total_ms"] = (end - start) / 1e6
             if not workerd:
-                # Reject recompilation and missing artifacts outside the timed interval.
-                with closing(http.client.HTTPConnection("127.0.0.1", private, timeout=5)) as admin:
-                    token = env["DD_PRIVATE_TOKEN"]
-                    admin.request("GET", "/metrics", headers={"Authorization": f"Bearer {token}"})
-                    metrics = admin.getresponse().read().splitlines()
-                if b"dd_scriptw_artifact_hits 1" not in metrics or b"dd_scriptw_compilations 0" not in metrics:
-                    raise RuntimeError(f"{runtime} {route} did not restore exactly one compiled artifact")
+                check_artifact(private, env, runtime, route)
                 result[f"{phase}_shards"] = len(list(Path(work).rglob("shard-*.db")))
     return result
 
 
-def measure(args, work, runtime, route, source, bindings, workerd=None):
+def prepare(binary, work, runtime, route, source, bindings, workerd=None, paired=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("DD_")}
     env["DD_PRIVATE_TOKEN"] = secrets.token_hex(24)
     flags = list(bindings)
@@ -193,7 +197,7 @@ def measure(args, work, runtime, route, source, bindings, workerd=None):
     if workerd:
         configure_workerd(work, source, bool(bindings), runtime == "react-router-rsc", chunks)
     if not workerd or route in ("/read", "/increment"):
-        with server(work, env, workerd, bool(args.workerd), binary=args.server) as (client, private, _, _):
+        with server(work, env, workerd, paired, binary=binary) as (client, private, _, _):
             if not workerd:
                 subprocess.run([Path("out/dd").resolve(), "--server", f"http://127.0.0.1:{private}",
                                 "deploy", "edge", source.resolve(), "--public", *flags],
@@ -204,6 +208,11 @@ def measure(args, work, runtime, route, source, bindings, workerd=None):
                 for i in range(12):
                     fetch(client, f"/seed/{i}", headers, b"ok")
 
+    return env, headers
+
+
+def measure(args, work, runtime, route, source, bindings, workerd=None):
+    env, headers = prepare(args.server, work, runtime, route, source, bindings, workerd, bool(args.workerd))
     if args.restart_pair:
         return restart_pair(work, env, args.server, workerd, runtime, route, headers)
 
