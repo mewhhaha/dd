@@ -65,6 +65,8 @@ fn scriptw_prepare(key: i64, source: const u8[:], bindings: const u8[:], modules
     for pid in core_threads {
         if pid >= 0 { err.append("Scriptw generation is busy"); return false; }
     }
+    // A surviving synchronous worker inherited the previous module set.
+    if script_threads[SYNC_LANE] >= 0 { join_script_executors(); }
     var compiler_request: u8[>..] = [];
     compiler_request.append(BUILD_ID);
     compiler_request.push(1);

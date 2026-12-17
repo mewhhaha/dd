@@ -138,6 +138,8 @@ Scriptw compiles a cold deployment in a separate process. The server installs it
 
 The test needs both IPv4 and IPv6 loopback. It covers replacement during an HTTPS request, rollback, persistence across restart, cache corruption and eviction, text and binary KV, Memory transactions, stock SQLite integrity, gzip, SHA-256, HMAC, HKDF, PBKDF2 and AES-GCM. It also tests a 1 MiB source with public assets and private modules, damaged deployment objects, DNS pins, blocked internal addresses, hostname checks and CA rotation.
 
+With `--cache`, DD stores eligible responses in `cache.db` before applying HTTP compression. A matching GET or HEAD returns `x-dd-cache: HIT`. Requests with cookies or authorization bypass the shared cache. The SQLite provider accepts up to 512 KiB per response body, subject to the server’s separate limits on encoded calls, headers and keys. A new deployment gets its own cache namespace.
+
 The standalone Memory writer supports split state tables and primary indexes on SQLite shards of up to 128 pages. Encoded state values may span pages up to 12,288 bytes per value, including serialization overhead. The metadata, command receipt and outbox tables still have single-leaf limits. A multi-page transaction in the durability suite writes 33 items including a 5,000-byte string and verifies recovery with stock SQLite.
 
 The standalone provider recognizes a narrow form of trigger installed by SQLite on a complete shard. Its definition must fit on the schema page.

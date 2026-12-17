@@ -342,10 +342,58 @@ def exercise_family(elf, family, address):
             thread.join()
 
 
+def check_response_cache(elf):
+    from live_registered import launch
+
+    def request(path="/", method="GET", **headers):
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=15)) as conn:
+            conn.request(method, path, headers={"Host": "w.example.com", **headers})
+            reply = conn.getresponse()
+            body = reply.read()
+            assert reply.status == 200, (path, reply.status, body[:128])
+            if "Accept-Encoding" in headers:
+                assert reply.getheader("Content-Encoding") == "gzip"
+                body = gzip.decompress(body)
+            return body, reply.getheader("x-dd-cache")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        item = dict(name="w", source=Path(__file__).with_name("goose_cache_worker.js").read_text(),
+                    assets=[], server_modules=[], temporary=False,
+                    config=dict(runtime="scriptw", public=True, cache=dict(enabled=True)))
+        with launch(elf, root) as (port, post, _):
+            post("/v1/deploy", item)
+            assert request() == (b"1", None)
+            assert request(Cookie="session=test") == (b"2", None)
+            assert request(Authorization="Bearer test") == (b"3", None)
+            assert request() == (b"1", "HIT")
+            assert request(**{"Accept-Language": "fr"}) == (b"4", None)
+            assert request(method="HEAD", **{"Accept-Language": "fr"}) == (b"", "HIT")
+            for path in ("/private", "/cookie", "/zero"):
+                first, second = request(path), request(path)
+                assert first[1] is None and second[1] is None and first[0] != second[0], (path, first, second)
+            body = b"response text "*2048
+            assert request("/large", **{"Accept-Encoding": "gzip"}) == (body, None)
+            assert request("/large") == (body, "HIT")
+            assert request("/large", **{"Accept-Encoding": "gzip"}) == (body, "HIT")
+        with launch(elf, root) as (port, post, _):
+            assert request("/large") == (body, "HIT")
+            assert request("/private") == (b"1", None)
+            item["source"] = item["source"].replace("response text ", "replacement ")
+            post("/v1/deploy", item)
+            assert request("/large") == (b"replacement "*2048, None)
+        with closing(sqlite3.connect(root/"cache.db")) as db:
+            assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+            stored = db.execute("SELECT body FROM cache_entries WHERE cache_key LIKE '%/large'").fetchall()
+            assert sorted(stored) == sorted([(body,), (b"replacement "*2048,)])
+    print("PASS response cache bypass, variants, encoded hits, restart and redeployment", flush=True)
+
+
 def exercise(elf):
     from goose_durability import check_durability
     exercise_family(elf, socket.AF_INET, "127.0.0.1")
     exercise_family(elf, socket.AF_INET6, "::1")
+    check_response_cache(elf)
     check_durability(elf, get)
 
 

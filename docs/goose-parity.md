@@ -8,7 +8,11 @@ The target is a static wtime AOT executable for each shipped program. Workers st
 
 Public CI runs Goose AOT unit tests alongside native CI. The standalone server matrix on main needs [private provider access](development.md#experimental-goose-providers). [Goose SQLite 1163af1](https://github.com/mewhhaha/goose-sqlite/commit/1163af106391abae718c98ef2dd4dd49aa13c55a) adds multi-page Memory state and index writes, including overflow and rollback. The original 33-item storage check passes with the standalone launcher. The 4,100-byte and 5,000-byte writes now return HTTP 200.
 
-[Goose SQLite 4e359d8](https://github.com/mewhhaha/goose-sqlite/commit/4e359d8c807246ef43a07329209cebc02a953991) supports [conditional outbox aborts](development.md#standalone-goose-server). Previously, installing the trigger made even reads fail before the transaction started. With the launcher, E2E now passes `check_memory_effects` and the first three groups. The next failure is in `check_encodings`, where the response lacks the expected `x-dd-cache: HIT` header.
+[Goose SQLite 4e359d8](https://github.com/mewhhaha/goose-sqlite/commit/4e359d8c807246ef43a07329209cebc02a953991) supports [conditional outbox aborts](development.md#standalone-goose-server). Previously, installing the trigger made even reads fail before the transaction started. The original `check_memory_effects` test now passes.
+
+[Goose SQLite 0ab9799](https://github.com/mewhhaha/goose-sqlite/commit/0ab979907b23aec2619040a25dc16e4b53a198ed) stores cache bodies up to 512 KiB. The old 12 KiB limit excluded the 28,672-byte encoding fixture. Separately, the server stopped the synchronous worker on every completion. Keeping it warm across successful fetches restores the native counter sequence `1,2,3,1,4` in the cache case below.
+
+With the launcher, E2E now passes the first five groups including `check_encodings`. The next assertion expects `dd_scriptw_local_memory_reads` to increase after `/follow`. The response values match. The isolated `check_worker_runtime` passes the cache assertions and stops waiting for a local HTTP upstream connection.
 
 ## Baseline at DD `6edda03`
 
@@ -79,7 +83,8 @@ Effort estimates assume one engineer familiar with the providers. They describe 
 
 ### 4. Close server behavior gaps · weeks
 
-- [ ] Trace the cache counter divergence. Run the complete deployment, token, service binding, pure Wasm, WebSocket wake, streaming, compression, drain, timeout, readiness and restoration cases. Exercise replacement with suspended requests and more than eight hot worker identities. The current [staging code](../experiments/standalone/stage.py) can return 503 when reloading an evicted worker under load.
+- [x] Match the cache counter sequence and serve compressed and identity requests from the same stored body. Check bypass, variants, restart and redeployment in the [standalone suite](../tests/goose_server.py).
+- [ ] Trace the local Memory read metric. Run the complete deployment, token, service binding, pure Wasm, WebSocket wake, streaming, compression, drain, timeout, readiness and restoration cases. Exercise replacement with suspended requests and more than eight hot worker identities. The current [staging code](../experiments/standalone/stage.py) can return 503 when reloading an evicted worker under load.
 - [ ] Compare request, response, log, crypto and outbound size boundaries. The 64 MiB deploy budget coexists with a 512 KiB limit on ordinary request bodies and encoded calls, 60,000-byte transfer messages and 64 KiB crypto inputs. Stream or chunk large payloads and test cancellation and backpressure. Record any intentionally changed public limit before switching.
 - [ ] Resolve the outbound contract. Existing E2E expects local HTTP and redirect following. Standalone fetch requires configured HTTPS and rejects automatic redirects. Either implement the supported behavior with destination checks on every hop or explicitly revise the API and tests. Preserve hostname verification, DNS filtering, address pins and CA rotation.
 

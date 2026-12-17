@@ -175,7 +175,11 @@ def limits(tree):
     runner.write_text(replace(runner.read_text(), "const GL_PACKET: i64 = 65536;",
                              "const GL_PACKET: i64 = 1048576;"))
     path = tree/"src/scriptw/host.goose"
-    code = replace(path.read_text(), "if len <= 67108864 {",
+    # Cache misses use the synchronous lane. Preserve the running worker
+    # after a successful warm fetch. Validation and failures still reap it.
+    code = replace(path.read_text(), "    if reply.message.op < 0 {",
+                   "    if reply.message.op < 0 && (!warm || reply.message.op != -2) {")
+    code = replace(code, "if len <= 67108864 {",
                    "if len <= 524288 && dst.len <= 524288 - (len as i64) {")
     code = replace(code, "    let local_token = StorageToken", """    if data.len > 524288 {
         if key == 0 { script_evict(lane); }
