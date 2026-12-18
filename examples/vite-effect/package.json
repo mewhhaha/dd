@@ -11,12 +11,12 @@
   "dependencies": {
     "@mewhhaha/vite-plugin-dd": "workspace:*",
     "@simplewebauthn/browser": "^14.2.0",
-    "@simplewebauthn/server": "^14.2.0",
+    "@simplewebauthn/server": "^14.2.1",
     "effect": "^4.2.1",
     "itty-router": "^5.0.24"
   },
   "devDependencies": {
     "typescript": "^7.0.2",
-    "vite": "^8.4.2"
+    "vite": "^8.4.4"
   }
 }
