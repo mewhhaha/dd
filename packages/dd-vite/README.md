@@ -46,9 +46,8 @@ App requests to the Vite dev server are invoked through the native runtime by
 default, so `localhost:5173/anything` behaves like the eventual deployed worker.
 Vite's own HMR, module, and source requests bypass the worker so the dev client
 keeps working. In dev, each dd worker is a first-class Vite environment. The
-runtime deploys a small dev runner that fetches Vite-transformed modules on
-demand, so no Vite module graph is embedded into the worker source. On hot
-updates the plugin clears the runner cache and reloads the worker entry.
+plugin bundles worker code on changes and redeploys it to the local Scriptw
+compiler. Browser code remains in Vite’s client graph.
 
 The default export is the Vite plugin factory, so you can name it whatever fits
 your config. The named `ddVitePlugin` export remains available. If the package
@@ -74,7 +73,7 @@ test helper, or an environment leaves that runtime available to other workers.
 Hot reload considers the entry and auxiliary workers. The default reloads their
 code on file changes; `reloadOnHotUpdate: "entry"` limits file-backed workers to
 their entry files, and `false` disables code reload. Source factories are called
-again on reload, including when other workers use the Vite module runner.
+again on reload.
 
 ```js
 import { defineConfig } from "vite";
@@ -87,10 +86,7 @@ export default defineConfig({
 });
 ```
 
-`inspect: true` (or `inspect: "host:port"`) lets Chrome DevTools debug the
-workers: open `chrome://inspect`, or one of the `devtools://` URLs the plugin
-logs as worker isolates start. See "Debugging workers" in the repository's
-`docs/development.md`.
+Use `runtimeOptions.onConsole` for worker logs. Compile-time errors are reported during deployment. The native runtime does not provide a DevTools inspector.
 
 Advanced integrations can set `mount` to place the worker behind a subpath.
 Options such as `name`, `entry`, `config`, `viteEnvironment`, and
@@ -217,8 +213,8 @@ dd({
 With the default layout, deploy the entry worker from its output directory:
 
 ```bash
-cargo run -p cli -- package-deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
-cargo run -p cli -- deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd package-deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
 The flag permits the generated config to include its sibling `../client`
@@ -254,7 +250,7 @@ Store the deploy token once with the OS credential store instead of putting it
 in `dd.json`:
 
 ```bash
-cargo run -p cli -- auth login
+./out/dd auth login
 ```
 
 Runtime binary resolution order:
@@ -262,7 +258,7 @@ Runtime binary resolution order:
 1. `runtimeOptions.binary`
 2. `DD_DEV_RUNTIME_BIN`
 3. the optional `@mewhhaha/dd` platform binary
-4. `cargo run -p dd_server --no-default-features --features websocket --bin dd_dev_runtime` inside this source checkout
+4. `out/dd_dev_runtime` inside this source checkout
 
 Packaged runtime binaries are built for small install size, not maximum runtime
 throughput. Set `DD_DEV_RUNTIME_BIN=/path/to/dd_dev_runtime` to test a custom

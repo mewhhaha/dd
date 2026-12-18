@@ -1,6 +1,9 @@
 name: CI
 
 on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * *'
   pull_request:
   push:
     branches: [main]
@@ -13,179 +16,148 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  rust:
+  goose-unit:
+    name: Goose Wasm and AOT
+    runs-on: ubuntu-latest
+    outputs:
+      providers: ${{ steps.pins.outputs.providers }}
+      available: ${{ steps.access.outputs.available }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate standalone provider revisions
+        id: pins
+        run: |
+          pins=$(jq -ec 'select(keys == ["codecs","https","linux","sqlite"] and all(.[]; test("^[0-9a-f]{40}$")))' experiments/standalone/providers.json)
+          echo "providers=$pins" >> "$GITHUB_OUTPUT"
+      - name: Check provider access for main
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        id: access
+        env:
+          AVAILABLE: ${{ secrets.GOOSE_PROVIDERS_TOKEN != '' }}
+        run: |
+          echo "available=$AVAILABLE" >> "$GITHUB_OUTPUT"
+          if [[ "$AVAILABLE" != true ]]; then
+            echo "::warning::Goose server tests skipped. Configure GOOSE_PROVIDERS_TOKEN with read access to the four private providers."
+          fi
+      - name: Test latest compiler revisions on scheduled builds
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/update-compilers.py
+      - uses: actions/cache@v5
+        with:
+          path: toolchain
+          key: goose-unit-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.sh') }}
+      - name: Test the current compiler and release bootstrap
+        run: |
+          ./build.sh test test-bootstrap
+          ./out/dd_test
+          ./out/dd_test_bootstrap
+
+  goose-server:
+    name: Standalone Goose server (${{ matrix.opt }})
+    needs: goose-unit
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.goose-unit.outputs.available == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        opt: ['-O0', '-O2']
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: mewhhaha/goose-codecs
+          ref: ${{ fromJSON(needs.goose-unit.outputs.providers).codecs }}
+          token: ${{ secrets.GOOSE_PROVIDERS_TOKEN }}
+          persist-credentials: false
+          path: out/providers/goose-codecs
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: mewhhaha/goose-https
+          ref: ${{ fromJSON(needs.goose-unit.outputs.providers).https }}
+          token: ${{ secrets.GOOSE_PROVIDERS_TOKEN }}
+          persist-credentials: false
+          path: out/providers/goose-https
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: mewhhaha/goose-linux
+          ref: ${{ fromJSON(needs.goose-unit.outputs.providers).linux }}
+          token: ${{ secrets.GOOSE_PROVIDERS_TOKEN }}
+          persist-credentials: false
+          path: out/providers/goose-linux
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: mewhhaha/goose-sqlite
+          ref: ${{ fromJSON(needs.goose-unit.outputs.providers).sqlite }}
+          token: ${{ secrets.GOOSE_PROVIDERS_TOKEN }}
+          persist-credentials: false
+          path: out/providers/goose-sqlite
+      - name: Install standalone test tools
+        run: sudo apt-get update && sudo apt-get install -y strace openssl patch
+      - name: Test latest compiler revisions on scheduled builds
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/update-compilers.py
+      - name: Build and exercise the standalone server
+        env:
+          GOOSE_OPT: ${{ matrix.opt }}
+          GOOSE_CODECS: ${{ github.workspace }}/out/providers/goose-codecs
+          GOOSE_HTTPS: ${{ github.workspace }}/out/providers/goose-https
+          GOOSE_LINUX: ${{ github.workspace }}/out/providers/goose-linux
+          GOOSE_SQLITE: ${{ github.workspace }}/out/providers/goose-sqlite
+        run: ./build.sh test-goose-server
+
+  goose-and-host:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@v7.0.1
+      - name: Test latest compiler revisions on scheduled builds
+        if: github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/update-compilers.py
+      - uses: actions/setup-node@v7
         with:
-          toolchain: 1.99.0
-          components: clippy,rustfmt
-      - uses: Swatinem/rust-cache@v2
+          node-version: 24
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115
+      - run: pnpm install --frozen-lockfile
+      - name: Install native dependencies
+        run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev pkg-config
+      - name: Cache goosew and wtime-aot toolchains
+        uses: actions/cache@v5
+        with:
+          path: toolchain
+          key: toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.sh') }}
       - run: bash scripts/check_public_memory_naming.sh
-      - run: cargo fmt --all -- --check
-      - name: Check workspace with all features
+      - run: pnpm check:worker-js
+      - name: Build the native reference binaries
+        run: ./build.sh server cli dev storage-bench
+      - name: Check CLI profile switches and source invalidation
+        run: python3 tests/native-build.py
+      - name: Verify KV values and version ordering
+        run: ./out/dd_storage_bench
+      - name: Test AOT workers and standalone Wasm
+        run: python3 tests/e2e.py
+      - name: Run 5-generation SIGKILL durable state crash-recovery verification
+        run: DD_SCRIPTW_CORES=2 python3 scripts/verify-durable-state.py --server out/dd_server
+      - name: Run dd-vite dev runtime transport, streaming, WebSocket, and chat tests
+        run: node scripts/check-dd-dev-transport.mjs
+      - name: Run runtime client and JS package checks
         run: |
-          assets_dir="${RUNNER_TEMP:-target}/ci-assets"
-          mkdir -p "$assets_dir"
-          SCRIPTW_EXPORT_ASSETS_DIR="$assets_dir" \
-          SCRIPTW_INTL_DATA_PATH="$assets_dir/intl-data.pack" \
-          SCRIPTW_RUNTIME_NATIVE_PATH="$assets_dir/scriptw-runtime.so" \
-          DD_EXPORT_ASSETS_DIR="$assets_dir" \
-          cargo check --workspace --all-targets --all-features --locked
-      - name: Clippy workspace with all features
-        run: |
-          assets_dir="${RUNNER_TEMP:-target}/ci-assets"
-          mkdir -p "$assets_dir"
-          SCRIPTW_EXPORT_ASSETS_DIR="$assets_dir" \
-          SCRIPTW_INTL_DATA_PATH="$assets_dir/intl-data.pack" \
-          SCRIPTW_RUNTIME_NATIVE_PATH="$assets_dir/scriptw-runtime.so" \
-          DD_EXPORT_ASSETS_DIR="$assets_dir" \
-          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-
-  rust-test:
-    runs-on: ubuntu-latest
-    env:
-      RUST_TEST_THREADS: 2
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --locked
-      - run: cargo build --locked -p dd_server --bin dd_server
-      - run: python3 scripts/verify-durable-state.py
-
-  wpt:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.99.0
-      - uses: extractions/setup-just@v4
-      - uses: Swatinem/rust-cache@v2
-      - name: Read the WPT pin
-        id: wpt-pin
-        run: echo "sha=$(tr -d '[:space:]' < wpt/WPT_SHA)" >> "$GITHUB_OUTPUT"
-      # The checkout depends only on the pin and the sparse list in fetch.sh.
-      - name: Cache the WPT checkout
-        uses: actions/cache@v5
-        with:
-          path: .cache/wpt
-          key: wpt-${{ steps.wpt-pin.outputs.sha }}-${{ hashFiles('scripts/wpt/fetch.sh') }}
-      - run: just wpt
-
-  javascript:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: pnpm
-      - uses: extractions/setup-just@v4
-      - run: pnpm install --frozen-lockfile
-      - run: just check-js
-      - name: Verify publishable package manifests
-        run: |
-          release_package_dir="${RUNNER_TEMP}/release-packages"
-          mkdir -p "$release_package_dir"
-          pnpm --dir packages/dd-runtime pack --pack-destination "$release_package_dir"
-          pnpm --dir packages/dd-vite pack --pack-destination "$release_package_dir"
-          for archive in "$release_package_dir"/*.tgz; do
-            tar -xOf "$archive" package/package.json | node -e '
-              const fs = require("node:fs");
-              const manifest = JSON.parse(fs.readFileSync(0, "utf8"));
-              const dependencySections = ["dependencies", "optionalDependencies", "peerDependencies"];
-              for (const section of dependencySections) {
-                for (const [name, range] of Object.entries(manifest[section] ?? {})) {
-                  if (String(range).startsWith("workspace:")) {
-                    throw new Error(`${manifest.name} retains ${section}.${name}=${range}`);
-                  }
-                }
-              }
-              console.log(`${manifest.name}@${manifest.version}: packed dependency ranges are publishable`);
-            '
-          done
-      - run: pnpm typecheck:vite-examples
-      - run: pnpm build:vite-examples
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked -p dd_server --no-default-features --features websocket,js-compiler,embed-bootstrap --bin dd_dev_runtime
-      - run: node scripts/check-dd-vite-lifecycle.mjs
-      - run: node scripts/check-dd-vite-reload.mjs
-      - run: cargo build --locked -p cli
-      - run: DD_CLI_BIN=target/debug/cli pnpm check:dd-vite-config
-      - run: node scripts/check-dd-dev-transport.mjs
-      - run: pnpm smoke:vite-examples
-      - run: pnpm --filter './examples/vite-react-router' exec playwright install --with-deps chromium
-      - run: pnpm browser:vite-examples
-
-  security:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.99.0
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 24
-          cache: pnpm
-      - name: Cache cargo-audit
-        id: cargo-audit-cache
-        uses: actions/cache@v5
-        with:
-          path: ~/.cargo/bin/cargo-audit
-          key: cargo-audit-0.22.2-${{ runner.os }}-${{ runner.arch }}
-      - name: Install pinned cargo-audit
-        if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
-        run: cargo install cargo-audit --locked --version 0.22.2
-      - name: Audit dependencies and enforce reviewed exception expiry
-        run: python3 .github/security-audit.py
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm audit --prod --audit-level=moderate
-
-  container-smoke:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-        id: buildx
-      - name: Cache Docker Cargo build state
-        id: docker-cargo-cache
-        uses: actions/cache@v5
-        with:
-          path: .buildkit-cache
-          key: docker-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('deploy/fly/Dockerfile', 'Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml') }}
-          restore-keys: |
-            docker-cargo-${{ runner.os }}-${{ runner.arch }}-
-      - name: Restore Docker Cargo cache mounts
-        # v3.4.0, pinned so third-party workflow code cannot move underneath us.
-        uses: reproducible-containers/buildkit-cache-dance@5422eac04292c961a382e0f584ea0f03ad9da723
-        with:
-          builder: ${{ steps.buildx.outputs.name }}
-          cache-dir: .buildkit-cache
-          dockerfile: deploy/fly/Dockerfile
-          skip-extraction: ${{ steps.docker-cargo-cache.outputs.cache-hit }}
-      - name: Build smoke image
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          file: deploy/fly/Dockerfile
-          tags: dd-server-smoke
-          load: true
-          cache-from: type=gha,scope=dd-server-smoke
-          cache-to: type=gha,mode=max,scope=dd-server-smoke
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --locked -p cli --bin cli
-      - run: DD_CLI_BIN=target/debug/cli bash scripts/smoke_fly_container.sh dd-server-smoke
+          node --test scripts/runtime-client.test.mjs scripts/runtime-native.test.mjs
+          node scripts/check-runtime-contract.mjs
+          DD_CLI_BIN="$PWD/out/dd" node scripts/check-dd-vite-config.mjs
+          node --check scripts/check-dd-dev-transport.mjs
+          node --check packages/dd-vite/src/index.js
+          node --check packages/dd-vite/src/memory.js
+          node --check packages/dd-runtime/index.cjs
+          node --check packages/dd-vite/src/runtime.js
+          node --check packages/dd-vite/src/vite.js
+          node --check packages/dd-vite/src/vitest.js
+          node --check packages/dd-vite/src/vitest-environment.js

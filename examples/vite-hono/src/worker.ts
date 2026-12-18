@@ -560,10 +560,12 @@ app.get("/api/stream", () => {
 
 app.use("*", async (context, next) => {
   const session = storefrontSessionFromRequest(context.req.raw);
+  // Sample the timer while the independent counter transaction commits.
+  const tick = sampleRuntimeTimer();
   const runtime: RuntimeContext = {
     ...session,
     stmCount: await incrementStmRequestCount(context.env),
-    timerTick: await sampleRuntimeTimer(),
+    timerTick: await tick,
   };
   context.set("runtime", runtime);
   await next();
@@ -1112,7 +1114,7 @@ async function checkout(
 
 async function readCart(env: Env, sessionId: string): Promise<CartState> {
   const memory = cartMemory(env, sessionId);
-  return memory.atomic((tx) => normalizeCart(tx.get<CartState>("cart") ?? EMPTY_CART));
+  return memory.read((tx) => normalizeCart(tx.get<CartState>("cart") ?? EMPTY_CART));
 }
 
 async function writeCart(env: Env, sessionId: string, nextCart: CartState): Promise<CartState> {

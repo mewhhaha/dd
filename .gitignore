@@ -22,3 +22,8 @@ benchmarks/results/*.json
 
 # Web-platform-tests checkout fetched by scripts/wpt/fetch.sh.
 /.cache/
+
+# Goose build outputs and fetched goosew / wtime-aot toolchains.
+/out/
+/toolchain/
+/data/

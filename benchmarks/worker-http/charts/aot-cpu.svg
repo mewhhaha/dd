@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="268" viewBox="0 0 880 268" role="img" aria-labelledby="title description">
+<title id="title">CPU per warm request (ms)</title>
+<desc id="description">Lower is better. Each pair shows Before above After.</desc>
+<rect width="100%" height="100%" rx="14" fill="#F7F9FD"/>
+<g font-family="Arial, Helvetica, sans-serif" fill="#14233D">
+<text x="24" y="37" text-anchor="start" font-size="23" font-weight="700">CPU per warm request (ms)</text>
+<rect x="646" y="22" width="16" height="16" rx="4" fill="#FF663D"/>
+<text x="670" y="36" text-anchor="start" font-size="17" font-weight="700">Before</text>
+<rect x="748" y="22" width="16" height="16" rx="4" fill="#176BFF"/>
+<text x="772" y="36" text-anchor="start" font-size="17" font-weight="700">After</text>
+<text x="206" y="69" text-anchor="middle" font-size="14" font-weight="400">0</text>
+<path d="M206 78V252" stroke="#D8E1EF"/>
+<text x="322" y="69" text-anchor="middle" font-size="14" font-weight="400">12</text>
+<path d="M322 78V252" stroke="#D8E1EF"/>
+<text x="438" y="69" text-anchor="middle" font-size="14" font-weight="400">24</text>
+<path d="M438 78V252" stroke="#D8E1EF"/>
+<text x="554" y="69" text-anchor="middle" font-size="14" font-weight="400">36</text>
+<path d="M554 78V252" stroke="#D8E1EF"/>
+<text x="670" y="69" text-anchor="middle" font-size="14" font-weight="400">48</text>
+<path d="M670 78V252" stroke="#D8E1EF"/>
+<text x="786" y="69" text-anchor="middle" font-size="14" font-weight="400">60</text>
+<path d="M786 78V252" stroke="#D8E1EF"/>
+<text x="24" y="110" text-anchor="start" font-size="16" font-weight="600">React Router</text>
+<rect x="206" y="87" width="294.42" height="15" rx="4" fill="#FF663D"/>
+<text x="509" y="100" text-anchor="start" font-size="16" font-weight="700">30.5</text>
+<rect x="206" y="107" width="121.83" height="15" rx="4" fill="#176BFF"/>
+<text x="337" y="120" text-anchor="start" font-size="16" font-weight="700">12.6</text>
+<text x="24" y="168" text-anchor="start" font-size="16" font-weight="600">RSC document</text>
+<rect x="206" y="145" width="542.89" height="15" rx="4" fill="#FF663D"/>
+<text x="758" y="158" text-anchor="start" font-size="16" font-weight="700">56.2</text>
+<rect x="206" y="165" width="326.94" height="15" rx="4" fill="#176BFF"/>
+<text x="542" y="178" text-anchor="start" font-size="16" font-weight="700">33.8</text>
+<text x="24" y="226" text-anchor="start" font-size="16" font-weight="600">RSC Flight payload</text>
+<rect x="206" y="203" width="266.57" height="15" rx="4" fill="#FF663D"/>
+<text x="482" y="216" text-anchor="start" font-size="16" font-weight="700">27.6</text>
+<rect x="206" y="223" width="74.87" height="15" rx="4" fill="#176BFF"/>
+<text x="290" y="236" text-anchor="start" font-size="16" font-weight="700">7.74</text>
+</g></svg>

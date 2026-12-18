@@ -12,15 +12,16 @@
     "check:dd-vite-exports": "node scripts/check-dd-vite-exports.mjs",
     "check:dd-vite-lifecycle": "node scripts/check-dd-vite-lifecycle.mjs",
     "check:dd-vite-reload": "node scripts/check-dd-vite-reload.mjs",
-    "check:worker-js": "node scripts/check-worker-js.mjs",
-    "generate:runtime-types": "node scripts/generate-runtime-types.mjs",
+    "check:worker-js": "eslint \"src/dd_*.js\"",
+    "check:runtime-contract": "node scripts/check-runtime-contract.mjs",
     "browser:vite-examples": "pnpm --filter './examples/vite-react-router' --filter './examples/vite-react-router-rsc' browser",
     "smoke:vite-examples": "pnpm --workspace-concurrency=1 --filter './examples/vite-*' smoke",
     "typecheck:vite-examples": "pnpm --filter './examples/vite-*' typecheck",
     "check:js": "eslint packages/dd-vite/src scripts"
   },
   "devDependencies": {
-    "eslint": "^10.11.0",
-    "globals": "^17.13.0"
+    "ajv": "8.20.0",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0"
   }
 }

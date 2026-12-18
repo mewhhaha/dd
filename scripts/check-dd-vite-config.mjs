@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { createDdRuntime } from "../packages/dd-vite/src/runtime.js";
 import { ddVitePlugin } from "../packages/dd-vite/src/vite.js";
 import { shouldBypassViteRequest } from "../packages/dd-vite/src/vite/dev.js";
 
@@ -241,6 +242,7 @@ try {
       "generated module references must resolve to the original private bytes",
     );
   }
+  const workerArtifact = await readFile(join(root, "dist/config-check-worker/worker.js"), "utf8");
   if (process.env.DD_CLI_BIN) {
     const { stdout } = await runFile(process.env.DD_CLI_BIN, [
       "package-deploy-config", join(root, "dist/config-check-worker/dd.deploy.json"),
@@ -255,18 +257,15 @@ try {
     }
     assert(request.assets.every((asset) => !asset.path.includes("private/") && !asset.path.includes("server-modules/")));
 
-    const { stdout: precompiledStdout } = await runFile(process.env.DD_CLI_BIN, [
+    assert.equal(request.source, workerArtifact);
+    // Goose deploys source and private modules together. Both packaging
+    // modes must produce the complete request accepted by the server.
+    const { stdout: defaultStdout } = await runFile(process.env.DD_CLI_BIN, [
       "package-deploy-config", join(root, "dist/config-check-worker/dd.deploy.json"),
       "--allow-outside-config-root",
     ], { maxBuffer: 16 * 1024 * 1024 });
-    const precompiled = JSON.parse(precompiledStdout);
-    assert.equal(precompiled.source, "");
-    assert.equal(precompiled.server_modules.length, 1);
-    assert.equal(precompiled.server_modules[0].type, "PrecompiledWorker");
-    assert(precompiled.server_modules[0].content_base64.length > 0);
-    assert(precompiled.assets.every((asset) => !asset.path.includes("private/") && !asset.path.includes("server-modules/")));
+    assert.deepEqual(JSON.parse(defaultStdout), request);
   }
-  const workerArtifact = await readFile(join(root, "dist/config-check-worker/worker.js"), "utf8");
   assert(workerArtifact, "dd worker artifact should be emitted even when an unrelated ssr environment exists");
   assert(
     workerArtifact.includes("globalThis.process"),
@@ -302,6 +301,47 @@ try {
     }, "build");
     assert(inlineConfig.environments.partial_config_worker, "inline configs may omit the schema version");
   }
+  // Only the deployment worker needs the private dynamic chunk. The browser
+  // bundle must not contain either the module or its contents.
+  await writeFile(join(root, "src/lazy.ts"), 'export const message = "private-lazy-value";');
+  await writeFile(join(root, "src/graph.ts"), `
+    export default { async fetch() {
+      const { message } = await import("./lazy");
+      return new Response(message);
+    } };
+  `);
+  const scriptw = { ...partialConfig, entrypoint: "src/graph.ts", name: "scriptw" };
+  await buildApp({
+    root, configFile: false, logLevel: "silent",
+    build: { outDir: "scriptw-build", rollupOptions: { input: join(root, "src/client.ts") } },
+    plugins: [ddVitePlugin({ middleware: false, deploymentConfig: { input: scriptw } })],
+  });
+  const scriptwPath = join(root, "scriptw-build/scriptw/dd.deploy.json");
+  assert.deepEqual(JSON.parse(await readFile(scriptwPath, "utf8")).config, scriptw.config);
+  if (process.env.DD_CLI_BIN) {
+    const { stdout } = await runFile(process.env.DD_CLI_BIN, [
+      "package-deploy-config", scriptwPath, "--allow-outside-config-root",
+    ]);
+    const request = JSON.parse(stdout);
+    assert.equal(request.config.runtime, undefined);
+    assert.equal(request.server_modules.length, 1);
+    const [chunk] = request.server_modules;
+    assert.equal(chunk.type, "ESModule");
+    assert.match(chunk.path, /^server-modules\/lazy-.*\.js$/);
+    assert.match(Buffer.from(chunk.content_base64, "base64").toString(), /private-lazy-value/);
+    assert(!request.assets.some(asset => asset.path.includes("lazy-") ||
+      Buffer.from(asset.content_base64, "base64").toString().includes("private-lazy-value")));
+    const runtime = createDdRuntime();
+    try {
+      await runtime.deploy(request.name, request.source, request.config, request.server_modules);
+      const response = await runtime.fetch(request.name, "http://config.test/");
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), "private-lazy-value");
+    } finally {
+      await runtime.close();
+    }
+  }
+
   const invalidInputFile = join(root, "invalid-input.json");
   for (const [invalid, expectedError] of [
     [{ ...inputConfig, publik: true }, /unknown field publik/],

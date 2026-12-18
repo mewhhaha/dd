@@ -15,6 +15,38 @@
     }
   },
   {
+    "name": "Scriptw runtime",
+    "input": {
+      "runtime": "scriptw"
+    },
+    "expected": {
+      "runtime": "scriptw",
+      "egress_allow_hosts": [],
+      "public": false,
+      "cache": {
+        "enabled": false
+      },
+      "bindings": [],
+      "internal": {
+        "trace": null
+      }
+    }
+  },
+  {
+    "name": "unknown runtime",
+    "input": {
+      "runtime": "unknown"
+    },
+    "reject": true
+  },
+  {
+    "name": "null runtime",
+    "input": {
+      "runtime": null
+    },
+    "reject": true
+  },
+  {
     "name": "static service and egress",
     "input": {
       "public": true,
@@ -200,7 +232,8 @@
         ],
         "egress_allow_hosts": [
           "api.example.com"
-        ]
+        ],
+        "runtime": "scriptw"
       }
     },
     "expected": {
@@ -219,7 +252,8 @@
       ],
       "internal": {
         "trace": null
-      }
+      },
+      "runtime": "scriptw"
     }
   },
   {

@@ -8,7 +8,7 @@ environment for the RSC dev proxy, and the worker imports
 `virtual:dd-react-router-rsc-server` instead of a generated local build helper.
 
 The worker binds `EXAMPLE_MEMORY` and passes it through React Router's request
-context. The project route loader increments an transactional request counter with
+context. The project route loader increments a transactional request counter with
 `memory.atomic(...)`, the RSC route server component renders the count from
 `loaderData`, and app responses mirror it in `x-memory-count`. The smoke test
 requires both values to advance together.
@@ -34,3 +34,15 @@ dist/vite-react-router-rsc/dd.deploy.json
 dist/react-router-rsc/client/
 dist/dd.workers.json
 ```
+
+### Compile the worker with Scriptw
+
+Run these commands from the repository root with a local dd server running.
+
+```sh
+pnpm --filter dd-vite-react-router-rsc-example build
+./out/dd deploy-config examples/vite-react-router-rsc/dist/vite-react-router-rsc/dd.deploy.json
+```
+
+The generated config sends the worker and its private `server-modules/` chunks
+to Scriptw at deployment. Browser assets stay in the client directory.

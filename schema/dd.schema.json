@@ -97,6 +97,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "runtime": { "const": "scriptw" },
         "egress_allow_hosts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
         "public": { "type": "boolean" },
         "cache": { "$ref": "#/$defs/cache_config" },

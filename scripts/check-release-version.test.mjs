@@ -5,11 +5,13 @@ import { join } from "node:path";
 import test from "node:test";
 import { checkReleaseVersion } from "./check-release-version.mjs";
 
-test("release versions require matching tags, Rust and every public npm package", async () => {
+test("release versions require matching tags, dd and every public npm package", async () => {
   const root = await mkdtemp(join(tmpdir(), "dd-release-version-"));
   try {
     await mkdir(join(root, "packages", "runtime"), { recursive: true });
-    await writeFile(join(root, "Cargo.toml"), '[workspace.package]\nversion = "0.1.0"\n[dependencies]\n');
+    await mkdir(join(root, "packages", "dd-runtime"));
+    await writeFile(join(root, "packages", "dd-runtime", "package.json"),
+      JSON.stringify({ name: "@mewhhaha/dd", version: "0.1.0" }));
     const manifest = join(root, "packages", "runtime", "package.json");
     await writeFile(manifest, JSON.stringify({ name: "dd-runtime", version: "0.1.0" }));
     assert.equal(await checkReleaseVersion(root, "v0.1.0"), "0.1.0");

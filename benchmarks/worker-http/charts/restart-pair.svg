@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="616" viewBox="0 0 880 616" role="img" aria-labelledby="title description">
+<title id="title">dd launch to first response (ms)</title>
+<desc id="description">Lower is better. Each pair shows First above Reopen.</desc>
+<rect width="100%" height="100%" rx="14" fill="#F7F9FD"/>
+<g font-family="Arial, Helvetica, sans-serif" fill="#14233D">
+<text x="24" y="37" text-anchor="start" font-size="23" font-weight="700">dd launch to first response (ms)</text>
+<rect x="646" y="22" width="16" height="16" rx="4" fill="#FF663D"/>
+<text x="670" y="36" text-anchor="start" font-size="17" font-weight="700">First</text>
+<rect x="748" y="22" width="16" height="16" rx="4" fill="#176BFF"/>
+<text x="772" y="36" text-anchor="start" font-size="17" font-weight="700">Reopen</text>
+<text x="206" y="69" text-anchor="middle" font-size="14" font-weight="400">0</text>
+<path d="M206 78V600" stroke="#D8E1EF"/>
+<text x="322" y="69" text-anchor="middle" font-size="14" font-weight="400">50</text>
+<path d="M322 78V600" stroke="#D8E1EF"/>
+<text x="438" y="69" text-anchor="middle" font-size="14" font-weight="400">100</text>
+<path d="M438 78V600" stroke="#D8E1EF"/>
+<text x="554" y="69" text-anchor="middle" font-size="14" font-weight="400">150</text>
+<path d="M554 78V600" stroke="#D8E1EF"/>
+<text x="670" y="69" text-anchor="middle" font-size="14" font-weight="400">200</text>
+<path d="M670 78V600" stroke="#D8E1EF"/>
+<text x="786" y="69" text-anchor="middle" font-size="14" font-weight="400">250</text>
+<path d="M786 78V600" stroke="#D8E1EF"/>
+<text x="24" y="110" text-anchor="start" font-size="16" font-weight="600">URL routing</text>
+<rect x="206" y="87" width="84.83" height="15" rx="4" fill="#FF663D"/>
+<text x="300" y="100" text-anchor="start" font-size="16" font-weight="700">37</text>
+<rect x="206" y="107" width="85.88" height="15" rx="4" fill="#176BFF"/>
+<text x="301" y="120" text-anchor="start" font-size="16" font-weight="700">37</text>
+<text x="24" y="168" text-anchor="start" font-size="16" font-weight="600">JSON filter</text>
+<rect x="206" y="145" width="88.95" height="15" rx="4" fill="#FF663D"/>
+<text x="304" y="158" text-anchor="start" font-size="16" font-weight="700">38</text>
+<rect x="206" y="165" width="85.89" height="15" rx="4" fill="#176BFF"/>
+<text x="301" y="178" text-anchor="start" font-size="16" font-weight="700">37</text>
+<text x="24" y="226" text-anchor="start" font-size="16" font-weight="600">Hot KV read</text>
+<rect x="206" y="203" width="88.63" height="15" rx="4" fill="#FF663D"/>
+<text x="304" y="216" text-anchor="start" font-size="16" font-weight="700">38</text>
+<rect x="206" y="223" width="89.72" height="15" rx="4" fill="#176BFF"/>
+<text x="305" y="236" text-anchor="start" font-size="16" font-weight="700">39</text>
+<text x="24" y="284" text-anchor="start" font-size="16" font-weight="600">Durable counter</text>
+<rect x="206" y="261" width="94.93" height="15" rx="4" fill="#FF663D"/>
+<text x="310" y="274" text-anchor="start" font-size="16" font-weight="700">41</text>
+<rect x="206" y="281" width="99.37" height="15" rx="4" fill="#176BFF"/>
+<text x="314" y="294" text-anchor="start" font-size="16" font-weight="700">43</text>
+<text x="24" y="342" text-anchor="start" font-size="16" font-weight="600">Hono cart</text>
+<rect x="206" y="319" width="311.94" height="15" rx="4" fill="#FF663D"/>
+<text x="527" y="332" text-anchor="start" font-size="16" font-weight="700">134</text>
+<rect x="206" y="339" width="130.2" height="15" rx="4" fill="#176BFF"/>
+<text x="345" y="352" text-anchor="start" font-size="16" font-weight="700">56</text>
+<text x="24" y="400" text-anchor="start" font-size="16" font-weight="600">Solid 2.0 SSR</text>
+<rect x="206" y="377" width="340.21" height="15" rx="4" fill="#FF663D"/>
+<text x="555" y="390" text-anchor="start" font-size="16" font-weight="700">147</text>
+<rect x="206" y="397" width="146.46" height="15" rx="4" fill="#176BFF"/>
+<text x="361" y="410" text-anchor="start" font-size="16" font-weight="700">63</text>
+<text x="24" y="458" text-anchor="start" font-size="16" font-weight="600">React Router</text>
+<rect x="206" y="435" width="464.19" height="15" rx="4" fill="#FF663D"/>
+<text x="679" y="448" text-anchor="start" font-size="16" font-weight="700">200</text>
+<rect x="206" y="455" width="256.46" height="15" rx="4" fill="#176BFF"/>
+<text x="471" y="468" text-anchor="start" font-size="16" font-weight="700">111</text>
+<text x="24" y="516" text-anchor="start" font-size="16" font-weight="600">RSC document</text>
+<rect x="206" y="493" width="473.38" height="15" rx="4" fill="#FF663D"/>
+<text x="688" y="506" text-anchor="start" font-size="16" font-weight="700">204</text>
+<rect x="206" y="513" width="273.13" height="15" rx="4" fill="#176BFF"/>
+<text x="488" y="526" text-anchor="start" font-size="16" font-weight="700">118</text>
+<text x="24" y="574" text-anchor="start" font-size="16" font-weight="600">RSC Flight payload</text>
+<rect x="206" y="551" width="459.03" height="15" rx="4" fill="#FF663D"/>
+<text x="674" y="564" text-anchor="start" font-size="16" font-weight="700">198</text>
+<rect x="206" y="571" width="256.13" height="15" rx="4" fill="#176BFF"/>
+<text x="471" y="584" text-anchor="start" font-size="16" font-weight="700">110</text>
+</g></svg>

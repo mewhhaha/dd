@@ -9,3 +9,7 @@ target
 store
 **/tmp
 **/.tmp
+out
+toolchain
+data
+.jactor-remote

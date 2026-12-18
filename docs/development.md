@@ -4,12 +4,17 @@ Contributor-focused notes moved here so the root README can stay product- and us
 
 ## Prerequisites
 
-- Rust 1.99 (selected by `rust-toolchain.toml`)
+- [Native toolchain and libraries](../README.md#quickstart) for `./build.sh`
 - Node.js 24 or newer and the pnpm version declared in `package.json`
+
+Run `pnpm install --frozen-lockfile` and `./build.sh cli dev` before
+`pnpm check:runtime-contract`. This checks the schema and shared config
+fixtures against native packaging, Vite generation and stdio responses.
+Use `DD_CLI_BIN="$PWD/out/dd" pnpm check:dd-vite-config` for the full bundle test.
 
 ## Local run
 
-`cargo run -p dd_server` defaults to:
+`./out/dd_server` defaults to:
 
 - public listener: `http://127.0.0.1:8080`
 - private listener: `http://127.0.0.1:8081`
@@ -19,7 +24,8 @@ Private control plane bearer auth is required by default:
 
 ```bash
 export DD_PRIVATE_TOKEN=dev-token
-cargo run -p dd_server
+./build.sh server cli
+./out/dd_server
 ```
 
 CLI default server is `http://127.0.0.1:8081`. To override it, pass `--server`,
@@ -35,100 +41,219 @@ export DD_SERVER=http://127.0.0.1:8081
   "schema_version": 1,
   "name": "my-worker",
   "entrypoint": "src/worker.ts",
-  "base_url": "https://your-dd-app.fly.dev",
+  "base_url": "https://dd.example.com",
   "config": { "public": true }
 }
 ```
 
-Set `DD_RUNTIME_PREWARM_WORKERS=worker-a,worker-b` on the server to start one
-serving isolate before publishing each selected deployment. Startup uses the
-regular isolate budget. Deployments use lazy startup when the budget is full.
-The isolate follows the normal idle retirement policy after publication.
-
-Server precedence is `--server`, `DD_SERVER`, config `base_url`, then the local
-default. `base_url` is not secret; deploy tokens should live in env vars or the
-OS credential store:
+The CLI selects the server from `--server`, then `DD_SERVER`, then `base_url`
+in the current directory's `dd.json`, then the local default. Each saved
+login belongs to one server URL. Surrounding whitespace and trailing slashes
+are ignored. The scheme, port and base path are part of the URL.
 
 ```bash
-cargo run -p cli -- auth login
-cargo run -p cli -- auth status
-cargo run -p cli -- auth logout
+./out/dd auth login --token "$DEPLOY_TOKEN"
+./out/dd auth status
+./out/dd auth logout
 ```
+
+The CLI saves each login in a separate plaintext file under `~/.config/dd/`.
+Logout removes only the selected server's login. If you used the old
+`auth.json`, log in again for each server. DD ignores that file because it
+doesn't identify a server.
+
+`DD_TOKEN`, `DD_PRIVATE_TOKEN` and `PRIVATE_BEARER_TOKEN` override saved
+logins in that order. They apply to any selected server, including for
+`auth status`. Unset them when switching between saved logins.
 
 Runtime fields at the top level of `dd.json` replace the corresponding nested
 `config` fields in both CLI packaging and Vite. For example, top-level
 `bindings: []` clears nested bindings. An explicit Vite plugin `config` replaces
 the resolved project runtime configuration.
 
-Runtime response declarations are generated from the serialized Rust structs.
-After changing those structs, run `pnpm generate:runtime-types`; `just check-js`
-verifies that the checked-in declarations match.
+Scriptw compiles every JavaScript worker and its private modules to Wasm at deployment. Browser assets remain ordinary files.
 
-JavaScript workers run on `scriptw` and `wtime-aot-host` through
-`crates/dd_v8`. The worker platform bindings live in `crates/runtime/js/web`.
-Their Rust operations live in `crates/runtime/src/web`. The guest keeps JS
-object identity, callbacks and promises. Rust handles the URL parser,
-character encodings, multipart framing, backing bytes and cryptography.
+## Build targets and tests
 
-`crates/runtime/src/web/scripts.rs` lists the bindings used both to compile
-the startup snapshot and to load individual scripts. The specifier is
-`ext:` followed by the path under `crates/runtime/js`, for example
-`ext:web/streams.js`. The execute-worker units run together as
-`ext:execute_worker`.
+Run `just update-compilers` with the GitHub CLI installed to refresh the verified revisions from Scriptw and wtime on `main` and the latest stable wtime-aot bootstrap binary, then run the test suites. Use `python3 scripts/update-compilers.py --check` to check for drift. Scheduled CI builds try the newest revisions daily. Regular builds use the recorded revisions and SHA-256 digests in `build.sh`. Commit the updated pins and notices after validating any adapter changes.
 
-Optional tracing env:
+`./build.sh` downloads pinned tools. It emits C for the threaded programs, compiles independent units in parallel, and reuses unchanged objects under `out/native/` in separate fast and optimized directories. The resulting binaries run directly. Run a normal build after using `DD_FAST=1` to restore optimization.
 
-```bash
-export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
-export DD_OTEL_COLLECTOR_VERIFIED=true
+```sh
+./build.sh server      # rebuild only dd_server
+DD_FAST=1 ./build.sh server  # quick build without C optimization
+./build.sh dev         # rebuild only dd_dev_runtime
+./build.sh cli         # rebuild only dd CLI
+./build.sh test        # rebuild standalone zero-libc out/dd_test
+./build.sh storage-bench  # build the storage probe
+
+./out/dd_test                                                # standalone Goose unit tests
+./out/dd_storage_bench                                       # storage checks and timings
+python3 tests/e2e.py                                         # 10-suite server + CLI E2E tests
+python3 scripts/verify-durable-state.py --server out/dd_server # 5-gen SIGKILL crash recovery
+node scripts/check-dd-dev-transport.mjs                      # dd-vite dev runtime + streaming + WS + chat
 ```
 
-Set `RUST_LOG=info` to include `http.invoke` span context in local logs.
-Default local logging emits the request events without that context. A
-verified exporter receives invocation spans when the log filter enables them.
+The server embeds the decoder, validator and interpreter from the [pinned wtime revision](../NOTICE). Linux x86-64 builds also include its native guest library. Use `DD_BUILD_NATIVE_GUEST=0 ./build.sh server` to omit the library.
 
-## Distribution Builds
+On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, which builds `out/dd_test`. Other hosts use the release compiler directly. Run `./build.sh test-bootstrap && ./out/dd_test_bootstrap` to check the release compiler separately.
 
-Shipped server artifacts use the `dist` Cargo profile rather than the ordinary
-developer release profile. Default and Fly production builds include WebSocket
-and OTEL support. The lean server disables optional server features.
-TLS terminates at the deployment edge.
+### Experimental Goose providers
 
-```bash
-just server-full
-just server-lean
+These Linux x86-64 targets use private sibling repositories. The default paths are `../goose-codecs`, `../goose-https`, `../goose-linux` and `../goose-sqlite`. To use different checkouts set `GOOSE_CODECS`, `GOOSE_HTTPS`, `GOOSE_LINUX` and `GOOSE_SQLITE`. For the standalone server, each checkout must contain the commit in [providers.json](../experiments/standalone/providers.json). Other experimental targets have their own pins. Normal native builds and public unit tests need no private checkouts.
+
+[CI](../.github/workflows/ci.yml) runs the direct Wasm unit suite with both compilers alongside the native reference job on every pull request. On main, the standalone server matrix also runs `./build.sh test-goose-server` at `-O0` and `-O2` when the repository has a `GOOSE_PROVIDERS_TOKEN` Actions secret. Give it read-only contents access to just the four provider repositories. The workflow supplies it only to the provider checkout steps and disables credential persistence. Without it the unit job reports a warning and the server matrix is skipped. After provisioning access, run CI manually on main to verify both profiles.
+
+#### Standalone Goose server
+
+See the [Goose parity plan](goose-parity.md) for measured differences and the checks required to switch the default build and CI.
+
+On Linux x86-64, use all four provider checkouts above, Python 3.12+ with SQLite, Git, curl, tar, patch, strace and the OpenSSL command line. The build downloads pinned sources and bootstrap tools. Those tools still need glibc. The linked server runs without a dynamic loader or the C adapters in `host/native`.
+
+```sh
+./build.sh server-goose             # build the server
+./build.sh test-goose-server        # build and exercise it over loopback
+GOOSE_OPT=-O0 ./build.sh test-goose-server  # faster compiler profile
+./build.sh cli
+python3 -B tests/e2e.py --standalone  # same suite and CLI as native DD
 ```
 
-Those commands write stable artifacts at `target/dist/dd_server-full` and
-`target/dist/dd_server-lean`. To only run Cargo directly:
+See the [E2E comparison](goose-parity.md#current-e2e-result) for deployment and worker reuse results. The standalone server checks exercise HTTP and HTTPS independently.
 
-```bash
-cargo build --locked --profile dist -p dd_server --no-default-features --features websocket,otel
-cargo build --locked --profile dist -p dd_server --no-default-features
+The build produces `out/dd_server_goose.wasm` and `out/dd_server_goose`. Run the latter, a static executable built from the memory64 module by the wtime AOT toolchain. The module uses Linux-specific host imports. A generic WASI runtime cannot run it. The build checks the SQLite ABI, traces compiler inputs and inspects the ELF headers. The test publishes its outputs only after the HTTP checks pass.
+
+**Use a fresh disposable directory and trusted test workers only.** Goose SQLite implements a bounded subset of dd's queries and storage format. Keep live databases away from this build. The regular server and release packages still use native adapters.
+
+```sh
+server="$PWD/out/dd_server_goose"
+root="$(mktemp -d)"
+export DD_PRIVATE_TOKEN="$(openssl rand -hex 24)"
+(
+  cd "$root" || exit 1
+  exec "$server" --allow-files . --allow-env DD_PRIVATE_TOKEN -- --data-dir= \
+    --public-base-domain example.com --bind-public-addr 127.0.0.1:8080 \
+    --bind-private-addr 127.0.0.1:8081
+)
 ```
 
-Generate reproducible size reports for both server variants with:
+Each listener accepts one loopback address. For IPv6 use `--bind-public-addr '[::1]:8080' --bind-private-addr '[::1]:8081'`. You can choose IPv4 and IPv6 independently. Use the private API on port 8081 for authenticated deployment. Send worker requests to port 8080 with `Host: <worker>.example.com`. Stop with Ctrl+C. Reuse the same directory to test restart. The directory holds databases and executable worker artifacts. Keep it private to the server user. The cache checks ownership, permissions, build identity and checksums before loading an image.
 
-```bash
-just size-report-all
+A private deployment or rollback waits up to two seconds for active requests to drain. Scriptw compiles cold deployments in a separate process. DD then gives all running fetch executors a further two seconds to acknowledge the compiled image before publishing the route. An unsuccessful transfer returns HTTP 503 and leaves the previous route active. Only a failed executor loses its warm instances. DD replaces it on demand.
+
+The server caches up to eight compiled templates. A warm instance can serve requests after its template leaves the cache. If both are gone and another request is active, DD returns HTTP 503. Retry after the active request finishes.
+
+By default the standalone server has no cumulative byte limit for writing deployment objects and Scriptw images. Individual objects are limited to 64 MiB and images to 128 MiB. To cap these writes for the lifetime of the process, pass `--output-limit BYTES` before `--`. An image that exceeds the remaining budget can still run from memory. If the server cannot save a required deployment object, it returns HTTP 503 and keeps the previous route active. Restarting resets the counter. This setting also affects wtime file reads and directory listings. It does not bound SQLite growth or total disk use.
+
+The test needs both IPv4 and IPv6 loopback. It covers replacement during an HTTPS request, rollback, persistence across restart, cache corruption and eviction, text and binary KV, Memory transactions, stock SQLite integrity, gzip, SHA-256, HMAC, HKDF, PBKDF2 and AES-GCM. It also tests a 1 MiB source with public assets and private modules, damaged deployment objects, DNS pins, blocked internal addresses, hostname checks and CA rotation.
+
+With `--cache`, DD stores eligible responses in `cache.db` before applying HTTP compression. A matching GET or HEAD returns `x-dd-cache: HIT`. Requests with cookies or authorization bypass the shared cache. The SQLite provider accepts up to 512 KiB per response body, subject to the server’s separate limits on encoded calls, headers and keys. A new deployment gets its own cache namespace.
+
+The standalone Memory writer supports split state tables and primary indexes on SQLite shards of up to 128 pages. Encoded state values may span pages up to 12,288 bytes per value, including serialization overhead. The metadata, command receipt and outbox tables still have single-leaf limits. A multi-page transaction in the durability suite writes 33 items including a 5,000-byte string and verifies recovery with stock SQLite.
+
+The standalone provider recognizes a narrow form of trigger installed by SQLite on a complete shard. Its definition must fit on the schema page.
+
+```sql
+CREATE TRIGGER reject_effect BEFORE INSERT ON memory_outbox
+WHEN NEW.kind = 'reject' BEGIN SELECT RAISE(ABORT, 'blocked'); END;
 ```
 
-Reports are written to `target/size-report/<git-sha>/<profile>/<variant>/` and
-include exact unstripped/stripped bytes, section sizes, dependency trees, and
-optional `cargo bloat`/`bloaty` output when those tools are installed.
+The name, kind and message can vary. DD compares the kind byte for byte. A match fails the insert and DD rolls back the Memory command, including any earlier effects. In a group, successful sibling commands can still commit. Other trigger forms remain unsupported and prevent opening the shard.
 
-For a tagged release, the tag, Cargo workspace version, and every publishable
-npm package must agree. Check before tagging with
-`node scripts/check-release-version.mjs v0.1.0` (substitute the release version).
-The release workflow creates a missing GitHub Release, restores executable
-permissions lost during artifact transfer, and extracts and smoke-tests the
-Linux downloads before upload. npm publishing follows successful GitHub upload.
+The durability checks kill the server process group with `SIGKILL` after acknowledged writes. Across restarts they verify active deployments, KV deletes and rewrites, increasing versions, concurrent Memory updates and idempotent command replay. Stock SQLite independently checks database copies without the shared-memory index. Other copies simulate torn KV and Memory commits and a bad checksum in a complete WAL frame. DD discards an incomplete append, refuses a corrupt shard and keeps unrelated shards available. These tests cover process crashes and simulated file damage. Physical power loss remains untested.
+
+##### Deployment size and backups
+
+`POST /v1/deploy` uses DD's 64 MiB request body budget, including JSON, Base64 assets and private modules. There is no separate 12 KiB source cap. The compiler still enforces its code and artifact limits. Other HTTP requests and encoded Scriptw calls remain bounded to 512 KiB. Outbound messages allow 60,000 bytes including framing. Crypto inputs are bounded to 64 KiB. AES-GCM requires a 12-byte IV and accepts tags of 4, 8 or 12–16 bytes.
+
+Large source, configuration, asset, module and header fields live in `dd-object-v1-*` files. DD syncs them before the SQLite transaction publishes a deployment. Readback, restart and rollback check the SHA-256 digest. Missing or damaged files prevent activation. **Keep the objects with the databases**, including when restoring a backup. Stop the experimental server before copying its directory. The `scriptw-*` files are rebuildable. Deployment objects are retained for history and have no automatic garbage collection. Older binaries cannot restore deployments that reference objects.
+
+##### Outbound HTTPS
+
+Outbound HTTPS is disabled when no HTTPS options are supplied. To enable it with the host's public CA bundle and resolver settings, run the following from the repository root with the server stopped. Use the same private directory and token as above.
+
+```sh
+./scripts/prepare-goose-https.sh "$root"
+(
+  cd "$root" || exit 1
+  exec "$server" --allow-files . --allow-env DD_PRIVATE_TOKEN -- --data-dir= \
+    --public-base-domain example.com --bind-public-addr 127.0.0.1:8080 \
+    --bind-private-addr 127.0.0.1:8081 \
+    --https-ca-file https-ca.pem --https-resolv-conf https-resolv.conf
+)
+```
+
+The optional setup script copies a PEM bundle and `/etc/resolv.conf` into the private directory. Set `DD_HTTPS_CA_FILE` or `DD_HTTPS_RESOLV_CONF` to select different input files. This is a snapshot of the exported PEM certificates, independent of OS-specific trust policies. The server requires regular files and rejects invalid settings at startup. Rerun the script after system updates. It replaces each file atomically. New exchanges reread the CA bundle and fail closed on invalid updates. Restart to pick up resolver or route changes.
+
+- Give each worker an explicit `egress_allow_hosts` list, for example `["api.example.com:443"]`. DD checks the list before DNS and verifies TLS against the requested hostname. Both request handlers and WebSocket wake handlers use the same policy.
+- Scriptw follows redirects by default. DD checks each destination again, including changes in scheme, hostname or port. Use `redirect: "manual"` to return the redirect response or `redirect: "error"` to reject it.
+- Use a trusted IPv4 or IPv6 resolver that accepts [DNS over TCP](https://www.rfc-editor.org/rfc/rfc7766.html). DD uses up to three nameservers and looks up absolute names without search suffixes. Use `nameserver ::1` for the default port or `nameserver [::1]:5353` for a custom port.
+- Use DNS names in HTTPS URLs. DD tries [AAAA records](https://www.rfc-editor.org/rfc/rfc3596.html) first, allowing up to 2.5 seconds and at most half the remaining request time for IPv6 resolution and connection. If no eligible IPv6 address connects, DD tries A records. Fallback ends before TLS starts so a failed exchange cannot replay a request.
+- Automatic routing excludes private, loopback, link-local and other special-use ranges for [IPv4](https://www.iana.org/assignments/iana-ipv4-special-registry/iana-ipv4-special-registry.xhtml) and [IPv6](https://www.iana.org/assignments/iana-ipv6-special-registry/iana-ipv6-special-registry.xhtml), plus the [Azure platform address](https://learn.microsoft.com/en-us/azure/virtual-network/what-is-ip-address-168-63-129-16). Keep network-level egress rules in place.
+- For an operator-approved destination, add `--https-routes FILE`. Each line contains an exact `hostname:port` and an IPv4 or unbracketed IPv6 address. For example, `api.example.com:443 =fd00::8` requires that exact AAAA answer. A pin never falls back to another address. Omit the equals sign for a static route without DNS. Scoped addresses and IPv4-mapped IPv6 addresses are unsupported. These mappings explicitly allow private destinations. Omit `--https-resolv-conf` to restrict the server to static routes. A route never bypasses the worker's allowlist or certificate verification.
+- To migrate from the previous preview, supply the existing route file explicitly and convert a DER root with `openssl x509 -inform DER -in https-root.der -out https-ca.pem`. DD no longer discovers either file implicitly.
+
+##### Outbound HTTP
+
+Cleartext HTTP is disabled by default. To reach a trusted test origin, put its exact authority and address in a separate file inside the server directory. Include the port even for port 80. For example, to allow a local service on port 9000 through three different URLs, run the following.
+
+```sh
+cat > "$root/http.routes" <<'EOF'
+127.0.0.1:9000 127.0.0.1
+[::1]:9000 ::1
+fixture.test:9000 127.0.0.1
+EOF
+```
+
+Add `--http-routes http.routes` after `--` in the server command and grant the worker only the authorities it needs in `egress_allow_hosts`, such as `["127.0.0.1:9000"]`. Restart after changing routes. The server checks both permissions on each redirect, including requests from WebSocket handlers. HTTP uses static addresses only. An IP literal must match the address on its line. DNS pins with `=`, scoped addresses and IPv4-mapped IPv6 addresses are rejected.
+
+HTTP needs no CA bundle. It provides no encryption or peer authentication. HTTPS settings never grant HTTP access and failed TLS verification never triggers a cleartext retry. Both transports support GET, HEAD and POST. The HTTP client also accepts HTTP/1.0 responses and bodies delimited by a clean connection close.
+
+These options apply to worker fetches. Both server listeners still use loopback HTTP. See [runtime settings](runtime.md) for inbound TLS termination.
+
+#### Response compression
+
+```sh
+./build.sh server cli server-codecs
+python3 -B tests/e2e.py --server "$PWD/out/dd_server_codecs"
+python3 -B benchmarks/worker-http/compare-codecs.py --requests 50
+```
+
+`out/dd_server_codecs` runs the current server with Goose encoders for gzip, deflate, Brotli and Zstandard. Two encoder threads own separate histories. Each fetch slot always returns to the same thread, and the next stream resets the previous state even after a disconnect. The build omits `host/native/encoding.c` and its direct codec dependencies. Other dependencies, including libcurl, may still load those libraries. The server still builds through Goose’s C backend.
+
+The [paired measurements](../benchmarks/worker-http/README.md#optional-goose-compression) explain why the regular server keeps native compression. The alternate binary is for local evaluation. The private dependency and its release checks are separate from dd distribution builds.
+
+#### HTTPS
+
+`./build.sh test-https` compiles dd’s header helpers with Goose TLS and the copy of goose-codecs pinned by goose-https. It needs Python 3, Git, patch, tar and the OpenSSL command line. A local Python TLS peer checks an HTTP/1.1 POST, repeated headers, four response codings, malformed and oversized results, redirects, truncation and certificate failures. The fixture uses a socket pair and a temporary certificate authority. Production transfers still use libcurl for DNS, connection pooling, trust and cancellation.
+
+For the upstream loopback and connection reuse tests, run `sh scripts/toolchain.sh` in the goose-https checkout. Put its `build/tools/goose-to-wasm-v2026.6-5-linux-x64/bin` and `build/tools` first on `PATH`. Run `python3 -B tests/dd/compare.py --profile release` and `python3 -B tests/dd/serial.py --profile release` there. Those tests use the provider’s pinned dd snapshot, libcurl 8.14.1 and the Debian 13 CA fixture.
+
+#### Static Scriptw worker
+
+Run `./build.sh test-goose-worker` on Linux x86-64 with the goose-linux checkout and strace. Set `GOOSE_OPT=-O0` for the fast profile. The default is `-O2`. This target uses the current dd compiler, HTTP parser, Scriptw fetch queues and guest driver. Goose Linux stages these in a temporary tree and supplies the listener, process workers and static linker. The build checks the compiler trace and ELF headers before running HTTP requests.
+
+The target saves `out/dd_worker_preview.wasm` and the linked executable `out/dd_worker_preview`. Run the executable to print a loopback address, then send a GET or POST to that address. The embedded worker echoes the method, path and body. Each request starts with fresh globals. Stop it with SIGTERM or Ctrl+C.
+
+This preview compiles one fixed worker at startup. It tests a corrupt image checksum, request isolation, rejected outbound fetch, subsequent recovery and clean shutdown. It has no deployment API, disk cache, storage or outbound service. Use the standalone Goose server above to test those services together.
+
+#### Linux host and SQLite
+
+`./build.sh test-goose-host` needs all four repositories, Python 3.11+, Git, curl, tar, patch, binutils, wabt, strace, dpkg-deb, OpenSSL and the provider’s fixture versions of Node (24.22.3 with OpenSSL 3.5.9), Brotli (1.1.0) and Zstandard (1.5.7). It downloads additional pinned build tools and SQLite reference packages. All database work uses disposable fixtures. Never point the experimental pager at live data.
+
+The command performs two separate checks.
+
+1. Compile the current server with Goose compression, the Linux socket, polling, signal and completion adapters, and 22 Goose SQLite bindings. Inspect the imports in `out/dd_host_preview.wasm`. This target stops at import inspection for the current server. The standalone Goose server target completes the link and executes it.
+2. Build and execute the Linux provider’s **older dd fixture** at `ca6dff2` as a static ELF with all four providers. It exercises authenticated deployment, gzip, KV and Memory recovery, rollback, restart and stock SQLite integrity. Its 12,288-byte deployment limit, fixture-specific network permissions and bounded SQLite implementation preclude using it as a production server.
+
+## Distribution builds
+
+Run `./build.sh all` for the server, CLI, development runtime and standalone tests. The release workflow packages the native binaries and smoke-tests a deployment in a temporary directory. To build a container image, run `docker build -f deploy/Dockerfile -t dd-server .` from the repository root.
 
 ## Vite and Vitest worker development
 
 The repo includes a native dev runtime and a source-only Vite package:
 
-- [crates/api/src/bin/dd_dev_runtime.rs](../crates/api/src/bin/dd_dev_runtime.rs)
+- [src/dd_dev_runtime.goose](../src/dd_dev_runtime.goose)
 - [packages/dd-vite](../packages/dd-vite)
 - [packages/dd-runtime](../packages/dd-runtime)
 
@@ -141,9 +266,7 @@ bodies in both directions; disconnects cancel the native invocation.
 platform-specific optional dependencies such as `@mewhhaha/dd-linux-x64`,
 `@mewhhaha/dd-linux-arm64`, `@mewhhaha/dd-darwin-arm64`, and
 `@mewhhaha/dd-win32-x64`, so package managers install only the runtime binary for
-the current `os` and `cpu`. In this source checkout, the JS client still falls
-back to `cargo run -p dd_server --no-default-features --features websocket --bin dd_dev_runtime` when no packaged binary is
-installed.
+the current `os` and `cpu`. In a source checkout, run `./build.sh dev` to build `out/dd_dev_runtime` for the JS client.
 
 Vitest example:
 
@@ -215,8 +338,7 @@ up the dd-backed `rsc` environment and runnable `ssr` child environment expected
 by `@vitejs/plugin-rsc`.
 
 The plugin uses Vite's Environment API and lets frameworks merge their SSR
-environments. A development module runner loads Vite-transformed modules inside
-the native isolate and invalidates them on hot updates.
+environments. On a hot update the plugin bundles the changed worker and redeploys it to the native runtime.
 
 During `vite build`, the plugin also writes a deployment config into Vite's
 output directory:
@@ -247,6 +369,13 @@ config keys are rejected against `schema/dd.schema.json`. The plugin
 also writes `_headers` in the client output directory with an immutable cache policy for Vite's
 fingerprinted build assets, such as `/assets/*`.
 
+The plugin writes the entry, private JavaScript chunks and a manifest. Deploy
+the generated `dd.deploy.json` with `dd deploy-config` so dd receives all three.
+Scriptw compiles the worker at deployment. The browser continues to receive
+JavaScript from the client directory for hydration, navigation and prefetching.
+
+## Private server modules
+
 Server-only module assets can be listed in `server_modules`. These files are
 uploaded with the worker, are not served as public static assets, and can be
 imported from the worker module graph:
@@ -266,6 +395,12 @@ File paths are relative to the source config directory. Vite stages the private
 files into `dist/<entry-worker>/server-modules/` and rewrites the generated
 config, so the worker output can be moved without retaining the source tree.
 
+Scriptw accepts `ESModule`, `Json`, `Text` and `Data`. Resolve modules with relative specifiers such as
+`await import("./lib/report.js")`. A dynamically selected module must be in the
+manifest. Scriptw compiles its initializer at deployment and runs it once per
+instance on first import. Static dependencies of the worker entry cannot use
+top-level await. A changed module causes the server to rebuild the linked image.
+
 Use import attributes for JSON, text, and bytes modules, for example
 `import config from "./data/config.json" with { type: "json" }`. `CompiledWasm`
 imports default-export a `WebAssembly.Module`.
@@ -282,10 +417,9 @@ dd({
 Package or deploy the generated config with:
 
 ```bash
-cargo run -p cli -- package-deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
-cargo run -p cli -- deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
-cargo run -p cli -- deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root --temporary
-just fly-worker-deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd package-deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root --temporary
 ```
 
 The generated config points at sibling client assets, so the CLI requires the
@@ -300,7 +434,7 @@ For CI, mint a scoped token once through the private control plane, then
 deploy through the public endpoint:
 
 ```bash
-cargo run -p cli -- --server http://127.0.0.1:18081 mint-token \
+./out/dd --server http://127.0.0.1:8081 mint-token \
   --name my-worker-ci \
   --worker my-worker \
   --public \
@@ -310,7 +444,7 @@ cargo run -p cli -- --server http://127.0.0.1:18081 mint-token \
   --max-asset-bytes 16777216
 
 export DD_TOKEN=dddt_...
-cargo run -p cli -- --server https://your-dd-app.fly.dev deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd --server https://dd.example.com deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
 The token capability set controls worker names, public/private deploys,
@@ -320,14 +454,14 @@ for listing, reading, and deleting the token. Omit expiry for a long-lived
 repository token. For local use, store the returned token with:
 
 ```bash
-cargo run -p cli -- --server https://your-dd-app.fly.dev auth login
-cargo run -p cli -- deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
+./out/dd --server https://dd.example.com auth login --token "$DEPLOY_TOKEN"
+./out/dd --server https://dd.example.com deploy-config dist/<entry-worker>/dd.deploy.json --allow-outside-config-root
 ```
 
 Revoke with:
 
 ```bash
-cargo run -p cli -- --server http://127.0.0.1:18081 delete-token my-worker-ci
+./out/dd --server http://127.0.0.1:8081 delete-token my-worker-ci
 ```
 
 Deployment history and deploy-token metadata live in the durable
@@ -335,99 +469,42 @@ Deployment history and deploy-token metadata live in the durable
 The private control plane exposes the matching lifecycle commands:
 
 ```bash
-cargo run -p cli -- list-deployments --worker my-worker
-cargo run -p cli -- inspect-deployment DEPLOYMENT_ID
-cargo run -p cli -- rollback my-worker DEPLOYMENT_ID
-cargo run -p cli -- undeploy my-worker
+./out/dd list-deployments --worker my-worker
+./out/dd inspect-deployment DEPLOYMENT_ID
+./out/dd rollback my-worker DEPLOYMENT_ID
+./out/dd undeploy my-worker
 ```
 
 On the first startup after upgrading, recognized `workers/*.json` and
 `tokens.json` stores are imported transactionally. Unknown formats stop startup
 instead of being skipped.
 
-`dd_dev_runtime` is explicitly a debug/dev surface. The JS client starts it with
-`--allow-code-generation` by default so worker code using `eval` or
-`new Function` can run during local test/dev. Do not expose this binary as a
-production control plane.
+`dd_dev_runtime` is for local development and testing. Keep it off production networks.
 
 For faster startup outside this source checkout, build the bridge once and point
 the JS client at it:
 
 ```bash
-cargo build -p dd_server --no-default-features --features websocket --bin dd_dev_runtime
-export DD_DEV_RUNTIME_BIN="$PWD/target/debug/dd_dev_runtime"
+./build.sh dev
+export DD_DEV_RUNTIME_BIN="$PWD/out/dd_dev_runtime"
 ```
 
-To produce the package runtime binary for the current host, use the size-oriented
-runtime profile:
+To produce the package runtime binary for the current host, run the package helper.
 
 ```bash
-just build-dd-runtime-package
+./scripts/build-dd-runtime-package.sh
 ```
 
 That writes the binary into the matching `packages/dd-runtime-*/bin` directory.
-The `dev-runtime` profile favors package size over peak execution performance.
 
-### Debugging workers
 
-The development runtime can serve Chrome DevTools for every worker isolate:
-breakpoints, stepping, scopes, the console with inspectable objects, and
-pausing a busy loop. Turn it on in the Vite plugin:
+### Development runtime options
 
-```js
-export default defineConfig({
-  plugins: [dd({ inspect: true })],
-});
-```
+The client starts `dd_dev_runtime --stdio`. A streaming upload is read on demand in this local process, so a stalled upload can delay other dev requests.
 
-`inspect: true` listens on `127.0.0.1:9229`; `inspect: "127.0.0.1:9339"` picks
-another address. The same option works on `createDdRuntime({ inspect: true })`,
-and the runtime itself takes `dd_dev_runtime --stdio --inspect[=[host:]port]`.
-Vite's log then shows where the debugger listens and, as each worker isolate
-starts, a `devtools://` URL that opens DevTools on it.
-
-To attach, open `chrome://inspect` in Chrome. Each isolate is listed as
-`<worker> (isolate <n>)`; click **inspect**. **Open dedicated DevTools for
-Node** keeps one window that reattaches by itself whenever a new isolate
-starts. For an address other than `127.0.0.1:9229`, add it under **Configure**
-first. Pasting a printed `devtools://` URL into the address bar works too. The
-endpoints are Chrome's usual ones: `/json/list` (one target per isolate, with a
-random WebSocket path), `/json/version`, and the WebSocket itself.
-
-While inspecting, the runtime keeps one isolate per worker running, so the
-isolate you attached to is the one that serves requests, and it drops the
-request wall-time, queue-wait and startup limits, so a request paused at a
-breakpoint waits for you instead of being terminated. A redeploy starts a new
-isolate, which is a new target; DevTools keeps breakpoints by script URL and
-sets them again when it reattaches. Inline workers appear as
-`file:///dd/worker.js`, module graphs under `dd-module://graph/...`; bundling
-with `sourcemap: "inline"` lets DevTools show the original sources.
-
-Console calls still print in the terminal. While a DevTools session is
-attached they also appear in DevTools at the worker's call site, with objects
-you can expand; calls from before you attached are not replayed.
-
-Top-level module code runs as soon as an isolate starts, before you can set a
-breakpoint. `dd_dev_runtime --inspect-wait` holds each isolate's worker
-evaluation until a debugger attaches and lets it run: DevTools does so right
-after setting its breakpoints, so breakpoints it remembers by URL hold in
-top-level code too. Stopping the runtime still ends a paused or waiting
-isolate; after a redeploy, a request paused in the old isolate finishes once
-you resume it.
-
-The inspector runs any code it is sent. It binds to loopback by default and
-refuses a host name that resolves anywhere else; listening beyond this machine
-takes an explicit IP address (`--inspect=0.0.0.0:9229`) and prints a warning.
-Requests whose `Host` is not an IP address or `localhost` are refused, which
-keeps web pages from reaching it through DNS rebinding. `dd_server` never
-creates an inspector.
-
-## Library embedding
-
-`dd_server` can run as library through `dd_server::run(ServerConfig { ... })`. Runtime/storage config lives in typed Rust config, not env wiring. See:
-
-- [crates/api/src/lib.rs](../crates/api/src/lib.rs)
-- [crates/runtime/src/service.rs](../crates/runtime/src/service.rs)
+Use `onConsole` for worker logs. The native runtime rejects inspector,
+code generation and wtime tuning flags. Run `out/dd_dev_runtime --help` for
+the supported flags.
 
 ## Raw deploy/invoke API
 
@@ -466,89 +543,4 @@ curl -H "host: hello.example.com" http://127.0.0.1:8080/
 
 ## Contributor checks
 
-- main repo check: `just check`
-- JS package syntax check: `just check-js`
-- Vite example smokes: `pnpm smoke:vite-examples`
-- runtime benchmark: `cargo run -p runtime --bin bench --release`
-- keyed memory benchmark: `cargo run -p runtime --bin bench_memory_storage`
-- real HTTP/1 server benchmark: `cargo run -p dd_server --bin bench_http_server --release`
-- public naming guard: `bash scripts/check_public_memory_naming.sh`
-- web-platform-tests: `just wpt` (see below)
-
-## Web platform tests
-
-`just wpt` runs [web-platform-tests](https://github.com/web-platform-tests/wpt)
-for the web APIs workers get (streams, fetch's classes, URL, URLPattern,
-encoding, Web Crypto, events and abort, Blob and File, structuredClone,
-atob, hr-time, console) and compares the results with
-`wpt/expectations.json`. CI runs it in the `wpt` job.
-
-- `wpt/WPT_SHA` pins the WPT commit. `scripts/wpt/fetch.sh` makes a shallow,
-  blob-less, sparse checkout of that commit into `.cache/wpt` (gitignored;
-  `WPT_DIR` overrides it) and does nothing when the checkout is already there.
-  The runner refuses a checkout at any other commit, so the pin is the only
-  thing that changes test inputs. Nothing in the checkout is executed except
-  as test input.
-- `wpt/config.json` lists the directories to run and the files to skip, each
-  with its reason: tests that need wptserve or XMLHttpRequest, and the few
-  that crash or never finish because of a known bug.
-- The runner (`crates/runtime/src/bin/wpt`) runs every `.any.js` file that
-  wptserve would also run in a worker, and every `.worker.js` file, in a
-  fresh worker isolate configured as production configures one (no `eval`, no
-  internals). It loads them as wptserve's classic worker wrapper does:
-  testharness.js, the `// META: script=` includes, the test, `done()`, once per
-  `// META: variant=`. The per-file timeout is 10 s (60 s for
-  `// META: timeout=long`), tripled in debug builds. `.window.js` tests need a
-  document and are not run.
-- The test isolate gets a `location` and, for `.worker.js` files,
-  `importScripts`, since tests are written against a served page. A test's
-  `fetch` of a `.json` or `.idl` data file is answered from the checkout;
-  every other fetch, and every fetch in `fetch/`'s own tests, is dd's.
-
-`wpt/expectations.json` records, for every file run (and variant), how many
-subtests it has, how many pass, and the names of those that do not (left
-out when none passes), plus `"harness": "fail"` when the harness itself did
-not finish. Every difference fails the run: a subtest that fails without
-being listed, a listed one that now passes or no longer exists, and a change
-in either count, so the expectations stay current. After a change that fixes
-(or breaks) conformance on purpose, regenerate and commit them:
-
-```bash
-just wpt --update
-just wpt streams/piping -v      # one directory, with every failure's message
-```
-
-Bumping the pin is the same: edit `wpt/WPT_SHA`, then `just wpt --update`.
-
-The File API, encoding, streams and URL Web IDL harnesses registered 438
-subtests across five files at WPT revision `6a3c46c7` on November 29, 2026.
-Of those, 232 passed.
-In 197 cases the harness itself calls `eval` to construct a test object
-and encounters the worker's code-generation restriction. The separate
-`encodeInto` suite passes 110 of 111 cases. Its detached-output case uses
-`MessageChannel`, which dd does not yet expose. This run used two isolates and
-`--timeout-multiplier 20` on the shared benchmark host.
-
-### Fuzzing dd_v8
-
-`crates/dd_v8` is the only path from worker JavaScript into Rust, so it has
-cargo-fuzz targets in `crates/dd_v8/fuzz` (a separate crate, outside the
-workspace). Install `cargo-fuzz` and a nightly toolchain, then run one:
-
-```bash
-just fuzz-dd-v8 deserialize                       # bytes into op_deserialize, storage and message mode
-just fuzz-dd-v8 serde_roundtrip                   # Rust values through Scriptw and structured clone
-just fuzz-dd-v8 js_values -- -max_total_time=300  # a byte grammar of JS values and buffers fed to every op
-```
-
-The corpus lands in `crates/dd_v8/fuzz/corpus/<target>` and crashing inputs in
-`crates/dd_v8/fuzz/artifacts/<target>`. Git ignores both directories.
-Run the deterministic regression cases with `cargo test -p dd_v8`.
-
-## Fly helpers
-
-- proxy private port: `just fly-proxy <app>`
-- deploy worker through proxy: `just fly-worker-deploy <name> <file> [flags...]`
-- deploy a generated worker config through proxy: `just fly-worker-deploy-config <config> [flags...]`
-
-Canonical operational guide: [deploy/fly/README.md](../deploy/fly/README.md)
+Run `just check` for the standalone suite, storage and version checks, HTTP integration, crash recovery and development transport tests. The HTTP suite covers the pinned Scriptw compiler, including Unicode, private fields and generators. See [the HTTP benchmark](../benchmarks/worker-http/README.md) for release comparisons.

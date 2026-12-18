@@ -1,0 +1,82 @@
+{
+  "/buffer gzip": {
+    "native": {
+      "cpu_ms": 0.67989338,
+      "bytes": 2739
+    },
+    "goose": {
+      "cpu_ms": 0.77259908,
+      "bytes": 2638
+    }
+  },
+  "/buffer deflate": {
+    "native": {
+      "cpu_ms": 0.5110153,
+      "bytes": 2727
+    },
+    "goose": {
+      "cpu_ms": 0.61121682,
+      "bytes": 2626
+    }
+  },
+  "/buffer br": {
+    "native": {
+      "cpu_ms": 0.68648198,
+      "bytes": 616
+    },
+    "goose": {
+      "cpu_ms": 0.99789726,
+      "bytes": 1339
+    }
+  },
+  "/buffer zstd": {
+    "native": {
+      "cpu_ms": 0.67610786,
+      "bytes": 710
+    },
+    "goose": {
+      "cpu_ms": 1.06222728,
+      "bytes": 823
+    }
+  },
+  "/stream gzip": {
+    "native": {
+      "cpu_ms": 0.7005965,
+      "bytes": 2675
+    },
+    "goose": {
+      "cpu_ms": 0.84533792,
+      "bytes": 2826
+    }
+  },
+  "/stream deflate": {
+    "native": {
+      "cpu_ms": 0.6038518,
+      "bytes": 2663
+    },
+    "goose": {
+      "cpu_ms": 0.72857652,
+      "bytes": 2814
+    }
+  },
+  "/stream br": {
+    "native": {
+      "cpu_ms": 0.8109084,
+      "bytes": 704
+    },
+    "goose": {
+      "cpu_ms": 1.19351204,
+      "bytes": 2943
+    }
+  },
+  "/stream zstd": {
+    "native": {
+      "cpu_ms": 0.53271508,
+      "bytes": 863
+    },
+    "goose": {
+      "cpu_ms": 0.75606216,
+      "bytes": 905
+    }
+  }
+}

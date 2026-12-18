@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="558" viewBox="0 0 880 558" role="img" aria-labelledby="title description">
+<title id="title">Server CPU per 64 KiB response (ms)</title>
+<desc id="description">Lower is better. Each pair shows Native above Goose.</desc>
+<rect width="100%" height="100%" rx="14" fill="#F7F9FD"/>
+<g font-family="Arial, Helvetica, sans-serif" fill="#14233D">
+<text x="24" y="37" text-anchor="start" font-size="23" font-weight="700">Server CPU per 64 KiB response (ms)</text>
+<rect x="646" y="22" width="16" height="16" rx="4" fill="#FF663D"/>
+<text x="670" y="36" text-anchor="start" font-size="17" font-weight="700">Native</text>
+<rect x="748" y="22" width="16" height="16" rx="4" fill="#176BFF"/>
+<text x="772" y="36" text-anchor="start" font-size="17" font-weight="700">Goose</text>
+<text x="206" y="69" text-anchor="middle" font-size="14" font-weight="400">0</text>
+<path d="M206 78V542" stroke="#D8E1EF"/>
+<text x="322" y="69" text-anchor="middle" font-size="14" font-weight="400">0.25</text>
+<path d="M322 78V542" stroke="#D8E1EF"/>
+<text x="438" y="69" text-anchor="middle" font-size="14" font-weight="400">0.5</text>
+<path d="M438 78V542" stroke="#D8E1EF"/>
+<text x="554" y="69" text-anchor="middle" font-size="14" font-weight="400">0.75</text>
+<path d="M554 78V542" stroke="#D8E1EF"/>
+<text x="670" y="69" text-anchor="middle" font-size="14" font-weight="400">1</text>
+<path d="M670 78V542" stroke="#D8E1EF"/>
+<text x="786" y="69" text-anchor="middle" font-size="14" font-weight="400">1.25</text>
+<path d="M786 78V542" stroke="#D8E1EF"/>
+<text x="24" y="110" text-anchor="start" font-size="16" font-weight="600">gzip · buffer</text>
+<rect x="206" y="87" width="315.47" height="15" rx="4" fill="#FF663D"/>
+<text x="530" y="100" text-anchor="start" font-size="16" font-weight="700">0.68</text>
+<rect x="206" y="107" width="358.49" height="15" rx="4" fill="#176BFF"/>
+<text x="573" y="120" text-anchor="start" font-size="16" font-weight="700">0.77</text>
+<text x="24" y="168" text-anchor="start" font-size="16" font-weight="600">gzip · stream</text>
+<rect x="206" y="145" width="325.08" height="15" rx="4" fill="#FF663D"/>
+<text x="540" y="158" text-anchor="start" font-size="16" font-weight="700">0.70</text>
+<rect x="206" y="165" width="392.24" height="15" rx="4" fill="#176BFF"/>
+<text x="607" y="178" text-anchor="start" font-size="16" font-weight="700">0.85</text>
+<text x="24" y="226" text-anchor="start" font-size="16" font-weight="600">deflate · buffer</text>
+<rect x="206" y="203" width="237.11" height="15" rx="4" fill="#FF663D"/>
+<text x="452" y="216" text-anchor="start" font-size="16" font-weight="700">0.51</text>
+<rect x="206" y="223" width="283.6" height="15" rx="4" fill="#176BFF"/>
+<text x="499" y="236" text-anchor="start" font-size="16" font-weight="700">0.61</text>
+<text x="24" y="284" text-anchor="start" font-size="16" font-weight="600">deflate · stream</text>
+<rect x="206" y="261" width="280.19" height="15" rx="4" fill="#FF663D"/>
+<text x="495" y="274" text-anchor="start" font-size="16" font-weight="700">0.60</text>
+<rect x="206" y="281" width="338.06" height="15" rx="4" fill="#176BFF"/>
+<text x="553" y="294" text-anchor="start" font-size="16" font-weight="700">0.73</text>
+<text x="24" y="342" text-anchor="start" font-size="16" font-weight="600">br · buffer</text>
+<rect x="206" y="319" width="318.53" height="15" rx="4" fill="#FF663D"/>
+<text x="534" y="332" text-anchor="start" font-size="16" font-weight="700">0.69</text>
+<rect x="206" y="339" width="463.02" height="15" rx="4" fill="#176BFF"/>
+<text x="678" y="352" text-anchor="start" font-size="16" font-weight="700">1.00</text>
+<text x="24" y="400" text-anchor="start" font-size="16" font-weight="600">br · stream</text>
+<rect x="206" y="377" width="376.26" height="15" rx="4" fill="#FF663D"/>
+<text x="591" y="390" text-anchor="start" font-size="16" font-weight="700">0.81</text>
+<rect x="206" y="397" width="553.79" height="15" rx="4" fill="#176BFF"/>
+<text x="769" y="410" text-anchor="start" font-size="16" font-weight="700">1.19</text>
+<text x="24" y="458" text-anchor="start" font-size="16" font-weight="600">zstd · buffer</text>
+<rect x="206" y="435" width="313.71" height="15" rx="4" fill="#FF663D"/>
+<text x="529" y="448" text-anchor="start" font-size="16" font-weight="700">0.68</text>
+<rect x="206" y="455" width="492.87" height="15" rx="4" fill="#176BFF"/>
+<text x="708" y="468" text-anchor="start" font-size="16" font-weight="700">1.06</text>
+<text x="24" y="516" text-anchor="start" font-size="16" font-weight="600">zstd · stream</text>
+<rect x="206" y="493" width="247.18" height="15" rx="4" fill="#FF663D"/>
+<text x="462" y="506" text-anchor="start" font-size="16" font-weight="700">0.53</text>
+<rect x="206" y="513" width="350.81" height="15" rx="4" fill="#176BFF"/>
+<text x="566" y="526" text-anchor="start" font-size="16" font-weight="700">0.76</text>
+</g></svg>

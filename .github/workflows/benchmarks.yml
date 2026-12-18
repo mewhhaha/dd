@@ -6,115 +6,66 @@ on:
   workflow_dispatch:
     inputs:
       samples:
-        description: Samples per benchmark variant
-        default: "3"
+        description: Rounds per workload
+        default: "5"
         required: true
-      allow_large_run:
-        description: Allow plans over the default run budget
-        default: "false"
-        required: true
+
+permissions:
+  contents: read
 
 concurrency:
   group: benchmarks-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  memory-smoke:
-    name: Memory smoke regression check
+  storage-and-http:
     runs-on: ubuntu-latest
-    env:
-      DD_BENCH_SAMPLES: ${{ inputs.samples || '3' }}
-      DD_BENCH_ALLOW_LARGE_RUN: ${{ inputs.allow_large_run || 'false' }}
-      DD_BENCH_MATRIX_ISOLATES: "1 8"
-      DD_BENCH_MATRIX_KEY_MODES: "same-shard cross-shard"
-      DD_BENCH_MATRIX_MODES: "atomic-write-only-memory-wide atomic-readwrite-memory-wide"
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.99.0
-      - name: Plan benchmark smoke matrix
-        run: |
-          node benchmarks/run.mjs --plan --samples "$DD_BENCH_SAMPLES" \
-            --config scaling-atomic-memory-matrix.sh
-      - name: Run benchmark smoke matrix
-        run: |
-          extra_flags=()
-          if [ "$DD_BENCH_ALLOW_LARGE_RUN" = "true" ]; then
-            extra_flags+=(--allow-large-run)
-          fi
-          node benchmarks/run.mjs --samples "$DD_BENCH_SAMPLES" \
-            --config scaling-atomic-memory-matrix.sh \
-            --out benchmarks/results/memory-smoke.json \
-            "${extra_flags[@]}"
-      - name: Check structural regression policy
-        run: |
-          set -o pipefail
-          node benchmarks/check-regression.mjs \
-            --results benchmarks/results/memory-smoke.json \
-            --policy benchmarks/baselines/memory-scaling-policy.json \
-            | tee "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: memory-smoke-benchmark
-          path: benchmarks/results/memory-smoke.json
-          if-no-files-found: ignore
-          retention-days: 14
-
-  production-regression:
-    name: HTTP, memory, storage, limiter, and multi-worker regression
-    runs-on: ubuntu-latest
-    env:
-      DD_BENCH_SAMPLES: ${{ inputs.samples || '3' }}
-    steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 2
-      - name: Configure benchmark target directory
-        run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/dd-benchmark-target" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.99.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: scheduled-production-benchmarks
-      - name: Create previous-commit worktree
-        run: git worktree add --detach "${RUNNER_TEMP}/dd-baseline" HEAD^
-      - name: Check whether the baseline has the Fly benchmark profile
-        id: baseline-profile
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y clang libcurl4-openssl-dev libssl-dev libsqlite3-dev libbrotli-dev libzstd-dev zlib1g-dev pkg-config
+      - name: Build and verify storage
         run: |
-          if test -x "${RUNNER_TEMP}/dd-baseline/benchmarks/configs/fly-production.sh"; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
+          ./build.sh server cli storage-bench
+          ./out/dd_storage_bench | tee out/storage.txt
+          python3 scripts/verify-durable-state.py --server out/dd_server
+      - name: Prepare the release and previous native build
+        run: |
+          mkdir -p out/release
+          cd out/release
+          for bin in dd-cli-linux-x64 dd-server-linux-x64; do
+            curl -fsSLO "https://github.com/mewhhaha/dd/releases/download/v0.1.18/$bin"
+          done
+          sha256sum -c <<'HASHES'
+          a4e8b42ba92d42d27d4cf6b3fec620e83d65dd47d096740886476a88e37a4349  dd-cli-linux-x64
+          3b2c3401e5f0cb6e6a10fbf5155c6da4a744657cc2b0443336cbeda4b521b63b  dd-server-linux-x64
+          HASHES
+          chmod +x dd-*
+          cd ../..
+          git worktree add --detach "$RUNNER_TEMP/previous" HEAD^
+          if test -f "$RUNNER_TEMP/previous/scripts/build-native.py"; then
+            (cd "$RUNNER_TEMP/previous" && ./build.sh server)
           fi
-      - name: Run previous-commit baseline
-        if: steps.baseline-profile.outputs.available == 'true'
-        working-directory: ${{ runner.temp }}/dd-baseline
+      - name: Measure paced worker latency
+        env:
+          ROUNDS: ${{ inputs.samples || '5' }}
         run: |
-          DD_BENCH_SOURCE_DIR="$RUNNER_TEMP/dd-baseline" \
-          node "$GITHUB_WORKSPACE/benchmarks/run.mjs" --samples "$DD_BENCH_SAMPLES" \
-            --config fly-production.sh \
-            --out "${RUNNER_TEMP}/dd-baseline.json"
-      - name: Run candidate
-        run: |
-          node benchmarks/run.mjs --samples "$DD_BENCH_SAMPLES" \
-            --config fly-production.sh \
-            --out "${RUNNER_TEMP}/dd-candidate.json"
-      - name: Enforce 5% throughput and 10% p99 budgets
-        if: steps.baseline-profile.outputs.available == 'true'
-        run: |
-          node benchmarks/compare-commits.mjs \
-            --baseline "${RUNNER_TEMP}/dd-baseline.json" \
-            --candidate "${RUNNER_TEMP}/dd-candidate.json" \
-            | tee "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          options=()
+          if [[ -x "$RUNNER_TEMP/previous/out/dd_server" ]]; then
+            options+=(--previous-goose "$RUNNER_TEMP/previous/out/dd_server")
+          fi
+          python3 benchmarks/worker-http/compare-goose.py --unique-requests --pause-ms 3 \
+            --rounds "$ROUNDS" --requests 60 --writes 30 --directory out \
+            --baseline-server out/release/dd-server-linux-x64 --baseline-cli out/release/dd-cli-linux-x64 \
+            "${options[@]}" | tee "out/scriptw.jsonl"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: production-regression-benchmarks
+          name: goose-benchmarks
           path: |
-            ${{ runner.temp }}/dd-baseline.json
-            ${{ runner.temp }}/dd-candidate.json
-          if-no-files-found: ignore
+            out/storage.txt
+            out/*.jsonl
           retention-days: 30

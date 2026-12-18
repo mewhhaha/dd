@@ -1,0 +1,312 @@
+{
+  "medians": {
+    "dd solid /projects/runtime": {
+      "first_listen_ms": 45.205717,
+      "first_http_ms": 100.853775,
+      "first_total_ms": 146.643349,
+      "first_shards": 8,
+      "reopen_listen_ms": 45.269627,
+      "reopen_http_ms": 17.859636,
+      "reopen_total_ms": 63.129263,
+      "reopen_shards": 8
+    },
+    "workerd solid /projects/runtime": {
+      "first_listen_ms": 16.745113,
+      "first_http_ms": 21.727624,
+      "first_total_ms": 38.472737,
+      "reopen_listen_ms": 19.056509,
+      "reopen_http_ms": 14.508526,
+      "reopen_total_ms": 33.565035
+    },
+    "dd react-router /projects/runtime": {
+      "first_listen_ms": 61.920061,
+      "first_http_ms": 131.663397,
+      "first_total_ms": 200.083079,
+      "first_shards": 8,
+      "reopen_listen_ms": 62.762506,
+      "reopen_http_ms": 46.723129,
+      "reopen_total_ms": 110.541839,
+      "reopen_shards": 8
+    },
+    "workerd react-router /projects/runtime": {
+      "first_listen_ms": 22.511959,
+      "first_http_ms": 45.365247,
+      "first_total_ms": 68.042455,
+      "reopen_listen_ms": 22.545359,
+      "reopen_http_ms": 28.409365,
+      "reopen_total_ms": 51.882649
+    },
+    "dd react-router-rsc /projects/runtime": {
+      "first_listen_ms": 72.511179,
+      "first_http_ms": 131.533877,
+      "first_total_ms": 204.045056,
+      "first_shards": 6,
+      "reopen_listen_ms": 66.654264,
+      "reopen_http_ms": 52.275747,
+      "reopen_total_ms": 117.726638,
+      "reopen_shards": 6
+    },
+    "workerd react-router-rsc /projects/runtime": {
+      "first_listen_ms": 17.807767,
+      "first_http_ms": 45.197418,
+      "first_total_ms": 61.930451,
+      "reopen_listen_ms": 19.217289,
+      "reopen_http_ms": 58.333712,
+      "reopen_total_ms": 80.423754
+    },
+    "dd react-router-rsc /projects/runtime.rsc": {
+      "first_listen_ms": 77.542681,
+      "first_http_ms": 119.253139,
+      "first_total_ms": 197.858132,
+      "first_shards": 7,
+      "reopen_listen_ms": 79.719757,
+      "reopen_http_ms": 35.317576,
+      "reopen_total_ms": 110.402099,
+      "reopen_shards": 7
+    },
+    "workerd react-router-rsc /projects/runtime.rsc": {
+      "first_listen_ms": 20.378842,
+      "first_http_ms": 39.216622,
+      "first_total_ms": 59.595464,
+      "reopen_listen_ms": 19.253588,
+      "reopen_http_ms": 27.55021,
+      "reopen_total_ms": 46.803798
+    }
+  },
+  "rounds": {
+    "dd solid /projects/runtime": [
+      {
+        "first_listen_ms": 53.267381,
+        "first_http_ms": 96.719508,
+        "first_total_ms": 149.986889,
+        "first_shards": 7,
+        "reopen_listen_ms": 67.21207,
+        "reopen_http_ms": 23.778082,
+        "reopen_total_ms": 90.990152,
+        "reopen_shards": 7
+      },
+      {
+        "first_listen_ms": 42.939021,
+        "first_http_ms": 103.704328,
+        "first_total_ms": 146.643349,
+        "first_shards": 8,
+        "reopen_listen_ms": 45.269627,
+        "reopen_http_ms": 17.859636,
+        "reopen_total_ms": 63.129263,
+        "reopen_shards": 8
+      },
+      {
+        "first_listen_ms": 45.205717,
+        "first_http_ms": 100.853775,
+        "first_total_ms": 146.059492,
+        "first_shards": 8,
+        "reopen_listen_ms": 42.215536,
+        "reopen_http_ms": 17.220559,
+        "reopen_total_ms": 59.436095,
+        "reopen_shards": 8
+      }
+    ],
+    "workerd solid /projects/runtime": [
+      {
+        "first_listen_ms": 25.357323,
+        "first_http_ms": 26.323677,
+        "first_total_ms": 51.681,
+        "reopen_listen_ms": 39.329202,
+        "reopen_http_ms": 24.308539,
+        "reopen_total_ms": 63.637741
+      },
+      {
+        "first_listen_ms": 16.745113,
+        "first_http_ms": 21.727624,
+        "first_total_ms": 38.472737,
+        "reopen_listen_ms": 19.056509,
+        "reopen_http_ms": 14.508526,
+        "reopen_total_ms": 33.565035
+      },
+      {
+        "first_listen_ms": 16.496654,
+        "first_http_ms": 20.434522,
+        "first_total_ms": 36.931176,
+        "reopen_listen_ms": 15.66038,
+        "reopen_http_ms": 12.734386,
+        "reopen_total_ms": 28.394766
+      }
+    ],
+    "dd react-router /projects/runtime": [
+      {
+        "first_listen_ms": 87.224714,
+        "first_http_ms": 131.663397,
+        "first_total_ms": 218.888111,
+        "first_shards": 7,
+        "reopen_listen_ms": 62.762506,
+        "reopen_http_ms": 47.779333,
+        "reopen_total_ms": 110.541839,
+        "reopen_shards": 7
+      },
+      {
+        "first_listen_ms": 61.602093,
+        "first_http_ms": 138.480986,
+        "first_total_ms": 200.083079,
+        "first_shards": 8,
+        "reopen_listen_ms": 74.13671,
+        "reopen_http_ms": 46.723129,
+        "reopen_total_ms": 120.859839,
+        "reopen_shards": 8
+      },
+      {
+        "first_listen_ms": 61.920061,
+        "first_http_ms": 118.102374,
+        "first_total_ms": 180.022435,
+        "first_shards": 8,
+        "reopen_listen_ms": 53.848907,
+        "reopen_http_ms": 29.134351,
+        "reopen_total_ms": 82.983258,
+        "reopen_shards": 8
+      }
+    ],
+    "workerd react-router /projects/runtime": [
+      {
+        "first_listen_ms": 22.511959,
+        "first_http_ms": 45.853154,
+        "first_total_ms": 68.365113,
+        "reopen_listen_ms": 22.545359,
+        "reopen_http_ms": 31.226658,
+        "reopen_total_ms": 53.772017
+      },
+      {
+        "first_listen_ms": 22.677208,
+        "first_http_ms": 45.365247,
+        "first_total_ms": 68.042455,
+        "reopen_listen_ms": 23.473284,
+        "reopen_http_ms": 28.409365,
+        "reopen_total_ms": 51.882649
+      },
+      {
+        "first_listen_ms": 16.581444,
+        "first_http_ms": 32.474542,
+        "first_total_ms": 49.055986,
+        "reopen_listen_ms": 16.554224,
+        "reopen_http_ms": 25.227593,
+        "reopen_total_ms": 41.781817
+      }
+    ],
+    "dd react-router-rsc /projects/runtime": [
+      {
+        "first_listen_ms": 68.89646,
+        "first_http_ms": 125.680621,
+        "first_total_ms": 194.577081,
+        "first_shards": 6,
+        "reopen_listen_ms": 66.654264,
+        "reopen_http_ms": 51.072374,
+        "reopen_total_ms": 117.726638,
+        "reopen_shards": 6
+      },
+      {
+        "first_listen_ms": 78.493035,
+        "first_http_ms": 136.591968,
+        "first_total_ms": 215.085003,
+        "first_shards": 6,
+        "reopen_listen_ms": 77.52032,
+        "reopen_http_ms": 55.389459,
+        "reopen_total_ms": 132.909779,
+        "reopen_shards": 6
+      },
+      {
+        "first_listen_ms": 72.511179,
+        "first_http_ms": 131.533877,
+        "first_total_ms": 204.045056,
+        "first_shards": 7,
+        "reopen_listen_ms": 63.228373,
+        "reopen_http_ms": 52.275747,
+        "reopen_total_ms": 115.50412,
+        "reopen_shards": 7
+      }
+    ],
+    "workerd react-router-rsc /projects/runtime": [
+      {
+        "first_listen_ms": 17.807767,
+        "first_http_ms": 44.122684,
+        "first_total_ms": 61.930451,
+        "reopen_listen_ms": 19.217289,
+        "reopen_http_ms": 76.821254,
+        "reopen_total_ms": 96.038543
+      },
+      {
+        "first_listen_ms": 21.426916,
+        "first_http_ms": 56.071585,
+        "first_total_ms": 77.498501,
+        "reopen_listen_ms": 22.090042,
+        "reopen_http_ms": 58.333712,
+        "reopen_total_ms": 80.423754
+      },
+      {
+        "first_listen_ms": 16.644144,
+        "first_http_ms": 45.197418,
+        "first_total_ms": 61.841562,
+        "reopen_listen_ms": 16.627513,
+        "reopen_http_ms": 35.582784,
+        "reopen_total_ms": 52.210297
+      }
+    ],
+    "dd react-router-rsc /projects/runtime.rsc": [
+      {
+        "first_listen_ms": 77.542681,
+        "first_http_ms": 132.988298,
+        "first_total_ms": 210.530979,
+        "first_shards": 7,
+        "reopen_listen_ms": 87.730001,
+        "reopen_http_ms": 48.920566,
+        "reopen_total_ms": 136.650567,
+        "reopen_shards": 7
+      },
+      {
+        "first_listen_ms": 78.604993,
+        "first_http_ms": 119.253139,
+        "first_total_ms": 197.858132,
+        "first_shards": 7,
+        "reopen_listen_ms": 79.719757,
+        "reopen_http_ms": 30.682342,
+        "reopen_total_ms": 110.402099,
+        "reopen_shards": 7
+      },
+      {
+        "first_listen_ms": 66.010457,
+        "first_http_ms": 103.38124,
+        "first_total_ms": 169.391697,
+        "first_shards": 7,
+        "reopen_listen_ms": 64.349456,
+        "reopen_http_ms": 35.317576,
+        "reopen_total_ms": 99.667032,
+        "reopen_shards": 7
+      }
+    ],
+    "workerd react-router-rsc /projects/runtime.rsc": [
+      {
+        "first_listen_ms": 20.378842,
+        "first_http_ms": 39.216622,
+        "first_total_ms": 59.595464,
+        "reopen_listen_ms": 19.616336,
+        "reopen_http_ms": 32.70307,
+        "reopen_total_ms": 52.319406
+      },
+      {
+        "first_listen_ms": 22.40909,
+        "first_http_ms": 41.282381,
+        "first_total_ms": 63.691471,
+        "reopen_listen_ms": 19.253588,
+        "reopen_http_ms": 27.55021,
+        "reopen_total_ms": 46.803798
+      },
+      {
+        "first_listen_ms": 17.629347,
+        "first_http_ms": 31.982905,
+        "first_total_ms": 49.612252,
+        "reopen_listen_ms": 16.575773,
+        "reopen_http_ms": 24.875456,
+        "reopen_total_ms": 41.451229
+      }
+    ]
+  },
+  "mode": "restart-pair",
+  "workerd": "workerd 2026-12-14\nv8 16.0.141.12"
+}

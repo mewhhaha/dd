@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkResponse } from "./runtime-response.mjs";
 import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -13,11 +14,16 @@ import {
 const runtime = createDdRuntime();
 const name = "transport-smoke";
 const source = `
+let lastAbort = null;
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path === "/echo") return new Response(request.body);
+    if (path === "/abort-state") return Response.json([lastAbort, request.signal.aborted]);
     if (path === "/endless") {
+      request.signal.addEventListener("abort", () => {
+        lastAbort = [request.signal.aborted, request.signal.reason.name];
+      });
       return new Response(new ReadableStream({
         async pull(controller) {
           await new Promise(resolve => setTimeout(resolve, 10));
@@ -87,12 +93,9 @@ const timeout = setTimeout(() => {
 try {
   const deployed = await runtime.deploy(name, source, { bindings: [{ type: "memory", binding: "SOCKETS" }] });
   assert.equal(runtime.workerUrl(name), deployed.url);
-  const workerStatsTypes = await readFile(new URL("../packages/dd-vite/src/runtime-contract.d.ts", import.meta.url), "utf8");
-  const workerStatsContract = /^export interface DdRuntimeWorkerStats \{\n([\s\S]*?)^\}/m.exec(workerStatsTypes);
-  assert(workerStatsContract, "the generated contract must declare dev worker stats");
-  const statsFields = [...workerStatsContract[1].matchAll(/^  (\w+): /gm)].map(match => match[1]).sort();
+  checkResponse("DdRuntimeDeployResult", deployed);
   const { stats } = await runtime.stats(name);
-  assert.deepEqual(Object.keys(stats).sort(), statsFields, "native dev stats must match the generated TypeScript contract");
+  checkResponse("DdRuntimeWorkerStats", stats);
   assert.equal(stats.temporary, false);
   assert.equal(stats.expires_at_ms, null);
   assert.equal(stats.active_memory_leases, 0);
@@ -204,6 +207,10 @@ try {
     assert.ok(attempt < 100, "browser response cancellation must release native invocation");
     await delay(20);
   }
+
+  const abortState = await fetch(base + "/abort-state");
+  assert.deepEqual(await abortState.json(), [[true, "AbortError"], false],
+    "cancelling a response must abort only its own worker request");
 
   const controller = new AbortController();
   const abortBody = new ReadableStream({ start(stream) { stream.enqueue(new Uint8Array([1])); } });

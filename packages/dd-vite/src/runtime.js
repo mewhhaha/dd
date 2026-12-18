@@ -33,7 +33,6 @@ export class DdRuntimeClient {
       timeoutMs: DEFAULT_TIMEOUT_MS,
       deployTimeoutMs: options.timeoutMs ?? DEFAULT_DEPLOY_TIMEOUT_MS,
       closeTimeoutMs: DEFAULT_CLOSE_TIMEOUT_MS,
-      allowCodeGeneration: true,
       onConsole: printWorkerConsole,
       onInspector: printInspectorEvent,
       ...options,
@@ -44,12 +43,13 @@ export class DdRuntimeClient {
     return this.#generation;
   }
 
-  async deploy(name, source, config = {}) {
+  async deploy(name, source, config = {}, serverModules = []) {
     const result = await this.request(
       {
         op: "deploy",
         name,
         source,
+        server_modules: serverModules,
         config: normalizeRuntimeConfig(config, `worker ${name} config`),
       },
       { timeoutMs: this.options.deployTimeoutMs },
@@ -431,23 +431,9 @@ export async function bundleWorkerEntry(entry, options = {}) {
 
 function runtimeCommand(options) {
   const args = ["--stdio"];
-  if (options.allowCodeGeneration !== false) {
-    args.push("--allow-code-generation");
-  }
-  const inspect = inspectArgument(options.inspect);
-  if (inspect) {
-    args.push(inspect);
-  }
-  const numericFlags = [
-    ["maxCallStackDepth", "--max-call-stack-depth"],
-    ["wtimeMaxBlocksPerFn", "--wtime-max-blocks-per-fn"],
-    ["wtimeMaxIrValsPerFn", "--wtime-max-ir-vals-per-fn"],
-    ["wtimeMaxValPoolPerFn", "--wtime-max-val-pool-per-fn"],
-  ];
-  for (const [optionName, flag] of numericFlags) {
-    const arg = positiveIntegerFlagArgument(optionName, flag, options[optionName]);
-    if (arg) {
-      args.push(arg);
+  for (const name of ["inspect", "maxCallStackDepth", "allowCodeGeneration", "wtimeMaxBlocksPerFn", "wtimeMaxIrValsPerFn", "wtimeMaxValPoolPerFn"]) {
+    if (options[name] !== undefined) {
+      throw new TypeError(`Unsupported dd runtime option ${name}.`);
     }
   }
   if (options.binary) {
@@ -462,19 +448,17 @@ function runtimeCommand(options) {
   }
   const repoRoot = findRepoRoot(options.cwd ?? process.cwd());
   if (repoRoot) {
-    const debugBinary = resolve(repoRoot, "target/debug/dd_dev_runtime");
-    if (existsSync(debugBinary)) {
+    const gooseBinary = resolve(repoRoot, "out/dd_dev_runtime");
+    if (existsSync(gooseBinary)) {
       return {
-        command: debugBinary,
+        command: gooseBinary,
         args,
         cwd: repoRoot,
       };
     }
-    return {
-      command: "cargo",
-      args: ["run", "--quiet", "-p", "dd_server", "--no-default-features", "--features", "websocket", "--bin", "dd_dev_runtime", "--", ...args],
-      cwd: repoRoot,
-    };
+    throw new Error(
+      "Goose dd_dev_runtime binary not built yet. Run `./build.sh dev` (or `./build.sh`) inside the dd checkout, or set DD_DEV_RUNTIME_BIN.",
+    );
   }
   const packagedBinary = packagedRuntimeBinary();
   if (packagedBinary) {
@@ -489,29 +473,6 @@ function runtimeCommand(options) {
   );
 }
 
-function inspectArgument(inspect) {
-  if (inspect == null || inspect === false) {
-    return undefined;
-  }
-  if (inspect === true) {
-    return "--inspect";
-  }
-  if (typeof inspect === "string" && inspect.trim() !== "") {
-    return `--inspect=${inspect.trim()}`;
-  }
-  throw new TypeError('dd runtime option inspect must be true or a "host:port" string');
-}
-
-function positiveIntegerFlagArgument(optionName, flag, value) {
-  if (value == null) {
-    return undefined;
-  }
-  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 1) {
-    return `${flag}=${value}`;
-  }
-  throw new TypeError(`dd runtime option ${optionName} must be a positive integer`);
-}
-
 function packagedRuntimeBinary() {
   try {
     const runtime = require("@mewhhaha/dd");
@@ -524,7 +485,7 @@ function packagedRuntimeBinary() {
 function findRepoRoot(start) {
   let current = resolve(start);
   for (;;) {
-    if (existsSync(resolve(current, "Cargo.toml")) && existsSync(resolve(current, "crates/runtime"))) {
+    if (existsSync(resolve(current, "build.sh")) && existsSync(resolve(current, "src/dd_dev_runtime.goose"))) {
       return current;
     }
     const parent = dirname(current);

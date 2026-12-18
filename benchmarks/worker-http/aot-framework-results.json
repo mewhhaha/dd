@@ -1,0 +1,312 @@
+{
+  "requests": 60,
+  "medians": {
+    "dd solid /projects/runtime": {
+      "restart_ms": 147.657651,
+      "first_ms": 103.307286,
+      "warm_p50_us": 2992.4825,
+      "warm_p95_us": 4204.326,
+      "pss_mib": 78.595703125,
+      "response_bytes": 753.0,
+      "cpu_us_per_request": 1039.7764833333333
+    },
+    "workerd solid /projects/runtime": {
+      "restart_ms": 51.690133,
+      "first_ms": 30.048977,
+      "warm_p50_us": 2772.065,
+      "warm_p95_us": 4479.684,
+      "pss_mib": 82.0400390625,
+      "response_bytes": 753.0,
+      "cpu_us_per_request": 618.2405166666666
+    },
+    "dd react-router /projects/runtime": {
+      "restart_ms": 181.645125,
+      "first_ms": 125.10781,
+      "warm_p50_us": 11092.191,
+      "warm_p95_us": 19649.417,
+      "pss_mib": 100.08984375,
+      "response_bytes": 14351.0,
+      "cpu_us_per_request": 10315.742883333332
+    },
+    "workerd react-router /projects/runtime": {
+      "restart_ms": 55.922149,
+      "first_ms": 36.61286,
+      "warm_p50_us": 3415.3705,
+      "warm_p95_us": 4728.072,
+      "pss_mib": 100.79296875,
+      "response_bytes": 14351.0,
+      "cpu_us_per_request": 1867.75225
+    },
+    "dd react-router-rsc /projects/runtime": {
+      "restart_ms": 192.536422,
+      "first_ms": 126.685851,
+      "warm_p50_us": 29510.355499999998,
+      "warm_p95_us": 36400.081,
+      "pss_mib": 117.9072265625,
+      "response_bytes": 28018.0,
+      "cpu_us_per_request": 28271.81415
+    },
+    "workerd react-router-rsc /projects/runtime": {
+      "restart_ms": 64.724518,
+      "first_ms": 46.88809,
+      "warm_p50_us": 4499.103999999999,
+      "warm_p95_us": 5686.887,
+      "pss_mib": 126.013671875,
+      "response_bytes": 28018.0,
+      "cpu_us_per_request": 3615.5535333333332
+    },
+    "dd react-router-rsc /projects/runtime.rsc": {
+      "restart_ms": 173.76665,
+      "first_ms": 105.859401,
+      "warm_p50_us": 8540.6555,
+      "warm_p95_us": 12116.99,
+      "pss_mib": 113.333984375,
+      "response_bytes": 16481.0,
+      "cpu_us_per_request": 6818.158716666667
+    },
+    "workerd react-router-rsc /projects/runtime.rsc": {
+      "restart_ms": 51.559914,
+      "first_ms": 33.600317,
+      "warm_p50_us": 3015.5879999999997,
+      "warm_p95_us": 3819.728,
+      "pss_mib": 95.8056640625,
+      "response_bytes": 16481.0,
+      "cpu_us_per_request": 1373.092
+    }
+  },
+  "rounds": {
+    "dd solid /projects/runtime": [
+      {
+        "restart_ms": 147.657651,
+        "first_ms": 103.307286,
+        "warm_p50_us": 2992.4825,
+        "warm_p95_us": 4204.326,
+        "pss_mib": 78.595703125,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 1039.7764833333333
+      },
+      {
+        "restart_ms": 139.729386,
+        "first_ms": 94.623855,
+        "warm_p50_us": 2912.8329999999996,
+        "warm_p95_us": 3662.999,
+        "pss_mib": 79.408203125,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 915.7793666666666
+      },
+      {
+        "restart_ms": 331.053915,
+        "first_ms": 229.643948,
+        "warm_p50_us": 6863.0455,
+        "warm_p95_us": 15687.43,
+        "pss_mib": 77.484375,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 1541.02165
+      }
+    ],
+    "workerd solid /projects/runtime": [
+      {
+        "restart_ms": 41.82323,
+        "first_ms": 23.854973,
+        "warm_p50_us": 2522.3305,
+        "warm_p95_us": 3146.152,
+        "pss_mib": 81.8291015625,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 599.2189666666667
+      },
+      {
+        "restart_ms": 51.690133,
+        "first_ms": 30.048977,
+        "warm_p50_us": 2914.4579999999996,
+        "warm_p95_us": 4479.684,
+        "pss_mib": 82.1220703125,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 618.2405166666666
+      },
+      {
+        "restart_ms": 55.65907,
+        "first_ms": 30.365076,
+        "warm_p50_us": 2772.065,
+        "warm_p95_us": 5625.998,
+        "pss_mib": 82.0400390625,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 816.5432833333333
+      }
+    ],
+    "dd react-router /projects/runtime": [
+      {
+        "restart_ms": 188.490536,
+        "first_ms": 127.761905,
+        "warm_p50_us": 11092.191,
+        "warm_p95_us": 20321.033,
+        "pss_mib": 100.08984375,
+        "response_bytes": 14351.0,
+        "cpu_us_per_request": 10674.874766666666
+      },
+      {
+        "restart_ms": 173.588821,
+        "first_ms": 114.489461,
+        "warm_p50_us": 11356.798999999999,
+        "warm_p95_us": 15902.869,
+        "pss_mib": 100.00390625,
+        "response_bytes": 14351.0,
+        "cpu_us_per_request": 9835.541583333334
+      },
+      {
+        "restart_ms": 181.645125,
+        "first_ms": 125.10781,
+        "warm_p50_us": 10879.237,
+        "warm_p95_us": 19649.417,
+        "pss_mib": 100.09375,
+        "response_bytes": 14351.0,
+        "cpu_us_per_request": 10315.742883333332
+      }
+    ],
+    "workerd react-router /projects/runtime": [
+      {
+        "restart_ms": 52.732907,
+        "first_ms": 33.814235,
+        "warm_p50_us": 3415.3705,
+        "warm_p95_us": 4920.262,
+        "pss_mib": 100.79296875,
+        "response_bytes": 14351.0,
+        "cpu_us_per_request": 1867.75225
+      },
+      {
+        "restart_ms": 55.922149,
+        "first_ms": 36.61286,
+        "warm_p50_us": 3213.8215,
+        "warm_p95_us": 4169.516,
+        "pss_mib": 100.783203125,
+        "response_bytes": 14351.0,
+        "cpu_us_per_request": 1617.7432
+      },
+      {
+        "restart_ms": 65.311404,
+        "first_ms": 44.664263,
+        "warm_p50_us": 3495.815,
+        "warm_p95_us": 4728.072,
+        "pss_mib": 102.859375,
+        "response_bytes": 14351.0,
+        "cpu_us_per_request": 2003.4074833333334
+      }
+    ],
+    "dd react-router-rsc /projects/runtime": [
+      {
+        "restart_ms": 192.930311,
+        "first_ms": 127.311478,
+        "warm_p50_us": 31428.684500000003,
+        "warm_p95_us": 38452.879,
+        "pss_mib": 118.068359375,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 29074.895033333334
+      },
+      {
+        "restart_ms": 192.536422,
+        "first_ms": 126.288613,
+        "warm_p50_us": 29510.355499999998,
+        "warm_p95_us": 36313.061,
+        "pss_mib": 117.9072265625,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 28271.81415
+      },
+      {
+        "restart_ms": 191.445078,
+        "first_ms": 126.685851,
+        "warm_p50_us": 28880.684,
+        "warm_p95_us": 36400.081,
+        "pss_mib": 117.7236328125,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 27971.675983333334
+      }
+    ],
+    "workerd react-router-rsc /projects/runtime": [
+      {
+        "restart_ms": 64.724518,
+        "first_ms": 46.88809,
+        "warm_p50_us": 4614.4235,
+        "warm_p95_us": 5928.076,
+        "pss_mib": 126.013671875,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 3692.7619
+      },
+      {
+        "restart_ms": 67.095734,
+        "first_ms": 47.100279,
+        "warm_p50_us": 4499.103999999999,
+        "warm_p95_us": 5686.887,
+        "pss_mib": 124.8330078125,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 3615.5535333333332
+      },
+      {
+        "restart_ms": 63.628614,
+        "first_ms": 45.482199,
+        "warm_p50_us": 4461.0795,
+        "warm_p95_us": 5686.827,
+        "pss_mib": 126.529296875,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 3408.525166666667
+      }
+    ],
+    "dd react-router-rsc /projects/runtime.rsc": [
+      {
+        "restart_ms": 166.009415,
+        "first_ms": 105.859401,
+        "warm_p50_us": 8007.249,
+        "warm_p95_us": 11417.545,
+        "pss_mib": 113.333984375,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 6359.983116666666
+      },
+      {
+        "restart_ms": 178.351314,
+        "first_ms": 114.036504,
+        "warm_p50_us": 8672.96,
+        "warm_p95_us": 13350.493,
+        "pss_mib": 113.1240234375,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 6907.7069833333335
+      },
+      {
+        "restart_ms": 173.76665,
+        "first_ms": 103.891972,
+        "warm_p50_us": 8540.6555,
+        "warm_p95_us": 12116.99,
+        "pss_mib": 113.37890625,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 6818.158716666667
+      }
+    ],
+    "workerd react-router-rsc /projects/runtime.rsc": [
+      {
+        "restart_ms": 75.015289,
+        "first_ms": 50.752198,
+        "warm_p50_us": 3584.6040000000003,
+        "warm_p95_us": 4580.074,
+        "pss_mib": 93.916015625,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 1934.8968833333333
+      },
+      {
+        "restart_ms": 51.559914,
+        "first_ms": 33.600317,
+        "warm_p50_us": 2992.7625,
+        "warm_p95_us": 3819.728,
+        "pss_mib": 97.8486328125,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 1355.9971333333333
+      },
+      {
+        "restart_ms": 48.61013,
+        "first_ms": 32.076945,
+        "warm_p50_us": 3015.5879999999997,
+        "warm_p95_us": 3760.428,
+        "pss_mib": 95.8056640625,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 1373.092
+      }
+    ]
+  },
+  "workerd": "workerd 2026-12-14\nv8 16.0.141.12"
+}

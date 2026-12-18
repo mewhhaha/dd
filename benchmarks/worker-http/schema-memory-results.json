@@ -1,0 +1,46 @@
+{
+  "sha256": {
+    "baseline": "745a16f1f1712631e770aa7f90f91cc3b42cb25e85b08b9d76bf99c52b52be49",
+    "candidate": "8aafd9b08985a6bdf6580d9324d87341f4aa5ce0408843a1f579049ef9d98721"
+  },
+  "cases": {
+    "memory /group": {
+      "medians": {
+        "baseline": {
+          "first_ms_per_write": 11.893928258064516,
+          "reopen_ms_per_write": 2.8951688064516126
+        },
+        "candidate": {
+          "first_ms_per_write": 6.3030740000000005,
+          "reopen_ms_per_write": 2.857727580645161
+        }
+      },
+      "rounds": {
+        "baseline": [
+          {"first_ms_per_write": 11.956172064516128, "reopen_ms_per_write": 2.911633387096774},
+          {"first_ms_per_write": 12.076853032258065, "reopen_ms_per_write": 2.7280428387096776},
+          {"first_ms_per_write": 11.741285612903225, "reopen_ms_per_write": 2.712509064516129},
+          {"first_ms_per_write": 11.798900096774194, "reopen_ms_per_write": 2.9870036129032256},
+          {"first_ms_per_write": 11.567958225806452, "reopen_ms_per_write": 2.864013032258064},
+          {"first_ms_per_write": 11.551777677419354, "reopen_ms_per_write": 2.8787042258064512},
+          {"first_ms_per_write": 11.831684451612903, "reopen_ms_per_write": 2.978837193548387},
+          {"first_ms_per_write": 12.277883096774193, "reopen_ms_per_write": 2.7467840000000003},
+          {"first_ms_per_write": 12.026501032258064, "reopen_ms_per_write": 3.3578056451612905},
+          {"first_ms_per_write": 12.360510387096774, "reopen_ms_per_write": 3.5335317096774195}
+        ],
+        "candidate": [
+          {"first_ms_per_write": 6.414262387096774, "reopen_ms_per_write": 2.801364677419355},
+          {"first_ms_per_write": 6.260424580645161, "reopen_ms_per_write": 2.8250522903225805},
+          {"first_ms_per_write": 6.378453225806451, "reopen_ms_per_write": 2.875166516129032},
+          {"first_ms_per_write": 6.160132580645161, "reopen_ms_per_write": 2.8679539677419355},
+          {"first_ms_per_write": 6.433538741935484, "reopen_ms_per_write": 2.832985129032258},
+          {"first_ms_per_write": 6.308235903225807, "reopen_ms_per_write": 3.3174016774193547},
+          {"first_ms_per_write": 6.212845161290322, "reopen_ms_per_write": 2.9155462903225806},
+          {"first_ms_per_write": 6.498613483870968, "reopen_ms_per_write": 2.799403096774194},
+          {"first_ms_per_write": 6.251487225806452, "reopen_ms_per_write": 2.847501193548387},
+          {"first_ms_per_write": 6.297912096774193, "reopen_ms_per_write": 3.024937258064516}
+        ]
+      }
+    }
+  }
+}

@@ -25,12 +25,6 @@ RUNTIME_PACKAGE_FILES = (
     ("README.md", 0o644),
 )
 
-COMPANION_ASSETS = (
-    "bootstrap.wtmn",
-    "scriptw-runtime.so",
-    "intl-data.pack",
-)
-
 MAX_MEMBER_BYTES = 512 * 1024 * 1024
 
 
@@ -124,25 +118,12 @@ def package_artifacts(artifacts: Path, output: Path) -> None:
             f"platform binary {name}",
         )
 
-    runtime_only = artifacts / "dd-linux-runtime-only"
-    if runtime_only.is_symlink() or not runtime_only.is_dir():
-        raise ValueError(f"missing runtime-only artifact directory: {runtime_only}")
-    server_binary = runtime_only / "dd_server"
-    assets_dir = runtime_only / "assets"
-    if assets_dir.is_symlink() or not assets_dir.is_dir():
-        raise ValueError(f"missing runtime-only assets directory: {assets_dir}")
+    # Both release formats ship the same self-contained dd executable.
+    server_binary = platform / "target" / "dist" / "dd_server"
     with tarfile.open(output / "dd-server-runtime-only-linux-x64.tar.gz", "w:gz") as archive:
         add_regular_file_to_tar(
             archive, server_binary, "dd_server", 0o755, "runtime-only server binary"
         )
-        for asset in COMPANION_ASSETS:
-            add_regular_file_to_tar(
-                archive,
-                assets_dir / asset,
-                f"assets/{asset}",
-                0o644,
-                f"runtime-only companion asset {asset}",
-            )
 
     checksum_lines = []
     for file_path in sorted(p for p in output.iterdir() if p.name != "SHA256SUMS"):
@@ -245,9 +226,9 @@ def smoke_runtime_only_live(extracted_root: Path, cli_path: Path) -> None:
                     "--server",
                     f"http://127.0.0.1:{priv_port}",
                     "deploy",
-                    "--public",
                     "smoke",
                     str(worker_file),
+                    "--public",
                 ],
                 cwd=work_dir,
                 env=env,
@@ -295,13 +276,11 @@ def verify_linux_artifacts(output: Path, *, live_smoke: bool = True) -> None:
         subprocess.run([str(binary_path), "--help"], check=True)
 
     runtime_only_archive = output / "dd-server-runtime-only-linux-x64.tar.gz"
-    expected_ro_members = {"dd_server", *(f"assets/{asset}" for asset in COMPANION_ASSETS)}
+    expected_ro_members = {"dd_server"}
     with tempfile.TemporaryDirectory(prefix="dd-release-ro-") as temporary:
         root = Path(temporary)
         validate_and_extract_tar(runtime_only_archive, root, expected_ro_members)
         subprocess.run([str(root / "dd_server"), "--help"], check=True)
-        for asset in COMPANION_ASSETS:
-            require_regular_file(root / "assets" / asset, f"extracted companion asset {asset}")
         if live_smoke:
             smoke_runtime_only_live(root, (output / "dd-cli-linux-x64").resolve())
 

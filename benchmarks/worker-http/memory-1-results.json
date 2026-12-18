@@ -1,0 +1,108 @@
+{
+  "clients": 1,
+  "slots": null,
+  "waves": 96,
+  "sha256": {"candidate": "21a06491c485e4b2d46e4c6a6a04063ee7729abc909838e324d77367a56e6153", "baseline": "8aafd9b08985a6bdf6580d9324d87341f4aa5ce0408843a1f579049ef9d98721"},
+  "results": {
+    "candidate": [
+      {
+        "hot write": {"wave_ms": 1.2571534999999998, "p95_ms": 2.897134, "rps": 676.7240549812917, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "hot read": {"wave_ms": 0.08841450000000001, "p95_ms": 0.138809, "rps": 10605.928868907515, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "shared write": {"wave_ms": 1.2359435, "p95_ms": 1.76037, "rps": 796.0306990565808, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "shared read": {"wave_ms": 0.0946945, "p95_ms": 0.251069, "rps": 8144.0913726331555, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "spread write": {"wave_ms": 1.138704, "p95_ms": 1.514872, "rps": 819.5568599713602, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "spread read": {"wave_ms": 0.103819, "p95_ms": 0.160039, "rps": 8466.421510848793, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0}
+      },
+      {
+        "hot write": {"wave_ms": 1.2452735000000001, "p95_ms": 1.9113, "rps": 758.286519540862, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "hot read": {"wave_ms": 0.133799, "p95_ms": 0.240979, "rps": 5899.990369494887, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "shared write": {"wave_ms": 1.2338040000000001, "p95_ms": 1.89163, "rps": 778.2887279308529, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "shared read": {"wave_ms": 0.1300195, "p95_ms": 0.182719, "rps": 7194.887313075329, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "spread write": {"wave_ms": 1.244048, "p95_ms": 1.591751, "rps": 785.0949334340087, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "spread read": {"wave_ms": 0.1253845, "p95_ms": 0.195659, "rps": 6455.682412703707, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0}
+      },
+      {
+        "hot write": {"wave_ms": 1.2497029999999998, "p95_ms": 2.752286, "rps": 700.2212443843259, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "hot read": {"wave_ms": 0.117069, "p95_ms": 0.198059, "rps": 7184.882289175346, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "shared write": {"wave_ms": 1.2290934999999998, "p95_ms": 1.459682, "rps": 825.8909446968196, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "shared read": {"wave_ms": 0.100134, "p95_ms": 0.169009, "rps": 9426.184920539225, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "spread write": {"wave_ms": 1.097024, "p95_ms": 1.349712, "rps": 859.1238971299006, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "spread read": {"wave_ms": 0.10778950000000001, "p95_ms": 0.15102, "rps": 9009.37932696558, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0}
+      },
+      {
+        "hot write": {"wave_ms": 1.2404185, "p95_ms": 2.054229, "rps": 775.2084588033795, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "hot read": {"wave_ms": 0.110915, "p95_ms": 0.209599, "rps": 7598.795021079532, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "shared write": {"wave_ms": 1.096104, "p95_ms": 1.303113, "rps": 867.5920976349828, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "shared read": {"wave_ms": 0.09670400000000001, "p95_ms": 0.145819, "rps": 9583.606283092142, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "spread write": {"wave_ms": 1.1104435000000001, "p95_ms": 1.670091, "rps": 824.111044293256, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "spread read": {"wave_ms": 0.105179, "p95_ms": 0.1462, "rps": 9337.408723182307, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0}
+      },
+      {
+        "hot write": {"wave_ms": 1.2652235, "p95_ms": 4.006629, "rps": 608.1090390182713, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "hot read": {"wave_ms": 0.119269, "p95_ms": 0.190479, "rps": 7435.611669294046, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "shared write": {"wave_ms": 1.2583385, "p95_ms": 2.203348, "rps": 724.5561959332487, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "shared read": {"wave_ms": 0.12238399999999999, "p95_ms": 0.255648, "rps": 5978.27494883593, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "spread write": {"wave_ms": 1.249608, "p95_ms": 2.347387, "rps": 700.2300292116274, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "spread read": {"wave_ms": 0.1124995, "p95_ms": 0.176829, "rps": 8391.631131168275, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0}
+      },
+      {
+        "hot write": {"wave_ms": 1.347077, "p95_ms": 6.124868, "rps": 486.8727369388109, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "hot read": {"wave_ms": 0.147914, "p95_ms": 0.212459, "rps": 6281.288669183369, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "shared write": {"wave_ms": 1.261273, "p95_ms": 4.595096, "rps": 610.5665913594256, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "shared read": {"wave_ms": 0.14441949999999998, "p95_ms": 0.452307, "rps": 5467.332800420256, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "spread write": {"wave_ms": 1.2537535, "p95_ms": 2.260708, "rps": 702.8578007822485, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0},
+        "spread read": {"wave_ms": 0.110984, "p95_ms": 0.158059, "rps": 8639.472128252964, "dd_memory_group_commits": 0, "dd_memory_largest_commit": 1, "dd_memory_parallel_reads": 0, "dd_memory_snapshot_hits": 0, "dd_memory_pipelined": 0}
+      }
+    ],
+    "baseline": [
+      {
+        "hot write": {"wave_ms": 1.2424535, "p95_ms": 2.228758, "rps": 764.272021704179, "dd_memory_group_commits": 0},
+        "hot read": {"wave_ms": 0.1210645, "p95_ms": 0.15312, "rps": 8131.853945804242, "dd_memory_group_commits": 0},
+        "shared write": {"wave_ms": 1.185334, "p95_ms": 1.743071, "rps": 807.0788685793376, "dd_memory_group_commits": 0},
+        "shared read": {"wave_ms": 0.1207745, "p95_ms": 0.17632, "rps": 8268.4931308632, "dd_memory_group_commits": 0},
+        "spread write": {"wave_ms": 1.2153035, "p95_ms": 1.699461, "rps": 790.7350171096525, "dd_memory_group_commits": 0},
+        "spread read": {"wave_ms": 0.11399899999999999, "p95_ms": 0.162909, "rps": 8253.855582288876, "dd_memory_group_commits": 0}
+      },
+      {
+        "hot write": {"wave_ms": 1.353158, "p95_ms": 5.414951, "rps": 464.8309958023582, "dd_memory_group_commits": 0},
+        "hot read": {"wave_ms": 0.186004, "p95_ms": 1.397263, "rps": 2489.815552129696, "dd_memory_group_commits": 0},
+        "shared write": {"wave_ms": 2.021184, "p95_ms": 10.571663, "rps": 302.0514389824944, "dd_memory_group_commits": 0},
+        "shared read": {"wave_ms": 0.180769, "p95_ms": 2.956804, "rps": 1265.9759405228679, "dd_memory_group_commits": 0},
+        "spread write": {"wave_ms": 3.087953, "p95_ms": 9.37226, "rps": 251.2751013912702, "dd_memory_group_commits": 0},
+        "spread read": {"wave_ms": 0.1637345, "p95_ms": 0.715156, "rps": 4304.3592712378995, "dd_memory_group_commits": 0}
+      },
+      {
+        "hot write": {"wave_ms": 1.3536525, "p95_ms": 2.876855, "rps": 622.9045749641778, "dd_memory_group_commits": 0},
+        "hot read": {"wave_ms": 0.1628695, "p95_ms": 0.539597, "rps": 4163.389262541029, "dd_memory_group_commits": 0},
+        "shared write": {"wave_ms": 2.660586, "p95_ms": 9.966666, "rps": 262.89452890031595, "dd_memory_group_commits": 0},
+        "shared read": {"wave_ms": 0.180009, "p95_ms": 1.520312, "rps": 3155.719366610306, "dd_memory_group_commits": 0},
+        "spread write": {"wave_ms": 1.7036805, "p95_ms": 9.170411, "rps": 286.02267860113375, "dd_memory_group_commits": 0},
+        "spread read": {"wave_ms": 0.1492745, "p95_ms": 0.687447, "rps": 4288.178073741476, "dd_memory_group_commits": 0}
+      },
+      {
+        "hot write": {"wave_ms": 1.111014, "p95_ms": 1.403522, "rps": 839.963452140243, "dd_memory_group_commits": 0},
+        "hot read": {"wave_ms": 0.1210145, "p95_ms": 0.328239, "rps": 7206.536328449904, "dd_memory_group_commits": 0},
+        "shared write": {"wave_ms": 1.2342935, "p95_ms": 2.119259, "rps": 736.6637276341794, "dd_memory_group_commits": 0},
+        "shared read": {"wave_ms": 0.095464, "p95_ms": 0.191669, "rps": 7878.678204006062, "dd_memory_group_commits": 0},
+        "spread write": {"wave_ms": 1.2386430000000002, "p95_ms": 2.150849, "rps": 748.0233949303587, "dd_memory_group_commits": 0},
+        "spread read": {"wave_ms": 0.1122695, "p95_ms": 0.168039, "rps": 8457.330871662736, "dd_memory_group_commits": 0}
+      },
+      {
+        "hot write": {"wave_ms": 1.2389085, "p95_ms": 1.741371, "rps": 794.3943365045969, "dd_memory_group_commits": 0},
+        "hot read": {"wave_ms": 0.1199995, "p95_ms": 0.158129, "rps": 8170.193991894657, "dd_memory_group_commits": 0},
+        "shared write": {"wave_ms": 1.2453180000000001, "p95_ms": 1.86739, "rps": 774.8773464002408, "dd_memory_group_commits": 0},
+        "shared read": {"wave_ms": 0.120009, "p95_ms": 0.164699, "rps": 8033.590450069352, "dd_memory_group_commits": 0},
+        "spread write": {"wave_ms": 1.244373, "p95_ms": 2.260148, "rps": 720.1819575724905, "dd_memory_group_commits": 0},
+        "spread read": {"wave_ms": 0.11733950000000001, "p95_ms": 0.237249, "rps": 7957.569575890553, "dd_memory_group_commits": 0}
+      },
+      {
+        "hot write": {"wave_ms": 1.2291180000000002, "p95_ms": 1.415133, "rps": 819.4433279054887, "dd_memory_group_commits": 0},
+        "hot read": {"wave_ms": 0.125959, "p95_ms": 0.194919, "rps": 6555.740800759155, "dd_memory_group_commits": 0},
+        "shared write": {"wave_ms": 1.238903, "p95_ms": 1.614172, "rps": 755.8458773567629, "dd_memory_group_commits": 0},
+        "shared read": {"wave_ms": 0.109384, "p95_ms": 0.153459, "rps": 9000.18872270728, "dd_memory_group_commits": 0},
+        "spread write": {"wave_ms": 1.1561235, "p95_ms": 1.727461, "rps": 787.7051307239332, "dd_memory_group_commits": 0},
+        "spread read": {"wave_ms": 0.133579, "p95_ms": 0.223849, "rps": 6712.736081159217, "dd_memory_group_commits": 0}
+      }
+    ]
+  }
+}

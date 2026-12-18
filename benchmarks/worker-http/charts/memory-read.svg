@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="268" viewBox="0 0 880 268" role="img" aria-labelledby="title description">
+<title id="title">Time for eight concurrent Memory reads (ms)</title>
+<desc id="description">Lower is better. Each pair shows Main above New.</desc>
+<rect width="100%" height="100%" rx="14" fill="#F7F9FD"/>
+<g font-family="Arial, Helvetica, sans-serif" fill="#14233D">
+<text x="24" y="37" text-anchor="start" font-size="23" font-weight="700">Time for eight concurrent Memory reads (ms)</text>
+<rect x="646" y="22" width="16" height="16" rx="4" fill="#FF663D"/>
+<text x="670" y="36" text-anchor="start" font-size="17" font-weight="700">Main</text>
+<rect x="748" y="22" width="16" height="16" rx="4" fill="#176BFF"/>
+<text x="772" y="36" text-anchor="start" font-size="17" font-weight="700">New</text>
+<text x="206" y="69" text-anchor="middle" font-size="14" font-weight="400">0</text>
+<path d="M206 78V252" stroke="#D8E1EF"/>
+<text x="322" y="69" text-anchor="middle" font-size="14" font-weight="400">0.12</text>
+<path d="M322 78V252" stroke="#D8E1EF"/>
+<text x="438" y="69" text-anchor="middle" font-size="14" font-weight="400">0.24</text>
+<path d="M438 78V252" stroke="#D8E1EF"/>
+<text x="554" y="69" text-anchor="middle" font-size="14" font-weight="400">0.36</text>
+<path d="M554 78V252" stroke="#D8E1EF"/>
+<text x="670" y="69" text-anchor="middle" font-size="14" font-weight="400">0.48</text>
+<path d="M670 78V252" stroke="#D8E1EF"/>
+<text x="786" y="69" text-anchor="middle" font-size="14" font-weight="400">0.6</text>
+<path d="M786 78V252" stroke="#D8E1EF"/>
+<text x="24" y="110" text-anchor="start" font-size="16" font-weight="600">One object</text>
+<rect x="206" y="87" width="417.04" height="15" rx="4" fill="#FF663D"/>
+<text x="632" y="100" text-anchor="start" font-size="16" font-weight="700">0.43</text>
+<rect x="206" y="107" width="404.91" height="15" rx="4" fill="#176BFF"/>
+<text x="620" y="120" text-anchor="start" font-size="16" font-weight="700">0.42</text>
+<text x="24" y="168" text-anchor="start" font-size="16" font-weight="600">One shard</text>
+<rect x="206" y="145" width="534.24" height="15" rx="4" fill="#FF663D"/>
+<text x="749" y="158" text-anchor="start" font-size="16" font-weight="700">0.55</text>
+<rect x="206" y="165" width="383.44" height="15" rx="4" fill="#176BFF"/>
+<text x="598" y="178" text-anchor="start" font-size="16" font-weight="700">0.40</text>
+<text x="24" y="226" text-anchor="start" font-size="16" font-weight="600">Eight shards</text>
+<rect x="206" y="203" width="466.47" height="15" rx="4" fill="#FF663D"/>
+<text x="681" y="216" text-anchor="start" font-size="16" font-weight="700">0.48</text>
+<rect x="206" y="223" width="397.45" height="15" rx="4" fill="#176BFF"/>
+<text x="612" y="236" text-anchor="start" font-size="16" font-weight="700">0.41</text>
+</g></svg>
