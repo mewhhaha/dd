@@ -188,7 +188,7 @@ def check_storage(elf):
                     assert moves == {}, f"identical pages moved: {moves}"
             assert counts == {4: 22}, counts
             assert checkpoints == 2, checkpoints
-            print("PASS 4-page commits, 0 moved identical pages, 12-commit checkpoint cadence", flush=True)
+            print("PASS 4-page commits, 0 moved identical pages, idle checkpoints at 48 frames", flush=True)
             # 1b. Growing and shrinking values within the same leaf
             for length in (10, 60, 120, 4, 80, 1):
                 assert get(port, f"/set?k=s&len={length}&ch=q") == str(length).encode()
@@ -264,9 +264,17 @@ def check_storage(elf):
                 results = list(pool.map(lambda _: int(get(port, "/inc")), range(32)))
             assert sorted(results) == list(range(904, 936)), results
             print("PASS 8-way concurrent atomic commits", flush=True)
+            # Run past the busy threshold without waiting for idle checkpoints.
+            # The next commit must see the reset even if no idle gap occurred.
+            for value in range(936, 1001):
+                assert int(get(port, "/inc")) == value
+            wal = Path(str(db_path) + "-wal")
+            assert wal.stat().st_size <= 32 + 256 * 4120
+            settled_wal(db_path)
+            print("PASS bounded WAL during a burst and after idle", flush=True)
         # Verify restart recovery and stock PRAGMA integrity_check across all shards
         with launch(elf, root) as (port, _, _):
-            assert json.loads(get(port, "/read?k=z")) == 935
+            assert json.loads(get(port, "/read?k=z")) == 1000
             assert json.loads(get(port, "/read?k=huge")) == "b" * 5200
             for i in range(16):
                 assert json.loads(get(port, f"/kv-get?k=key{i}")) == f"val{i}"

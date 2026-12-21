@@ -236,6 +236,7 @@ def install(work, src, tree, provider, deps, opt):
     services(tree)
     image_transfer(tree)
     storage_opt.install(tree)
+    native_artifacts(tree)
     digest = hashlib.sha256(opt.encode())
     for tool in (goosew, bootstrap):
         digest.update(hashlib.sha256(tool.read_bytes()).digest())
@@ -245,6 +246,26 @@ def install(work, src, tree, provider, deps, opt):
             digest.update(hashlib.sha256(module.read_bytes()).digest())
     with (dest/"dd_artifact.goose").open("a") as f:
         f.write(f'\nconst BUILD_ID: const u8[:] = "{digest.hexdigest()}";\n')
+
+
+def native_artifacts(tree):
+    # Reuse the pinned HTTPS provider's private x64 linker and CPUID-gated
+    # streaming SHA-256. Only the server gets these bindings, never JS guests.
+    sys.path.insert(0, str(work/"https/tests/dd"))
+    import native
+    native.install_file_equal(tree)
+    guest = tree/"src/guest"
+    native.enable_sha_hw(guest)
+    path = guest/"dd_crypto.goose"
+    code = cut(path.read_text(), "const SHA256_K:", "fn sha1_bytes(", """import guest.sha256;
+
+fn sha256_bytes(msg: const u8[:], out: u8[>..]&) {
+    let digest = bignum::sha256(msg);
+    out.append(digest[..]);
+}
+
+""")
+    path.write_text(code)
 
 
 def listener_options(tree):
@@ -275,6 +296,8 @@ def services(tree):
     path.write_text(code)
     path = tree/"src/guest/dd_artifact.goose"
     code = replace(path.read_text(), "required: bool, fresh: bool)", "required: bool, fresh: bool, service: bool)")
+    # The native template owns the installed data. Charge the Wasm length
+    # against the module limit without keeping another copy.
     code = replace(code, "    script_publish(key,data[ARTIFACT_HEADER..ARTIFACT_HEADER+n],native,tag);",
                    """    if !service && !distribute_template(key,tag,data[ARTIFACT_HEADER+n..end]) {
         image_failed = true;
@@ -283,7 +306,7 @@ def services(tree):
     }
     stop_sync_executor();
     if service { start_service_executor(key,native,tag); }
-    else { script_publish(key,data[ARTIFACT_HEADER..ARTIFACT_HEADER+n],native,tag); }""")
+    else { script_publish(key,"",native,tag,n); }""")
     path.write_text(code)
     path = tree/"src/scriptw/host.goose"
     code = replace(path.read_text(), "var inherited: Template[8] = [Template {};8];",
@@ -313,7 +336,7 @@ def image_transfer(tree):
 
     aot = tree/"src/aot"
     path = aot/"x64_process.goose"
-    imports = ("target", "watch", "write", "read", "ack", "wait", "finish")
+    imports = ("target", "watch", "write", "read", "ack", "wait", "finish", "discard")
     selectors = "".join(f'name == "dd_image_{name}" || ' for name in imports)
     path.write_text(replace(path.read_text(), 'name == "gl_interrupt" ||', selectors + 'name == "gl_interrupt" ||'))
     path = aot/"support/runner.goose"

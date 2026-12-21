@@ -35,6 +35,7 @@ struct CachedShard {
     shard: i64 = -1,
     db: i64 = 0,
     writable: bool = false,
+    pending: bool = false,
     tick: i64 = 0,
 }
 var cached_shards: CachedShard[SHARD_CACHE_SLOTS] = [CachedShard {}; SHARD_CACHE_SLOTS];
@@ -64,7 +65,8 @@ fn acquire_cached_shard(shard: i64, writer: bool) -> i64 {
     }
     let slot = if empty >= 0 { empty } else { victim };
     if cached_shards[slot].db > 0 && ddsql::owner(cached_shards[slot].db) >= 0 {
-        dd_db_close(cached_shards[slot].db);
+        if cached_shards[slot].pending { checkpoint_shard(cached_shards[slot].db,true); }
+        if ddsql::owner(cached_shards[slot].db) >= 0 { dd_db_close(cached_shards[slot].db); }
     }
     let db = local_shard(shard, writer);
     if db > 0 {
@@ -99,16 +101,40 @@ fn completion_token(channel: i64, token: i64) -> i64 {
     return if token >= 0 { id } else { -2-id };
 }
 
-// A new executor opens the shard for each job and replays its WAL. Try
-// once after a successful write, before closing the idle connection.
-// mxFrame is only a hint. The pager rechecks the index under its locks.
-// A pinned reader defers maintenance to the next write, never the receipt.
+// A receipt follows the durable WAL sync. Let a burst of reads and writes
+// finish before syncing the database, but bound growth under sustained load.
 import linux.shared;
 import sqlite.sql_checkpoint;
 
-fn checkpoint_shard(db: i64) {
-    let i = ddsql::owner(db);
-    if linux::load_acquire(ddsql::pool[i].reader.region,16) < 48 { return; }
+const CHECKPOINT_IDLE_FRAMES: i64 = 48;
+const CHECKPOINT_BUSY_FRAMES: i64 = 256;
+var maintenance_due: bool = false;
+
+fn checkpoint_shard(db: i64, idle: bool = false) {
+    let owner = ddsql::owner(db);
+    if owner < 0 { return; }
+    let frames = linux::load_acquire(ddsql::pool[owner].reader.region,16);
+    if frames < CHECKPOINT_IDLE_FRAMES { return; }
+    if !idle && frames < CHECKPOINT_BUSY_FRAMES {
+        for entry, i in cached_shards {
+            if entry.db == db {
+                cached_shards[i].pending = true;
+                maintenance_due = true;
+                return;
+            }
+        }
+    }
     var hook = ddsql::CheckpointHook {};
-    let _ = ddsql::attempt_reset(ddsql::pool[i],hook,true);
+    let _ = ddsql::attempt_reset(ddsql::pool[owner],hook,true);
+}
+
+fn idle_checkpoints(channel: i64) {
+    if !maintenance_due || linux::wait_one(channel,linux::READ,64) != 0 { return; }
+    maintenance_due = false;
+    for entry, i in cached_shards {
+        if !entry.pending { continue; }
+        cached_shards[i].pending = false;
+        checkpoint_shard(entry.db,true);
+        if ddsql::owner(entry.db) < 0 { cached_shards[i] = CachedShard {}; }
+    }
 }

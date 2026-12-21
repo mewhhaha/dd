@@ -17,6 +17,7 @@ def install(tree):
     linux_dir = tree / "src/linux"
 
     patch_x64_and_linux_io(aot, linux_dir)
+    patch_new_shard(aot, sqlite)
     patch_wal(sqlite)
     patch_zero_loops(sqlite)
     patch_leaf_and_memory(sqlite)
@@ -24,6 +25,32 @@ def install(tree):
     patch_sql_owner_and_write(sqlite)
     patch_checkpoint(sqlite)
     patch_dd_storage(guest)
+
+
+def patch_new_shard(aot, sqlite):
+    proc = aot / "x64_process.goose"
+    proc.write_text(replace(proc.read_text(), 'name == "gl_interrupt" ||',
+                            'name == "dd_install_shard" || name == "gl_interrupt" ||'))
+    with (aot / "support/runner.goose").open("a") as f:
+        f.write("\n" + (HERE / "shard_runner.goose").read_text())
+
+    # After the normal orphan-sidecar checks, publish a complete WAL-mode
+    # catalog if supported. Keep the provider's locked open, WAL creation,
+    # directory sync and recovery, including for all pre-existing files.
+    path = sqlite / "live_bootstrap.goose"
+    code = replace(path.read_text(),
+        "        let code = linux::open_file(f.dir,path,f.db,true);",
+        """        var installed = false;
+        if target == sqlite::Target.Shard {
+            let db,valid = sqlite::catalog_base("",target);
+            var tx = sqlite::ChangeSet { db: db, .. };
+            if !valid || !sqlite::stage_catalog(tx,target) { return sqlite::Outcome.Failed; }
+            installed = dd_install_shard(f.dir.handle-1,path,tx.dirty[..]) == 0;
+        }
+        let code = linux::open_file(f.dir,path,f.db,!installed);""")
+    path.write_text(code + """
+extern fn dd_install_shard(dir: i64, name: const u8[:], data: const u8[:]) -> i64;
+""")
 
 
 def patch_x64_and_linux_io(aot, linux_dir):
@@ -780,6 +807,7 @@ fn route_commit(channel: i64, job: const SqlJob&, result: MemoryResult&, rows: u
     var rows: u8[>..] = [];
     var memory = MemoryResult {};
     loop {
+        idle_checkpoints(channel);
         if !read_ready_packet(channel,record) || record[..] == "x" {
             close_cached_shards();
             return;
@@ -1108,90 +1136,3 @@ fn submit_sql(job: const SqlJob&) -> bool {
         }""",
     )
     st.write_text(code)
-
-    # 4. Zero-allocation stack path for state_shard_index (eliminates 3 heap
-    #    vectors per shard hash in both the event loop and sql_worker).
-    crypto = guest / "dd_crypto.goose"
-    ccode = crypto.read_text()
-    ccode = replace(
-        ccode,
-        """fn state_shard_index(worker: const u8[:], binding: const u8[:], key: const u8[:]) -> i64 {
-    var buf: u8[>..] = [];
-    write_be64(buf, worker.len as! u64);
-    buf.append(worker);
-    write_be64(buf, binding.len as! u64);
-    buf.append(binding);
-    write_be64(buf, key.len as! u64);
-    buf.append(key);
-    var digest: u8[>..] = [];
-    sha256_bytes(buf[..], digest);
-    let idx: i64 = digest[0] & 31;
-    return idx;
-}""",
-        """fn put_be64_at(dst: u8[:], off: i64, v: u64) {
-    for i in 8 { dst[off + i] = ((v >> (56 - i * 8)) & 0xff) as! u8; }
-}
-
-fn state_shard_index(worker: const u8[:], binding: const u8[:], key: const u8[:]) -> i64 {
-    let total = 24 + worker.len + binding.len + key.len;
-    if total <= 183 {
-        var padded: u8[192] = [0; 192];
-        var p: i64 = 0;
-        put_be64_at(padded[..], p, worker.len as! u64); p += 8;
-        padded[p..p + worker.len].move_from(worker); p += worker.len;
-        put_be64_at(padded[..], p, binding.len as! u64); p += 8;
-        padded[p..p + binding.len].move_from(binding); p += binding.len;
-        put_be64_at(padded[..], p, key.len as! u64); p += 8;
-        padded[p..p + key.len].move_from(key); p += key.len;
-        padded[p] = 0x80;
-        let plen = ((total + 9 + 63) / 64) * 64;
-        put_be64_at(padded[..], plen - 8, (total as! u64) * 8);
-        var h0: u32 = 0x6a09e667;
-        var h1: u32 = 0xbb67ae85;
-        var h2: u32 = 0x3c6ef372;
-        var h3: u32 = 0xa54ff53a;
-        var h4: u32 = 0x510e527f;
-        var h5: u32 = 0x9b05688c;
-        var h6: u32 = 0x1f83d9ab;
-        var h7: u32 = 0x5be0cd19;
-        var w: u32[64] = [0; 64];
-        var off: i64 = 0;
-        while off < plen {
-            for i in 16 { w[i] = read_be32(padded[..], off + i * 4); }
-            for i in 16..64 {
-                let s0 = rotr32_u(w[i - 15], 7) ^ rotr32_u(w[i - 15], 18) ^ (w[i - 15] >> 3);
-                let s1 = rotr32_u(w[i - 2], 17) ^ rotr32_u(w[i - 2], 19) ^ (w[i - 2] >> 10);
-                w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-            }
-            var a = h0; var b = h1; var c = h2; var d = h3;
-            var e = h4; var f = h5; var g = h6; var h = h7;
-            for i in 64 {
-                let s1 = rotr32_u(e, 6) ^ rotr32_u(e, 11) ^ rotr32_u(e, 25);
-                let ch = (e & f) ^ ((~e) & g);
-                let temp1 = h + s1 + ch + SHA256_K[i] + w[i];
-                let s0 = rotr32_u(a, 2) ^ rotr32_u(a, 13) ^ rotr32_u(a, 22);
-                let maj = (a & b) ^ (a & c) ^ (b & c);
-                let temp2 = s0 + maj;
-                h = g; g = f; f = e; e = d + temp1;
-                d = c; c = b; b = a; a = temp1 + temp2;
-            }
-            h0 = h0 + a; h1 = h1 + b; h2 = h2 + c; h3 = h3 + d;
-            h4 = h4 + e; h5 = h5 + f; h6 = h6 + g; h7 = h7 + h;
-            off += 64;
-        }
-        return ((h0 >> 24) & 31) as i64;
-    }
-    var buf: u8[>..] = [];
-    write_be64(buf, worker.len as! u64);
-    buf.append(worker);
-    write_be64(buf, binding.len as! u64);
-    buf.append(binding);
-    write_be64(buf, key.len as! u64);
-    buf.append(key);
-    var digest: u8[>..] = [];
-    sha256_bytes(buf[..], digest);
-    let idx: i64 = digest[0] & 31;
-    return idx;
-}""",
-    )
-    crypto.write_text(ccode)

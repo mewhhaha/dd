@@ -53,7 +53,9 @@ fn read_artifact(dir: const linux::Directory&, name: const u8[:], data: u8[>..]&
     var ok = false;
     if gl_private(file.handle-1,0) == 1 && linux::stat(file,info) == 0 &&
        info.size > ARTIFACT_HEADER+32 && info.size <= ARTIFACT_LIMIT {
-        data.resize(info.size,0);
+        while data.len < info.size {
+            data.append(ARTIFACT_ZERO[..min(info.size-data.len,ARTIFACT_ZERO.len)]);
+        }
         let n, rc = linux::read_at(file,0,data[..]);
         ok = rc == 0 && n == info.size;
     }
@@ -87,6 +89,7 @@ fn prepare_image(key: i64, source: const u8[:], bindings: const u8[:], modules: 
     let cache = linux::directory(".",dir) == 0 && gl_private(dir.handle-1,1) == 1;
     let hit = cache && read_artifact(dir,path[..],data) && scriptw_install(key,id,data,true,false,service);
     if dir.handle != 0 { let _ = linux::close(dir); }
+    if data.len > 0 { dd_image_discard(data[..]); }
     if !service && image_failed { err.append("Scriptw executor failed to acknowledge image"); return false; }
     if hit { script_cache.artifact_hits += 1; return true; }
     script_cache.compilations += 1;
@@ -124,3 +127,6 @@ fn prepare_image(key: i64, source: const u8[:], bindings: const u8[:], modules: 
     if cache && !write_file_atomic(path,data) { write_stderr("dd: artifact persistence failed\n"); }
     return true;
 }
+
+const ARTIFACT_ZERO: u8[65536] = [0;65536];
+extern fn dd_image_discard(bytes: u8[:]);

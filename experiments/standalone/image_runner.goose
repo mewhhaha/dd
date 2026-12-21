@@ -140,3 +140,13 @@ export fn dd_image_finish(id: i64, cancel: i64) -> i64 {
     buffer_set(dd_watch_word(slot),0);
     return if buffer_get(slot+8) == 0 { -1 } else { 0 };
 }
+
+// The temporary restore buffer lives in private linear memory. Discard only
+// whole pages inside it, leaving both neighbouring allocations untouched.
+export fn dd_image_discard(ptr: i64, size: i64) {
+    guest_check(ptr,size);
+    let base = store_address(ptr);
+    let start = (base + 4095) & ~4095;
+    let end = (base + size) & ~4095;
+    if end > start { let _ = store_advise(start,end-start,4); }
+}

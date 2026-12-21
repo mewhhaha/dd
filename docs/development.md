@@ -140,7 +140,7 @@ Each listener accepts one loopback address. For IPv6 use `--bind-public-addr '[:
 
 A private deployment or rollback waits up to two seconds for active requests to drain. Scriptw compiles cold deployments in a separate process. DD then gives all running fetch executors a further two seconds to acknowledge the compiled image before publishing the route. An unsuccessful transfer returns HTTP 503 and leaves the previous route active. Only a failed executor loses its warm instances. DD replaces it on demand.
 
-The server caches up to eight compiled templates. A warm instance can serve requests after its template leaves the cache. If both are gone and another request is active, DD returns HTTP 503. Retry after the active request finishes.
+The server caches up to eight compiled templates. On restart it checks the saved image, installs the native template and releases the temporary image buffer. The original Wasm size still counts toward the cache limit. A warm instance can serve requests after its template leaves the cache. If both are gone and another request is active, DD returns HTTP 503. Retry after the active request finishes.
 
 By default the standalone server has no cumulative byte limit for writing deployment objects and Scriptw images. Individual objects are limited to 64 MiB and images to 128 MiB. To cap these writes for the lifetime of the process, pass `--output-limit BYTES` before `--`. An image that exceeds the remaining budget can still run from memory. If the server cannot save a required deployment object, it returns HTTP 503 and keeps the previous route active. Restarting resets the counter. This setting also affects wtime file reads and directory listings. It does not bound SQLite growth or total disk use.
 
@@ -150,7 +150,9 @@ With `--cache`, DD stores eligible responses in `cache.db` before applying HTTP 
 
 The standalone Memory writer supports split state tables and primary indexes on SQLite shards of up to 128 pages. Encoded state values may span pages up to 12,288 bytes per value, including serialization overhead. The metadata, command receipt and outbox tables still have single-leaf limits. A multi-page transaction in the durability suite writes 33 items including a 5,000-byte string and verifies recovery with stock SQLite.
 
-Standalone KV and Memory workers open a shard for each job. To limit how much of the write-ahead log each job replays, a writer attempts a checkpoint at 48 frames (about 193 KiB). It first syncs the commit and sends its receipt. The checkpoint then copies committed pages into the database and resets the log. If a reader holds a snapshot or another writer has the lock, the next successful write can retry. The log can grow past the threshold while a lock is held.
+Each standalone SQL worker keeps up to eight KV and Memory shards open. On Linux filesystems with `O_TMPFILE`, DD can write and sync a new shard before linking it into the state directory. If this is unavailable, the SQLite provider creates the shard with its usual rollback journal. Neither path replaces a competing writer’s file.
+
+A writer syncs each commit to the write-ahead log before sending a receipt. A checkpoint copies committed pages into the database and resets the log. At 48 frames (about 193 KiB), the worker schedules a checkpoint after 64 ms of inactivity or when it evicts that shard. Under continuous load, it attempts one at 256 frames (about 1 MiB). A reader holding a snapshot or another writer holding a lock can delay the checkpoint past either threshold. The next successful write can retry.
 
 The standalone provider recognizes a narrow form of trigger installed by SQLite on a complete shard. Its definition must fit on the schema page.
 
