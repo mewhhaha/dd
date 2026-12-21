@@ -650,6 +650,7 @@ def check_output_limit(elf):
 
 def exercise(elf):
     from goose_durability import check_durability
+    from goose_storage_regression import check_storage
     exercise_family(elf, socket.AF_INET, "127.0.0.1")
     exercise_family(elf, socket.AF_INET6, "::1")
     check_http(elf)
@@ -658,6 +659,7 @@ def exercise(elf):
     check_services(elf)
     check_output_limit(elf)
     check_durability(elf, get, scriptw_metrics)
+    check_storage(elf)
 
 
 if __name__ == "__main__":

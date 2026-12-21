@@ -17,6 +17,8 @@ import build
 import dd_link
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import storage_opt
 
 
 def crypto(src, provider):
@@ -233,6 +235,7 @@ def install(work, src, tree, provider, deps, opt):
     storage_replies(tree)
     services(tree)
     image_transfer(tree)
+    storage_opt.install(tree)
     digest = hashlib.sha256(opt.encode())
     for tool in (goosew, bootstrap):
         digest.update(hashlib.sha256(tool.read_bytes()).digest())
