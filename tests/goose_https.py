@@ -1,28 +1,23 @@
 """Run dd's HTTP helpers over Goose TLS using the upstream local TLS peer."""
 from pathlib import Path
 import gzip
-import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import zlib
 
-ROOT = Path(__file__).resolve().parents[1]
-REV = "4a453fc1162b1721cc5c22c2e1833b8b34b4a19a"
-repo = Path(os.environ.get("GOOSE_HTTPS", ROOT.parent / "goose-https"))
-if not repo.is_dir():
-    sys.exit("Set GOOSE_HTTPS to a checkout of mewhhaha/goose-https")
-stage = ROOT / "out" / f"goose-https-{REV}"
-stage.mkdir(parents=True, exist_ok=True)
-# Use the pinned test driver and TLS implementation without writing to the checkout.
-archive = subprocess.check_output(["git", "-C", repo, "archive", REV, "src", "tests", "scripts", "vendor/goose-codecs"])
-subprocess.run(["tar", "-xf", "-", "-C", stage], input=archive, check=True)
+from goose_host import extract, ROOT, OUT, PROVIDERS
+
+stage = OUT / f"goose-https-{PROVIDERS['https']}"
+extract("https", stage, "src", "tests", "scripts")
 subprocess.run([sys.executable, "-B", stage / "scripts/prepare.py"], check=True)
 sys.path.insert(0, str(stage / "tests"))
 from test import BUILD, REQUEST, certificates, compile_test, exchange_with
 
-shutil.copytree(stage / "vendor/goose-codecs/codecs", BUILD / "codecs", dirs_exist_ok=True)
+if (BUILD / "codecs").exists():
+    shutil.rmtree(BUILD / "codecs")
+extract("codecs", BUILD, "src/codecs", strip=1)
 (BUILD / "platform").mkdir(exist_ok=True)
 for module in ("ascii.goose", "http.goose"):
     shutil.copyfile(ROOT / "src/platform" / module, BUILD / "platform" / module)

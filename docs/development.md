@@ -75,7 +75,7 @@ Scriptw compiles every JavaScript worker and its private modules to Wasm at depl
 
 ## Build targets and tests
 
-Run `just update-compilers` with the GitHub CLI installed to refresh the verified revisions from Scriptw and wtime on `main` and the latest stable wtime-aot bootstrap binary, then run the test suites. Use `python3 scripts/update-compilers.py --check` to check for drift. Scheduled CI builds try the newest revisions daily. Regular builds use the recorded revisions and SHA-256 digests in `build.sh`. Commit the updated pins and notices after validating any adapter changes.
+Run `just update-compilers` with the GitHub CLI installed to refresh the verified revisions from Scriptw and wtime on `main` and the latest stable goosew and wtime-aot binaries, then run the test suites. Use `python3 scripts/update-compilers.py --check` to check for drift. Scheduled CI builds try the newest revisions daily. Regular builds use the recorded revisions and SHA-256 digests in `build.sh`. Commit the updated pins and notices after validating any adapter changes.
 
 `./build.sh` downloads pinned tools. It emits C for the threaded programs, compiles independent units in parallel, and reuses unchanged objects under `out/native/` in separate fast and optimized directories. The resulting binaries run directly. Run a normal build after using `DD_FAST=1` to restore optimization.
 
@@ -100,7 +100,7 @@ On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, 
 
 ### Experimental Goose providers
 
-These Linux x86-64 targets use private sibling repositories. The default paths are `../goose-codecs`, `../goose-https`, `../goose-linux` and `../goose-sqlite`. To use different checkouts set `GOOSE_CODECS`, `GOOSE_HTTPS`, `GOOSE_LINUX` and `GOOSE_SQLITE`. For the standalone server, each checkout must contain the commit in [providers.json](../experiments/standalone/providers.json). Other experimental targets have their own pins. Normal native builds and public unit tests need no private checkouts.
+These Linux x86-64 targets use private sibling repositories. The default paths are `../goose-codecs`, `../goose-https`, `../goose-linux` and `../goose-sqlite`. To use different checkouts set `GOOSE_CODECS`, `GOOSE_HTTPS`, `GOOSE_LINUX` and `GOOSE_SQLITE`. All current dd targets use the commits in [providers.json](../experiments/standalone/providers.json). Each required checkout must contain its pinned commit. The separate historical deployment fixture uses the Linux provider’s own dependency versions. Normal native builds and public unit tests need no private checkouts.
 
 [CI](../.github/workflows/ci.yml) runs the direct Wasm unit suite with both compilers alongside the native reference job on every pull request. On main, the standalone server matrix also runs `./build.sh test-goose-server` at `-O0` and `-O2` when the repository has a `GOOSE_PROVIDERS_TOKEN` Actions secret. Give it read-only contents access to just the four provider repositories. The workflow supplies it only to the provider checkout steps and disables credential persistence. Without it the unit job reports a warning and the server matrix is skipped. After provisioning access, run CI manually on main to verify both profiles.
 
@@ -149,6 +149,8 @@ The test needs both IPv4 and IPv6 loopback. It covers replacement during an HTTP
 With `--cache`, DD stores eligible responses in `cache.db` before applying HTTP compression. A matching GET or HEAD returns `x-dd-cache: HIT`. Requests with cookies or authorization bypass the shared cache. The SQLite provider accepts up to 512 KiB per response body, subject to the server’s separate limits on encoded calls, headers and keys. A new deployment gets its own cache namespace.
 
 The standalone Memory writer supports split state tables and primary indexes on SQLite shards of up to 128 pages. Encoded state values may span pages up to 12,288 bytes per value, including serialization overhead. The metadata, command receipt and outbox tables still have single-leaf limits. A multi-page transaction in the durability suite writes 33 items including a 5,000-byte string and verifies recovery with stock SQLite.
+
+Standalone KV and Memory workers open a shard for each job. To limit how much of the write-ahead log each job replays, a writer attempts a checkpoint at 48 frames (about 193 KiB). It first syncs the commit and sends its receipt. The checkpoint then copies committed pages into the database and resets the log. If a reader holds a snapshot or another writer has the lock, the next successful write can retry. The log can grow past the threshold while a lock is held.
 
 The standalone provider recognizes a narrow form of trigger installed by SQLite on a complete shard. Its definition must fit on the schema page.
 
@@ -224,9 +226,9 @@ The [paired measurements](../benchmarks/worker-http/README.md#optional-goose-com
 
 #### HTTPS
 
-`./build.sh test-https` compiles dd’s header helpers with Goose TLS and the copy of goose-codecs pinned by goose-https. It needs Python 3, Git, patch, tar and the OpenSSL command line. A local Python TLS peer checks an HTTP/1.1 POST, repeated headers, four response codings, malformed and oversized results, redirects, truncation and certificate failures. The fixture uses a socket pair and a temporary certificate authority. Production transfers still use libcurl for DNS, connection pooling, trust and cancellation.
+`./build.sh test-https` compiles dd’s header helpers with Goose TLS and the same goose-codecs revision as the standalone server. It needs Python 3, Git, patch, tar and the OpenSSL command line. A local Python TLS peer checks an HTTP/1.1 POST, repeated headers, four response codings, malformed and oversized results, redirects, truncation and certificate failures. The fixture uses a socket pair and a temporary certificate authority. Production transfers still use libcurl for DNS, connection pooling, trust and cancellation.
 
-For the upstream loopback and connection reuse tests, run `sh scripts/toolchain.sh` in the goose-https checkout. Put its `build/tools/goose-to-wasm-v2026.6-5-linux-x64/bin` and `build/tools` first on `PATH`. Run `python3 -B tests/dd/compare.py --profile release` and `python3 -B tests/dd/serial.py --profile release` there. Those tests use the provider’s pinned dd snapshot, libcurl 8.14.1 and the Debian 13 CA fixture.
+For the upstream loopback and connection reuse tests, run `sh scripts/toolchain.sh` in the goose-https checkout. Put its `build/tools/goose-to-wasm-v2026.6-11-linux-x64/bin` and `build/tools` first on `PATH`. Run `python3 -B tests/dd/compare.py --profile release` and `python3 -B tests/dd/serial.py --profile release` there. Those tests use the provider’s pinned dd snapshot, libcurl 8.14.1 and the Debian 13 CA fixture.
 
 #### Static Scriptw worker
 

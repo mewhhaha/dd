@@ -169,6 +169,20 @@ def process_receipts(dest):
     # are published. Transfer it only inside a successful sealed receipt.
     path = dest/"dd_storage.goose"
     code = path.read_text()
+    # Only the dispatched writer can checkpoint its existing shard.
+    code = replace(code, "    let db = ddsql::open(leaf[..]);", """    ddsql::allow_checkpoints = writer;
+    let db = ddsql::open(leaf[..]);
+    ddsql::allow_checkpoints = false;""")
+    # COMMIT has synced the log and released the write lock. Seal its
+    # receipt before maintenance, then close before serving the next job.
+    code = replace(code, "            dd_db_close(job.db);",
+                   "            if !ok || !(commit || job.write) { dd_db_close(job.db); }")
+    seal = "        assert(linux::write(channel,record[..8]) == 8);"
+    code = replace(code, seal, seal + """
+        if ok && (commit || job.write) {
+            checkpoint_shard(job.db);
+            dd_db_close(job.db);
+        }""")
     start = code.index("        // A trigger may", code.index("fn commit_step("))
     end = code.index("        // Only a freshly committed", start)
     code = code[:start] + """        st.verified_revision = st.shard_versions[state_shard_index(worker,binding,entity)];
@@ -214,7 +228,7 @@ def install(work, src, tree, provider, deps, opt):
     dest = tree/"src/guest"
     live_registered.install_workers(dest,src)
     process_receipts(dest)
-    listener_reuse(tree)
+    listener_options(tree)
     limits(tree)
     storage_replies(tree)
     services(tree)
@@ -230,7 +244,7 @@ def install(work, src, tree, provider, deps, opt):
         f.write(f'\nconst BUILD_ID: const u8[:] = "{digest.hexdigest()}";\n')
 
 
-def listener_reuse(tree):
+def listener_options(tree):
     # The standalone host only binds DD listeners. Match host/native/posix.c
     # so a restart can reclaim the port while closed connections are in TIME_WAIT.
     path = tree/"src/aot/support/runner.goose"
@@ -239,6 +253,9 @@ def listener_reuse(tree):
             var enabled: u32[1] = [1];
             let result = sys_set_option(fd, 1, 2, enabled, 4); // SOL_SOCKET, SO_REUSEADDR
             if result < 0 { return result; }
+            // Accepted sockets inherit TCP_NODELAY, matching native dd.
+            let delay = sys_set_option(fd, 6, 1, enabled, 4); // IPPROTO_TCP, TCP_NODELAY
+            if delay < 0 { return delay; }
             return sys_bind(fd, addr, 28);
         }""")
     path.write_text(code)
@@ -300,13 +317,19 @@ def image_transfer(tree):
     code = replace(path.read_text(), "alloc_shared_buffer(GL_BASE+GL_QUEUES*GL_RING)",
                    "alloc_shared_buffer(DD_IMAGE_BASE+DD_IMAGE_LIMIT)")
     code = replace(code, "fn gl_reap(slot: i64, blocking: bool) {", """fn gl_reap(slot: i64, blocking: bool) {
-    if buffer_get(slot+24) != 0 { return; }""")
+    if buffer_get(dd_watch_word(slot)) != 0 { return; }""")
     code = replace(code, "fn gl_lock(base: i64, key: i64)", "fn gl_lock(base: i64, key: i64, inbox: i64 = 0)")
-    code = replace(code, "        if buffer_cas(q+8,0,1) != 0 {",
-                   "        if inbox != 0 { buffer_set(inbox,q); }\n        if buffer_cas(q+8,0,1) != 0 {")
-    code = replace(code, "                if view_now()-start > 5000000000 { host_fail(); }",
-                   """                if inbox != 0 && view_now()-start > 25000000 { return 0; }
-                if view_now()-start > 5000000000 { host_fail(); }""")
+    # A worker may die holding its inbox. Bound the supervisor's wait but
+    # still unregister the waiter before returning to the recovery path.
+    code = replace(code, "fn gl_acquire_ring(q: i64) {", "fn gl_acquire_ring(q: i64, timed: bool) -> bool {")
+    code = replace(code, "    if buffer_cas(q+8,0,1) == 0 { return; }", """    if buffer_cas(q+8,0,1) == 0 { return true; }
+    var acquired = true;""")
+    code = replace(code, "        if view_now()-start > 5000000000 { host_fail(); }",
+                   """        if timed && view_now()-start > 25000000 { acquired = false; break; }
+        if view_now()-start > 5000000000 { host_fail(); }""")
+    code = replace(code, "    }\n}\n\nfn gl_lock(", "    }\n    return acquired;\n}\n\nfn gl_lock(")
+    code = replace(code, "        gl_acquire_ring(q);", """        if inbox != 0 { buffer_set(inbox,q); }
+        if !gl_acquire_ring(q,inbox != 0) { return 0; }""")
     code = replace(code, "    let q = gl_lock(gl_state(),key);\n    let count = buffer_get(q+32);",
                    """    let base = gl_state();
     let q = gl_lock(base,key,dd_take_target(base));

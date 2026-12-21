@@ -24,19 +24,11 @@ import tempfile
 import threading
 import time
 
-from goose_host import checkout, ROOT, OUT
-
-PROVIDERS = json.loads((ROOT/"experiments/standalone/providers.json").read_text())
-
-
-def extract(dest, revision, *paths):
-    dest.mkdir()
-    archive = subprocess.check_output(["git", "-C", checkout(dest.name), "archive", revision, *paths])
-    subprocess.run(["tar", "-xf", "-", "-C", dest], input=archive, check=True)
+from goose_host import adapt_linux_to_wtime, checkout, extract, ROOT, OUT, PROVIDERS
 
 
 def build(work, goosew, source, wtime, bootstrap, opt):
-    extract(work/"linux", PROVIDERS["linux"])
+    extract("linux", work/"linux")
     sys.path.insert(0, str(work/"linux/integration"))
     import dd
     import full_dd
@@ -48,7 +40,9 @@ def build(work, goosew, source, wtime, bootstrap, opt):
     if (reference/"sqlite/host.goose").read_bytes() != (source/"sqlite/host.goose").read_bytes():
         raise ValueError("Review the SQLite ABI before updating the provider")
     sql_registration.build(work, checkout("sqlite"), reference, revision=PROVIDERS["sqlite"])
-    extract(work/"https", PROVIDERS["https"], "src", "scripts", "tests", "integrations/dd")
+    # SQL registration uses the Linux provider’s own wtime. Only adapt the final DD link.
+    adapt_linux_to_wtime(work/"linux")
+    extract("https", work/"https", "src", "scripts", "tests", "integrations/dd")
     subprocess.run([sys.executable, "-B", work/"https/scripts/prepare.py"], check=True)
 
     trace = work/"server.trace"

@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import subprocess
 import tempfile
+import time
 
 from live_registered import ev, launch
 
@@ -204,6 +205,39 @@ def check_memory_points(elf, root, shard, get, scriptw_metrics):
     print("PASS local Memory point hits, follow-up reads, cancellation and write invalidation", flush=True)
 
 
+def check_checkpoints(elf, root, memory_wal, kv_wal, get):
+    # SQLite's WAL has a 32-byte header and a 24-byte header per page.
+    threshold = 32 + 48 * (24 + 4096)
+
+    def wait_for_checkpoint(path):
+        deadline = time.monotonic() + 3
+        while path.stat().st_size >= threshold:
+            assert time.monotonic() < deadline, path
+            time.sleep(0.01)
+
+    with launch(elf, root) as (port, _, _), closing(sqlite3.connect(root/memory_wal.with_suffix(".db"))) as db:
+        # Keep a stock SQLite snapshot open beyond the checkpoint threshold.
+        db.execute("BEGIN")
+        floor = "SELECT version FROM state_floor"
+        initial = db.execute(floor).fetchone()
+        for count in range(6, 25):
+            assert get(port, "increment") == str(count).encode()
+        assert db.execute(floor).fetchone() == initial
+        assert (root/memory_wal).stat().st_size >= threshold
+        db.rollback()
+        assert get(port, "increment") == b"25"
+        wait_for_checkpoint(root/memory_wal)
+        assert db.execute(floor).fetchone()[0] > initial[0]
+        for _ in range(24):
+            assert get(port, "put") == b"data"
+        wait_for_checkpoint(root/kv_wal)
+    with launch(elf, root) as (port, _, _):
+        assert get(port, "pair") == b"[25,35]"
+        assert get(port, "read") == b"data"
+        assert get(port, "command") == b"1"
+    print("PASS deferred Memory checkpoint, bounded KV log and restart", flush=True)
+
+
 def check_durability(elf, get, scriptw_metrics):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
@@ -248,6 +282,7 @@ def check_durability(elf, get, scriptw_metrics):
         print("PASS IPv6 listeners, SIGKILL recovery, versions, multi-page Memory, concurrent updates and command replay", flush=True)
 
         check_kv_reads(elf, snapshot(root, base/"kv"), wal.with_suffix(".db"), get, scriptw_metrics)
+        check_checkpoints(elf, snapshot(root, base/"checkpoints"), memory_wal, wal, get)
         shard = memory_wal.with_suffix(".db")
         hot = snapshot(root, base/"hot")
         with launch(elf, hot) as (port, _, proc), ThreadPoolExecutor(8) as pool:

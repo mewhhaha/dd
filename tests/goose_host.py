@@ -1,5 +1,6 @@
 """Check current DD worker execution, full server imports and the older static reference."""
 from pathlib import Path
+import json
 import os
 import shutil
 import subprocess
@@ -7,8 +8,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-LINUX = "74d0c86e5b2b7b0c3b5f0f12458ff75671b1d721"
-WORKER_LINUX = "8cbbf034ae017fab35025a4292c6b7ccb37ded3c"
+PROVIDERS = json.loads((ROOT / "experiments/standalone/providers.json").read_text())
 OUT = ROOT / "out"
 
 
@@ -19,10 +19,21 @@ def checkout(name):
     return repo.resolve()
 
 
+def extract(name, dest, *paths, strip=0):
+    dest.mkdir(parents=True, exist_ok=True)
+    data = subprocess.check_output(["git", "-C", checkout(name), "archive", PROVIDERS[name], *paths])
+    subprocess.run(["tar", "-xf", "-", f"--strip-components={strip}", "-C", dest], input=data, check=True)
+
+
+def adapt_linux_to_wtime(dest):
+    # wtime now packs local slots. Ask the register allocator for each displacement.
+    fast = dest / "support/fast_x64.goose"
+    fast.write_text(fast.read_text().replace("vs_local_disp(offsets,", "vs_ldisp(vs, offsets,"))
+
+
 def current(goosew, source, work, sqlite):
     import dd
     import full_dd
-    import full_dd_native
     import sql_registration
 
     # The SQL provider is tested against its original scheduler. Only reuse
@@ -30,7 +41,7 @@ def current(goosew, source, work, sqlite):
     reference = full_dd.sources(work)
     if (reference / "sqlite/host.goose").read_bytes() != (source / "sqlite/host.goose").read_bytes():
         raise ValueError("Review the SQLite ABI before updating the provider")
-    elf = sql_registration.build(work, sqlite, reference, revision=full_dd_native.INDEXED)
+    elf = sql_registration.build(work, sqlite, reference, revision=PROVIDERS["sqlite"])
     tree = work / "current"
     # Dereference the build's symlinks before the providers write to the copy.
     shutil.copytree(source, tree)
@@ -68,16 +79,14 @@ def main():
     if not __debug__:
         sys.exit("Enable Python assertions for provider checks")
     goosew, source, *tools = sys.argv[1:]
-    linux = checkout("linux")
     os.environ.update(GOOSEW_DAEMON="0", TMPDIR=str(OUT))
     with tempfile.TemporaryDirectory(dir=OUT) as tmp:
         stage = Path(tmp)
-        revision = WORKER_LINUX if tools else LINUX
-        data = subprocess.check_output(["git", "-C", linux, "archive", revision])
-        subprocess.run(["tar", "-xf", "-", "-C", stage], input=data, check=True)
+        extract("linux", stage)
         (stage / "build").mkdir()
         sys.path.insert(0, str(stage / "integration"))
         if tools:
+            adapt_linux_to_wtime(stage)
             wtime, bootstrap = tools
             worker(stage, goosew, source, wtime, bootstrap)
             return

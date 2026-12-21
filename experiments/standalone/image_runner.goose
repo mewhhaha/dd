@@ -12,7 +12,7 @@ const DD_IMAGE_BASE: i64 = DD_INBOXES+4096;
 export fn dd_image_target(id: i64) {
     if buffer_get(gl_runtime()+8) != 0 { host_fail(); }
     let slot = dd_image_slot(id);
-    if slot == 0 || buffer_get(slot+24) == 0 { host_fail(); }
+    if slot == 0 || buffer_get(dd_watch_word(slot)) == 0 { host_fail(); }
     let index = (id-1)%GL_WORKERS+1;
     buffer_set(gl_state()+DD_INBOXES,index);
 }
@@ -34,12 +34,19 @@ export fn dd_image_write(ptr: i64, size: i64) -> i64 {
 }
 
 // Worker handles include a generation, unlike slot numbers and OS PIDs.
-// The scheduler leaves the fourth word of each 32-byte slot unused.
 fn dd_image_slot(id: i64) -> i64 {
     if id < 1 { return 0; }
     let slot = gl_state()+((id-1)%GL_WORKERS)*32;
     if buffer_get(slot) != id || buffer_get(slot+16) == 0 { return 0; }
     return slot;
+}
+
+// The fourth scheduler word now signals worker exit. Keep transfer state
+// after the inbox addresses in DD's shared page, one word per worker.
+fn dd_watch_word(slot: i64) -> i64 {
+    let base = gl_state();
+    let index = (slot-base)/32;
+    return base+DD_INBOXES+(GL_WORKERS+1+index)*8;
 }
 
 // A negative serial reserves an idle core for recovery by the supervisor.
@@ -48,14 +55,14 @@ fn dd_image_slot(id: i64) -> i64 {
 export fn dd_image_watch(id: i64, serial: i64) -> i64 {
     let slot = dd_image_slot(id);
     if slot == 0 || buffer_get(gl_runtime()+8) != 0 || serial < 2 { return -1; }
-    return if buffer_cas(slot+24,0,(0-serial) as! u64) == 0 { 0 } else { -1 };
+    return if buffer_cas(dd_watch_word(slot),0,(0-serial) as! u64) == 0 { 0 } else { -1 };
 }
 
 fn dd_image_recipient(id: i64, serial: i64) -> i64 {
     let slot = dd_image_slot(id);
     if slot == 0 || buffer_get(gl_runtime()+8) == 0 ||
        buffer_get(gl_runtime()+32) != (id-1)%GL_WORKERS+1 ||
-       serial < 2 || buffer_get(slot+24) != 0-serial { return 0; }
+       serial < 2 || buffer_get(dd_watch_word(slot)) != 0-serial { return 0; }
     return slot;
 }
 
@@ -71,9 +78,9 @@ export fn dd_image_ack(id: i64, serial: i64, accepted: i64) {
     let slot = dd_image_recipient(id,serial);
     if slot == 0 { return; }
     let result = if accepted == 1 { serial } else { -1 };
-    let _ = buffer_cas(slot+24,(0-serial) as! u64,result as! u64);
+    let _ = buffer_cas(dd_watch_word(slot),(0-serial) as! u64,result as! u64);
     var zero: i64[2] = [0;2];
-    let _wake = view_futex(slot+24,1,1,zero);
+    let _wake = view_futex(dd_watch_word(slot),1,1,zero);
 }
 
 fn dd_image_exited(slot: i64) -> bool {
@@ -93,14 +100,14 @@ export fn dd_image_wait(id: i64, serial: i64, remaining: i64) -> i64 {
     if slot == 0 || buffer_get(gl_runtime()+8) != 0 || serial < 2 { return -1; }
     loop {
         if dd_image_exited(slot) { return -1; }
-        let state = buffer_get(slot+24);
+        let state = buffer_get(dd_watch_word(slot));
         if state == serial { return 1; }
         if state == -1 { return 0; }
         let left = remaining-(view_now()-start);
         if state != 0-serial || left <= 0 { return -1; }
         // Also notice a dead child that will never signal the futex.
         var delay: i64[2] = [0,if left < 20000000 { left } else { 20000000 }];
-        let _ = view_futex(slot+24,0,state,delay);
+        let _ = view_futex(dd_watch_word(slot),0,state,delay);
     }
 }
 
@@ -108,7 +115,7 @@ export fn dd_image_wait(id: i64, serial: i64, remaining: i64) -> i64 {
 // ownership of the slot until thread_wait consumes this exact generation.
 export fn dd_image_finish(id: i64, cancel: i64) -> i64 {
     let slot = dd_image_slot(id);
-    if slot == 0 || buffer_get(gl_runtime()+8) != 0 || buffer_get(slot+24) == 0 { host_fail(); }
+    if slot == 0 || buffer_get(gl_runtime()+8) != 0 || buffer_get(dd_watch_word(slot)) == 0 { host_fail(); }
     if !dd_image_exited(slot) && cancel != 0 {
         let killed = sys_kill(buffer_get(slot+8),9);
         if killed != 0 && killed != -3 { host_fail(); }
@@ -125,9 +132,11 @@ export fn dd_image_finish(id: i64, cancel: i64) -> i64 {
         // Discard pending commands and any partially consumed entry.
         buffer_set(q+24,0);
         buffer_set(q+32,0);
+        buffer_set(q+48,0);
+        buffer_set(q+56,0);
         buffer_set(q+8,0);
     }
     buffer_set(inbox,0);
-    buffer_set(slot+24,0);
+    buffer_set(dd_watch_word(slot),0);
     return if buffer_get(slot+8) == 0 { -1 } else { 0 };
 }

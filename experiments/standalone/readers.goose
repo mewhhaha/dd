@@ -32,3 +32,17 @@ fn completion_token(channel: i64, token: i64) -> i64 {
     let id = STATE_SHARDS + slot;
     return if token >= 0 { id } else { -2-id };
 }
+
+// A new executor opens the shard for each job and replays its WAL. Try
+// once after a successful write, before closing the idle connection.
+// mxFrame is only a hint. The pager rechecks the index under its locks.
+// A pinned reader defers maintenance to the next write, never the receipt.
+import linux.shared;
+import sqlite.sql_checkpoint;
+
+fn checkpoint_shard(db: i64) {
+    let i = ddsql::owner(db);
+    if linux::load_acquire(ddsql::pool[i].reader.region,16) < 48 { return; }
+    var hook = ddsql::CheckpointHook {};
+    let _ = ddsql::attempt_reset(ddsql::pool[i],hook,true);
+}

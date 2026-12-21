@@ -1,27 +1,23 @@
 --- a/runtime/store.goose
 +++ b/runtime/store.goose
-@@ -753,4 +753,6 @@
+@@ -764,4 +764,6 @@
      // of a memory can be short. Bucket zero is empty, others hold id+1.
      fast_mem0: u32[>..] = [],
 +    // Scriptw can opt in to a larger dense region for instance snapshots.
 +    dense_limit: u64 = 1048576,
      mem_chunks: u8[>..] = [],
      mem_pages: SparsePage[>..<] = [],
-@@ -1487,5 +1489,5 @@
+@@ -1726,5 +1728,5 @@
      // Eager dense allocation is reserved for small memory32 modules; memory64
      // starts sparse (4 KiB demand chunks) to avoid zeroing unused 64 KiB pages.
 -    if !mapped && addr == 0 && mt.index_type == wtype::IndexType.I32 && byte_len <= 1048576 && (byte_len & 3) == 0 {
 +    if !mapped && addr == 0 && mt.index_type == wtype::IndexType.I32 && byte_len <= s.dense_limit && (byte_len & 3) == 0 {
          flat0 = true;
          s.fast_mem0.resize((byte_len >> 2) as i64, 0);
-@@ -1520,8 +1522,8 @@
+@@ -1759,5 +1761,5 @@
      s.mems[mem_addr].byte_len = new_bytes;
      if mem_addr == 0 && mi.is_flat0 {
 -        if new_bytes <= 1048576 && (new_bytes & 3) == 0 {
 +        if new_bytes <= s.dense_limit && (new_bytes & 3) == 0 {
              s.fast_mem0.resize((new_bytes >> 2) as i64, 0);
          } else {
--            // Migrate non-zero flat words to sparse chunk table before exceeding 1 MiB
-+            // Migrate non-zero flat words to sparse chunk table when exceeding the dense limit
-             s.mems[0].is_flat0 = false;
-             for wi in s.fast_mem0.len {

@@ -19,6 +19,31 @@ def archive_digest(repo, revision):
         return hashlib.sha256(response.read()).hexdigest()
 
 
+def refresh_release(build, repo, variable, pattern):
+    release = github(f"{repo}/releases/latest")
+    latest = release["tag_name"]
+    print(repo, "bootstrap", latest)
+    if not re.fullmatch(pattern, latest):
+        raise ValueError(f"Unrecognized {repo} release {latest}")
+    version = re.search(rf'^{variable}="([^"]+)"', build, re.M)[1]
+    if version == latest:
+        return build
+    assets = {asset["name"]: asset["digest"] for asset in release["assets"]}
+    placeholder = "${" + variable + "}"
+    targets = re.findall(rf'(?:pkg|asset)="([^"]+{re.escape(placeholder)}[^"]+)"\s+sha="(\w+)"', build)
+    if not targets:
+        raise ValueError(f"No release assets found for {variable}")
+    for template, old in targets:
+        name = template.replace(placeholder, latest)
+        if not name.endswith(".tar.gz"):
+            name += ".tar.gz"
+        digest = assets[name]
+        if not digest or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError(f"Missing SHA-256 for {name}")
+        build = build.replace(old, digest.removeprefix("sha256:"))
+    return build.replace(f'{variable}="{version}"', f'{variable}="{latest}"')
+
+
 def refresh(build, notice):
     for repo in ("scriptw", "wtime"):
         latest = github(f"{repo}/commits/main")["sha"]
@@ -30,20 +55,8 @@ def refresh(build, notice):
             build = build.replace(revision, latest).replace(digest, archive_digest(repo, latest))
             notice = notice.replace(revision, latest)
 
-    release = github("wtime/releases/latest")
-    latest = release["tag_name"]
-    print("wtime-aot bootstrap", latest)
-    if not re.fullmatch(r"v\d+\.\d+\.\d+", latest):
-        raise ValueError(f"Unrecognized wtime-aot release {latest}")
-    version = re.search(r'^WTIME_VERSION="([^"]+)"', build, re.M)[1]
-    if version != latest:
-        assets = {asset["name"]: asset["digest"] for asset in release["assets"]}
-        for target, old in re.findall(r'asset="wtime-aot-\$\{WTIME_VERSION\}-(.+)"\s+sha="(\w+)"', build):
-            digest = assets[f"wtime-aot-{latest}-{target}"]
-            if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-                raise ValueError(f"Missing SHA-256 for {target}")
-            build = build.replace(old, digest.split(":")[1])
-        build = build.replace(f'WTIME_VERSION="{version}"', f'WTIME_VERSION="{latest}"')
+    build = refresh_release(build, "goose-to-wasm", "GOOSE_VERSION", r"v\d{4}\.\d+-\d+")
+    build = refresh_release(build, "wtime", "WTIME_VERSION", r"v\d+\.\d+\.\d+")
     return build, notice
 
 
