@@ -11,8 +11,8 @@ ARCH="$(uname -m)"
 WTIME_BACKEND=x64
 if [[ "$ARCH" == arm64 || "$ARCH" == aarch64 ]]; then WTIME_BACKEND=aarch64; fi
 
-GOOSE_VERSION="v2026.6-11"
-WTIME_VERSION="v0.18.18"
+GOOSE_VERSION="v2026.6-15"
+WTIME_VERSION="v0.18.27"
 
 fetch_verified() {
   local url="$1" dest="$2" sha256="$3"
@@ -40,15 +40,15 @@ resolve_goosew() {
   case "$OS/$ARCH" in
     Linux/x86_64)
       pkg="goose-to-wasm-${GOOSE_VERSION}-linux-x64"
-      sha="03bb4290216171d92a93bb64f0231bc86b3941b0fdc831951495f32c4c0a9b20"
+      sha="01ee2b7e7c26166ecaed89ef3fa690d5f00411f88326e3c1eb3ab3c0d8dbc1b0"
       ;;
     Darwin/arm64)
       pkg="goose-to-wasm-${GOOSE_VERSION}-macos-arm64"
-      sha="2df3b824711eea4280bd3fb40b10df153ffc60b947c8234a499f0b0318ccd058"
+      sha="bf09ab45274a0f14c46d1ced556875686ee2761c66ba75855df589679daac6ca"
       ;;
     Darwin/x86_64)
       pkg="goose-to-wasm-${GOOSE_VERSION}-macos-x64"
-      sha="366dee5eded533bfb033664a08e2f30279b0b40d66257f67020fb0772acc727d"
+      sha="184f368c401dc1c373a99895362d43b833e89dfc4ed6cc3f502516be095920c4"
       ;;
     *)
       echo "unsupported platform for automatic goosew fetch: $OS/$ARCH (set GOOSEW=/path/to/goosew)" >&2
@@ -84,15 +84,15 @@ resolve_wtime_aot() {
   case "$OS/$ARCH" in
     Linux/x86_64)
       asset="wtime-aot-${WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-      sha="d3600d2113329646e82ebca9ea1cf0c202b4ad3e58b2576df53cabe423c0e1fc"
+      sha="6337a7ea40b8da4477c5f42514715c0cfaba51b3f3486d19f4056c9f7c74bf9b"
       ;;
     Linux/aarch64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
-      sha="fb05b67f19d8247c36bb5c763046e957bdaf21c9fb1f9497e4299300b176cf89"
+      sha="6478b8a800b7099d3dc0bdf9cfde7b8eb28b43d7db1f631ca5c739426b18d457"
       ;;
     Darwin/arm64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-apple-darwin.tar.gz"
-      sha="4177fbd0f37cef5e08d50fc4ebc09c9479dbd30e772fd655bd319c0d9b0640e6"
+      sha="42c6e09b704cf0f4954bfb894e0b8ac5e19cfa204e644bb8c22bc20e48023b7d"
       ;;
     *)
       if command -v wtime-aot >/dev/null 2>&1; then
@@ -115,20 +115,22 @@ resolve_wtime_aot() {
 prepare_wtime() {
   # Bootstrap the Goose AOT compiler from the same commit as the embedded Wasm runtime.
   if [[ -n "$WTIME_SRC" ]]; then return; fi
-  local rev=dbd0e12c40111bd85c3cf7d5ebede2742921964f
+  local rev=16e3051db9fd187644200c4d74f563ba85a9a4e9
   local archive="$ROOT/toolchain/wtime-$rev.tar.gz"
   WTIME_SRC="$ROOT/out/wtime-$rev"
   fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
-    8d4cd407c98a86794a50575501a79443784cdf97ffbdbde4fc525a75bbc2f0d2
+    61b25cdb1b9ae1466e51a9d405567146acc54d3675dadae6304c3285aab3b96a
   mkdir -p "$WTIME_SRC"
   tar -xzf "$archive" -C "$WTIME_SRC" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
+  git apply --directory="out/wtime-$rev" src/wtime/hoist-module-scan.patch
+  git apply --directory="out/wtime-$rev" src/wtime/store-optimization.patch
 }
 
 prepare_scriptw() {
-  local rev=1a6e9fb1b757d432478e067db30acf0b2a56f6e9
+  local rev=470a6ca24efeb2643eb04077e9d60bc8e5bd59a5
   local archive="$ROOT/toolchain/scriptw-$rev.tar.gz"
   fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
-    f12e6485203f271f258585234a5116164b98ebe5b260e8ee1bec3300155060e4
+    2d76c5b0022da1fa8d651e95ef0161794f4e97f762b2be481abdb4b24ac559f1
   prepare_wtime
   python3 scripts/prepare-scriptw.py "$archive" "$rev" "$WTIME_SRC/src"
   SCRIPTW_SRC="out/scriptw-$rev"

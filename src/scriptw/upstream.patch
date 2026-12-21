@@ -6,14 +6,14 @@
 +import adapter;
  import ast;
  import generator;
-@@ -2913,4 +2914,6 @@
+@@ -8408,4 +8409,6 @@
      }
 
 +    rt.g_dd_context = wm_add_global_i64(wm, true, JS_UNDEF);
 +    dd_imports(wm, rt);
      // 3. Register JS exception tag.
      rt.tag_js_exn = wm_add_tag(wm, rt.ty_exn_tag);
-@@ -3738,4 +3741,5 @@
+@@ -9452,4 +9455,5 @@
      if loader >= 0 { load_error = TAG_STR | rt_static_str(wm, rt, m, "Module chunk was not loaded"); }
      cg_emit_start(wm, rt, m, ir, embedded);
 +    dd_exports(wm, rt, m, ir, ty_i32_i32_i64, ty_i32_i64);
@@ -21,7 +21,7 @@
 
 --- a/lower.goose
 +++ b/lower.goose
-@@ -3304,9 +3304,14 @@
+@@ -3308,9 +3308,14 @@
      if s.kind == STMT_EXPORT_DEFAULT {
          if (s.flags & SF_EXPORT_STMT) != 0 {
 -            low_stmt(lc, m, a, r, ir, ctx, s.a);
@@ -34,8 +34,7 @@
          } else {
              low_expr(lc, m, a, r, ir, ctx, s.a);
 -            ir_emit(ir, IR_POP, 0, 0, 0);
--        }
-+        }
+         }
 +        ir_emit(ir, IR_GLOBAL_SET, model_intern(m, "__dd_handler"), 0, 0);
          return;
      }
@@ -128,13 +127,13 @@
 +import web;
  import rt_foreign;
  import rt_utf8;
-@@ -1483,4 +1484,5 @@
+@@ -1523,4 +1524,5 @@
 
      // Global functions & values
 +    web_install(b, wm, rt, m);
      w_def_builtin(b, wm, rt, m, 0, "print", BI_PRINT, 1);
      w_def_builtin(b, wm, rt, m, 0, "isNaN", BI_IS_NAN, 1);
-@@ -2281,7 +2283,8 @@
+@@ -2382,7 +2384,8 @@
      w_else(b); w_local_get(b, 10); w_i32_load(b, 28); w_end(b);
      w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
 -    w_i32_const(b, 2); w_call(b, rt.fn_new_arr);
@@ -144,7 +143,7 @@
 +    w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
      w_call(b, rt.fn_arr_push); w_drop(b);
      w_local_get(b, 15); w_return(b);
-@@ -2702,4 +2705,5 @@
+@@ -2737,4 +2740,5 @@
      if rt.utf8 { emit_utf8_methods(b, wm, rt, m); }
      if rt.extended_globals && rt.utf8 { builtin_group(b, wm, rt, plan, "host"); }
 +    web_dispatch(b, rt);
@@ -161,7 +160,7 @@
      emit_pingqi(wm, rt);
 --- a/rt_extra.goose
 +++ b/rt_extra.goose
-@@ -1884,8 +1884,9 @@
+@@ -3265,8 +3265,9 @@
                  w_if(b, WT_VOID);
                      w_global_get(b, rt.g_microtasks); w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
 -                    w_i32_const(b, 3); w_call(b, rt.fn_new_arr);
@@ -172,7 +171,7 @@
 +                    w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
                      w_call(b, rt.fn_arr_push); w_drop(b);
                      w_local_get(b, 0); w_return(b);
-@@ -1942,8 +1943,9 @@
+@@ -3323,8 +3324,9 @@
          w_else(b); w_local_get(b, 4); w_i32_load(b, 28); w_end(b);
          w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
 -        w_i32_const(b, 5); w_call(b, rt.fn_new_arr);
@@ -183,14 +182,14 @@
 +        w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
          w_call(b, rt.fn_arr_push); w_drop(b);
          w_local_get(b, 5);
-@@ -1957,4 +1959,6 @@
+@@ -3338,4 +3340,6 @@
          w_global_get(b, rt.g_microtasks); w_local_tee(b, 0); w_i32_eqz(b);
          w_if(b, WT_VOID); w_return(b); w_end(b);
 +        // Preserve the caller's context across a re-entrant drain.
 +        w_global_get(b, rt.g_dd_context); w_local_set(b, 17);
          w_block(b, WT_VOID);
          w_loop(b, WT_VOID);
-@@ -1985,6 +1989,11 @@
+@@ -3379,6 +3383,11 @@
              w_local_get(b, 2); w_i32_load(b, 32); w_i64_load(b, 0); w_local_set(b, 11);
              w_local_get(b, 2); w_i32_load(b, 32); w_i64_load(b, 8); w_local_set(b, 12);
 -            // Internal await reaction [promise, async generator].
@@ -204,14 +203,14 @@
 +            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 3); w_i32_eq(b);
              w_if(b, WT_VOID);
                  w_global_get(b, rt.g_arg_sp); w_local_tee(b, 6); w_local_get(b, 11); w_i64_store(b, 0);
-@@ -1997,5 +2006,5 @@
+@@ -3391,5 +3400,5 @@
              // Thenable job [target, receiver, then]. The record holds
              // both arguments needed to create fresh resolving functions.
 -            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 3); w_i32_eq(b);
 +            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 4); w_i32_eq(b);
              w_if(b, WT_VOID);
                  w_i32_const(b, BI_PROMISE_THENABLE); w_local_get(b, 11);
-@@ -2052,9 +2061,10 @@
+@@ -3446,9 +3455,10 @@
                                  w_else(b); w_local_get(b, 7); w_i32_load(b, 28); w_end(b);
                                  w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
 -                                w_i32_const(b, 5); w_call(b, rt.fn_new_arr);
@@ -223,17 +222,17 @@
 +                                w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
                                  w_call(b, rt.fn_arr_push); w_drop(b);
                                  w_br(b, 4);
-@@ -2073,5 +2083,6 @@
+@@ -3467,5 +3477,6 @@
          w_local_get(b, 0); w_i32_const(b, 0); w_i32_store(b, 20);
          w_local_get(b, 0); w_i32_const(b, 0); w_i32_store(b, 24);
--        wm_set_func_body(wm, rt.fn_promise_drain, 10, 7, 0, b[..]);
+-        wm_set_func_body(wm, rt.fn_promise_drain, 11, 6, 0, b[..]);
 +        w_local_get(b, 17); w_global_set(b, rt.g_dd_context);
-+        wm_set_func_body(wm, rt.fn_promise_drain, 10, 8, 0, b[..]);
++        wm_set_func_body(wm, rt.fn_promise_drain, 11, 7, 0, b[..]);
      }
      // rt_await(v: i64) -> i64: drains microtasks; if Promise, returns fulfilled value or throws rejection!
 --- a/rt_layout.goose
 +++ b/rt_layout.goose
-@@ -1033,4 +1033,9 @@
+@@ -1064,4 +1064,9 @@
 
      // Tag.
 +    g_dd_context: i64 = -1,
@@ -245,7 +244,7 @@
 
 --- a/rt_locale.goose
 +++ b/rt_locale.goose
-@@ -64,8 +64,8 @@
+@@ -65,8 +65,8 @@
          w_local_get(b, 1); w_i32_const(b, k); w_i32_eq(b);
          w_if(b, WT_VOID); w_i32_const(b, offset); w_local_set(b, 2); w_end(b);
 -        if !rt.intl_globals { wm_add_data(wm, offset, bytes[index[k]..end]); }
@@ -256,81 +255,23 @@
 +    if rt.intl_globals { wm_add_lookup_table(wm, start, bytes[..]); }
      rt.data_end = rt_align8(offset);
      loc_expand(b, rt);
---- a/rt_segmenter.goose
-+++ b/rt_segmenter.goose
-@@ -20,5 +20,5 @@
-     var data: u8[>..] = [];
-     let base = rt.data_end;
--    break_data_bytes(data); wm_add_data(wm, base, data[..]); rt.data_end = rt_align8(base + data.len);
-+    break_data_bytes(data); wm_add_lookup_table(wm, base, data[..]); rt.data_end = rt_align8(base + data.len);
-     var b: u8[>..] = [];
-     let offsets: i64[3] = [BREAK_TABLE_0,BREAK_TABLE_1,BREAK_TABLE_2];
---- a/rt_timezone.goose
-+++ b/rt_timezone.goose
-@@ -200,5 +200,5 @@
-     zone_data(bytes);
-     let base = rt.data_end;
--    wm_add_data(wm, base, bytes[..]); rt.data_end = rt_align8(base + bytes.len);
-+    wm_add_lookup_table(wm, base, bytes[..]); rt.data_end = rt_align8(base + bytes.len);
-     emit_zone_table(wm, rt, base); emit_zone_names(wm, rt, base); emit_zone_query(wm, rt, base); emit_zone_wall(wm, rt);
- }
---- a/rt_unicode.goose
-+++ b/rt_unicode.goose
-@@ -83,5 +83,5 @@
-         rt.uc_pairs = rt.data_end + bytes.len; unicode_pairs(bytes);
-     }
--    wm_add_data(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
-+    wm_add_lookup_table(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
-     emit_unicode_lookup(wm, rt); emit_case_context(wm, rt);
-     if normalize { emit_uc_compose(wm, rt); emit_normalize(wm, rt, m); }
---- a/wasm_enc.goose
-+++ b/wasm_enc.goose
-@@ -102,4 +102,5 @@
- fn w_if(b: u8[>..]&, bt: u8) { b.push(0x04); b.push(bt); }
- fn w_else(b: u8[>..]&) { b.push(0x05); }
-+fn w_suspend(b: u8[>..]&, tag_idx: i64) { b.push(0xE2); wb_u32(b, tag_idx); }
- fn w_throw(b: u8[>..]&, tag_idx: i64) { b.push(0x08); wb_u32(b, tag_idx); }
- fn w_end(b: u8[>..]&) { b.push(0x0B); }
-@@ -302,4 +303,5 @@
-     data_bytes: u8[>..] = [],
-     data_segs: WasmDataSeg[>..] = [],
-+    lookup_tables: WasmDataSeg[>..] = [],
-     // Memory initial pages.
-     shared: bool = false,
-@@ -423,4 +425,13 @@
- }
-
-+// Only mark static, read-only compiler tables that cannot be exposed
-+// as writable JavaScript values. All other data participates in reset.
-+fn wm_add_lookup_table(wm: WasmModule&, offset: i64, bytes: const u8[:]) {
-+    wm_add_data(wm, offset, bytes);
-+    if bytes.len >= 4096 {
-+        wm.lookup_tables.push(WasmDataSeg { offset: offset, len: bytes.len });
-+    }
-+}
-+
- fn wm_emit(wm: const WasmModule&, out: u8[>..]&) {
-     // Magic + version 1.
 --- a/rt_obj.goose
 +++ b/rt_obj.goose
-@@ -1745,7 +1745,7 @@
-         w_i32_const(b, PROP_ENTRY_SIZE); w_i32_div_u(b); w_i32_store(b, 0);
+@@ -3169,5 +3169,5 @@
          w_local_get(b, 5); w_i64_load(b, 8); w_return(b);
      w_end(b);
 -    w_local_get(b, 0); w_local_get(b, 1); w_call(b, rt.fn_prop_get);
 +    w_local_get(b, 0); w_local_get(b, 1); w_return_call(b, rt.fn_prop_get);
      wm_set_func_body(wm, rt.fn_cached_get, 3, 0, 0, b[..]);
- }
 
-@@ -1830,12 +1830,26 @@
-
+@@ -3396,5 +3396,5 @@
  fn emit_rt_prop_get(wm: WasmModule&, rt: RtPlan&, m: Model&) {
      var b: u8[>..] = [];
 -    w_local_get(b, 0); w_local_get(b, 1); w_local_get(b, 0); w_call(b, rt.fn_get_receiver);
 +    w_local_get(b, 0); w_local_get(b, 1); w_local_get(b, 0); w_return_call(b, rt.fn_get_receiver);
      wm_set_func_body(wm, rt.fn_prop_get, 0, 0, 0, b[..]);
      b.clear();
-     // params: 0=target, 1=key, 2=receiver
+@@ -3402,4 +3402,18 @@
      // locals i32: 3=cur_ptr, 4=entry, 5=idx, 6=tmp, 7=kind, 8=elem_ptr
      // locals i64: 9=norm_key, 10=getter. Local f64: 11=tmp_f
 +    // Length on primitive strings and real arrays needs no key conversion
@@ -349,9 +290,7 @@
 +    w_end(b);
      w_get_byte_element(b);
      w_private_access(b, wm, rt, m, false);
-     // Throw TypeError on null / undefined property access!
-@@ -3286,6 +3300,33 @@
-     w_local_get(b, 5); w_i32_load(b, 36); w_local_tee(b, 6);
+@@ -4975,4 +4989,31 @@
      w_if(b, WT_VOID);
          if rt.fn_call_builtin >= 0 {
 +            // Forward an existing argument window directly. The target still
@@ -383,13 +322,65 @@
 +            w_end(b);
              // Fast paths only after builtin identity, proxy and realm dispatch.
              // No arguments need coercion here. Byte offsets are UTF-16 indices
-             // on an ASCII receiver, even when the needle contains non-ASCII.
-@@ -3433,7 +3474,7 @@
-             w_local_get(b, 6); w_i32_const(b, BI_DISPOSE_RESUME); w_i32_sub(b); w_i32_const(b, 1); w_i32_le_u(b); w_i32_or(b);
+@@ -5138,5 +5179,5 @@
              w_if(b, WT_VOID); w_local_get(b, 5); w_i64_load(b, 40); w_local_set(b, 1); w_end(b);
              w_local_get(b, 6); w_local_get(b, 1); w_local_get(b, 2); w_local_get(b, 3); w_local_get(b, 4);
 -            w_call(b, rt.fn_call_builtin); w_return(b);
 +            w_return_call(b, rt.fn_call_builtin);
          }
          w_i64_const(b, JS_UNDEF); w_return(b);
-     w_end(b);
+--- a/rt_segmenter.goose
++++ b/rt_segmenter.goose
+@@ -20,5 +20,5 @@
+     var data: u8[>..] = [];
+     let base = rt.data_end;
+-    break_data_bytes(data); wm_add_data(wm, base, data[..]); rt.data_end = rt_align8(base + data.len);
++    break_data_bytes(data); wm_add_lookup_table(wm, base, data[..]); rt.data_end = rt_align8(base + data.len);
+     var b: u8[>..] = [];
+     let offsets: i64[3] = [BREAK_TABLE_0,BREAK_TABLE_1,BREAK_TABLE_2];
+--- a/rt_timezone.goose
++++ b/rt_timezone.goose
+@@ -201,5 +201,5 @@
+     zone_data(bytes);
+     let base = rt.data_end;
+-    wm_add_data(wm, base, bytes[..]); rt.data_end = rt_align8(base + bytes.len);
++    wm_add_lookup_table(wm, base, bytes[..]); rt.data_end = rt_align8(base + bytes.len);
+     emit_zone_table(wm, rt, base); emit_zone_names(wm, rt, base); emit_zone_query(wm, rt, base); emit_zone_wall(wm, rt);
+ }
+--- a/rt_unicode.goose
++++ b/rt_unicode.goose
+@@ -83,5 +83,5 @@
+         rt.uc_pairs = rt.data_end + bytes.len; unicode_pairs(bytes);
+     }
+-    wm_add_data(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
++    wm_add_lookup_table(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
+     emit_unicode_lookup(wm, rt); emit_case_context(wm, rt);
+     if normalize { emit_uc_compose(wm, rt); emit_normalize(wm, rt, m); }
+--- a/wasm_enc.goose
++++ b/wasm_enc.goose
+@@ -157,4 +157,5 @@
+ fn w_if(b: u8[>..]&, bt: u8) { b.push(0x04); b.push(bt); }
+ fn w_else(b: u8[>..]&) { b.push(0x05); }
++fn w_suspend(b: u8[>..]&, tag_idx: i64) { wb_op_u32(b, 0xE2, tag_idx); }
+ fn w_throw(b: u8[>..]&, tag_idx: i64) { wb_op_u32(b, 0x08, tag_idx); }
+ fn w_end(b: u8[>..]&) { b.push(0x0B); }
+@@ -357,4 +358,5 @@
+     data_bytes: u8[>..] = [],
+     data_segs: WasmDataSeg[>..] = [],
++    lookup_tables: WasmDataSeg[>..] = [],
+     // Memory initial pages.
+     shared: bool = false,
+@@ -486,4 +488,13 @@
+ }
+
++// Only mark static, read-only compiler tables that cannot be exposed
++// as writable JavaScript values. All other data participates in reset.
++fn wm_add_lookup_table(wm: WasmModule&, offset: i64, bytes: const u8[:]) {
++    wm_add_data(wm, offset, bytes);
++    if bytes.len >= 4096 {
++        wm.lookup_tables.push(WasmDataSeg { offset: offset, len: bytes.len });
++    }
++}
++
+ fn wm_emit(wm: const WasmModule&, out: u8[>..]&) {
+     // Magic + version 1.
