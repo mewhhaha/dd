@@ -845,11 +845,14 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
         let slot = slots[i];
         let job = g_fetch.jobs[slot];
         if !job.same_read {
-            found = ok && sql_batch_next(data, off, res) && res.row_count == 1 && res.col_count == 2;
+            let valid = ok && sql_batch_next(data, off, res) && res.col_count == 2;
+            found = valid && res.row_count == 1;
             if found {
                 encoded.clear();
                 kv_reply(sql_cell_bytes(res, 0, 0), sql_cell_bytes(res, 0, 1), encoded);
-                generation = memo_save_row(job, pool_slot_slice(g_pending, slot), encoded[..]);
+                generation = memo_save_row(job, pool_slot_slice(g_pending, slot), encoded[..], false);
+            } else if valid && res.row_count == 0 {
+                let _ = memo_save_row(job, pool_slot_slice(g_pending, slot), "", true);
             }
         }
         pool_slot_consume(g_pending, slot, g_pending.slots[slot].len);

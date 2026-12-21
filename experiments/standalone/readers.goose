@@ -107,7 +107,7 @@ import linux.shared;
 import sqlite.sql_checkpoint;
 
 const CHECKPOINT_IDLE_FRAMES: i64 = 48;
-const CHECKPOINT_BUSY_FRAMES: i64 = 256;
+const CHECKPOINT_BUSY_FRAMES: i64 = 1000;
 var maintenance_due: bool = false;
 
 fn checkpoint_shard(db: i64, idle: bool = false) {

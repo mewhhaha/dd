@@ -44,6 +44,7 @@ struct MemoryPoint {
 
 struct HotRow {
     generation: i64 = 0,
+    missing: bool = false,
     worker: i64 = -1,
     version: i64 = -1,
     external_version: i64 = -1,
@@ -102,12 +103,18 @@ fn memo_row(slot: i64, job: FetchJob&, binding: const u8[:], key: const u8[:]) -
     if !reuse && (bytes[..row.binding_len] != binding || bytes[row.binding_len..row.key_end] != key) { return false; }
     job.read_version = row.version;
     g_fetch.jobs[slot] = job;
+    // A generation can cover several keys. A lane offering a validated
+    // value still owns that value even when our last lookup was a miss.
     if reuse { submit_kv_read(slot, "", row.generation, true); }
+    else if row.missing {
+        g_fetch.jobs[slot].can_memoize = false;
+        submit_fetch(slot, 0, "", -2);
+    }
     else { submit_kv_read(slot, bytes[row.key_end..], row.generation, false); }
     return true;
 }
 
-fn memo_save_row(job: FetchJob, data: const u8[:], value: const u8[:]) -> i64 {
+fn memo_save_row(job: FetchJob, data: const u8[:], value: const u8[:], missing: bool) -> i64 {
     if !g_memo.enabled || job.external_version < 0 || data.len + value.len > MEMO_OUTPUT { return 0; }
     // Keep an opaque generation only while the same worker, local floor and
     // SQLite observation apply. No observer or database ID leaves this process.
@@ -119,7 +126,7 @@ fn memo_save_row(job: FetchJob, data: const u8[:], value: const u8[:]) -> i64 {
     pool_slot_consume(g_results, i, g_results.slots[i].len);
     pool_slot_append(g_results, i, data);
     pool_slot_append(g_results, i, value);
-    g_memo.rows[job.shard] = HotRow { generation: generation, worker: job.worker, version: version,
+    g_memo.rows[job.shard] = HotRow { generation: generation, missing: missing, worker: job.worker, version: version,
         external_version: job.external_version, binding_len: job.binding_len, key_end: job.key_end };
     return generation;
 }

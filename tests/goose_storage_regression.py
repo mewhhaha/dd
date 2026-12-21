@@ -266,15 +266,17 @@ def check_storage(elf):
             print("PASS 8-way concurrent atomic commits", flush=True)
             # Run past the busy threshold without waiting for idle checkpoints.
             # The next commit must see the reset even if no idle gap occurred.
-            for value in range(936, 1001):
+            busy_frames = 1000
+            last_value = max(results) + busy_frames // 4 + 1
+            for value in range(max(results) + 1, last_value + 1):
                 assert int(get(port, "/inc")) == value
             wal = Path(str(db_path) + "-wal")
-            assert wal.stat().st_size <= 32 + 256 * 4120
+            assert wal.stat().st_size <= 32 + busy_frames * 4120
             settled_wal(db_path)
             print("PASS bounded WAL during a burst and after idle", flush=True)
         # Verify restart recovery and stock PRAGMA integrity_check across all shards
         with launch(elf, root) as (port, _, _):
-            assert json.loads(get(port, "/read?k=z")) == 1000
+            assert json.loads(get(port, "/read?k=z")) == last_value
             assert json.loads(get(port, "/read?k=huge")) == "b" * 5200
             for i in range(16):
                 assert json.loads(get(port, f"/kv-get?k=key{i}")) == f"val{i}"

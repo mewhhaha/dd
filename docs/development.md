@@ -152,7 +152,7 @@ The standalone Memory writer supports split state tables and primary indexes on 
 
 Each standalone SQL worker keeps up to eight KV and Memory shards open. On Linux filesystems with `O_TMPFILE`, DD can write and sync a new shard before linking it into the state directory. If this is unavailable, the SQLite provider creates the shard with its usual rollback journal. Neither path replaces a competing writer’s file.
 
-A writer syncs each commit to the write-ahead log before sending a receipt. A checkpoint copies committed pages into the database and resets the log. At 48 frames (about 193 KiB), the worker schedules a checkpoint after 64 ms of inactivity or when it evicts that shard. Under continuous load, it attempts one at 256 frames (about 1 MiB). A reader holding a snapshot or another writer holding a lock can delay the checkpoint past either threshold. The next successful write can retry.
+A writer syncs each commit to the write-ahead log before sending a receipt. A checkpoint copies committed pages into the database and resets the log. At 48 frames (about 193 KiB), the worker schedules a checkpoint after 64 ms of inactivity or when it evicts that shard. Under continuous load, it attempts one at 1,000 frames (about 3.9 MiB). The larger log during a burst trades extra space and potential recovery work for fewer pauses on requests that follow a write. A reader holding a snapshot or another writer holding a lock can delay the checkpoint past either threshold. The next successful write can retry.
 
 The standalone provider recognizes a narrow form of trigger installed by SQLite on a complete shard. Its definition must fit on the schema page.
 

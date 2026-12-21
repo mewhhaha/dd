@@ -153,12 +153,29 @@ def check_kv_reads(elf, root, shard, get, scriptw_metrics):
         assert counts() == (3, 6, 3, 12)
         assert get(port, "delete") == b"null"
         assert get(port, "read") == b"null"
+        assert counts() == (3, 8, 4, 12)
         assert get(port, "put") == b"data"
         assert get(port, "read") == b"data"
-        assert counts() == (4, 10, 6, 16)
+        assert counts() == (4, 10, 5, 16)
         get(port, "fail", 500)
         assert get(port, "read") == b"data"
-        assert counts() == (4, 11, 6, 20)
+        assert counts() == (4, 11, 5, 20)
+        # A miss for one key must not hide a different key's empty value.
+        with db:
+            db.execute("DELETE FROM worker_kv WHERE key='key'")
+        assert get(port, "alt") == b""
+        assert get(port, "read") == b"null"
+        selects = counts()[2]
+        assert get(port, "alt") == b""
+        assert get(port, "read") == b"null"
+        assert counts()[2] == selects
+        # A stock SQLite insert invalidates the cached miss.
+        with db:
+            db.execute("UPDATE state_floor SET version=version+1 WHERE singleton=1")
+            db.execute("INSERT INTO worker_kv SELECT worker,binding,'key',?,encoding,0,"
+                       "(SELECT version FROM state_floor) FROM worker_kv WHERE key='56'", (b"new",))
+        assert get(port, "read") == b"new"
+        assert counts()[2] == selects + 1
     print("PASS same-shard KV reuse, empty values, external writes, delete and retirement", flush=True)
 
 
