@@ -648,6 +648,57 @@ def check_output_limit(elf):
     print("PASS cumulative output limit, live route and recovery after refused write", flush=True)
 
 
+def check_worker_execution(elf):
+    """Keep live values across exceptions, suspended storage calls and a fuel trap."""
+    from live_registered import launch
+
+    source = """
+    function unwind(x, depth) {
+      if (!depth) throw new Error(String(x));
+      const saved = x + 7;
+      try {
+        return unwind(x + 1, depth - 1);
+      } catch (e) {
+        if (depth === 1) throw new Error(e.message + "/" + saved);
+        return e.message + "/" + saved;
+      }
+    }
+    export default {
+      async fetch(req, env) {
+        if (new URL(req.url).pathname === "/fuel") {
+          let x = 0;
+          while (true) x = (x + 1) | 0;
+        }
+        const trace = [unwind(10, 2)];
+        try {
+          await env.KV.put("key", "value");
+          const value = await env.KV.get("key");
+          const count = await env.M.get("box").atomic(tx => {
+            const n = (tx.get("count") || 0) + 1;
+            tx.put("count", n);
+            return n;
+          });
+          throw new Error(value + "/" + count);
+        } catch (e) {
+          trace.push(e.message, await env.KV.get("key"));
+        } finally {
+          trace.push("done");
+        }
+        return Response.json(trace);
+      }
+    };
+    """
+    config = dict(runtime="scriptw", public=True,
+                  bindings=[dict(type="kv", binding="KV"), dict(type="memory", binding="M")])
+    with tempfile.TemporaryDirectory() as tmp, launch(elf, Path(tmp)) as (port, post, _):
+        post("/v1/deploy", dict(name="w", source=source, assets=[], server_modules=[],
+                                config=config, temporary=False))
+        assert json.loads(get(port, "")) == ["12/18/17", "value/1", "value", "done"]
+        assert "out of fuel" in json.loads(get(port, "fuel", 500))["error"]
+        assert json.loads(get(port, "")) == ["12/18/17", "value/2", "value", "done"]
+    print("PASS exception unwinding, suspended storage calls and recovery after fuel exhaustion", flush=True)
+
+
 def exercise(elf):
     from goose_durability import check_durability
     from goose_storage_regression import check_storage
@@ -658,6 +709,7 @@ def exercise(elf):
     check_response_cache(elf)
     check_services(elf)
     check_output_limit(elf)
+    check_worker_execution(elf)
     check_durability(elf, get, scriptw_metrics)
     check_storage(elf)
 

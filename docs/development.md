@@ -98,6 +98,8 @@ The server embeds the decoder, validator and interpreter from the [pinned wtime 
 
 On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, which builds `out/dd_test`. Other hosts use the release compiler directly. Run `./build.sh test-bootstrap && ./out/dd_test_bootstrap` to check the release compiler separately.
 
+When updating wtime, check both patches applied by `prepare_wtime` in `build.sh`. One avoids scanning the same module for every function. The other lets the x64 compiler keep worker values in registers across more instructions. Run `./build.sh test-goose-server` to check exception handling, suspended storage calls and recovery after a worker exhausts its execution budget.
+
 ### Experimental Goose providers
 
 These Linux x86-64 targets use private sibling repositories. The default paths are `../goose-codecs`, `../goose-https`, `../goose-linux` and `../goose-sqlite`. To use different checkouts set `GOOSE_CODECS`, `GOOSE_HTTPS`, `GOOSE_LINUX` and `GOOSE_SQLITE`. All current dd targets use the commits in [providers.json](../experiments/standalone/providers.json). Each required checkout must contain its pinned commit. The separate historical deployment fixture uses the Linux provider’s own dependency versions. Normal native builds and public unit tests need no private checkouts.

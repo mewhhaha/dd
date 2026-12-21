@@ -49,15 +49,20 @@ with tempfile.TemporaryDirectory(dir=cache) as tmp:
     stage = Path(tmp)
     program = stage / "program.c"
     sp.run([goosew, source, "--target", "c", "-O2", "-o", str(program)], check=True)
+    # GooseW v2026.6-15 leaks the store helper's alias into the next declaration.
+    # Match only the broken output until the release includes upstream 8a5597e5.
+    code = program.read_bytes()
+    root_store = (b'#define v (*g_indirect_v)\n'
+                  b'if(memcmp(g_address(p),&v,sizeof v))g_panic("root descriptor cannot be copied");}\n')
+    code = code.replace(root_store + b"static ", root_store + b"#undef v\nstatic ")
     # Clang spends over a minute optimizing Scriptw's multi-megabyte
     # builtin emitter. It only runs at deploy time. Keep fetch code optimized.
     if b"clang" in version:
-        code = program.read_bytes()
         starts = [m.start() for m in re.finditer(rb"^G_L\d+ g_t\d+ g_fn\d+\(.*\) \{$", code, re.M)]
         for start, end in reversed(list(zip(starts, starts[1:] + [len(code)]))):
             if end - start > 2_000_000:
                 code = code[:start] + b"__attribute__((optnone, noinline)) " + code[start:]
-        program.write_bytes(code)
+    program.write_bytes(code)
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
         objects = list(pool.map(compile_unit, ["runtime", *range(units)]))
     # BuildKit can mount the object cache on a separate filesystem.
