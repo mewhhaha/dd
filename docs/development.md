@@ -98,7 +98,7 @@ The server embeds the decoder, validator and interpreter from the [pinned wtime 
 
 On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, which builds `out/dd_test`. Other hosts use the release compiler directly. Run `./build.sh test-bootstrap && ./out/dd_test_bootstrap` to check the release compiler separately.
 
-When updating wtime, check the three patches applied by `prepare_wtime` in `build.sh`. One avoids scanning the same module for every function. The other lets the x64 compiler keep worker values in registers across more instructions. The third reuses the runtime's machine code between workers, and `python3 tests/bodies.py` compares it with newly compiled code. Run `./build.sh test-goose-server` to check exception handling, suspended storage calls and recovery after a worker exhausts its execution budget.
+When updating wtime, check the four patches applied by `prepare_wtime` in `build.sh`. One avoids scanning the same module for every function. The other lets the x64 compiler keep worker values in registers across more instructions. The third reuses the runtime's machine code between workers, and `python3 tests/bodies.py` compares it with newly compiled code. The fourth skips validating the runtime functions that already passed. A new validation rule must be covered by `reuse_context` or `reuse_op` in that patch. Run `./build.sh test-goose-server` to check exception handling, suspended storage calls and recovery after a worker exhausts its execution budget.
 
 ### Experimental Goose providers
 

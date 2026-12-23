@@ -62,9 +62,11 @@ def main():
 
         shutil.copytree(source, temp / "src")
         shutil.copyfile(ROOT / "tests/bodies.goose", temp / "src/bodies.goose")
-        subprocess.run([goosew, "bodies.goose", "--target", "wasm-direct", "--wasm-bundled-host", "--wasm-memory64",
-                        "--wasm-max-pages", "1048576", "--cache-dir", ROOT / "out/goose-cache", "-O2",
-                        "-o", temp / "test.wasm"], cwd=temp / "src", check=True, stderr=subprocess.DEVNULL)
+        built = subprocess.run(
+            [goosew, "bodies.goose", "--target", "wasm-direct", "--wasm-bundled-host", "--wasm-memory64",
+             "--wasm-max-pages", "1048576", "--cache-dir", ROOT / "out/goose-cache", "-O2", "-o", temp / "test.wasm"],
+            cwd=temp / "src", stderr=subprocess.PIPE, text=True)
+        assert built.returncode == 0, "\n".join(line for line in built.stderr.splitlines() if "error" in line)
         subprocess.run([aot, temp / "test.wasm", "-o", temp / "test"], check=True)
         out = subprocess.run([temp / "test", "--allow-files", ".", "--", "runtime",
                               *(path.name for path, _ in compiled)], cwd=temp, stdout=subprocess.PIPE, text=True).stdout

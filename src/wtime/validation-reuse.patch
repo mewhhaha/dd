@@ -1,0 +1,433 @@
+--- a/src/aot/store_baseline.goose
++++ b/src/aot/store_baseline.goose
+@@ -7,6 +7,9 @@
+ import runtime.digest;
+ import runtime.store;
+ import types.types;
++import aot.store_compile;
++import aot.store_layout;
++import validate.reuse;
+ import aot.store_encode;
+ import aot.store_incremental;
+ import aot.x64_asm;
+@@ -303,3 +306,52 @@
+     s.next.append(out);
+     binary::write_u64le(s.next,baseline_sum(s.next));
+ }
++
++// Validation also depends on these. The module's own part is compared later.
++fn baseline_policy(profile: StoreProfile, limits: const wtype::ResourceLimits&, out: u8[>..]&) {
++    out.clear();
++    store_version(profile,out);
++    binary::write_i64le(out,limits.max_stack_height);
++    binary::write_i64le(out,limits.max_type_work);
++}
++
++// Compile with an earlier baseline. Start over without skipping validation
++// if anything goes wrong, so that errors and code never depend on it.
++fn baseline_compile(s: StoreSession&, checked: wval::BodyReuse&, raw: const u8[:], profile: StoreProfile, elf: u8[>..]&, error: u8[>..]&) -> CompileOutcome {
++    let first = try_store_compile(s,raw,profile,elf,error,false,[],[],"",StorePlacement {},&checked);
++    if first == CompileOutcome.Compiled || checked.hits == 0 { return first; }
++    checked.previous.clear();
++    s.reused = 0;
++    s.missed = false;
++    elf.clear();
++    error.clear();
++    return try_store_compile(s,raw,profile,elf,error,false,[],[],"",StorePlacement {},&checked);
++}
++
++// Layout: size and checksum of the validation records, the records, then
++// the baseline with its own checksum.
++fn baseline_pack(s: StoreSession&, checked: wval::BodyReuse&, out: u8[>..]&) {
++    let d = s.next[..];
++    var at: i64 = 64+(binary::u32le(d,52) as i64)+16*(binary::u32le(d,56) as i64);
++    for i in binary::u32le(d,60) as i64 {
++        let n = binary::u32le(d,at+BASELINE_KEY) as i64;
++        if n == 0 { wval::reuse_drop(checked.next,i); }
++        at += BASELINE_KEY+8+n+12*(binary::u32le(d,at+BASELINE_KEY+4) as i64);
++    }
++    binary::write_u64le(out,checked.next.len as u64);
++    binary::write_u64le(out,baseline_sum(checked.next));
++    out.append(checked.next);
++    out.append(s.next);
++}
++
++fn baseline_unpack(s: StoreSession&, checked: wval::BodyReuse&, d: const u8[:]) -> bool {
++    if d.len < 16 { return false; }
++    let n = binary::u64le(d,0);
++    if n > (d.len-16) as u64 { return false; }
++    let records = d[16..16+(n as! i64)];
++    let code = d[16+(n as! i64)..];
++    if binary::u64le(d,8) != baseline_sum(records) || !baseline_intact(code) { return false; }
++    checked.previous.append(records);
++    s.previous.append(code);
++    return true;
++}
+--- a/src/aot/store_compile.goose
++++ b/src/aot/store_compile.goose
+@@ -473,6 +473,11 @@
+             session.reused += 1;
+             if session.saving { baseline_save(session,a,idx as i64,fast_lbls[idx],key,body,fixes,external); }
+         } else if !session.enabled || !session_reuse(session,a,m,i,labels[idx],costs) {
++            // This body needs the maps of a full validation after all.
++            if i < session.skipped.len && session.skipped[i] {
++                session.missed = true;
++                return false;
++            }
+             let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
+             let local_labels = a.labels.len;
+             if pool.index.len != 0 && pool.index[i] >= 0 {
+@@ -643,14 +648,21 @@
+ fn try_store_compile(session: StoreSession&, raw: const u8[:], profile: StoreProfile,
+                           elf: u8[>..]&, error: u8[>..]&, component: bool, defined_order: const u32[:],
+                           inlines: const CrossModuleInline[:], pgo_data: const u8[:],
+-                          placement: StorePlacement = StorePlacement {}) -> CompileOutcome {
++                          placement: StorePlacement = StorePlacement {}, checked: wval::BodyReuse&? = null) -> CompileOutcome {
+     var pool = wdec::Module {};
+     var eng = wrt::Engine { pool: pool, .. };
+     var cfg = wtype::config_all_phase3();
+     cfg.features = store_validation_features(profile);
+     let ready = wrt::engine_init(eng,cfg);
+     if !wtype::err_is_ok(ready) { wtype::format_error(error,ready); return CompileOutcome.Failed; }
+-    let _, err, stage = wrt::engine_compile_single_stage(eng,raw,true,profile.fuel);
++    if checked {
++        // Everything else that decides over validity is part of the build.
++        checked.saving = session.saving;
++        baseline_policy(profile,cfg.limits,checked.policy);
++    }
++    let _, err, stage = wrt::engine_compile_single_stage(eng,raw,true,profile.fuel,false,checked);
++    session.skipped.clear();
++    if checked { session.skipped.append(checked.hit); }
+     if !wtype::err_is_ok(err) {
+         if component { wtype::format_error(error,err); }
+         else { format_compile_error(error,err,stage); }
+--- a/src/aot/store_incremental.goose
++++ b/src/aot/store_incremental.goose
+@@ -44,7 +44,9 @@
+     reuse: bool = true,
+     key: u8[>..] = [],
+     records: i64[>..] = [],
+-
++    // Bodies whose validation was skipped. Their code must be reused.
++    skipped: bool[>..] = [],
++    missed: bool = false,
+ }
+ 
+ fn session_begin(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, dispatch: i64[>..]&) {
+--- a/src/runtime/store.goose
++++ b/src/runtime/store.goose
+@@ -120,16 +120,16 @@
+ enum CompileStage { Decode, Validate, Intern, Ready }
+ 
+ fn engine_compile_single_stage(eng: Engine&, raw: const u8[:], codegen: bool, fuel: bool,
+-                               native_boxes: bool = false) -> i64, wtype::Error, CompileStage {
++                               native_boxes: bool = false, reuse: wval::BodyReuse&? = null) -> i64, wtype::Error, CompileStage {
+     let ed = wdec::decode_module(raw, eng.config.features, eng.config.limits, eng.pool);
+     if !wtype::err_is_ok(ed) { return -1, ed, CompileStage.Decode; }
+-    return validate_single(eng,codegen,fuel,native_boxes);
++    return validate_single(eng,codegen,fuel,native_boxes,reuse);
+ }
+ 
+ // Complete a freshly decoded module. Failed codegen validation never
+ // publishes partial bounds, so an interpreter can retry on the same input.
+-fn validate_single(eng: Engine&, codegen: bool, fuel: bool, native_boxes: bool) -> i64, wtype::Error, CompileStage {
+-    let ev = if codegen { wval::validate_for_codegen(eng.pool,eng.config.features,eng.config.limits,fuel,native_boxes) }
++fn validate_single(eng: Engine&, codegen: bool, fuel: bool, native_boxes: bool, reuse: wval::BodyReuse&? = null) -> i64, wtype::Error, CompileStage {
++    let ev = if codegen { wval::validate_for_codegen(eng.pool,eng.config.features,eng.config.limits,fuel,native_boxes,reuse) }
+         else { wval::validate_for_runtime(eng.pool, eng.config.features, eng.config.limits) };
+     if !wtype::err_is_ok(ev) { return -1, ev, CompileStage.Validate; }
+     let ec = intern_module_types(eng, eng.pool);
+--- /dev/null
++++ b/src/validate/reuse.goose
+@@ -0,0 +1,220 @@
++namespace wval;
++
++import std;
++import binary;
++import types.types;
++import decode.module;
++
++// Skip bodies that an earlier validation already accepted. A body can only
++// be skipped if its bytes are the same and if everything outside them that
++// the validator looked at is the same. The record names all of it:
++//  - every type of the earlier module, at the same index
++//  - all tables, memories and tags, at the same index
++//  - the types of all functions and globals up to the highest index in use
++// Module sections, limits on locals and the decoder's checks always run.
++//
++// Records are trusted input. The embedder must keep them from other parties
++// and pass a policy that names the build, the features and the limits.
++let REUSE_MAGIC: const u8[:] = "WTIMEVB1";
++let REUSE_HEAD: i64 = 48;
++let REUSE_RECORD: i64 = 48;
++
++root struct BodyReuse {
++    saving: bool = false,
++    previous: u8[>..] = [],
++    policy: u8[>..] = [],
++    // What this validation did. Skipped bodies carry no operand maps.
++    hit: bool[>..] = [],
++    hits: i64 = 0,
++    next: u8[>..] = [],
++    // Valid only during validation.
++    funcs: i64 = 0,
++    globals: i64 = 0,
++    records: i64 = 0,
++    count: i64 = 0,
++    code: i64 = 0,
++    bytes: u8[>..] = [],
++}
++
++fn reuse_type(out: u8[>..]&, v: wtype::ValType) {
++    var value: u8 = 0;
++    for k in [wtype::ValKind.I32,wtype::ValKind.I64,wtype::ValKind.F32,wtype::ValKind.F64,wtype::ValKind.V128,wtype::ValKind.Ref] {
++        if k == v.kind { break; }
++        value += 1;
++    }
++    var heap: u8 = 0;
++    for k in [wtype::HeapKind.Func,wtype::HeapKind.Extern,wtype::HeapKind.Any,wtype::HeapKind.Eq,wtype::HeapKind.I31,
++              wtype::HeapKind.Struct,wtype::HeapKind.Array,wtype::HeapKind.None,wtype::HeapKind.NoFunc,
++              wtype::HeapKind.NoExtern,wtype::HeapKind.Exn,wtype::HeapKind.NoExn,wtype::HeapKind.Cont,
++              wtype::HeapKind.NoCont,wtype::HeapKind.Defined,wtype::HeapKind.ExactDefined] {
++        if k == v.ref_type.heap.kind { break; }
++        heap += 1;
++    }
++    out.append([value,v.ref_type.nullable as u8,heap]);
++    binary::write_u32le(out,v.ref_type.heap.idx);
++}
++
++// Describe the first entries of each index space. Instructions that need
++// more than this are refused by reuse_op.
++fn reuse_context(m: const wdec::Module&, st: const ValState&, policy: const u8[:], types: i64, tables: i64,
++                 memories: i64, tags: i64, out: u8[>..]&) -> bool {
++    if types > m.subtypes.len || tables > m.tables.len || memories > m.memories.len ||
++        tags > m.imported_tags+m.tags.len || m.imported_tables != 0 || m.imported_memories != 0 ||
++        m.imported_globals != 0 { return false; }
++    binary::write_u32le(out,policy.len as u32);
++    out.append(policy);
++    out.append([st.collect_bounds as u8,st.record_codegen as u8,st.record_roots as u8,st.native_boxes as u8,st.fuel_points as u8]);
++    for ty in m.subtypes[..types] {
++        let cont = ty.comp_kind == wtype::CompositeKind.Cont;
++        if (!cont && ty.comp_kind != wtype::CompositeKind.Func) || ty.has_super || ty.has_descriptor || ty.has_describes { return false; }
++        out.append([cont as u8,ty.final_ as u8]);
++        binary::write_u32le(out,ty.group_idx);
++        binary::write_u32le(out,ty.member_idx);
++        binary::write_u32le(out,if cont { ty.cont_func } else { 0 });
++        binary::write_u32le(out,if cont { 0 } else { ty.len1 as u32 });
++        binary::write_u32le(out,if cont { 0 } else { ty.len2 as u32 });
++        if cont { continue; }
++        for i in ty.len1 { reuse_type(out,m.val_types[ty.start1+i]); }
++        for i in ty.len2 { reuse_type(out,m.val_types[ty.start2+i]); }
++    }
++    for t in m.tables[..tables] {
++        out.push((t.ty.index_type == wtype::IndexType.I64) as u8);
++        reuse_type(out,wtype::vt_ref(t.ty.element));
++    }
++    for t in m.memories[..memories] {
++        out.append([(t.index_type == wtype::IndexType.I64) as u8,t.shared as u8,t.page_size_log2]);
++    }
++    binary::write_u32le(out,m.imported_tags);
++    for i in tags {
++        let tag,_ = wdec::mod_tag_type(m,i as u32);
++        binary::write_u32le(out,tag.function);
++    }
++    binary::write_u32le(out,m.imported_funcs);
++    for imp in m.imports {
++        if imp.kind == wdec::ImportKindTag.Func { binary::write_u32le(out,imp.type_idx); }
++        else if imp.kind != wdec::ImportKindTag.Tag { return false; }
++    }
++    return true;
++}
++
++fn reuse_global(out: u8[>..]&, g: wtype::GlobalType) {
++    reuse_type(out,g.value);
++    out.push(g.mutable as u8);
++}
++
++// The validity of these instructions depends only on the described context.
++fn reuse_op(op: u16) -> bool {
++    return op <= 0x05 || op == 0x08 || (op >= 0x0a && op <= 0x15) || (op >= 0x1a && op <= 0x1c) || op == 0x1f ||
++        (op >= 0x20 && op <= 0x24) || (op >= 0x28 && op <= 0xc4) || op == 0xd0 || op == 0xd1 ||
++        (op >= 0xe0 && op <= 0xe6) || (op >= 0xfc00 && op <= 0xfc07) || op == 0xfc0a || op == 0xfc0b;
++}
++
++fn reuse_begin(r: BodyReuse&, m: const wdec::Module&, st: const ValState&) {
++    r.hit.clear();
++    r.hits = 0;
++    r.next.clear();
++    r.bytes.clear();
++    r.count = 0;
++    let d = r.previous[..];
++    if d.len < REUSE_HEAD || d[..8] != REUSE_MAGIC { return; }
++    let head = binary::u32le(d,24) as i64;
++    let funcs = binary::u32le(d,28) as i64;
++    let globals = binary::u32le(d,32) as i64;
++    let count = binary::u32le(d,36) as i64;
++    let code = REUSE_HEAD+head+4*funcs+8*globals+REUSE_RECORD*count;
++    if code > d.len || code+(binary::u32le(d,40) as i64) != d.len || count != funcs { return; }
++    var context: u8[>..] = [];
++    if !reuse_context(m,st,r.policy,binary::u32le(d,8) as i64,binary::u32le(d,12) as i64,binary::u32le(d,16) as i64,
++                      binary::u32le(d,20) as i64,context) || context != d[REUSE_HEAD..REUSE_HEAD+head] { return; }
++    var at = REUSE_HEAD+head;
++    r.funcs = 0;
++    while r.funcs < funcs && r.funcs < m.functions.len && binary::u32le(d,at+4*r.funcs) == m.functions[r.funcs] { r.funcs += 1; }
++    at += 4*funcs;
++    r.globals = 0;
++    while r.globals < globals && r.globals < m.globals.len {
++        var g: u8[>..] = [];
++        reuse_global(g,m.globals[r.globals].ty);
++        if g != d[at+8*r.globals..at+8*r.globals+8] { break; }
++        r.globals += 1;
++    }
++    r.records = at+8*globals;
++    r.count = count;
++    r.code = code;
++}
++
++// Take over the result for one body, including what later passes read.
++fn reuse_body(r: BodyReuse&, m: const wdec::Module&, bi: i64, st: ValState&) -> bool {
++    if bi >= r.count || bi >= r.funcs { return false; }
++    let d = r.previous[..];
++    let p = r.records+REUSE_RECORD*bi;
++    let flags = binary::u32le(d,p);
++    if (flags&1) == 0 || (binary::u32le(d,p+4) as i64) > r.funcs || (binary::u32le(d,p+8) as i64) > r.globals { return false; }
++    let start = r.code+(binary::u32le(d,p+12) as i64);
++    let end = start+(binary::u32le(d,p+16) as i64);
++    let body = wdec::mod_slice(m,m.bodies[bi].body_span);
++    if end > d.len || d[start..end] != body { return false; }
++    let work = binary::u64le(d,p+32) as! i64;
++    let roots = binary::u64le(d,p+40) as! i64;
++    if work > st.type_work_left || !st.record_roots || roots > st.root_work { return false; }
++    st.type_work_left -= work;
++    st.root_work -= roots;
++    st.current = FunctionBounds { binary::u32le(d,p+20) as i64,binary::u32le(d,p+24) as i64 };
++    st.needs_stack_restore = (flags&2) != 0;
++    st.has_deep_return = (flags&4) != 0;
++    r.hit[bi] = true;
++    r.hits += 1;
++    return true;
++}
++
++fn reuse_save(r: BodyReuse&, m: const wdec::Module&, bi: i64, st: const ValState&, work: i64, roots: i64, vectors: i64) {
++    let b = m.bodies[bi];
++    var ok = st.vector_ops.len == vectors && st.record_roots;
++    var funcs = bi+1;
++    var globals: i64 = 0;
++    for ins in m.insns[b.insns_start..b.insns_start+b.insns_len] {
++        let op = ins.opcode;
++        if !reuse_op(op) { ok = false; break; }
++        if (op == 0x10 || op == 0x12) && ins.a >= m.imported_funcs { funcs = max(funcs,(ins.a-m.imported_funcs) as i64+1); }
++        if op == 0x23 || op == 0x24 { globals = max(globals,ins.a as i64+1); }
++    }
++    let at = r.bytes.len;
++    if ok { r.bytes.append(wdec::mod_slice(m,b.body_span)); }
++    binary::write_u32le(r.next,(ok as u32)|((st.needs_stack_restore as u32)<<1)|((st.has_deep_return as u32)<<2));
++    binary::write_u32le(r.next,funcs as u32);
++    binary::write_u32le(r.next,globals as u32);
++    binary::write_u32le(r.next,at as u32);
++    binary::write_u32le(r.next,(r.bytes.len-at) as u32);
++    binary::write_u32le(r.next,st.current.stack_peak as u32);
++    binary::write_u32le(r.next,st.current.maximum_nesting as u32);
++    binary::write_u32le(r.next,0);
++    binary::write_u64le(r.next,work as u64);
++    binary::write_u64le(r.next,roots as u64);
++}
++
++fn reuse_finish(r: BodyReuse&, m: const wdec::Module&, st: const ValState&) {
++    var context: u8[>..] = [];
++    let tags = (m.imported_tags as i64)+m.tags.len;
++    var out: u8[>..] = [];
++    if st.record_roots && reuse_context(m,st,r.policy,m.subtypes.len,m.tables.len,m.memories.len,tags,context) {
++        out.append(REUSE_MAGIC);
++        for n in [m.subtypes.len,m.tables.len,m.memories.len,tags,context.len,m.functions.len,m.globals.len,m.bodies.len,r.bytes.len,0] {
++            binary::write_u32le(out,n as! u32);
++        }
++        out.append(context);
++        for f in m.functions { binary::write_u32le(out,f); }
++        for g in m.globals { reuse_global(out,g.ty); }
++        out.append(r.next);
++        out.append(r.bytes);
++    }
++    r.next.clear();
++    r.next.append(out);
++    r.bytes.clear();
++}
++
++// Forget a body whose generated code cannot be reused. Compiling it needs
++// the maps that only validation makes.
++fn reuse_drop(d: u8[>..]&, bi: i64) {
++    if d.len < REUSE_HEAD { return; }
++    let records = REUSE_HEAD+(binary::u32le(d,24) as i64)+4*(binary::u32le(d,28) as i64)+8*(binary::u32le(d,32) as i64);
++    d[records+REUSE_RECORD*bi] = 0;
++}
+--- a/src/validate/validator.goose
++++ b/src/validate/validator.goose
+@@ -9,6 +9,7 @@
+ import decode.module;
+ import decode.decoder;
+ import validate.subtype;
++import validate.reuse;
+ 
+ struct Operand {
+     unknown: bool = false,
+@@ -2601,7 +2602,7 @@
+ // drop and untyped select have no immediate carrying the operand's
+ // width. Preserve that information for the native stack emitter.
+ fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&,
+-    fuel: bool = false, native_boxes: bool = false) -> wtype::Error {
++    fuel: bool = false, native_boxes: bool = false, reuse: BodyReuse&? = null) -> wtype::Error {
+     var st = ValState { record_codegen: true, collect_bounds: true, native_boxes: native_boxes, fuel_points: fuel, record_roots: fuel, .. };
+     for ty in m.subtypes {
+         // Non-final function hierarchies also require the native type
+@@ -2624,7 +2625,7 @@
+         }
+     }
+     if st.record_roots { st.root_work = 16777216; }
+-    let err = validate_active(m,features,limits,st,wdec::NO_BODY_CACHE);
++    let err = validate_active(m,features,limits,st,wdec::NO_BODY_CACHE,false,reuse);
+     if wtype::err_is_ok(err) {
+         // A body containing only direct tail jumps has no suspended
+         // operands, even when the target's signature has references.
+@@ -2723,7 +2724,7 @@
+ }
+ 
+ fn validate_active(m: const wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&,
+-                    st: ValState&, cache: const wdec::CachedBodyMetrics[:], fresh: bool = false) -> wtype::Error {
++                    st: ValState&, cache: const wdec::CachedBodyMetrics[:], fresh: bool = false, reuse: BodyReuse&? = null) -> wtype::Error {
+     let es = validate_module_sections(m, features, m.bytes, st, limits);
+     if !wtype::err_is_ok(es) { return es; }
+ 
+@@ -2761,14 +2762,31 @@
+             if st.collect_bounds { st.bounds.push(st.current); }
+         }
+     } else {
++        if reuse {
++            reuse_begin(reuse,m,st);
++            reuse.hit.resize(m.bodies.len,false);
++        }
+         for bi in m.bodies.len {
+             if bi < cache.len && cache[bi].hit { continue; }
+-            let eb = validate_function_body(m, features, limits, bi, st);
+-            if !wtype::err_is_ok(eb) { return eb; }
++            var known = false;
++            if reuse { known = reuse_body(reuse,m,bi,st); }
++            if !known {
++                let work = st.type_work_left;
++                let roots = st.root_work;
++                let vectors = st.vector_ops.len;
++                let eb = validate_function_body(m, features, limits, bi, st);
++                if !wtype::err_is_ok(eb) { return eb; }
++                if reuse {
++                    if reuse.saving { reuse_save(reuse,m,bi,st,work-st.type_work_left,roots-st.root_work,vectors); }
++                }
++            }
+             if st.record_codegen && st.needs_stack_restore { st.restore_bodies.push(bi); }
+             if st.record_codegen && st.has_deep_return { st.deep_ret_bodies.push(bi); }
+             if st.collect_bounds { st.bounds.push(st.current); }
+         }
++        if reuse {
++            if reuse.saving { reuse_finish(reuse,m,st); }
++        }
+     }
+ 
+     return wtype::err_ok();
