@@ -16,7 +16,11 @@
 #include <mach-o/dyld.h>
 #include <crt_externs.h>
 #else
+#include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 extern char **environ;
 #endif
 
@@ -56,7 +60,12 @@ static int scratch(void) {
     return fd;
 }
 
-int64_t dd_compile_worker(Bytes request) {
+// The child reuses the runtime's compiled bodies from this file if it can.
+int64_t dd_compile_worker(Bytes request, Bytes bodies) {
+    char file[PATH_MAX];
+    if (bodies.len >= sizeof file) return -1;
+    memcpy(file, bodies.ptr, bodies.len);
+    file[bodies.len] = 0;
 #ifdef __APPLE__
     char path[PATH_MAX];
     uint32_t size = sizeof path;
@@ -66,7 +75,7 @@ int64_t dd_compile_worker(Bytes request) {
     char path[] = "/proc/self/exe";
     char **env = environ;
 #endif
-    char *args[] = {path, "--compile-scriptw", NULL};
+    char *args[] = {path, "--compile-scriptw", bodies.len ? file : NULL, NULL};
     int input = scratch(), output = scratch();
     int result = -1;
     if (input < 0 || output < 0) goto done;
@@ -94,6 +103,35 @@ done:
     if (input >= 0) close(input);
     if (result < 0 && output >= 0) close(output);
     return result;
+}
+
+#ifndef __APPLE__
+static void *compile_bodies(void *path) {
+    char *args[] = {"/proc/self/exe", "--compile-runtime", path, NULL};
+    pid_t pid;
+    if (!posix_spawn(&pid, args[0], NULL, NULL, args, environ))
+        while (waitpid(pid, NULL, 0) < 0 && errno == EINTR);
+    free(path);
+    return NULL;
+}
+#endif
+
+// Compile the runtime once per build while the server is already serving.
+void dd_compile_bodies(Bytes path) {
+#ifndef __APPLE__
+    char *copy = strndup((char *)path.ptr, path.len);
+    pthread_t thread;
+    if (!copy || pthread_create(&thread, NULL, compile_bodies, copy)) free(copy);
+    else pthread_detach(thread);
+#endif
+}
+
+// Yield to requests, and stop with the server.
+void dd_compile_background(void) {
+#ifndef __APPLE__
+    prctl(PR_SET_PDEATHSIG, SIGKILL);
+    setpriority(PRIO_PROCESS, 0, 10);
+#endif
 }
 
 int64_t dd_compile_size(int64_t fd) {

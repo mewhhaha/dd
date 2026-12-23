@@ -2,6 +2,7 @@ namespace wcapi;
 import std;
 import guest.abi;
 import guest.park;
+import guest.compile;
 import c_api.instances;
 import c_api.handles;
 import c_api.modules;
@@ -112,7 +113,7 @@ fn dd_open(peer: u64, image: bool, tag: u64, cb: u64, data: u64, len: u64) -> i6
     // originating template is retained under the host lifetime lock.
     let mod = if peer != 0 { load(peer+D_MODULE) } else if image {
         wtime_module_deserialize(eng,data,len,0)
-    } else { wtime_module_new(eng,data,len,0) };
+    } else { dd_module(eng,data,len) };
     if peer != 0 { retain_module(mod); }
     if mod == 0 { dd_close(h); return 0; }
     save(h+D_MODULE,mod);
@@ -308,6 +309,8 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
     if op == guest::PARK_UNLOAD { park_unload(h); return 0; }
     if op == guest::PARK_OPEN { return shell_open(h) as i64; }
     if op == guest::PARK_CLEAR { return if load(h+D_SHELL) != 0 && shell_clear(h) { 0 } else { -1 }; }
+    if op == guest::BODIES_LOAD { return dd_bodies_load(data,len); }
+    if op == guest::BODIES_SAVE { return dd_bodies_save(data,len); }
     if op == guest::CLOSE { dd_close(h); return 0; }
     if op == guest::RESET { return dd_reset(h,a,b,data,len); }
     let slot = load(load(h+D_INSTANCE)+8);

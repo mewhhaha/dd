@@ -673,6 +673,7 @@ fn rt_init(data_dir: const u8[:], in_memory: bool, dev_mode: bool) -> bool {
     }
     if !in_memory { scriptw_artifact_dir(data_dir); }
     dd_guest_preload();
+    if !in_memory { scriptw_prepare_bodies(); }
     let _events = tcp::completion_fd();
     g_rt.initialized = true;
     return true;

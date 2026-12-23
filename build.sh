@@ -120,10 +120,13 @@ prepare_wtime() {
   WTIME_SRC="$ROOT/out/wtime-$rev"
   fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
     d7448a71f1209d514aabe76e2a197cf50c91a50bad9f9f3507b4f973087a2605
+  # A local patch can add files, so unpack over nothing.
+  rm -rf "$WTIME_SRC/src"
   mkdir -p "$WTIME_SRC"
   tar -xzf "$archive" -C "$WTIME_SRC" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
   git apply --directory="out/wtime-$rev" src/wtime/hoist-module-scan.patch
   git apply --directory="out/wtime-$rev" src/wtime/store-optimization.patch
+  git apply --directory="out/wtime-$rev" src/wtime/baseline-reuse.patch
 }
 
 prepare_scriptw() {

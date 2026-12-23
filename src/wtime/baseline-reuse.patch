@@ -1,0 +1,485 @@
+--- /dev/null
++++ b/src/aot/store_baseline.goose
+@@ -0,0 +1,301 @@
++namespace waot;
++
++import std;
++import binary;
++import decode.module;
++import runtime.budget;
++import runtime.digest;
++import runtime.store;
++import types.types;
++import aot.store_encode;
++import aot.store_incremental;
++import aot.x64_asm;
++import aot.x64_heap;
++import aot.x64_vreg;
++
++// Reuse optimized function bodies across modules that share a runtime. A
++// baseline holds the bodies of one compile together with its constant pool.
++// Unlike an incremental snapshot, it keeps every Store optimization and
++// accepts a module whose other sections differ. Each body therefore names
++// everything outside its own bytes that its code depends on.
++//
++// Baselines hold native code. The embedder must supply trusted bytes from
++// the same compiler build.
++let BASELINE_MAGIC: const u8[:] = "WTIMEBL1";
++let BASELINE_DISPATCH: i64 = 64;
++let BASELINE_FUNCS: i64 = 64+4096;
++let BASELINE_SLOTS: i64 = 3; // body, register entry and result packer
++let BASELINE_KEY: i64 = 32;
++
++fn baseline_slot(func: i64, slot: i64) -> i64 {
++    return BASELINE_FUNCS+func*BASELINE_SLOTS+slot;
++}
++
++// Check the parts of the module that every body depends on. Types can
++// grow at the end, since canonical IDs follow their first occurrence.
++fn baseline_head(a: const X64Asm&, m: const wdec::Module&, plan: const StorePlan&, types: i64, floor: u64, out: u8[>..]&) -> bool {
++    if m.imported_memories != 0 || floor == 0 { return false; }
++    var buf: u8[>..] = [];
++    binary::write_u64le(buf,floor);
++    buf.append([plan.exceptions as u8,plan.continuations as u8,a.caller_guards as u8]);
++    var values: i64 = 0;
++    for i in types {
++        let ty = m.subtypes[i];
++        let func = ty.comp_kind == wtype::CompositeKind.Func;
++        if (!func && ty.comp_kind != wtype::CompositeKind.Cont) || ty.has_super { return false; }
++        buf.append([func as u8,ty.final_ as u8]);
++        binary::write_u32le(buf,ty.cont_func);
++        binary::write_u32le(buf,ty.group_idx);
++        binary::write_u32le(buf,ty.member_idx);
++        binary::write_u32le(buf,plan.slots[i]);
++        binary::write_i64le(buf,ty.start1);
++        binary::write_i64le(buf,ty.len1);
++        binary::write_i64le(buf,ty.start2);
++        binary::write_i64le(buf,ty.len2);
++        if func { values = max(values,max(ty.start1+ty.len1,ty.start2+ty.len2)); }
++    }
++    for t in m.val_types[..values] {
++        let code = store_value_type(t);
++        // Reference types can name heap types that this head does not cover.
++        if code > 3 && !(code == 5 && !store_indexed(t.ref_type.heap.kind)) && !baseline_cont(m,t,types) { return false; }
++        buf.push(code);
++        buf.push(store_heap_tag(t.ref_type.heap.kind));
++        binary::write_u32le(buf,t.ref_type.heap.idx);
++    }
++    binary::write_u32le(buf,m.imported_funcs);
++    for i in m.imported_funcs { binary::write_u32le(buf,plan.func_types[i]); }
++    for t,i in m.memories {
++        // Bodies assume the baseline's size of memory zero, not this one's.
++        if i > 0 { binary::write_u64le(buf,t.limits.min); }
++        buf.push((t.limits.has_max && t.limits.max == t.limits.min) as u8);
++        binary::write_u64le(buf,if t.limits.has_max { t.limits.max } else { 0xffffffffffffffff });
++        buf.append([t.shared as u8,(t.index_type == wtype::IndexType.I64) as u8,t.page_size_log2 as u8]);
++    }
++    for t in m.tables { buf.push((t.ty.index_type == wtype::IndexType.I64) as u8); }
++    for i in m.imported_tags+(m.tags.len as u32) {
++        let tag,_ = wdec::mod_tag_type(m,i);
++        binary::write_u32le(buf,tag.function);
++    }
++    wrt::sha256(buf,out);
++    return true;
++}
++
++fn baseline_cont(m: const wdec::Module&, t: wtype::ValType, types: i64) -> bool {
++    return t.kind == wtype::ValKind.Ref && store_indexed(t.ref_type.heap.kind) && (t.ref_type.heap.idx as i64) < types;
++}
++
++// Instructions whose code depends on counts or contents of other sections
++// keep their bodies out of the baseline.
++fn baseline_op(op: u16) -> bool {
++    return op < 0x25 || (op >= 0x28 && op <= 0xc4) || (op >= 0xe0 && op <= 0xe6) || op == 0xd0 || op == 0xd1 ||
++        (op >= 0xfc00 && op <= 0xfc07) || op == 0xfc0a || op == 0xfc0b;
++}
++
++fn baseline_facts(key: u8[>..]&, a: const X64Asm&, m: const wdec::Module&, plan: const StorePlan&,
++                  fast: const i64[:], func: i64) {
++    binary::write_u32le(key,plan.func_types[func]);
++    key.append([(func < fast.len && fast[func] >= 0) as u8,
++        (func >= a.can_throw.len || a.can_throw[func]) as u8,
++        (func < a.tail_target.len && a.tail_target[func]) as u8]);
++}
++
++fn baseline_key(a: const X64Asm&, m: const wdec::Module&, plan: const StorePlan&, fast: const i64[:],
++                i: i64, costs: const u64[:], out: u8[>..]&) -> bool {
++    let b = m.bodies[i];
++    var key: u8[>..] = [];
++    wrt::sha256(wdec::mod_slice(m,b.body_span),key);
++    baseline_facts(key,a,m,plan,fast,(m.imported_funcs as i64)+i);
++    key.push((a.store_finish >= 0) as u8);
++    for ip in b.insns_start..b.insns_start+b.insns_len {
++        let ins = m.insns[ip];
++        if !baseline_op(ins.opcode) { return false; }
++        // Fuel debits can include the cost of a callee.
++        if costs[ip] != 0 {
++            binary::write_u32le(key,(ip-b.insns_start) as u32);
++            binary::write_u64le(key,costs[ip]);
++        }
++        if ins.opcode == 0x10 || ins.opcode == 0x12 {
++            let f = ins.a as i64;
++            baseline_facts(key,a,m,plan,fast,f);
++            // A call to a recognized heap helper depends on its body.
++            var base: i64 = 0;
++            var order: u16 = 0;
++            if heap_match_sift(m,ins.a,base,order) {
++                binary::write_i64le(key,base);
++                key.push(1+(order as u8));
++            }
++        } else if ins.opcode == 0x23 || ins.opcode == 0x24 {
++            let g,_ = wdec::mod_global_type(m,ins.a);
++            key.push(store_value_type(g.value)<<1|(g.mutable as u8));
++        }
++    }
++    wrt::sha256(key,out);
++    return true;
++}
++
++// Give shared labels fixed numbers before any body refers to them.
++fn baseline_labels(a: X64Asm&, m: const wdec::Module&, dispatch: i64[>..]&, labels: i64[>..]&) -> bool {
++    if a.labels.len > BASELINE_DISPATCH || m.subtypes.len > BASELINE_FUNCS-BASELINE_DISPATCH { return false; }
++    let count = wdec::mod_total_funcs(m);
++    a.share_constants = true;
++    a.labels.resize(baseline_slot(count,0),-1);
++    for i in count { labels.push(baseline_slot(i,0)); }
++    dispatch.resize(m.subtypes.len,-1);
++    for ins in m.insns {
++        if ins.opcode == 0x11 || (ins.opcode >= 0x13 && ins.opcode <= 0x15) { dispatch[ins.a] = BASELINE_DISPATCH+ins.a; }
++    }
++    return true;
++}
++
++// Parse the previous baseline and seed the constant pool, so that reused
++// and newly compiled bodies agree on the address of every constant.
++fn baseline_begin(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, plan: const StorePlan&) -> bool {
++    let d = s.previous[..];
++    s.records.clear();
++    let pages: u64 = if m.memories.len > 0 && m.imported_memories == 0 { m.memories[0].limits.min } else { 0 };
++    a.memory_floor = pages;
++    if d.len >= 72 && d[..8] == BASELINE_MAGIC {
++        let end = d.len-8;
++        let types = binary::u32le(d,8) as i64;
++        let floor = binary::u64le(d,12);
++        var head: u8[>..] = [];
++        if binary::u64le(d,end) == baseline_sum(d[..end]) && types <= m.subtypes.len && floor <= pages &&
++            baseline_head(a,m,plan,types,floor,head) && head == d[20..52] {
++            a.memory_floor = floor;
++            let pool = binary::u32le(d,52) as i64;
++            let words = binary::u32le(d,56) as i64;
++            let count = binary::u32le(d,60) as i64;
++            var at: i64 = 64;
++            if at+pool+16*words <= end {
++                a.rodata.append(d[at..at+pool]);
++                at += pool;
++                for _ in words {
++                    a.f64_ro_vals.push(binary::u64le(d,at));
++                    a.f64_ro_offs.push(binary::u64le(d,at+8) as! i64);
++                    at += 16;
++                }
++                for _ in count {
++                    if end-at < BASELINE_KEY+8 { break; }
++                    s.records.push(at);
++                    at += BASELINE_KEY+8+(binary::u32le(d,at+BASELINE_KEY) as i64)+12*(binary::u32le(d,at+BASELINE_KEY+4) as i64);
++                    if at > end { s.records.pop(); break; }
++                }
++            }
++        }
++    }
++    s.next.clear();
++    if s.saving { return baseline_head(a,m,plan,m.subtypes.len,a.memory_floor,s.key); }
++    return true;
++}
++
++fn baseline_used(a: X64Asm&, stubs: ColdStubPool&, label: i64) {
++    if label == a.grow_helper { a.grow_used = true; }
++    if label == stubs.memcpy_lbl { stubs.memcpy_used = true; }
++    if label == stubs.memset_lbl { stubs.memset_used = true; }
++    if label == stubs.memmove_lbl { stubs.memmove_used = true; }
++}
++
++fn baseline_reuse(s: const StoreSession&, a: X64Asm&, stubs: ColdStubPool&, i: i64, func: i64, key: const u8[:]) -> bool {
++    if i >= s.records.len || !s.reuse { return false; }
++    let d = s.previous[..];
++    let p = s.records[i];
++    if d[p..p+BASELINE_KEY] != key { return false; }
++    let n = binary::u32le(d,p+BASELINE_KEY) as i64;
++    let nf = binary::u32le(d,p+BASELINE_KEY+4) as i64;
++    // An empty record marks a body that must not be reused.
++    if n == 0 { return false; }
++    let text = p+BASELINE_KEY+8;
++    let fixes = text+n;
++    let base = a.code.len;
++    a.code.append(d[text..fixes]);
++    for j in nf {
++        let q = fixes+12*j;
++        let pos = base+(binary::u32le(d,q) as i64);
++        var target = binary::u32le(d,q+4) as i64;
++        let kind = binary::u32le(d,q+8) as u8;
++        if kind == 5 {
++            // A jump table entry refers to a label inside this body.
++            a.labels.push(base+target);
++            target = a.labels.len-1;
++        } else if kind == 7 {
++            // The body and its register entry can start at different offsets.
++            a.labels[baseline_slot(func,target)] = pos;
++            continue;
++        } else if kind == 0 { baseline_used(a,stubs,target); }
++        a.fixups.push(X64Fixup { pos,target,kind });
++    }
++    return true;
++}
++
++// Save finished code. Displacements inside the body are already final.
++fn baseline_save(s: StoreSession&, a: const X64Asm&, func: i64, fast: i64, key: const u8[:], code: i64, fixes: i64, external: i64) {
++    s.next.append(key);
++    let head = s.next.len;
++    binary::write_u32le(s.next,(a.code.len-code) as u32);
++    binary::write_u32le(s.next,0);
++    let start = s.next.len;
++    s.next.append(a.code[code..]);
++    var count: u32 = 0;
++    fn add(out: u8[>..]&, pos: i64, target: i64, kind: u32) {
++        binary::write_u32le(out,pos as u32);
++        binary::write_u32le(out,target as u32);
++        binary::write_u32le(out,kind);
++    }
++    var relocs: u8[>..] = [];
++    add(relocs,a.labels[baseline_slot(func,0)]-code,0,7);
++    count += 1;
++    if fast >= 0 { add(relocs,a.labels[fast]-code,1,7); count += 1; }
++    for fx in a.fixups[fixes..] {
++        let pos = fx.pos-code;
++        // Entries of this very function are also local, but they keep their
++        // fixed numbers. The linker resolves them like any other call.
++        if (fx.kind == 0 || fx.kind == 4) && fx.label >= external {
++            let delta = (a.labels[fx.label]-fx.pos-(if fx.kind == 4 { 0 } else { 4 })) as! u32;
++            for k in 4 { s.next[start+pos+k] = (delta>>(8*k)) as! u8; }
++            continue;
++        }
++        add(relocs,pos,if fx.kind == 5 { a.labels[fx.label]-code } else { fx.label },fx.kind as u32);
++        count += 1;
++    }
++    for k in 4 { s.next[head+4+k] = (count>>(8*k)) as! u8; }
++    s.next.append(relocs);
++}
++
++fn baseline_skip(s: StoreSession&) {
++    for _ in BASELINE_KEY+8 { s.next.push(0); }
++}
++
++// Detect a truncated or damaged file. This is not a signature.
++fn baseline_sum(d: const u8[:]) -> u64 {
++    // Two independent lanes, since an ordinary chained multiply is slow.
++    var h: u64[2] = [0xcbf29ce484222325^(d.len as u64),0x84222325cbf29ce4];
++    let blocks = d.len/16;
++    for i in blocks {
++        for k in 2 {
++            let x = (h[k]^binary::u64le(d,16*i+8*k))*0x9e3779b97f4a7c15;
++            h[k] = x^(x>>29);
++        }
++    }
++    for b in d[16*blocks..] { h[0] = (h[0]^(b as u64))*0x9e3779b97f4a7c15; }
++    return h[0]^(h[1]<<1)^(h[1]>>63);
++}
++
++fn baseline_finish(s: StoreSession&, a: const X64Asm&, types: i64, count: i64) {
++    var out: u8[>..] = [];
++    out.append(BASELINE_MAGIC);
++    binary::write_u32le(out,types as u32);
++    binary::write_u64le(out,a.memory_floor);
++    out.append(s.key);
++    binary::write_u32le(out,a.rodata.len as u32);
++    binary::write_u32le(out,a.f64_ro_vals.len as u32);
++    binary::write_u32le(out,count as u32);
++    out.append(a.rodata);
++    for v,i in a.f64_ro_vals {
++        binary::write_u64le(out,v);
++        binary::write_i64le(out,a.f64_ro_offs[i]);
++    }
++    out.append(s.next);
++    s.next.clear();
++    s.next.append(out);
++    binary::write_u64le(s.next,baseline_sum(s.next));
++}
+--- a/src/aot/store_compile.goose
++++ b/src/aot/store_compile.goose
+@@ -8,6 +8,7 @@
+ import aot.store_layout;
+ import aot.store_inline;
+ import aot.store_incremental;
++import aot.store_baseline;
+ import aot.store_startup;
+ import aot.store_outline;
+ import decode.module;
+@@ -279,6 +280,9 @@
+             a.splitting = startup.functions.len > 0;
+         }
+     }
++    // Bodies refer to constants by address. Keep the metadata, which
++    // differs between modules, behind the constants.
++    if session.seeded { adjacent = true; }
+     var metadata: u8[>..] = [];
+     if !store_supported(m) { return false; }
+     if adjacent {
+@@ -325,9 +329,14 @@
+     var defs: i64[>..] = [];
+     var hosts: i64[>..] = [];
+     var exports: i64[>..] = [];
+-    for i in plan.func_types.len { labels.push(x64_new_label(a)); }
+-    var start_debit: u64 = 0;
+     var dispatch: i64[>..] = [];
++    var based = session.seeded && !session.enabled && fuel && !profile.debug_info && !profile.spectre &&
++        !plan.gc && !plan.mapped && a.rodata.len == 0 && order.len == 0 && inlines.len == 0 &&
++        !outline && !layout && a.fixed_calls.len == 0;
++    for v in plan.vectors { if v != 0 { based = false; } }
++    if based { based = baseline_labels(a,m,dispatch,labels); }
++    if !based { for i in plan.func_types.len { labels.push(x64_new_label(a)); } }
++    var start_debit: u64 = 0;
+     var pgo = Pgo {};
+     if inlines.len != 0 {
+         a.leaves.resize(m.imported_funcs,X64Leaf {});
+@@ -405,8 +414,12 @@
+         vs_prepare_fast_abi(a, m, fast_lbls, false, false, 3);
+         for fi in 0..fast_lbls.len {
+             if fi < separate.len && !separate[fi] { fast_lbls[fi] = -1; }
++            if based && fast_lbls[fi] >= 0 { fast_lbls[fi] = baseline_slot(fi,1); }
+         }
+     }
++    session.seeded = based;
++    if based { based = baseline_begin(session,a,m,plan); }
++    let external = a.labels.len;
+     defs.resize(m.functions.len,-1);
+     for pos in m.functions.len {
+         let i = if order.len == 0 { pos } else { order[pos] as i64 };
+@@ -450,11 +463,16 @@
+         // also identifies the owner of a return PC inside the body.
+         let save = a.code.len;
+         if !separate[idx] {
+-            a.store_finish = if session.enabled { finish_base+i } else { x64_new_label(a) };
++            a.store_finish = if session.enabled { finish_base+i } else if based { baseline_slot(idx as i64,2) } else { x64_new_label(a) };
+         }
+         store_definition(a,m,m.subtypes[id],labels[idx],done,stack);
+         let body = a.code.len;
+-        if !session.enabled || !session_reuse(session,a,m,i,labels[idx],costs) {
++        var key: u8[>..] = [];
++        let keyed = based && baseline_key(a,m,plan,fast_lbls,i,costs,key);
++        if keyed && baseline_reuse(session,a,all_cold_stubs,i,idx as i64,key) {
++            session.reused += 1;
++            if session.saving { baseline_save(session,a,idx as i64,fast_lbls[idx],key,body,fixes,external); }
++        } else if !session.enabled || !session_reuse(session,a,m,i,labels[idx],costs) {
+             let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
+             let local_labels = a.labels.len;
+             if pool.index.len != 0 && pool.index[i] >= 0 {
+@@ -469,6 +487,10 @@
+                                                base.fixes,base.maps,region,error) { return false; }
+             }
+             if session.enabled { session_save(session,a,base); }
++            if based && session.saving {
++                if keyed { baseline_save(session,a,idx as i64,fast_lbls[idx],key,body,base.fixes,external); }
++                else { baseline_skip(session); }
++            }
+         }
+         a.store_finish = -1;
+         a.store_prefix = 0;
+@@ -488,6 +510,7 @@
+         if a.splitting && profile.debug_info { startup_debug(a,layout,debug,m.imported_funcs); }
+     }
+     emit_outline_pool(a,pool);
++    if based && session.saving { baseline_finish(session,a,m.subtypes.len,m.functions.len); }
+     let fm_s64 = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
+     if all_cold_stubs.memcpy_used {
+         vs_emit_fast_memcpy_helper(a, all_cold_stubs.memcpy_lbl, traps.bounds, fm_s64);
+--- a/src/aot/store_incremental.goose
++++ b/src/aot/store_incremental.goose
+@@ -37,6 +37,14 @@
+     staged_at: i64 = 0,
+     from_workers: i64 = 0,
+ 
++    // Optimized bodies from an earlier compile, see store_baseline.goose.
++    // `previous` and `next` then hold a baseline instead of a snapshot.
++    seeded: bool = false,
++    saving: bool = false,
++    reuse: bool = true,
++    key: u8[>..] = [],
++    records: i64[>..] = [],
++
+ }
+ 
+ fn session_begin(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, dispatch: i64[>..]&) {
+--- a/src/aot/x64_asm.goose
++++ b/src/aot/x64_asm.goose
+@@ -232,6 +232,8 @@
+     optimize_store: bool = true,
+     compact_store: bool = false,
+     debug_info: bool = false,
++    memory_floor: u64 = 0, // initial pages of memory zero that bodies may rely on, if below its minimum
++    share_constants: bool = false, // look for equal constants in the whole pool
+     baseline: bool = false,
+     frame_push: i64 = -1,
+     frame_end: i64 = 0,
+@@ -1698,7 +1700,26 @@
+     a.code.push(imm);
+ }
+ 
++// Find an equal constant that is already in the pool. The pool only holds
++// finished constants while bodies are compiled, so any aligned match works.
++fn x64_shared_rodata(a: const X64Asm&, words: const u32[:], align: i64) -> i64 {
++    if !a.share_constants { return -1; }
++    let size = words.len*4;
++    var at: i64 = 0;
++    while at+size <= a.rodata.len {
++        var same = true;
++        for w,i in words {
++            if binary::u32le(a.rodata,at+4*i) != w { same = false; break; }
++        }
++        if same { return at; }
++        at += align;
++    }
++    return -1;
++}
++
+ fn x64_add_u32_rodata(a: X64Asm&, val: u32) -> i64 {
++    let shared = x64_shared_rodata(a,[val],4);
++    if shared >= 0 { return shared; }
+     while (a.rodata.len & 3) != 0 { a.rodata.push(0); }
+     let off = a.rodata.len;
+     binary::write_u32le(a.rodata, val);
+@@ -1771,6 +1792,8 @@
+ }
+ 
+ fn x64_add_v128_rodata(a: X64Asm&, lo: u64, hi: u64) -> i64 {
++    let shared = x64_shared_rodata(a,[lo as! u32,(lo>>32) as! u32,hi as! u32,(hi>>32) as! u32],16);
++    if shared >= 0 { return shared; }
+     while (a.rodata.len & 15) != 0 { a.rodata.push(0); }
+     let off = a.rodata.len;
+     binary::write_u64le(a.rodata, lo);
+@@ -1783,6 +1806,8 @@
+     for i in 0..n {
+         if a.f64_ro_vals[i] == val { return a.f64_ro_offs[i]; }
+     }
++    let shared = x64_shared_rodata(a,[val as! u32,(val>>32) as! u32],8);
++    if shared >= 0 { return shared; }
+     while (a.rodata.len & 7) != 0 { a.rodata.push(0); }
+     let off = a.rodata.len;
+     binary::write_u64le(a.rodata, val);
+--- a/src/aot/x64_codegen.goose
++++ b/src/aot/x64_codegen.goose
+@@ -3330,7 +3330,7 @@
+             var vs = X64VState {};
+             if a.small || a.baseline { vs.inline_budget = 0; }
+             let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
+-                first_memory.limits.min << first_memory.page_size_log2
++                (if a.memory_floor != 0 { a.memory_floor } else { first_memory.limits.min }) << first_memory.page_size_log2
+             } else { 0 };
+             let cs_traps = cold_stubs;
+             var allow_ct = false;
+@@ -3371,7 +3371,7 @@
+         var vs = X64VState {};
+         if a.small || a.baseline { vs.inline_budget = 0; }
+         let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
+-            first_memory.limits.min << first_memory.page_size_log2
++            (if a.memory_floor != 0 { a.memory_floor } else { first_memory.limits.min }) << first_memory.page_size_log2
+         } else { 0 };
+         let cs_traps2 = cold_stubs;
+         var allow_ct2 = false;
