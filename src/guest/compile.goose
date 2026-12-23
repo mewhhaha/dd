@@ -5,6 +5,7 @@ import c_api.native;
 import runtime.digest;
 import aot.serialized;
 import aot.store_compile;
+import aot.store_baseline;
 import aot.store_incremental;
 
 // Only the disposable compiler process uses these bodies. It compiles one
@@ -17,7 +18,7 @@ fn dd_bodies_load(data: u64, len: u64) -> i64 {
     bodies.saving = len == 0;
     let e = read_slice(data,len,"runtime bodies",bodies.previous);
     if e != 0 { wtime_error_delete(e); return -1; }
-    return 0;
+    return if bodies.saving || waot::baseline_intact(bodies.previous) { 0 } else { -1 };
 }
 
 // Return the size of the recording, and copy it once a buffer fits.
