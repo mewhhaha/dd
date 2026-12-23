@@ -4,6 +4,7 @@
 import std;
 import scriptw.storage;
 import binary;
+import scriptw.pause;
 import guest.abi;
 import dd_crypto;
 import dd_common;
@@ -32,6 +33,7 @@ fn scriptw_config() -> wtype::Config {
 
 const SCRIPTW_COLD: i64 = -5;
 const SCRIPTW_EVICT: i64 = -2;
+const SCRIPTW_DROP: i64 = -3;
 const SCRIPTW_STREAM_START: i64 = 6;
 const SCRIPTW_STREAM_CHUNK: i64 = 7;
 // Internal queue message, outside the guest operation range.
@@ -49,6 +51,8 @@ struct ScriptTask {
     native: i64 = 0,
     token: StorageToken = StorageToken {},
     warm: bool = false,
+    // Save the lane's previous instance instead of closing it.
+    pause: bool = false,
     deadline: i64 = 0,
     data: u8[>..] = [],
 }
@@ -190,6 +194,8 @@ root struct ScriptIO {
     errors: u8[>..] = [],
     clock: bool = false,
     origin_ns: i64 = 0,
+    started_ns: i64 = 0,
+    fresh: bool = false,
     repeatable: bool = false,
     deadline: i64 = 0,
 }
@@ -608,6 +614,7 @@ fn script_is_parked(key: i64) -> bool {
 }
 
 fn script_forget(key: i64) {
+    script_forget_paused(key);
     for i in script_cache.modules.len {
         if script_cache.modules[i].key == key { script_remove(i); return; }
     }
@@ -702,11 +709,12 @@ fn retire_native(io: ScriptIO&) {
 // The Store here is scratch space for host calls. The Wasm stack, memory
 // and globals live in the lane's own guest. Save fuel at every suspension.
 fn native_turn(eng: wrt::Engine&, store: wrt::Store&, io: ScriptIO&, task: const ScriptTask&) {
+    if task.key == SCRIPTW_DROP { dd_guest_close(task.native); return; }
     if task.key == SCRIPTW_EVICT {
         io.waiting = false;
         io.scheduled_read = false;
         io.fuel = 0;
-        dd_guest_close(io.native);
+        leave_native(io.native,task.pause,native_words(io));
         io.native = 0;
         retire_native(io);
         return;
@@ -715,15 +723,25 @@ fn native_turn(eng: wrt::Engine&, store: wrt::Store&, io: ScriptIO&, task: const
     var out: u8[>..] = [];
     var image: u32[>..] = [];
     var previous: i64 = 0;
+    var words: u64[3] = [0;3];
     if task.key > 0 {
         if task.native != 0 {
             // Tear down the lane's previous worker after this response.
             previous = io.native;
+            words = native_words(io);
             retire_native(io);
             io.native = task.native;
+            var saved: u64[3] = [0;3];
+            if dd_guest_wake(io.native,task.lane,saved) {
+                io.budget = saved[0];
+                io.uses = saved[1] as! i64;
+                io.origin_ns = saved[2] as! i64;
+            }
         }
         io.warm = task.warm;
         start_turn(io,task,out);
+        io.started_ns = clock_ns();
+        io.fresh = io.budget == 0;
     } else {
         assert(io.waiting);
         store.fuel_remaining = io.fuel;
@@ -733,11 +751,12 @@ fn native_turn(eng: wrt::Engine&, store: wrt::Store&, io: ScriptIO&, task: const
     if io.waiting {
         io.fuel = store.fuel_remaining;
         executor::release();
-        dd_guest_close(previous);
+        leave_native(previous,task.pause,words);
         return;
     }
+    if io.budget > 0 { time_native(io.native,clock_ns()-io.started_ns,io.fresh as i64); }
     finish_turn(task.lane,io,out,e);
-    dd_guest_close(previous);
+    leave_native(previous,task.pause,words);
     io.uses += 1;
     if io.budget == 0 || io.uses >= 4096 || !wtype::err_is_ok(e) {
         retire_native(io);
@@ -863,6 +882,8 @@ var script_core_count: i64 = 1;
 var script_pin: i64 = 0;
 var core_threads: i64[8] = [-1; 8];
 var script_owners: i64[SYNC_LANE+1] = [-1; SYNC_LANE+1];
+// The native instance in each lane, for pausing it.
+var script_natives: i64[SYNC_LANE+1] = [0; SYNC_LANE+1];
 var script_threads: i64[SYNC_LANE+1] = [-1; SYNC_LANE+1];
 var script_keys: i64[SYNC_LANE+1] = [0; SYNC_LANE+1];
 
@@ -870,7 +891,8 @@ fn dd_scriptw_submit(lane: i64, key: i64, data: const u8[:], status: i64, deadli
     var msg = ScriptTask { lane: lane, key: key, status: status, warm: warm, deadline: deadline, token: token, .. };
     if key != 0 {
         let resident = script_keys[lane] == key;
-        if !script_load(msg, resident) && !resident { return SCRIPTW_COLD; }
+        if !resident && lane != SYNC_LANE { msg.native = script_take_paused(key,lane % script_core_count); }
+        if msg.native == 0 && !script_load(msg, resident) && !resident { return SCRIPTW_COLD; }
         if msg.code_len < 0 { return -1; }
         // The extra slots are native continuations only.
         if !resident && lane >= 8 && lane != SYNC_LANE && msg.native == 0 { return -1; }
@@ -878,7 +900,9 @@ fn dd_scriptw_submit(lane: i64, key: i64, data: const u8[:], status: i64, deadli
             let core = if msg.native != 0 && lane != SYNC_LANE { lane % script_core_count } else { -1 };
             // The same core replaces a native instance in place.
             if script_owners[lane] < 0 || script_owners[lane] != core { script_evict(lane); }
+            else { msg.pause = script_hold(lane); }
             script_owners[lane] = core;
+            script_natives[lane] = msg.native;
         }
         script_keys[lane] = key;
     }
@@ -915,10 +939,12 @@ fn dd_scriptw_step(lane: i64, key: i64, data: const u8[:], status: i64, warm: bo
 
 // Only the event loop evicts, and only between requests. The inbox orders
 // teardown before any subsequent submission, even for the same deployment.
-fn script_evict(lane: i64) {
+fn script_evict(lane: i64, pause: bool = false) {
     if script_keys[lane] == 0 { return; }
+    let held = pause && script_hold(lane);
     script_keys[lane] = 0;
-    let evict = ScriptTask { lane: lane, key: SCRIPTW_EVICT, .. };
+    script_natives[lane] = 0;
+    let evict = ScriptTask { lane: lane, key: SCRIPTW_EVICT, pause: held, .. };
     if script_owners[lane] >= 0 {
         core_send(script_owners[lane],evict);
         script_owners[lane] = -1;
@@ -934,6 +960,7 @@ fn script_shutdown() {
         thread_wait(core_threads[core]);
         core_threads[core] = -1;
     }
+    script_close_paused();
     for lane in script_keys.len {
         script_keys[lane] = 0;
         script_owners[lane] = -1;

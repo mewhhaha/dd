@@ -116,6 +116,18 @@ DD does not remove artifacts of deleted workers or older builds. Every server bu
 
 `dd_scriptw_parked_workers` reports the parked workers currently loaded and `dd_scriptw_resumes` counts resumed instances. `dd_scriptw_mapped_artifacts` counts artifacts loaded from disk without a copy. The [churn comparison](../benchmarks/worker-http/README.md#starting-a-different-worker-on-every-request) measures them. Standalone Goose keeps validation and fetch in separate processes and transfers only compiled code.
 
+#### Paused workers
+
+A parked worker starts from its state after initialization. Some workers build more state in their first request, and others cannot be parked at all. On Linux x86-64 dd therefore [pauses](../host/native/pause.c) such an instance when another worker takes its lane or its idle time ends. It writes the pages that the instance changed to disk and returns the memory. The next request for the deployment continues with the same globals.
+
+- **When.** Only an instance between requests is paused, after a successful fetch. It has no open connection, timer or host call. Requests in progress stay in memory. The clock belongs to the host, so it does not stop. A worker with a parked file is paused only if its first request took more than 0.5 ms and more than twice as long as a later one. All others are closed, because starting them again is cheaper.
+- **Addresses.** The instance keeps its address ranges, so nothing is relocated. It wakes on the [executor](../src/scriptw/pause.goose) that paused it. Machine code that did not come from a parked file moves to a nameless file, so that it can leave memory too.
+- **Protection.** The state can hold request data and secrets. All instances share one nameless file in the artifact directory. The contents are encrypted with AES-256-GCM under a random key that exists only in the server's memory. A state that fails its check is discarded and the worker starts over.
+- **Lifetime.** Each state is read once and then deleted from the file. It is also deleted when its deployment is replaced or removed and after `DD_SCRIPTW_PAUSE_MS`, one hour by default. `0` turns pausing off. Nothing survives a restart or a crash.
+- **Limits.** dd keeps up to 1,024 paused instances and 1 GiB of state, and at most 64 MiB for one instance. At the first limit it drops the oldest. An instance that does not fit, or that cannot be written, starts over. Pausing is off with `DD_SCRIPTW_IDLE_MS=0`, without a data directory and under a file size limit (`ulimit -f`).
+
+The private metrics are `dd_scriptw_paused_workers`, `dd_scriptw_paused_bytes`, `dd_scriptw_pauses` and `dd_scriptw_wakes`. `python3 tests/pause.py` checks the rules above. The standalone Goose server does not pause workers.
+
 #### Scriptw integration
 
 The server and dev runtime share one compiler. [The preparation script](../scripts/prepare-scriptw.py) assembles the verified upstream archive and DD's [Goose adapters](../src/scriptw) under `out/scriptw-<revision>/`. It applies [the integration patch](../src/scriptw/upstream.patch) and replaces the CLI's filesystem loader with a [manifest of uploaded files](../src/scriptw/manifest.goose). The compiler resolves relative imports at deployment. Computed imports can select declared files at runtime. Each linked module gets a compiled initializer and live export bindings. Concurrent imports share its evaluation promise and namespace within the instance.
