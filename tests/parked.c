@@ -4,6 +4,9 @@
 #include "../host/native/pause.c"
 #include <stdio.h>
 
+// Only pausing asks for the build, and this test does not pause.
+void dd_artifact_id(Bytes out) {}
+
 enum { READ = 3, INIT_FUEL = 1 << 30, PAGES = 1024 };
 
 static void check(int ok, const char *message) {

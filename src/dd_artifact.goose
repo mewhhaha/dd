@@ -70,6 +70,30 @@ fn script_bodies_path() -> u8[>..] {
     return path;
 }
 
+// The memory of the empty worker before any code runs, for paused workers.
+// Layout: build ID (64 hex bytes), SHA-256 of the memory, then the memory.
+fn script_memory_path(bodies: const u8[:]) -> u8[>..] {
+    var path: u8[>..] = [];
+    path.append(bodies);
+    path.append("-memory");
+    return path;
+}
+
+fn save_runtime_memory(native: i64, pages: u64, bodies: const u8[:]) {
+    let cfg = scriptw_config();
+    var out: u8[>..] = [];
+    out.resize(96 + (pages * 65536) as! i64,0);
+    if dd_guest_reset(native,0,cfg.limits.fuel,cfg.limits.max_memory_pages) < 0 ||
+        dd_guest_read(native,guest::READ,0,out[96..]) != 0 { return; }
+    dd_artifact_id(out[..64]);
+    var digest: u8[32] = [0;32];
+    if !webcrypto::digest(2,out[96..],digest) { return; }
+    for i in 32 { out[64+i] = digest[i]; }
+    if !write_file_atomic(script_memory_path(bodies)[..],out[..]) {
+        write_stderr("dd: could not persist the memory of the Scriptw runtime\n");
+    }
+}
+
 fn read_bodies(path: const u8[:], data: u8[>..]&) -> bool {
     var id: u8[64] = [0;64];
     dd_artifact_id(id);
@@ -82,7 +106,11 @@ fn scriptw_prepare_bodies() {
     var found: u8[>..] = [];
     dd_artifact_id(id);
     if path.len == 0 { return; }
-    if dd_artifact_private(path[..],0) && read_file(path[..],0,64,found) == 64 && found[..] == id { return; }
+    if dd_artifact_private(path[..],0) && read_file(path[..],0,64,found) == 64 && found[..] == id {
+        let memory = script_memory_path(path[..]);
+        found.clear();
+        if dd_artifact_private(memory[..],0) && read_file(memory[..],0,64,found) == 64 && found[..] == id { return; }
+    }
     dd_compile_bodies(path[..]);
 }
 
@@ -92,7 +120,7 @@ fn scriptw_compile_bodies(path: const u8[:]) {
     out.resize(33,0);
     var err: u8[>..] = [];
     if dd_guest_bodies(guest::BODIES_LOAD,[]) != 0 ||
-        !scriptw_emit(EMPTY_WORKER,"","",true,out,err) { return; }
+        !scriptw_emit(EMPTY_WORKER,"","",true,out,err,path) { return; }
     let size = dd_guest_bodies(guest::BODIES_SAVE,[]);
     if size <= 0 || size > ARTIFACT_LIMIT - 64 { return; }
     out.clear();
@@ -104,7 +132,7 @@ fn scriptw_compile_bodies(path: const u8[:]) {
 }
 
 fn scriptw_emit(source: const u8[:], bindings: const u8[:], modules: const u8[:], use_native: bool,
-                out: u8[>..]&, err: u8[>..]&) -> bool {
+                out: u8[>..]&, err: u8[>..]&, runtime: const u8[:]) -> bool {
     var bytes: u8[>..] = [];
     var model = sw::Model {};
     sw::model_init(model);
@@ -162,6 +190,7 @@ fn scriptw_emit(source: const u8[:], bindings: const u8[:], modules: const u8[:]
         let _module, e = wrt::engine_compile_module(eng,bytes);
         if !wtype::err_is_ok(e) { wtype::format_error(err,e); return false; }
     }
+    if native != 0 && runtime.len > 0 { save_runtime_memory(native,mod.memories[0].limits.min,runtime); }
     if native != 0 {
         let size = dd_guest_step(native,guest::PARK,cfg.limits.fuel,cfg.limits.max_memory_pages,[]);
         if size > 0 && size <= ARTIFACT_LIMIT - 32 {
@@ -225,7 +254,7 @@ fn scriptw_compiler_main() -> bool {
             let _removed = delete_file(bodies[..]);
         }
     }
-    if !scriptw_emit(request[start+size..],request[COMPILER_HEADER-4..start-4],request[start..start+size],request[64] != 0,out,err) {
+    if !scriptw_emit(request[start+size..],request[COMPILER_HEADER-4..start-4],request[start..start+size],request[64] != 0,out,err,"") {
         out.clear();
         out.push(0);
         out.append(err[..]);

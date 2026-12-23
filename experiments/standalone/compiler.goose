@@ -26,7 +26,7 @@ thread_fn compile_artifact() {
     sha256_bytes(request,artifact);
     var error: u8[>..] = [];
     if !scriptw_emit(request[offset+modules..],request[COMPILER_HEADER-4..offset-4],
-                     request[offset..offset+modules],true,artifact,error) {
+                     request[offset..offset+modules],true,artifact,error,"") {
         if error.len > 60000 { error.resize(60000,0); }
         assert(qput(CompilerPacket { -1,copy(error) }));
         return;

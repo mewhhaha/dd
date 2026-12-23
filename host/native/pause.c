@@ -12,12 +12,15 @@
 #include "guest.h"
 #include <openssl/evp.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 
 #ifdef DD_GUEST
 enum { PAGE = 4096, CHUNK = 256 << 10, SLOTS = 1100 };
 #define STRIDE ((off_t)64 << 20)
 #define DISK_LIMIT ((int64_t)1 << 30)
 enum { L_MEMORY, L_MEMORY_SIZE, L_FRAME, L_FRAME_SIZE, L_CODE, L_CODE_SIZE, L_RX, L_END, L_WORDS };
+
+void dd_artifact_id(Bytes out);
 
 typedef struct { uint8_t *at; size_t size; } Run;
 struct Pause {
@@ -31,6 +34,13 @@ struct Pause {
 static int file = -1;
 static uint8_t key[32];
 static char folder[PATH_MAX];
+// The runtime's own data, as every worker finds it before its code runs. It
+// comes from an empty worker, never from a running one.
+enum { BASE_HEADER = 96, BASE_LIMIT = 16 << 20 };
+static const uint8_t *base;
+static size_t base_size;
+static int base_file = -1, base_bad;
+static pthread_mutex_t base_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic int64_t counts[3];
 static _Atomic uint64_t nonces;
 static pthread_mutex_t slots_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -51,6 +61,17 @@ static int nameless(void) {
     return fd;
 }
 
+static int write_all(int fd, const uint8_t *data, size_t size) {
+    while (size) {
+        ssize_t n = write(fd, data, size);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return 0;
+        data += n;
+        size -= n;
+    }
+    return 1;
+}
+
 uint8_t dd_pause_open(Bytes dir) {
     struct rlimit limit;
     // Writing past a file size limit would kill the server.
@@ -59,6 +80,76 @@ uint8_t dd_pause_open(Bytes dir) {
     memcpy(folder, dir.ptr, dir.len);
     file = nameless();
     return file >= 0;
+}
+
+// Load the runtime's data once. The private copy cannot change afterwards,
+// not even if someone edits the original file.
+static const uint8_t *shared_data(void) {
+    pthread_mutex_lock(&base_lock);
+    if (base || base_bad) goto out;
+    char name[PATH_MAX + 32];
+    snprintf(name, sizeof name, "%s/runtime-memory", folder);
+    // A new build writes the file in the background, so try again later.
+    int fd = open(name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) goto out;
+    struct stat st;
+    uint8_t digest[32], id[64], *data = NULL;
+    size_t size = 0, done = 0;
+    base_bad = 1;
+    dd_artifact_id((Bytes){ id, sizeof id });
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 022) ||
+        st.st_size <= BASE_HEADER || st.st_size > BASE_LIMIT || (st.st_size - BASE_HEADER) % PAGE) goto done;
+    size = st.st_size;
+    data = malloc(size);
+    while (data && done < size) {
+        ssize_t n = pread(fd, data + done, size - done, done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) goto done;
+        done += n;
+    }
+    if (!data) goto done;
+    // Another build may still be replacing the file.
+    if (memcmp(data, id, sizeof id)) {
+        base_bad = 0;
+        goto done;
+    }
+    if (!SHA256(data + BASE_HEADER, size - BASE_HEADER, digest) || memcmp(digest, data + 64, 32)) {
+        // The next start of the server writes it again.
+        unlink(name);
+        goto done;
+    }
+    int copy = nameless();
+    if (copy < 0) goto done;
+    size -= BASE_HEADER;
+    if (write_all(copy, data + BASE_HEADER, size)) {
+        void *map = mmap(NULL, size, PROT_READ, MAP_SHARED, copy, 0);
+        if (map != MAP_FAILED) {
+            base = map;
+            base_size = size;
+            base_file = copy;
+            base_bad = 0;
+        }
+    }
+    if (!base) close(copy);
+done:
+    free(data);
+    close(fd);
+out:;
+    const uint8_t *result = base;
+    pthread_mutex_unlock(&base_lock);
+    return result;
+}
+
+// Give an instance ordinary zero pages again before its memory is reused.
+void dd_pause_unshare(Guest *g) {
+    if (!g->shared) return;
+    if (mmap(g->shared, base_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED,
+             -1, 0) == MAP_FAILED) {
+        // The next worker in this range must never find leftovers.
+        perror("dd: could not reset a worker's memory");
+        abort();
+    }
+    g->shared = NULL;
 }
 
 static int take_slot(void) {
@@ -83,10 +174,30 @@ static void drop_state(Pause *p) {
     free(p);
 }
 
+static int add_page(Pause *p, uint8_t *page) {
+    p->bytes += PAGE;
+    if (p->count && p->runs[p->count - 1].at + p->runs[p->count - 1].size == page) {
+        p->runs[p->count - 1].size += PAGE;
+        return 1;
+    }
+    if (p->count == p->room) {
+        int room = p->room ? 2 * p->room : 32;
+        Run *runs = realloc(p->runs, room * sizeof *runs);
+        if (!runs) return 0;
+        p->runs = runs;
+        p->room = room;
+    }
+    p->runs[p->count++] = (Run){ page, PAGE };
+    return 1;
+}
+
+// What a page holds after its private copy is dropped.
+typedef enum { BELOW_FILE, BELOW_ZEROS, BELOW_RUNTIME } Below;
+
 // Add the pages of a range that the process owns: present or swapped out, and
 // neither a file page nor shared. The rest comes back on its own, and so does
-// a page of zeros where no file lies below.
-static int find_pages(int map, Pause *p, uint64_t from, uint64_t to, int skip_zeros) {
+// a page that equals what lies below it.
+static int find_pages(int map, Pause *p, uint64_t from, uint64_t to, Below below) {
     uint64_t entries[512];
     for (uint64_t at = from; at < to; at += 512 * PAGE) {
         size_t n = (to - at) / PAGE < 512 ? (to - at) / PAGE : 512;
@@ -94,22 +205,18 @@ static int find_pages(int map, Pause *p, uint64_t from, uint64_t to, int skip_ze
         for (size_t i = 0; i < n; ++i) {
             if (!(entries[i] >> 62) || (entries[i] >> 61) & 1) continue;
             uint8_t *page = (uint8_t *)at + i * PAGE;
-            if (skip_zeros && !page[0] && !memcmp(page, page + 1, PAGE - 1)) continue;
-            p->bytes += PAGE;
-            if (p->count && p->runs[p->count - 1].at + p->runs[p->count - 1].size == page) {
-                p->runs[p->count - 1].size += PAGE;
-                continue;
-            }
-            if (p->count == p->room) {
-                int room = p->room ? 2 * p->room : 32;
-                Run *runs = realloc(p->runs, room * sizeof *runs);
-                if (!runs) return 0;
-                p->runs = runs;
-                p->room = room;
-            }
-            p->runs[p->count++] = (Run){ page, PAGE };
+            if (below == BELOW_ZEROS && !page[0] && !memcmp(page, page + 1, PAGE - 1)) continue;
+            if (below == BELOW_RUNTIME && !memcmp(page, base + ((uint64_t)page - from), PAGE)) continue;
+            if (!add_page(p, page)) return 0;
         }
     }
+    return 1;
+}
+
+// Same for memory that does not lie on the runtime's data yet but will.
+static int differing_pages(Pause *p, uint8_t *memory) {
+    for (size_t at = 0; at < base_size; at += PAGE)
+        if (memcmp(memory + at, base + at, PAGE) && !add_page(p, memory + at)) return 0;
     return 1;
 }
 
@@ -178,19 +285,13 @@ static int unload_code(int map, const uint64_t *w) {
     if (code % PAGE || rx % PAGE || end > ((w[L_CODE_SIZE] + PAGE - 1) & ~(uint64_t)(PAGE - 1)) ||
         pread(map, &entry, 8, (code + rx) / PAGE * 8) != 8) return 0;
     if (!(entry >> 62) || (entry >> 61) & 1) return 1;
-    int fd = nameless(), ok = 0;
+    int fd = nameless();
     if (fd < 0) return 0;
-    size_t size = w[L_CODE_SIZE], pos = 0;
-    while (pos < size) {
-        ssize_t n = write(fd, (uint8_t *)code + pos, size - pos);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) goto done;
-        pos += n;
-    }
-    ok = (!rx || mmap((void *)code, rx, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0) != MAP_FAILED) &&
+    size_t size = w[L_CODE_SIZE];
+    int ok = write_all(fd, (uint8_t *)code, size) &&
+         (!rx || mmap((void *)code, rx, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0) != MAP_FAILED) &&
          mmap((void *)(code + rx), end - rx, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_FIXED, fd, rx) != MAP_FAILED &&
          (end >= size || mmap((void *)(code + end), size - end, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, end) != MAP_FAILED);
-done:
     close(fd);
     return ok;
 }
@@ -199,6 +300,7 @@ done:
 void dd_guest_pause(int64_t h, U64s words) {
     Guest *g = (Guest *)h;
     uint64_t w[L_WORDS];
+    Below below = g->park ? BELOW_FILE : BELOW_ZEROS;
     int map = -1;
     Pause *p = NULL;
     if (!words.ptr[0] || g->dispatch(g->guest, 27, 0, 0, w, sizeof w)) goto spent;
@@ -211,13 +313,26 @@ void dd_guest_pause(int64_t h, U64s words) {
     uint64_t frame = (w[L_FRAME] + PAGE) & ~(uint64_t)(PAGE - 1);
     uint64_t frame_end = (w[L_FRAME] + w[L_FRAME_SIZE]) & ~(uint64_t)(PAGE - 1);
     if (memory % PAGE || memory_end % PAGE || frame > frame_end || !unload_code(map, w) ||
-        !find_pages(map, p, memory, memory_end, !g->park) || !find_pages(map, p, frame, frame_end, !g->park)) goto spent;
+        !find_pages(map, p, frame, frame_end, below)) goto spent;
+    // A worker without a parked file starts from the runtime's data and rarely
+    // changes most of it. Those pages stay in one read-only copy for all
+    // workers. Writing to one gives the worker its own page.
+    int share = !g->park && shared_data() && base_size <= w[L_MEMORY_SIZE];
+    uint64_t rest = share ? memory + base_size : memory;
+    if (share && !(g->shared ? find_pages(map, p, memory, rest, BELOW_RUNTIME) :
+                               differing_pages(p, (uint8_t *)memory))) goto spent;
+    if (!find_pages(map, p, rest, memory_end, below)) goto spent;
     int64_t total = atomic_fetch_add(&counts[2], p->bytes) + p->bytes;
     p->charged = 1;
     if (p->bytes > STRIDE || total > DISK_LIMIT || (p->slot = take_slot()) < 0) goto spent;
     p->nonce = atomic_fetch_add(&nonces, 1);
     memcpy(p->words, words.ptr, sizeof p->words);
-    if (!copy_state(p, 1) || madvise((void *)memory, memory_end - memory, MADV_DONTNEED) ||
+    if (!copy_state(p, 1)) goto spent;
+    if (share && !g->shared) {
+        if (mmap((void *)memory, base_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, base_file, 0) == MAP_FAILED) goto spent;
+        g->shared = (uint8_t *)memory;
+    }
+    if (madvise((void *)memory, memory_end - memory, MADV_DONTNEED) ||
         madvise((void *)frame, frame_end - frame, MADV_DONTNEED)) goto spent;
     close(map);
     g->pause = p;

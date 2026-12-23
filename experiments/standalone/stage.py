@@ -87,6 +87,8 @@ def compiler(src):
     path = src/"dd_artifact.goose"
     code = cut(path.read_text(),"extern fn dd_artifact_id", "fn scriptw_emit(")
     code = cut(code, "// stdin carries", "fn scriptw_install(")
+    code = replace(code, "    if native != 0 && runtime.len > 0 { save_runtime_memory(native,mod.memories[0].limits.min,runtime); }\n",
+                   "")
     code = code[:code.index("fn scriptw_prepare(")]
     code = replace(code,"import platform.crypto;","")
     code = replace(code,"    var digest: u8[32] = [0;32];\n    if !webcrypto::digest(2,data[..end],digest) ||",

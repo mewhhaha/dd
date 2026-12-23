@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import re
 import resource
+import shlex
 import signal
 import socket
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -99,13 +101,14 @@ class Server:
         raise AssertionError(f"{name} stayed at {value}")
 
     def pause_file(self):
-        """The nameless file with the paused workers."""
+        """The nameless file with the paused workers. It is opened before the
+        copy of the runtime's memory."""
         found = [p for p in Path(f"/proc/{self.process.pid}/fd").iterdir()
                  if "scriptw-artifacts" in (target := os.readlink(p)) and target.endswith(" (deleted)")
                  and os.stat(p).st_size % (64 << 20) and os.access(p, os.W_OK)
                  and os.readlink(p).count("#")]
-        assert len(found) == 1, found
-        return found[0]
+        assert 1 <= len(found) <= 2, found
+        return min(found, key=lambda p: int(p.name))
 
 
 def data(path):
@@ -151,10 +154,11 @@ def state(kind):
             assert b"SECRET-" + kind.encode() not in path.read_bytes(), path
         assert not any(b"SECRET" in text or b"function build" in text for _, text in saved)
 
-        # A changed state must not be used. The worker starts over instead.
+        # A changed or lost state must not be used. The worker starts over.
         fd = os.open(server.pause_file(), os.O_RDWR)
-        for start, text in saved:
-            os.pwrite(fd, bytes([text[100] ^ 1]), start + 100)
+        for i, (start, text) in enumerate(saved):
+            damage = bytes(len(text)) if i % 2 else bytes([text[100] ^ 1])
+            os.pwrite(fd, damage, start + 100 * (i % 2 == 0))
         os.close(fd)
         counts = [server.get(name)["count"] for name in names]
         assert counts.count(1) == paused and set(counts) <= {1, 6}, counts
@@ -224,7 +228,33 @@ def parallel():
         assert server.metric("wakes") > 50, server.metric("wakes")
 
 
+def private():
+    """Workers share the runtime's data, but never what they write."""
+    guest, = ROOT.glob("out/wtime-*/dd-guest.so")
+    with TemporaryDirectory() as temp:
+        temp = Path(temp)
+        subprocess.run([ROOT / "out/dd_server", "--compile-runtime", temp / "runtime"], check=True)
+        request = bytes(64) + b"\1" + struct.pack("<II", 0, 0) + CLOCK.replace("ID", "1").encode()
+        result = subprocess.run([ROOT / "out/dd_server", "--compile-scriptw"], input=request,
+                                stdout=subprocess.PIPE, check=True).stdout
+        size, = struct.unpack_from("<I", result, 33)
+        (temp / "tag").write_bytes(result[37:45])
+        (temp / "wasm").write_bytes(result[45:45 + size])
+        subprocess.run([*shlex.split(os.environ.get("CC", "clang")), "-O1", "-w", "-pthread",
+                        f'-DDD_GUEST="{guest}"', ROOT / "tests/pause.c", "-lcrypto", "-ldl", "-o", temp / "test"],
+                       check=True)
+        subprocess.run([temp / "test", temp, "shared"], check=True)
+        # A damaged file is not used.
+        with open(temp / "runtime-memory", "r+b") as f:
+            f.seek(500_000)
+            old = f.read(1)
+            f.seek(500_000)
+            f.write(bytes([old[0] ^ 1]))
+        subprocess.run([temp / "test", temp, "separate"], check=True)
+
+
 def main():
+    private()
     state("lazy")
     state("clock")
     idle()
