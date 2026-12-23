@@ -1733,6 +1733,8 @@ export default {async fetch(req) {
             run_cli(cli, private, token, ["deploy-config", str(config)])
         for path, before in [("/", 0), ("/lazy.js", 1), ("/settings.json", 1)]:
             st, _, body = http_req(public, "GET", path, {"Host": "modules.example.com"})
+            if os.environ.get("DD_SCRIPTW_IDLE_MS") == "0":
+                before = 0
             assert st == 200 and json.loads(body) == [before, 1, True, 42, "first-extra-last"], (path, st, body)
         st, _, body = http_req(public, "GET", "/cycle", {"Host": "modules.example.com"})
         assert st == 200 and json.loads(body) == [1, 2, 2, 2, "left", "right", False, 2, 2, False], (st, body)
@@ -2890,10 +2892,9 @@ export default {
             # independently while suspended. A second instance must never
             # see the first request's globals, typed array or grown pages.
             native = not args.standalone and sys.platform == "linux" and platform.machine() == "x86_64"
-            adoptions = b"dd_scriptw_validated_reuses"
-            clones = b"dd_scriptw_cow_clones"
+            resumes = b"dd_scriptw_resumes"
             if native:
-                before = scriptw_metric(adoptions), scriptw_metric(clones)
+                before = scriptw_metric(resumes)
             isolated = tmp_path / "isolated.js"
             isolated.write_text("""
 const bytes = new Uint8Array(131072);
@@ -2924,13 +2925,8 @@ export default { async fetch(req) {
                 assert row[:5] == [37, value, 11, 0, value], pair
                 assert row[5] >= earliest and row[6] >= 100, row
             if native:
-                # Only a lane on the validator's wtime library can take
-                # its Store. Other pinned cores all use private mappings.
-                moved = scriptw_metric(adoptions) - before[0]
-                copied = scriptw_metric(clones) - before[1]
-                assert moved + copied == 2 and copied >= 1, (moved, copied)
-                if int(os.environ.get("DD_SCRIPTW_CORES", "1")) <= 1:
-                    assert moved == 1, (moved, copied)
+                # Each lane maps the parked worker privately.
+                assert scriptw_metric(resumes) - before == 2
 
             # A time-dependent initializer runs once per live instance.
             clock = tmp_path / "clock.js"
@@ -3474,14 +3470,16 @@ export default {
                 if version == 8:
                     visit("lane-0", 0, 3)
                     visit("lane-1", 1, 1)
-            assert 0 < scriptw_metric(b"dd_scriptw_cached_modules") <= 8
+            # Parked workers stay mapped, so only other modules count toward the limit.
+            parked = scriptw_metric(b"dd_scriptw_parked_workers") if native else 0
+            assert 0 < scriptw_metric(b"dd_scriptw_cached_modules") <= 8 + parked
             if sys.platform == "linux" and platform.machine() == "x86_64":
                 assert scriptw_metric(b"dd_scriptw_native_module_loads") > 0
             before = scriptw_metric(restores)
             compiled_count = scriptw_metric(builds)
             st, _, body = http_req(pub_port, "POST", "/evicted", compiled_host, b"fifth")
             assert st == 201 and json.loads(body)["old"] == "fourth!", (st, body)
-            assert scriptw_metric(restores) == before + 1 and scriptw_metric(builds) == compiled_count
+            assert scriptw_metric(restores) == before + (not native) and scriptw_metric(builds) == compiled_count
 
             # Reuse code across deployments without sharing globals. A
             # binding change with identical JS must select another artifact.

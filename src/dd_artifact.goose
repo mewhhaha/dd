@@ -26,10 +26,16 @@ const COMPILER_HEADER: i64 = 64 + 1 + 4 + 4;
 // Artifact layout: request SHA-256, Wasm length, bridge tag, Wasm, native
 // image (optional) and a final SHA-256 over all preceding bytes.
 const ARTIFACT_HEADER: i64 = 32 + 4 + 8;
+// A worker whose startup is deterministic is stored parked instead: the
+// page-aligned image from guest/park.goose with the request SHA-256 at this
+// offset, followed by the same trailing digest.
+const PARK_ID: i64 = 512;
+const PARK_MAGIC: const u8[:] = "DDPARK01";
 extern fn dd_artifact_id(dst: u8[:]) = "dd_artifact_id";
 extern fn dd_artifact_private(path: const u8[:], directory: i64) -> bool = "dd_artifact_private";
-extern fn dd_guest_metric(which: i64) -> i64 = "dd_guest_metric";
+extern fn dd_guest_resumes() -> i64 = "dd_guest_resumes";
 extern fn dd_guest_cached(path: const u8[:], id: const u8[:], limit: i64, wasm_limit: i64, bridge: u8[:]) -> i64 = "dd_guest_cached";
+extern fn dd_park_memory(file: const u8[:], id: const u8[:], bridge: u8[:]) -> i64 = "dd_park_memory";
 extern fn dd_compile_worker(request: const u8[:]) -> i64 = "dd_compile_worker";
 extern fn dd_compile_size(fd: i64) -> i64 = "dd_compile_size";
 extern fn dd_compile_finish(fd: i64, dst: u8[:]) -> bool = "dd_compile_finish";
@@ -97,6 +103,21 @@ fn scriptw_emit(source: const u8[:], bindings: const u8[:], modules: const u8[:]
                 native = dd_guest_open(0,tag,bytes,0,0);
                 break;
             }
+        }
+    }
+    if native != 0 {
+        let size = dd_guest_step(native,guest::PARK,cfg.limits.fuel,cfg.limits.max_memory_pages,[]);
+        if size > 0 && size <= ARTIFACT_LIMIT - 32 {
+            var id: u8[32] = [0;32];
+            for i in 32 { id[i] = out[1+i]; }
+            out.resize(1 + size,0);
+            if dd_guest_read(native,guest::PARK_IMAGE,0,out[1..]) == 0 {
+                for i in 32 { out[1+PARK_ID+i] = id[i]; }
+                dd_guest_close(native);
+                return true;
+            }
+            out.resize(1,0);
+            out.append(id);
         }
     }
     put_u32_le(out,bytes.len as! u32);
@@ -219,6 +240,20 @@ fn scriptw_load_artifact(key: i64, source: const u8[:], bindings: const u8[:], m
     result.resize(n,0);
     if !dd_compile_finish(fd,result[..]) { err.append("Truncated Scriptw compiler output"); return false; }
     if result[0] == 0 { err.append(result[1..]); return false; }
+    if result[0] == 1 && required && result.len > 1+ARTIFACT_HEADER && result[1..9] == PARK_MAGIC {
+        // Map the saved file so its pages can leave memory while idle.
+        var bridge: u8[12] = [0;12];
+        var h: i64 = 0;
+        if path.len > 0 {
+            if write_file_atomic(path[..],result[1..]) {
+                h = dd_guest_cached(path[..],id,ARTIFACT_LIMIT,SCRIPT_CODE_LIMIT,bridge);
+            } else { write_stderr("dd: could not persist Scriptw artifact\n"); }
+        }
+        if h == 0 { h = dd_park_memory(result[1..],id,bridge); }
+        if h == 0 { err.append("Cannot load parked Scriptw worker"); return false; }
+        script_publish(key,"",h,get_i64_le(bridge,0) as! u64);
+        return true;
+    }
     if result[0] != 1 || !scriptw_install(key,id,result[1..],required,true) {
         if required { err.append("Scriptw native execution unavailable"); }
         else { err.append("Cannot load compiled Scriptw module"); }

@@ -11,8 +11,6 @@ const CLOSE: i64 = 1;
 const RESET: i64 = 2;
 const READ: i64 = 3;
 const WRITE: i64 = 4;
-const SNAPSHOT: i64 = 5;
-const RESTORE: i64 = 6;
 const RESUME: i64 = 7;
 const INIT: i64 = 8;
 const ALLOC: i64 = 9;
@@ -22,9 +20,15 @@ const STATE: i64 = 12;
 const CAN_REUSE: i64 = 13;
 const OPEN_IMAGE: i64 = 14;
 const COPY_IMAGE: i64 = 15;
-const SEED: i64 = 16;
-const ADOPT: i64 = 17;
-const CLONE: i64 = 18;
+// A parked worker is a page-aligned file holding machine code, linear memory
+// and the Store frame as they stood after initialization.
+const PARK: i64 = 19;
+const PARK_IMAGE: i64 = 20;
+const PARK_LOAD: i64 = 21;
+const PARK_UNLOAD: i64 = 22;
+const PARK_OPEN: i64 = 23;
+// Drop an instance's private pages after its response has been published.
+const PARK_CLEAR: i64 = 24;
 
 // Positive events 1..4 use the same IDs as script_host.
 const BRIDGE: i64 = 5;

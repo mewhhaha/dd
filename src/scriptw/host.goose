@@ -46,7 +46,6 @@ struct ScriptTask {
     key: i64 = 0,
     status: i64 = 0,
     code_len: i64 = 0,
-    validation_parent: i64 = 0,
     native: i64 = 0,
     token: StorageToken = StorageToken {},
     warm: bool = false,
@@ -159,6 +158,9 @@ extern fn dd_guest_interrupt(lane: i64, expired: i64) = "dd_guest_interrupt";
 extern fn dd_guest_reset(h: i64, lane: i64, fuel: u64, pages: u64) -> i64 = "dd_guest_reset";
 extern fn dd_guest_close(handle: i64) = "dd_guest_close";
 extern fn dd_guest_open(peer: i64, tag: u64, wasm: const u8[:], core: i64, image: i64) -> i64 = "dd_guest_open";
+extern fn dd_guest_parked(handle: i64) -> bool = "dd_guest_parked";
+extern fn dd_guest_clear(handle: i64) = "dd_guest_clear";
+extern fn dd_park_capacity() -> i64 = "dd_park_capacity";
 extern fn dd_guest_read(h: i64, op: i64, pos: u64, dst: u8[:]) -> i64 = "dd_guest_bytes";
 extern fn dd_guest_write(h: i64, op: i64, pos: u64, src: const u8[:]) -> i64 = "dd_guest_bytes";
 extern fn dd_guest_step(h: i64, op: i64, a: u64, b: u64, words: u64[:]) -> i64 = "dd_guest_step";
@@ -428,18 +430,12 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
 // Modes 0/1 restore/save the isolated snapshot. Mode 2 checks whether the
 // live instance can handle another fetch. Housekeeping has separate fuel.
 fn script_state(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, mode: i32) -> bool {
-    return script_state_value(eng,s,io,mode) == 1;
-}
-
-// Mode 3 checks the same determinism guard and reports the scalar layout.
-fn script_state_value(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, mode: i32) -> i32 {
     let remaining = s.fuel_remaining;
     s.fuel_remaining = 4096;
     let args: wtype::Value[>..] = [wtype::val_i32(mode)];
     let r = script_call(eng,s,io,"dd_state",args);
     s.fuel_remaining = remaining;
-    if r.kind != wrt::OutcomeKind.Returned { return 0; }
-    return wtype::val_as_i32(s.last_results[r.results_start]);
+    return r.kind == wrt::OutcomeKind.Returned && wtype::val_as_i32(s.last_results[r.results_start]) == 1;
 }
 
 fn script_failure(r: wrt::RunOutcome) -> wtype::Error {
@@ -482,24 +478,12 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
             if init.kind != wrt::OutcomeKind.Returned { return script_failure(init); }
             initialized = wtype::val_as_i32(s.last_results[init.results_start]) == 0;
         }
-        if initialized && data.len == 0 {
-            // Validation is synchronous. The event loop retains the
-            // template until this thread has returned its verdict.
-            if task.validation_parent != 0 && !io.clock && io.logs.len == 0 && io.errors.len == 0 {
-                let count = script_state_value(eng,s,io,3);
-                if count > 0 && s.fuel_remaining > 0 {
-                    var words: u64[8] = [0;8];
-                    words[0] = count as u64;
-                    let _ = dd_guest_step(io.native,guest::SEED,task.validation_parent as u64,s.fuel_remaining,words);
-                }
-            }
-            return wtype::err_ok();
-        }
-        if initialized && !warm && !io.clock && io.logs.len == 0 && io.errors.len == 0 &&
+        if initialized && data.len == 0 { return wtype::err_ok(); }
+        // Only the interpreter copies its memory here. A parked worker starts
+        // every isolated fetch from its file, and other native ones start over.
+        if initialized && !warm && io.native == 0 && !io.clock && io.logs.len == 0 && io.errors.len == 0 &&
             script_state(eng,s,io,1) {
-            if io.native != 0 {
-                if dd_guest_step(io.native,guest::SNAPSHOT,0,0,[]) == 0 { budget = s.fuel_remaining; }
-            } else if s.mems[0].is_flat0 {
+            if s.mems[0].is_flat0 {
                 image.append(s.fast_mem0);
                 budget = s.fuel_remaining;
             }
@@ -554,11 +538,7 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
             // They do not invalidate a clean snapshot taken before fetch.
             let reset = script_state(eng,s,io,0);
             io.repeatable = reset && !io.clock && io.logs.len == 0 && io.errors.len == 0;
-            if !reset || budget == 0 {
-                budget = 0;
-            } else if io.native != 0 {
-                if dd_guest_step(io.native,guest::RESTORE,0,0,[]) != 0 { budget = 0; }
-            } else if s.mems[0].is_flat0 && image.len == s.fast_mem0.len {
+            if reset && budget > 0 && s.mems[0].is_flat0 && image.len == s.fast_mem0.len {
                 s.fast_mem0.clear();
                 s.fast_mem0.append(image);
             } else { budget = 0; }
@@ -580,13 +560,16 @@ fn script_execute(eng: wrt::Engine&, module: wrt::ModuleHandle, lane: i64, data:
 const SCRIPT_MODULES: i64 = 8;
 const SCRIPT_CODE_LIMIT: i64 = 24 << 20;
 struct ScriptModule {
-    key: i64, used: i64, start: i64, size: i64, native: i64, tag: u64, mapped_bytes: i64,
+    key: i64, used: i64, start: i64, size: i64, native: i64, tag: u64, mapped_bytes: i64, parked: bool,
 }
 root struct ScriptCache {
     tick: i64 = 0,
     native_loads: i64 = 0,
     mapped: i64 = 0,
     mapped_bytes: i64 = 0,
+    // Parked workers hold clean file pages, so they have their own limit.
+    parked: i64 = 0,
+    park_limit: i64 = 0,
     artifact_hits: i64 = 0,
     compilations: i64 = 0,
     artifact_dir: u8[>..] = [],
@@ -600,6 +583,7 @@ fn script_remove(index: i64) {
     let entry = script_cache.modules[index];
     if entry.native != 0 { dd_guest_close(entry.native); }
     script_cache.mapped_bytes -= entry.mapped_bytes;
+    if entry.parked { script_cache.parked -= 1; }
     // Compact only on eviction. No lane borrows a slice of this arena.
     let end = entry.start + entry.size;
     if entry.size > 0 {
@@ -614,6 +598,13 @@ fn script_remove(index: i64) {
     let _ = script_cache.modules.pop();
 }
 
+// The compiler already ran a parked worker's startup, so there is nothing
+// left to validate before publishing it.
+fn script_is_parked(key: i64) -> bool {
+    for entry in script_cache.modules { if entry.key == key { return entry.parked; } }
+    return false;
+}
+
 fn script_forget(key: i64) {
     for i in script_cache.modules.len {
         if script_cache.modules[i].key == key { script_remove(i); return; }
@@ -624,17 +615,25 @@ fn script_publish(key: i64, bytes: const u8[:], native: i64, tag: u64, mapped_by
     // Mapped artifacts omit the Wasm copy, but still count toward the
     // same aggregate limit as fresh compilations.
     let cost = bytes.len + mapped_bytes;
-    while script_cache.modules.len >= SCRIPT_MODULES ||
-        script_cache.bytes.len + script_cache.mapped_bytes + cost > SCRIPT_CODE_LIMIT {
-        var oldest: i64 = 0;
+    let parked = dd_guest_parked(native);
+    if parked && script_cache.park_limit == 0 { script_cache.park_limit = max(dd_park_capacity(),1); }
+    loop {
+        let full = if parked { script_cache.parked >= script_cache.park_limit }
+            else { script_cache.modules.len - script_cache.parked >= SCRIPT_MODULES ||
+                script_cache.bytes.len + script_cache.mapped_bytes + cost > SCRIPT_CODE_LIMIT };
+        if !full { break; }
+        var oldest: i64 = -1;
         for i in script_cache.modules.len {
-            if script_cache.modules[i].used < script_cache.modules[oldest].used { oldest = i; }
+            if script_cache.modules[i].parked != parked { continue; }
+            if oldest < 0 || script_cache.modules[i].used < script_cache.modules[oldest].used { oldest = i; }
         }
+        if oldest < 0 { break; }
         script_remove(oldest);
     }
+    if parked { script_cache.parked += 1; }
     script_cache.mapped_bytes += mapped_bytes;
     script_cache.tick += 1;
-    script_cache.modules.push(ScriptModule { key, script_cache.tick, script_cache.bytes.len, bytes.len, native, tag, mapped_bytes });
+    script_cache.modules.push(ScriptModule { key, script_cache.tick, script_cache.bytes.len, bytes.len, native, tag, mapped_bytes, parked });
     script_cache.bytes.append(bytes);
 }
 
@@ -649,7 +648,6 @@ fn script_load(msg: ScriptTask&, resident: bool) -> bool {
             let core = if script_pin == 0 || msg.lane == SYNC_LANE { 0 } else { msg.lane % script_core_count };
             msg.native = dd_guest_open(entry.native,entry.tag,"",core,0);
             if msg.native == 0 { msg.code_len = -1; return true; }
-            if msg.lane == SYNC_LANE && !msg.warm { msg.validation_parent = entry.native; }
         }
         if msg.native == 0 {
             msg.data.append(script_cache.bytes[entry.start..entry.start+entry.size]);
@@ -714,8 +712,14 @@ fn native_turn(eng: wrt::Engine&, store: wrt::Store&, io: ScriptIO&, task: const
     executor::acquire();
     var out: u8[>..] = [];
     var image: u32[>..] = [];
+    var previous: i64 = 0;
     if task.key > 0 {
-        if task.native != 0 { io.native = task.native; }
+        if task.native != 0 {
+            // Tear down the lane's previous worker after this response.
+            previous = io.native;
+            retire_native(io);
+            io.native = task.native;
+        }
         io.warm = task.warm;
         start_turn(io,task,out);
     } else {
@@ -727,12 +731,15 @@ fn native_turn(eng: wrt::Engine&, store: wrt::Store&, io: ScriptIO&, task: const
     if io.waiting {
         io.fuel = store.fuel_remaining;
         executor::release();
+        dd_guest_close(previous);
         return;
     }
     finish_turn(task.lane,io,out,e);
+    dd_guest_close(previous);
     io.uses += 1;
     if io.budget == 0 || io.uses >= 4096 || !wtype::err_is_ok(e) {
         retire_native(io);
+        dd_guest_clear(io.native);
     }
 }
 
@@ -866,10 +873,10 @@ fn dd_scriptw_submit(lane: i64, key: i64, data: const u8[:], status: i64, deadli
         // The extra slots are native continuations only.
         if !resident && lane >= 8 && lane != SYNC_LANE && msg.native == 0 { return -1; }
         if !resident {
-            script_evict(lane);
-            if msg.native != 0 && lane != SYNC_LANE {
-                script_owners[lane] = lane % script_core_count;
-            }
+            let core = if msg.native != 0 && lane != SYNC_LANE { lane % script_core_count } else { -1 };
+            // The same core replaces a native instance in place.
+            if script_owners[lane] < 0 || script_owners[lane] != core { script_evict(lane); }
+            script_owners[lane] = core;
         }
         script_keys[lane] = key;
     }
