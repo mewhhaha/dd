@@ -102,9 +102,9 @@ When updating wtime, check both patches applied by `prepare_wtime` in `build.sh`
 
 ### Experimental Goose providers
 
-These Linux x86-64 targets use private sibling repositories. The default paths are `../goose-codecs`, `../goose-https`, `../goose-linux` and `../goose-sqlite`. To use different checkouts set `GOOSE_CODECS`, `GOOSE_HTTPS`, `GOOSE_LINUX` and `GOOSE_SQLITE`. All current dd targets use the commits in [providers.json](../experiments/standalone/providers.json). Each required checkout must contain its pinned commit. The separate historical deployment fixture uses the Linux provider’s own dependency versions. Normal native builds and public unit tests need no private checkouts.
+These Linux x86-64 targets use sibling repositories. The default paths are `../goose-codecs`, `../goose-https`, `../goose-linux` and `../goose-sqlite`. To use different checkouts set `GOOSE_CODECS`, `GOOSE_HTTPS`, `GOOSE_LINUX` and `GOOSE_SQLITE`. All current dd targets use the commits in [providers.json](../experiments/standalone/providers.json). Each required checkout must contain its pinned commit. The separate historical deployment fixture uses the Linux provider’s own dependency versions. Normal native builds and public unit tests need none of these checkouts.
 
-[CI](../.github/workflows/ci.yml) runs the direct Wasm unit suite with both compilers alongside the native reference job on every pull request. On main, the standalone server matrix also runs `./build.sh test-goose-server` at `-O0` and `-O2` when the repository has a `GOOSE_PROVIDERS_TOKEN` Actions secret. Give it read-only contents access to just the four provider repositories. The workflow supplies it only to the provider checkout steps and disables credential persistence. Without it the unit job reports a warning and the server matrix is skipped. After provisioning access, run CI manually on main to verify both profiles.
+[CI](../.github/workflows/ci.yml) runs the direct Wasm unit suite with both compilers alongside the native reference job on every pull request. The standalone server matrix also runs `./build.sh test-goose-server` at `-O0` and `-O2`, including its IPv6 checks. It checks out the public provider repositories at the revisions in `experiments/standalone/providers.json`.
 
 #### Standalone Goose server
 

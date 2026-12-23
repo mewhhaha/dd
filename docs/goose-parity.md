@@ -6,7 +6,7 @@ The target is a static wtime AOT executable for each shipped program. Workers st
 
 ## Current progress
 
-Public CI runs Goose AOT unit tests alongside native CI. The standalone server matrix on main needs [private provider access](development.md#experimental-goose-providers). [Goose SQLite 1163af1](https://github.com/mewhhaha/goose-sqlite/commit/1163af106391abae718c98ef2dd4dd49aa13c55a) adds multi-page Memory state and index writes, including overflow and rollback. The original 33-item storage check passes with the standalone launcher. The 4,100-byte and 5,000-byte writes now return HTTP 200.
+Public CI runs Goose AOT unit tests alongside native CI. The standalone server matrix runs there too, using the [public provider repositories](development.md#experimental-goose-providers). [Goose SQLite 1163af1](https://github.com/mewhhaha/goose-sqlite/commit/1163af106391abae718c98ef2dd4dd49aa13c55a) adds multi-page Memory state and index writes, including overflow and rollback. The original 33-item storage check passes with the standalone launcher. The 4,100-byte and 5,000-byte writes now return HTTP 200.
 
 [Goose SQLite 4e359d8](https://github.com/mewhhaha/goose-sqlite/commit/4e359d8c807246ef43a07329209cebc02a953991) supports [conditional outbox aborts](development.md#standalone-goose-server). Previously, installing the trigger made even reads fail before the transaction started. The original `check_memory_effects` test now passes.
 
@@ -85,7 +85,7 @@ Effort estimates assume one engineer familiar with the providers. They describe 
 ### 1. Make the comparison reproducible · days
 
 - [x] Share [provider pins](../experiments/standalone/providers.json) between CI and local builds, with local checkout overrides. Run public unit tests on PRs and configure both standalone server profiles on trusted main builds.
-- [ ] Provision read-only CI access. Verify a clean hosted build of both profiles. Resolve distribution rights before requiring private provider sources for public builds. Keep private sources and credentials out of untrusted PR jobs.
+- [ ] Verify a clean hosted build of both profiles. The provider repositories are public, so CI needs no credentials. Resolve distribution rights before requiring provider sources for normal builds.
 - [ ] Run the same [E2E tests](../tests/e2e.py) with `--server` and `--cli` selectors. Give each group its own fixture so one failure cannot hide later failures. Save assertion names and bounded diagnostics. Keep native required and track every candidate failure explicitly. Require the candidate job for cutover with no skipped groups or expected failures.
 
 ### 2. Preserve startup and packaging · days to a week
