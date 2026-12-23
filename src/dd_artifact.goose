@@ -36,7 +36,10 @@ extern fn dd_artifact_private(path: const u8[:], directory: i64) -> bool = "dd_a
 extern fn dd_guest_resumes() -> i64 = "dd_guest_resumes";
 extern fn dd_guest_cached(path: const u8[:], id: const u8[:], limit: i64, wasm_limit: i64, bridge: u8[:]) -> i64 = "dd_guest_cached";
 extern fn dd_park_memory(file: const u8[:], id: const u8[:], bridge: u8[:]) -> i64 = "dd_park_memory";
-extern fn dd_compile_worker(request: const u8[:]) -> i64 = "dd_compile_worker";
+extern fn dd_compile_worker(request: const u8[:], bodies: const u8[:]) -> i64 = "dd_compile_worker";
+extern fn dd_compile_bodies(path: const u8[:]) = "dd_compile_bodies";
+extern fn dd_compile_background() = "dd_compile_background";
+extern fn dd_guest_bodies(op: i64, data: u8[:]) -> i64 = "dd_guest_bodies";
 extern fn dd_compile_size(fd: i64) -> i64 = "dd_compile_size";
 extern fn dd_compile_finish(fd: i64, dst: u8[:]) -> bool = "dd_compile_finish";
 
@@ -49,6 +52,54 @@ fn scriptw_artifact_dir(dir: const u8[:]) {
         script_cache.artifact_dir.push('/');
     } else {
         write_stderr("dd: Scriptw artifact directory unavailable or not private, disabling disk cache\n");
+    }
+}
+
+// Every worker contains the same runtime, compiled to the same code. Keep that
+// code next to the artifacts, so a deploy only compiles what is new. It comes
+// from an empty worker and holds nothing that a tenant supplied.
+// Layout: build ID (64 hex bytes), then the bodies with their own checksum.
+const EMPTY_WORKER: const u8[:] = "export default {}";
+
+fn script_bodies_path() -> u8[>..] {
+    var path: u8[>..] = [];
+    if script_cache.artifact_dir.len > 0 && dd_guest_enabled() {
+        path.append(script_cache.artifact_dir[..]);
+        path.append("runtime");
+    }
+    return path;
+}
+
+fn read_bodies(path: const u8[:], data: u8[>..]&) -> bool {
+    var id: u8[64] = [0;64];
+    dd_artifact_id(id);
+    return dd_artifact_private(path,0) && read_file(path,0,ARTIFACT_LIMIT,data) > 64 && data[..64] == id;
+}
+
+fn scriptw_prepare_bodies() {
+    let path = script_bodies_path();
+    var id: u8[64] = [0;64];
+    var found: u8[>..] = [];
+    dd_artifact_id(id);
+    if path.len == 0 { return; }
+    if dd_artifact_private(path[..],0) && read_file(path[..],0,64,found) == 64 && found[..] == id { return; }
+    dd_compile_bodies(path[..]);
+}
+
+fn scriptw_compile_bodies(path: const u8[:]) {
+    dd_compile_background();
+    var out: u8[>..] = [1];
+    out.resize(33,0);
+    var err: u8[>..] = [];
+    if dd_guest_bodies(guest::BODIES_LOAD,[]) != 0 ||
+        !scriptw_emit(EMPTY_WORKER,"","",true,out,err) { return; }
+    let size = dd_guest_bodies(guest::BODIES_SAVE,[]);
+    if size <= 0 || size > ARTIFACT_LIMIT - 64 { return; }
+    out.clear();
+    out.resize(64 + size,0);
+    dd_artifact_id(out[..64]);
+    if dd_guest_bodies(guest::BODIES_SAVE,out[64..]) != size || !write_file_atomic(path,out[..]) {
+        write_stderr("dd: could not persist the compiled Scriptw runtime\n");
     }
 }
 
@@ -86,24 +137,30 @@ fn scriptw_emit(source: const u8[:], bindings: const u8[:], modules: const u8[:]
     model.source_start = model.src.len;
     if !sw::compile_dd_worker_js(model, source, modules, bytes, err) { return false; }
     if bytes.len > SCRIPT_CODE_LIMIT { err.append("Scriptw module too large"); return false; }
-    var pool = wdec::Module {};
-    var eng = wrt::Engine { pool: pool, .. };
     let cfg = scriptw_config();
-    let _init = wrt::engine_init(eng,cfg);
-    let module, e = wrt::engine_compile_module(eng,bytes);
-    if !wtype::err_is_ok(e) { wtype::format_error(err,e); return false; }
+    var mod = wdec::Module {};
+    let decoded = wdec::decode_module(bytes[..],cfg.features,cfg.limits,mod);
+    if !wtype::err_is_ok(decoded) { wtype::format_error(err,decoded); return false; }
 
     var native: i64 = 0;
     var tag: u64 = 0;
-    if use_native && !eng.modules[0].has_start &&
-        eng.modules[0].memories_len == 1 && eng.modules[0].imported_tags == 0 {
-        for ex in eng.pool.exports {
-            if ex.kind == wtype::ExternalKind.Tag && wdec::mod_slice(eng.pool,ex.name) == "dd_bridge" {
+    if use_native && !mod.has_start && mod.memories.len == 1 && mod.imported_tags == 0 {
+        for ex in mod.exports {
+            if ex.kind == wtype::ExternalKind.Tag && wdec::mod_slice(mod,ex.name) == "dd_bridge" {
                 tag = ex.index;
                 native = dd_guest_open(0,tag,bytes,0,0);
                 break;
             }
         }
+    }
+    if native == 0 {
+        // The native compiler validates what it accepts. The interpreter
+        // relies on this check.
+        var pool = wdec::Module {};
+        var eng = wrt::Engine { pool: pool, .. };
+        let _init = wrt::engine_init(eng,cfg);
+        let _module, e = wrt::engine_compile_module(eng,bytes);
+        if !wtype::err_is_ok(e) { wtype::format_error(err,e); return false; }
     }
     if native != 0 {
         let size = dd_guest_step(native,guest::PARK,cfg.limits.fuel,cfg.limits.max_memory_pages,[]);
@@ -138,9 +195,16 @@ fn scriptw_emit(source: const u8[:], bindings: const u8[:], modules: const u8[:]
 // stdin carries the build fingerprint, execution mode, length-prefixed
 // binding layout and JS. stdout carries a status byte and artifact or error.
 fn scriptw_compiler_main() -> bool {
-    if arg_count() != 2 { return false; }
+    let argc = arg_count();
+    if argc != 2 && argc != 3 { return false; }
     var command: u8[>..] = [];
     arg(1,command);
+    var bodies: u8[>..] = [];
+    if argc == 3 { arg(2,bodies); }
+    if command[..] == "--compile-runtime" && argc == 3 {
+        scriptw_compile_bodies(bodies[..]);
+        return true;
+    }
     if command[..] != "--compile-scriptw" { return false; }
     var request: u8[>..] = [];
     read_stdin(request);
@@ -154,6 +218,10 @@ fn scriptw_compiler_main() -> bool {
     out.resize(33,0);
     if !webcrypto::digest(2,request[..],out[1..]) { return true; }
     var err: u8[>..] = [];
+    if argc == 3 {
+        var data: u8[>..] = [];
+        if read_bodies(bodies[..],data) { let _loaded = dd_guest_bodies(guest::BODIES_LOAD,data[64..]); }
+    }
     if !scriptw_emit(request[start+size..],request[COMPILER_HEADER-4..start-4],request[start..start+size],request[64] != 0,out,err) {
         out.clear();
         out.push(0);
@@ -229,7 +297,7 @@ fn scriptw_load_artifact(key: i64, source: const u8[:], bindings: const u8[:], m
         }
     }
     script_cache.compilations += 1;
-    let fd = dd_compile_worker(request[..]);
+    let fd = dd_compile_worker(request[..],script_bodies_path()[..]);
     if fd < 0 { err.append("Scriptw compiler process failed"); return false; }
     let n = dd_compile_size(fd);
     if n <= 1 || n > ARTIFACT_LIMIT+1 {

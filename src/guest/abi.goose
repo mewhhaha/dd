@@ -29,6 +29,10 @@ const PARK_UNLOAD: i64 = 22;
 const PARK_OPEN: i64 = 23;
 // Drop an instance's private pages after its response has been published.
 const PARK_CLEAR: i64 = 24;
+// Compiled bodies of the runtime that every worker shares. Loading an empty
+// slice records them during the next compile instead.
+const BODIES_LOAD: i64 = 25;
+const BODIES_SAVE: i64 = 26;
 
 // Positive events 1..4 use the same IDs as script_host.
 const BRIDGE: i64 = 5;

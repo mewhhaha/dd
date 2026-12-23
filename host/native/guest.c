@@ -187,6 +187,20 @@ static int64_t open_shell(Park *p, int64_t core, Dispatch dispatch) {
 }
 #endif
 
+// Pass the runtime's compiled bodies to or from the compiler. They belong to
+// the library and not to a module, so there is no guest handle.
+int64_t dd_guest_bodies(int64_t op, Bytes data) {
+#ifdef DD_GUEST
+    pthread_mutex_lock(&lifetime);
+    if (!runtimes[0]) runtimes[0] = load_guest();
+    Dispatch dispatch = runtimes[0];
+    pthread_mutex_unlock(&lifetime);
+    return dispatch ? dispatch(0, op, 0, 0, data.ptr, data.len) : -1;
+#else
+    return -1;
+#endif
+}
+
 int64_t dd_guest_open(int64_t peer, uint64_t tag, Bytes wasm, int64_t core, int64_t image) {
 #ifdef DD_GUEST
     if ((uint64_t)core >= 8) return 0;

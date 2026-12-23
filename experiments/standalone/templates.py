@@ -13,7 +13,11 @@ def unpark(src):
     code = replace(code, "    if load(h+D_SHELL) != 0 { shell_close(h); return; }\n", "")
     code = replace(code, "    if load(h+D_SHELL) != 0 { return shell_resume(h,fuel,pages,interrupt,owner); }\n", "")
     code = cut(code, "    if op == guest::PARK {", "    if op == guest::CLOSE {")
+    # Its compiler runs in a thread of the server, which cannot hold a session.
+    code = replace(code, "import guest.compile;\n", "")
+    code = replace(code, "dd_module(eng,data,len)", "wtime_module_new(eng,data,len,0)")
     path.write_text(code)
+    (src/"guest/compile.goose").unlink()
     (src/"guest/park.goose").unlink()
     path = src/"guest/abi.goose"
     # The provider still names these operations. No caller issues them.
@@ -24,7 +28,8 @@ def unpark(src):
                "    put_u32_le(out,bytes.len as! u32);")
     path.write_text(code)
     path = src/"dd_worker.goose"
-    path.write_text(replace(path.read_text(), "    dd_guest_preload();\n", ""))
+    code = replace(path.read_text(), "    dd_guest_preload();\n", "")
+    path.write_text(replace(code, "    if !in_memory { scriptw_prepare_bodies(); }\n", ""))
 
     path = src/"scriptw/host.goose"
     code = cut(path.read_text(), "extern fn dd_guest_parked(", "extern fn dd_guest_read(")
