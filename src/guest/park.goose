@@ -54,7 +54,6 @@ let PM_BINDINGS: u64 = 224;
 let PM_FILL: u64 = 232; // host function that expands the frame
 let PM_SIZE: u64 = 240;
 
-let MEM_BASE: u64 = 352;
 let RELOC_CODE: u64 = 1;
 let RELOC_MEMORY: u64 = 2;
 let RELOC_FRAME: u64 = 3;
@@ -400,7 +399,10 @@ fn shell_clear(h: u64) -> bool {
     let slot = load(load(h+D_INSTANCE)+8);
     let f = load(slot+FRAME);
     save(h+D_RESUME,0);
-    if load(f+MEM_BASE) == 0 { return true; }
+    // The frame can still be empty when resuming failed halfway, so it
+    // cannot tell whether an earlier worker's memory is mapped.
+    let mapped = load(h+D_MAPPED);
+    if mapped == 0 { return true; }
     let root = load(h+D_ROOT) as! i64;
     let fibers = load(slot+FIBERS);
     if fibers != 0 && owned_stacks(fibers) != 0 {
@@ -421,9 +423,10 @@ fn shell_clear(h: u64) -> bool {
         head = next;
     }
     let mem = load(slot+MEMORY);
-    let size = load(f+MEM_BYTES);
-    if size > 0 && reserve(mem,size,0,0x4032,-1,0) as u64 != mem { return false; }
-    return advise(f,SHELL_FRAME,4) == 0;
+    let size = max(mapped,load(f+MEM_BYTES));
+    if reserve(mem,size,0,0x4032,-1,0) as u64 != mem || advise(f,SHELL_FRAME,4) != 0 { return false; }
+    save(h+D_MAPPED,0);
+    return true;
 }
 
 fn shell_close(h: u64) {
@@ -455,6 +458,7 @@ fn shell_resume(h: u64, fuel: u64, pages: u64, interrupt: u64, owner: u64) -> i6
     let size = load(file+P_MEMORY_SIZE);
     let used = load(file+P_MEMORY_FILE);
     if left == 0 || left > fuel || (size >> 16) > pages || !shell_clear(h) { return -1; }
+    save(h+D_MAPPED,max(size,PARK_PAGE));
     if used > 0 && reserve(mem,used,3,0x12,load(mod+PM_FD) as i64,load(file+P_MEMORY)) as u64 != mem { return -1; }
     if size > used && protect(mem+used,size-used,3) != 0 { return -1; }
     let code = load(mod+CODE);
@@ -469,7 +473,11 @@ fn shell_resume(h: u64, fuel: u64, pages: u64, interrupt: u64, owner: u64) -> i6
     // fetches of this worker wrote with one call per range.
     if callback(load(mod+PM_FILL),owner,words,3,0,0) != 0 { return -1; }
     let fibers_size = load(file+P_FIBERS+8);
-    if fibers_size > 0 {
+    if fibers_size == 0 {
+        // The previous worker's empty directory belongs to its own state.
+        release(load(slot+FIBERS));
+        save(slot+FIBERS,0);
+    } else {
         var fibers = load(slot+FIBERS);
         // Allocations keep their length in the preceding header.
         if fibers == 0 || load(fibers-16) < fibers_size+16 {

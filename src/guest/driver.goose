@@ -29,7 +29,9 @@ let D_SIZE: u64 = 96;
 let D_RESUME: u64 = 104;
 // Nonzero for a pooled shell. It holds the next idle shell while pooled.
 let D_SHELL: u64 = 112;
-let D_PROCESS_SIZE: u64 = 120;
+// Bytes at the start of a shell's memory range that may hold a worker's pages.
+let D_MAPPED: u64 = 120;
+let D_PROCESS_SIZE: u64 = 128;
 
 fn dd_drop_instance(h: u64) {
     // An abandoned suspension can still have a live root. It belongs to

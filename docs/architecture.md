@@ -110,6 +110,8 @@ The file contains a header page, the native image, linear memory without its tra
 
 The mapped file provides the running code. Another program that changes it in place, as the server's own user, changes the code of running workers. Replace or delete the file instead. Deleting is safe at any time because the mapping keeps the old contents.
 
+DD does not remove artifacts of deleted workers or older builds. Every server build uses new keys, so each upgrade writes about 6 MiB per small worker and leaves the old files behind. [Remove the cache directory](#scriptw-artifacts) while the server is stopped to reclaim the space.
+
 `dd_scriptw_parked_workers` reports the parked workers currently loaded and `dd_scriptw_resumes` counts resumed instances. `dd_scriptw_mapped_artifacts` counts artifacts loaded from disk without a copy. The [churn comparison](../benchmarks/worker-http/README.md#starting-a-different-worker-on-every-request) measures them. Standalone Goose keeps validation and fetch in separate processes and transfers only compiled code.
 
 #### Scriptw integration
