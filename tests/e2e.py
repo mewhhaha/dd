@@ -1641,6 +1641,19 @@ export const answer = [cfg.value, message, data[1]];
             assert status == 200 and json.loads(body) == [True, [value, "ok", 255], 1], (status, body)
     status, body = get("/context")
     assert status == 200 and json.loads(body) == ["AAA", "BBB", True], (status, body)
+    # The compiler finds these texts through declarations, assignments and calls.
+    source = site / "eval.js"
+    source.write_text("""
+function run(code) { return eval(code) }
+let text = "2*3", number = "9*9";
+const before = run(text);
+text = "7*8";
+const after = run(text);
+export default { fetch() { return Response.json([before, after, run(String(number))]) } }
+""")
+    run_cli(cli, private, token, ["deploy", "eval", str(source), "--public"])
+    status, _, body = http_req(public, "GET", "/", {"Host": "eval.example.com"})
+    assert status == 200 and json.loads(body) == [6, 56, 81], (status, body)
     modules.append({"type": "Text", "path": "./message.txt"})
     config.write_text(json.dumps(spec))
     result = run_cli(cli, private, token, ["deploy-config", str(config)], expect_ok=False)

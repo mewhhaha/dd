@@ -379,6 +379,42 @@
 +    return true;
  }
 
+--- a/early_errors.goose
++++ b/early_errors.goose
+@@ -92,4 +92,23 @@
+ }
+
++// Calls, assignments and declarations by the name they refer to, each in
++// source order. Speculative parsing only appends to the arenas and only
++// removes what it appended, so entries stay valid once they are indexed.
++struct SourceUse {
++    id: i64 = -1,
++    next: i64 = -1,
++}
++
++struct UseList {
++    first: i64 = -1,
++    last: i64 = -1,
++}
++
++struct NamedUses {
++    calls: UseList = UseList {},
++    assigns: UseList = UseList {},
++    decls: UseList = UseList {},
++}
++
+ root struct EeChecker {
+     start: UnitStart = UnitStart {},
+@@ -111,4 +130,9 @@
+     ranges: SourceRange[>..] = [],
+     source_loops: i64[>..] = [],
++    uses: SourceUse[>..] = [],
++    named_uses: NamedUses[>..] = [],
++    other_calls: i64[>..] = [],
++    used_exprs: i64 = 0,
++    used_decls: i64 = 0,
+     eval_member: bool = false,
+     aliases: i64[>..] = [],
 --- a/ir.goose
 +++ b/ir.goose
 @@ -597,4 +597,5 @@
@@ -431,7 +467,7 @@
      }
 --- a/model.goose
 +++ b/model.goose
-@@ -133,4 +133,7 @@
+@@ -133,7 +133,11 @@
      atoms: AtomInfo[>..] = [],
      atom_buckets: i64[>..] = [],
 +    source_start: i64 = 0,
@@ -439,13 +475,26 @@
 +    dd_kind: u8[>..] = [],
      diags: Diagnostic[>..] = [],
      diag_bytes: u8[>..] = [],
-@@ -296,5 +299,5 @@
+     has_error: bool = false,
++    speculative: bool = false, // diagnostics are discarded, only their kind matters
+ }
+
+@@ -296,5 +300,5 @@
      var col: i64 = 1;
      let limit = min(pos, m.src.len);
 -    var i: i64 = 0;
 +    var i: i64 = if pos >= m.source_start { m.source_start } else { 0 };
      while i < limit {
          let c = m.src[i];
+@@ -316,5 +320,7 @@
+ fn model_error(m: Model&, kind: i64, pos: i64, msg: const u8[:]) {
+     if m.diags.len >= 32 { return; }
+-    let line, col = model_line_col(m, pos);
++    var line: i64 = 0;
++    var col: i64 = 0;
++    if !m.speculative { line, col = model_line_col(m, pos); }
+     let start = m.diag_bytes.len;
+     m.diag_bytes.append(msg);
 --- a/modules.goose
 +++ b/modules.goose
 @@ -2,5 +2,5 @@
@@ -539,6 +588,120 @@
 +    }
      if !records { ir.record_keys.clear(); }
      // Shared empty bodies are reachable only through a constructor.
+--- a/prepare.goose
++++ b/prepare.goose
+@@ -102,4 +102,6 @@
+     let exports = a.exports.len;
+     let requests = a.requests.len;
++    let speculative = m.speculative;
++    m.speculative = true;
+     a.is_module = false;
+     a.is_strict = false;
+@@ -141,4 +143,5 @@
+     a.is_strict = strict;
+     a.is_module = module_code;
++    m.speculative = speculative;
+     if m.has_error {
+         let syntax = m.diags[0].kind == DIAG_SYNTAX || m.diags[0].kind == DIAG_EARLY;
+@@ -361,4 +364,48 @@
+ }
+
++fn ee_add_use(ec: EeChecker&, list: UseList&, id: i64) {
++    let slot = ec.uses.len;
++    ec.uses.push(SourceUse { id: id });
++    if list.last >= 0 { ec.uses[list.last].next = slot; } else { list.first = slot; }
++    list.last = slot;
++}
++
++// Cover all expressions and declarations up to the current end.
++fn ee_index_uses(ec: EeChecker&, m: const Model&, a: const Ast&) {
++    if ec.used_exprs >= a.exprs.len && ec.used_decls >= a.var_decls.len { return; }
++    if ec.named_uses.len < m.atoms.len { ec.named_uses.resize(m.atoms.len, NamedUses {}); }
++    while ec.used_exprs < a.exprs.len {
++        let id = ec.used_exprs;
++        ec.used_exprs += 1;
++        let e = a.exprs[id];
++        if e.a < 0 { continue; }
++        if e.kind == EXPR_CALL || e.kind == EXPR_NEW {
++            let target = a.exprs[e.a];
++            if target.kind == EXPR_IDENT && target.a >= 0 {
++                var list = ec.named_uses[target.a].calls;
++                ee_add_use(ec, list, id);
++                ec.named_uses[target.a].calls = list;
++            } else { ec.other_calls.push(id); }
++        } else if e.kind == EXPR_ASSIGN && e.op == AOP_EQ && (e.flags & EF_PAT_TARGET) == 0 {
++            let lhs = a.exprs[e.a];
++            if lhs.kind != EXPR_IDENT || lhs.a < 0 { continue; }
++            var list = ec.named_uses[lhs.a].assigns;
++            ee_add_use(ec, list, id);
++            ec.named_uses[lhs.a].assigns = list;
++        }
++    }
++    while ec.used_decls < a.var_decls.len {
++        let id = ec.used_decls;
++        ec.used_decls += 1;
++        let decl = a.var_decls[id];
++        if decl.pat < 0 || decl.init < 0 { continue; }
++        let pat = a.pats[decl.pat];
++        if pat.kind != PAT_IDENT || pat.a < 0 { continue; }
++        var list = ec.named_uses[pat.a].decls;
++        ee_add_use(ec, list, id);
++        ec.named_uses[pat.a].decls = list;
++    }
++}
++
+ fn ee_array_sources(ec: EeChecker&, m: Model&, a: Ast&, site: SourceSite, name: i64, list: i64) {
+     var budget: i64 = 512;
+@@ -441,11 +488,10 @@
+         if arg.kind == EXPR_IDENT {
+             name = arg.a;
+-            for k in end {
+-                let assignment = a.exprs[k];
+-                if assignment.kind != EXPR_ASSIGN || assignment.op != AOP_EQ || (assignment.flags & EF_PAT_TARGET) != 0 || assignment.a < 0 { continue; }
+-                let lhs = a.exprs[assignment.a];
+-                if lhs.kind != EXPR_IDENT || lhs.a != name { continue; }
+-                trial.replacement = assignment.b;
++            ee_index_uses(ec, m, a);
++            var use = if name >= 0 { ec.named_uses[name].assigns.first } else { -1 };
++            while use >= 0 && ec.uses[use].id < end {
++                trial.replacement = a.exprs[ec.uses[use].id].b;
+                 ee_source_candidate(ec, m, a, site, trial, true);
++                use = ec.uses[use].next;
+             }
+         } else if arg.kind == EXPR_MEMBER && (arg.flags & EF_COMPUTED) != 0 && a.exprs[arg.a].kind == EXPR_IDENT {
+@@ -457,9 +503,9 @@
+         if name < 0 { continue; }
+         let decls = a.var_decls.len;
+-        for k in decls {
+-            let decl = a.var_decls[k];
+-            if decl.pat < 0 || decl.init < 0 { continue; }
+-            let pat = a.pats[decl.pat];
+-            if pat.kind != PAT_IDENT || pat.a != name { continue; }
++        ee_index_uses(ec, m, a);
++        var next = ec.named_uses[name].decls.first;
++        while next >= 0 && ec.uses[next].id < decls {
++            let decl = a.var_decls[ec.uses[next].id];
++            next = ec.uses[next].next;
+             let value = a.exprs[decl.init];
+             if trial.replace_expr < 0 {
+@@ -565,7 +611,15 @@
+     let fn_name = ee_function_name(a, fid, site.returned_by);
+     if binding.name < 0 && !site.literals_only { ee_callback_sources(ec, m, a, site, name, fid, fn_name, param, end); }
+-    for i in end {
++    // Visit calls by this name and calls of other expressions in source order.
++    ee_index_uses(ec, m, a);
++    var named = if fn_name >= 0 { ec.named_uses[fn_name].calls.first } else { -1 };
++    var other: i64 = 0;
++    loop {
++        var i = end;
++        if named >= 0 { i = min(i, ec.uses[named].id); }
++        if other < ec.other_calls.len { i = min(i, ec.other_calls[other]); }
++        if i >= end { break; }
++        if named >= 0 && ec.uses[named].id == i { named = ec.uses[named].next; } else { other += 1; }
+         let outer = a.exprs[i];
+-        if (outer.kind != EXPR_CALL && outer.kind != EXPR_NEW) || outer.a < 0 { continue; }
+         var trial = binding;
+         trial.helpers = !site.literals_only;
 --- a/rt_builtins.goose
 +++ b/rt_builtins.goose
 @@ -2,4 +2,5 @@
