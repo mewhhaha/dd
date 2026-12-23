@@ -67,10 +67,16 @@ def worker(stage, goosew, source, wtime, bootstrap):
     # The provider tests its own embedded worker against this checkout's
     # compiler and guest driver. Publish only the two verified artifacts.
     from test_artifact_guest import run
+    sys.path.insert(0, str(ROOT / "experiments/standalone"))
+    from templates import unpark
 
     with tempfile.TemporaryDirectory(dir=stage) as tmp:
         work = Path(tmp)
-        run(work, source, wtime, goosew, bootstrap, os.environ.get("GOOSE_OPT", "-O2"))
+        # Dereference the build's symlinks before changing the copy.
+        tree = Path(tmp + "-source")
+        shutil.copytree(source, tree)
+        unpark(tree)
+        run(work, tree, wtime, goosew, bootstrap, os.environ.get("GOOSE_OPT", "-O2"))
         (work / "worker.wasm").replace(OUT / "dd_worker_preview.wasm")
         (work / "worker.elf").replace(OUT / "dd_worker_preview")
 

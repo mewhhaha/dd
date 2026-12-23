@@ -1,6 +1,7 @@
 namespace wcapi;
 import std;
 import guest.abi;
+import guest.park;
 import c_api.instances;
 import c_api.handles;
 import c_api.modules;
@@ -26,6 +27,11 @@ let D_RESULT: u64 = 80;
 let D_IMAGE: u64 = 88;
 let D_SIZE: u64 = 96;
 let D_RESUME: u64 = 104;
+// Nonzero for a pooled shell. It holds the next idle shell while pooled.
+let D_SHELL: u64 = 112;
+// Bytes at the start of a shell's memory range that may hold a worker's pages.
+let D_MAPPED: u64 = 120;
+let D_PROCESS_SIZE: u64 = 128;
 
 fn dd_drop_instance(h: u64) {
     // An abandoned suspension can still have a live root. It belongs to
@@ -49,6 +55,7 @@ fn dd_drop_instance(h: u64) {
 }
 
 fn dd_close(h: u64) {
+    if load(h+D_SHELL) != 0 { shell_close(h); return; }
     dd_drop_instance(h);
     wtime_module_delete(load(h+D_MODULE));
     wtime_linker_delete(load(h+D_LINKER));
@@ -76,24 +83,31 @@ fn dd_engine() -> u64 {
     return eng;
 }
 
+fn dd_linker(eng: u64, cb: u64) -> u64 {
+    let l = wtime_linker_new(eng,0);
+    if l == 0 { return 0; }
+    let wasi = "wasi_snapshot_preview1\x00";
+    let i: u8[4] = [0;4];
+    let clock: u8[3] = [0,1,0];
+    if !dd_link(l,cb,wasi,"fd_write\x00",i,1,1) || !dd_link(l,cb,wasi,"proc_exit\x00",i[..1],0,2)
+        || !dd_link(l,cb,wasi,"clock_time_get\x00",clock,1,3) || !dd_link(l,cb,"dd\x00","bridge_read\x00",i[..2],0,4) {
+        wtime_linker_delete(l);
+        return 0;
+    }
+    return l;
+}
+
 fn dd_open(peer: u64, image: bool, tag: u64, cb: u64, data: u64, len: u64) -> i64 {
     let eng = if peer != 0 { load(peer+D_ENGINE) } else { dd_engine() };
     if eng == 0 { return 0; }
     if peer != 0 { retain_engine(eng); }
-    let h = alloc(112);
+    let h = alloc(D_PROCESS_SIZE);
     if h == 0 { wtime_engine_delete(eng); return 0; }
     save(h+D_ENGINE,eng);
     save(h+D_TAG,tag);
-    let l = wtime_linker_new(eng,0);
+    let l = dd_linker(eng,cb);
     save(h+D_LINKER,l);
-    let wasi = "wasi_snapshot_preview1\x00";
-    let i: u8[4] = [0;4];
-    let clock: u8[3] = [0,1,0];
-    if l == 0 || !dd_link(l,cb,wasi,"fd_write\x00",i,1,1) || !dd_link(l,cb,wasi,"proc_exit\x00",i[..1],0,2)
-        || !dd_link(l,cb,wasi,"clock_time_get\x00",clock,1,3) || !dd_link(l,cb,"dd\x00","bridge_read\x00",i[..2],0,4) {
-        dd_close(h);
-        return 0;
-    }
+    if l == 0 { dd_close(h); return 0; }
     // Only the immutable machine image crosses library boundaries. The
     // originating template is retained under the host lifetime lock.
     let mod = if peer != 0 { load(peer+D_MODULE) } else if image {
@@ -105,7 +119,8 @@ fn dd_open(peer: u64, image: bool, tag: u64, cb: u64, data: u64, len: u64) -> i6
     return h as i64;
 }
 
-fn dd_reset(h: u64, fuel: u64, pages: u64, interrupt: u64) -> i64 {
+fn dd_reset(h: u64, fuel: u64, pages: u64, interrupt: u64, owner: u64) -> i64 {
+    if load(h+D_SHELL) != 0 { return shell_resume(h,fuel,pages,interrupt,owner); }
     dd_drop_instance(h);
     let s = wtime_store_new(load(h+D_ENGINE),0);
     if s == 0 { return -1; }
@@ -235,108 +250,8 @@ fn dd_start(h: u64, f: u64, name: const u8[:], np: u64, a: u64, b: u64, fuel: u6
     return true;
 }
 
-export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i64 {
-    if op == guest::OPEN { return dd_open(h,false,a,b,data,len); }
-    if op == guest::OPEN_IMAGE {
-        if h == 0 { return dd_open(0,true,a,b,data,len); }
-        let mod = load(h+D_MODULE);
-        return dd_open(0,true,a,b,load(mod+IMAGE),load(mod+IMAGE_SIZE));
-    }
-    // The compiler process exports only immutable module bytes. Never
-    // persist a Store, live worker heap or process-local handle.
-    if op == guest::COPY_IMAGE {
-        let mod = load(h+D_MODULE);
-        let size = load(mod+IMAGE_SIZE);
-        if len == 0 { return size as i64; }
-        if len != size { return -1; }
-        native_copy(data,load(mod+IMAGE),size);
-        return 0;
-    }
-    if op == guest::CLOSE { dd_close(h); return 0; }
-    if op == guest::RESET { return dd_reset(h,a,b,data); }
-    let slot = load(load(h+D_INSTANCE)+8);
-    let f = load(slot+FRAME);
-    let mem = load(slot+MEMORY);
-    let size = load(f+MEM_BYTES);
-    if op == guest::ADOPT {
-        // The validation Store moves to exactly one execution lane.
-        if data != 0 { save(f+(wwasi::CTX as u64)+216,data); }
-        return 0;
-    }
-    if op == guest::SEED || op == guest::CLONE {
-        // Scriptw uses the x64 Store ABI's contiguous i32/i64 globals.
-        // Never copy the context header, table addresses or fiber handles.
-        let ctx = load(load(h+D_MODULE)+DESCRIPTOR+8);
-        let globals = f+(wwasi::CTX as u64)+256;
-        if len != 64 || ctx < 256 || load(h+D_RESUME) != 0 || load(f+464) != 0 { return -1; }
-        let fibers = load(slot+FIBERS);
-        if fibers != 0 && load(fibers+FIBER_STATE) != 0 { return -1; }
-        let n = load(data);
-        if n == 0 || n > (ctx-256)/8 || n > 131072 { return -1; }
-        if op == guest::SEED {
-            if size == 0 || size > 8388608 { return -1; }
-            save(data+8,mem);
-            save(data+16,size);
-            save(data+24,globals);
-            return 0;
-        }
-        let bytes = load(data+16);
-        if bytes < size || bytes > 8388608 || (bytes & 65535) != 0 ||
-            (bytes >> 16) > load(f+MEM_MAX) { return -1; }
-        // Replace only the committed prefix of this Store's reservation.
-        // MAP_PRIVATE gives the instance its own dirty pages. Growth still
-        // uses the anonymous tail and the normal memory limit.
-        let base = reserve(mem,bytes,3,0x12,load(data+8) as i64,0);
-        if base <= 0 || base as u64 != mem { return -1; }
-        native_copy(globals,load(data+24),n*8);
-        save(f+MEM_BYTES,bytes);
-        return 0;
-    }
-    if op == guest::READ || op == guest::WRITE {
-        if a > size || len > size-a { return -1; }
-        if len > 0 {
-            if op == guest::READ { native_copy(data,mem+a,len); }
-            else { native_copy(mem+a,data,len); }
-        }
-        return 0;
-    }
-    if op == guest::SNAPSHOT {
-        if size == 0 || size > guest::SNAPSHOT_LIMIT || load(h+D_IMAGE) != 0 { return -1; }
-        let image = alloc(size);
-        if image == 0 { return -1; }
-        native_copy(image,mem,size);
-        save(h+D_IMAGE,image);
-        save(h+D_SIZE,size);
-        return 0;
-    }
-    if op == guest::RESTORE || op == guest::CAN_REUSE {
-        let fibers = load(slot+FIBERS);
-        if fibers != 0 && load(fibers+FIBER_STATE) != 0 { return -1; }
-        // ABI 5 allocates a linked list of 64 KiB exception slabs. A caught
-        // throw leaves the first slab allocated even after a normal return.
-        // Keep it with its owning warm instance, including its cursor and
-        // any live exception references. Retire on growth to a second slab.
-        // Snapshot restoration cannot restore this arena, so still requires
-        // an empty list.
-        let slab = load(f+464);
-        if op == guest::CAN_REUSE {
-            if slab != 0 && load(slab) != 0 { return -1; }
-            return 0;
-        }
-        if slab != 0 { return -1; }
-        let saved = load(h+D_SIZE);
-        if load(h+D_IMAGE) == 0 || saved > size { return -1; }
-        if size > saved {
-            // As in wtime's recycle_memory, this is a private anonymous
-            // mapping. Discard grown pages before restoring the protection
-            // boundary so a subsequent memory.grow only sees zeroes.
-            if advise(mem+saved,size-saved,4) != 0 || protect(mem+saved,size-saved,0) != 0 { return -1; }
-            save(f+MEM_BYTES,saved);
-        }
-        native_copy(mem,load(h+D_IMAGE),saved);
-        return 0;
-    }
-    if len != 64 { return -1; }
+// Enter the guest for one export or resume a suspended call.
+fn dd_call(h: u64, slot: u64, f: u64, op: i64, a: u64, b: u64, data: u64) -> i64 {
     if op == guest::RESUME {
         let event = load(h+D_RESUME);
         if event == 0 { return -1; }
@@ -364,4 +279,59 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
     if load(h+D_RESUME) != 0 { return load(h+D_RESUME) as i64; }
     save(data+8,load(h+D_RESULT));
     return 0;
+}
+
+export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i64 {
+    if op == guest::OPEN { return dd_open(h,false,a,b,data,len); }
+    if op == guest::OPEN_IMAGE {
+        if h == 0 { return dd_open(0,true,a,b,data,len); }
+        let mod = load(h+D_MODULE);
+        return dd_open(0,true,a,b,load(mod+IMAGE),load(mod+IMAGE_SIZE));
+    }
+    // The compiler process exports only immutable module bytes. Never
+    // persist a Store, live worker heap or process-local handle.
+    if op == guest::COPY_IMAGE {
+        let mod = load(h+D_MODULE);
+        let size = load(mod+IMAGE_SIZE);
+        if len == 0 { return size as i64; }
+        if len != size { return -1; }
+        native_copy(data,load(mod+IMAGE),size);
+        return 0;
+    }
+    if op == guest::PARK { return park_build(h,a,b); }
+    if op == guest::PARK_IMAGE {
+        if load(h+D_IMAGE) == 0 || len != load(h+D_SIZE) { return -1; }
+        native_copy(data,load(h+D_IMAGE),len);
+        return 0;
+    }
+    if op == guest::PARK_LOAD { return park_load(a,b,data,len); }
+    if op == guest::PARK_UNLOAD { park_unload(h); return 0; }
+    if op == guest::PARK_OPEN { return shell_open(h) as i64; }
+    if op == guest::PARK_CLEAR { return if load(h+D_SHELL) != 0 && shell_clear(h) { 0 } else { -1 }; }
+    if op == guest::CLOSE { dd_close(h); return 0; }
+    if op == guest::RESET { return dd_reset(h,a,b,data,len); }
+    let slot = load(load(h+D_INSTANCE)+8);
+    let f = load(slot+FRAME);
+    let mem = load(slot+MEMORY);
+    let size = load(f+MEM_BYTES);
+    if op == guest::READ || op == guest::WRITE {
+        if a > size || len > size-a { return -1; }
+        if len > 0 {
+            if op == guest::READ { native_copy(data,mem+a,len); }
+            else { native_copy(mem+a,data,len); }
+        }
+        return 0;
+    }
+    if op == guest::CAN_REUSE {
+        let fibers = load(slot+FIBERS);
+        if fibers != 0 && load(fibers+FIBER_STATE) != 0 { return -1; }
+        // ABI 5 allocates a linked list of 64 KiB exception slabs. A caught
+        // throw leaves the first slab allocated even after a normal return.
+        // Keep it with its owning warm instance, including its cursor and
+        // any live exception references. Retire on growth to a second slab.
+        let slab = load(f+464);
+        return if slab != 0 && load(slab) != 0 { -1 } else { 0 };
+    }
+    if len != 64 { return -1; }
+    return dd_call(h,slot,f,op,a,b,data);
 }

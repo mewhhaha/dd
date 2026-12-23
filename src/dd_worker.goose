@@ -672,6 +672,7 @@ fn rt_init(data_dir: const u8[:], in_memory: bool, dev_mode: bool) -> bool {
         return false;
     }
     if !in_memory { scriptw_artifact_dir(data_dir); }
+    dd_guest_preload();
     let _events = tcp::completion_fd();
     g_rt.initialized = true;
     return true;
@@ -785,7 +786,7 @@ fn rt_prepare_worker(
         scriptw_id = g_rt.next_scriptw_id;
         g_rt.next_scriptw_id += 1;
         if !scriptw_prepare(scriptw_id, source, binding_names[..], server_modules_json, err_out) { return false; }
-        if !scriptw_run(SYNC_LANE, scriptw_id, -1, "", unused, err_out, no_service) {
+        if !script_is_parked(scriptw_id) && !scriptw_run(SYNC_LANE, scriptw_id, -1, "", unused, err_out, no_service) {
             script_forget(scriptw_id);
             return false;
         }

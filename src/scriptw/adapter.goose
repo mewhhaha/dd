@@ -137,14 +137,6 @@ fn emit_dd_state(wm: WasmModule&, rt: const RtPlan&) {
             let _ = wm_add_global_i64(wm, true, 0);
         }
     }
-    // Only the scalar globals of a deterministic Scriptw realm can be
-    // transferred. Keep the instance's actual shadow cells private too.
-    var scalars = wm.globals.len;
-    for g in wm.globals {
-        if g.valtype != WT_I32 && g.valtype != WT_I64 { scalars = 0; }
-    }
-    w_local_get(b, 0); w_i32_const(b, 3); w_i32_eq(b);
-    w_if(b, WT_VOID); w_i32_const(b, scalars); w_return(b); w_end(b);
     w_local_get(b, 0);
     w_if(b, WT_VOID);
         // Leave at least one page free for the request. Otherwise a small
