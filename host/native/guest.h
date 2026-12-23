@@ -47,7 +47,7 @@ typedef struct {
     Pause *pause;
     _Atomic int64_t fresh_ns; // first request of a new instance
     _Atomic int spent; // could not be paused, starts over
-
+    uint8_t *shared; // start of the memory that maps the runtime's data
     uint64_t bases[3]; // code, memory and frame of a resumed instance
     Dispatch dispatch;
     int64_t guest;
@@ -56,4 +56,5 @@ typedef struct {
 void dd_guest_clear(int64_t h);
 _Atomic uint32_t *dd_interrupt_word(int64_t lane);
 void dd_pause_forget(Guest *g);
+void dd_pause_unshare(Guest *g);
 #endif

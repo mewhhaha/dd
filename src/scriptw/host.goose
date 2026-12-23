@@ -615,6 +615,10 @@ fn script_is_parked(key: i64) -> bool {
 
 fn script_forget(key: i64) {
     script_forget_paused(key);
+    // A lane can still hold an instance. It must not be paused later.
+    for lane in script_keys.len {
+        if script_keys[lane] == key { script_natives[lane] = 0; }
+    }
     for i in script_cache.modules.len {
         if script_cache.modules[i].key == key { script_remove(i); return; }
     }

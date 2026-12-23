@@ -201,6 +201,7 @@ void dd_guest_close(int64_t handle) {
     // Without its pages there is nothing to learn from.
     int paused = h->pause != NULL;
     dd_pause_forget(h);
+    dd_pause_unshare(h);
     pthread_mutex_lock(&lifetime);
     if (h->park && h->guest && !paused) learn_pages(h);
     if (h->guest) h->dispatch(h->guest, 1, 0, 0, NULL, 0);
@@ -245,6 +246,7 @@ int64_t dd_guest_reset(int64_t h, int64_t lane, uint64_t fuel, uint64_t pages) {
         if (left > 0) atomic_fetch_add(&resumes, 1);
         return left;
     }
+    dd_pause_unshare(g);
     return g->dispatch(g->guest, 2, fuel, pages, word, 0) ? -1 : 0;
 #else
     return -1;
