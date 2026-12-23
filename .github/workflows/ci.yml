@@ -21,7 +21,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       providers: ${{ steps.pins.outputs.providers }}
-      available: ${{ steps.access.outputs.available }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
@@ -31,16 +30,6 @@ jobs:
         run: |
           pins=$(jq -ec 'select(keys == ["codecs","https","linux","sqlite"] and all(.[]; test("^[0-9a-f]{40}$")))' experiments/standalone/providers.json)
           echo "providers=$pins" >> "$GITHUB_OUTPUT"
-      - name: Check provider access for main
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-        id: access
-        env:
-          AVAILABLE: ${{ secrets.GOOSE_PROVIDERS_TOKEN != '' }}
-        run: |
-          echo "available=$AVAILABLE" >> "$GITHUB_OUTPUT"
-          if [[ "$AVAILABLE" != true ]]; then
-            echo "::warning::Goose server tests skipped. Configure GOOSE_PROVIDERS_TOKEN with read access to the four private providers."
-          fi
       - name: Test latest compiler revisions on scheduled builds
         if: github.event_name == 'schedule'
         env:
@@ -59,7 +48,6 @@ jobs:
   goose-server:
     name: Standalone Goose server (${{ matrix.opt }})
     needs: goose-unit
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.goose-unit.outputs.available == 'true'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -73,28 +61,24 @@ jobs:
         with:
           repository: mewhhaha/goose-codecs
           ref: ${{ fromJSON(needs.goose-unit.outputs.providers).codecs }}
-          token: ${{ secrets.GOOSE_PROVIDERS_TOKEN }}
           persist-credentials: false
           path: out/providers/goose-codecs
       - uses: actions/checkout@v7.0.1
         with:
           repository: mewhhaha/goose-https
           ref: ${{ fromJSON(needs.goose-unit.outputs.providers).https }}
-          token: ${{ secrets.GOOSE_PROVIDERS_TOKEN }}
           persist-credentials: false
           path: out/providers/goose-https
       - uses: actions/checkout@v7.0.1
         with:
           repository: mewhhaha/goose-linux
           ref: ${{ fromJSON(needs.goose-unit.outputs.providers).linux }}
-          token: ${{ secrets.GOOSE_PROVIDERS_TOKEN }}
           persist-credentials: false
           path: out/providers/goose-linux
       - uses: actions/checkout@v7.0.1
         with:
           repository: mewhhaha/goose-sqlite
           ref: ${{ fromJSON(needs.goose-unit.outputs.providers).sqlite }}
-          token: ${{ secrets.GOOSE_PROVIDERS_TOKEN }}
           persist-credentials: false
           path: out/providers/goose-sqlite
       - name: Install standalone test tools
