@@ -122,7 +122,29 @@ fn mutate(raw: const u8[:], bodies: const u8[:]) -> bool {
     return agree(bytes,checked) >= 700;
 }
 
+// A longer recursion group makes two types differ that were equal before.
+fn longer_group() -> bool {
+    // A function that stores ref.null 1 in a local of type (ref null 0).
+    let head: u8[14] = [0,0x61,0x73,0x6d,1,0,0,0,1,7,2,0x60,0,0];
+    let body: u8[17] = [3,2,1,0,10,11,1,9,1,1,0x63,0,0xd0,1,0x21,0,0x0b];
+    var separate: u8[>..] = [];
+    separate.append(head);
+    separate.append([0x60,0,0]);
+    separate.append(body);
+    var grouped: u8[>..] = [];
+    grouped.append(head);
+    grouped[9] = 12;
+    grouped.append([0x4e,2,0x60,0,0,0x60,0,0]);
+    grouped.append(body);
+    var checked = wval::BodyReuse { saving: true, .. };
+    if agree(separate,checked) != 1 { return false; }
+    checked.previous.append(checked.next);
+    checked.saving = false;
+    return agree(separate,checked) == 2 && agree(grouped,checked) == 0;
+}
+
 fn main() {
+    if !longer_group() { print("FAIL a longer recursion group passes as known"); return; }
     var name: u8[>..] = [];
     var bodies: u8[>..] = [];
     arg(1,name);

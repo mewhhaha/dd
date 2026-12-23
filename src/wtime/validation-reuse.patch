@@ -139,7 +139,7 @@
      let ec = intern_module_types(eng, eng.pool);
 --- /dev/null
 +++ b/src/validate/reuse.goose
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,224 @@
 +namespace wval;
 +
 +import std;
@@ -209,7 +209,11 @@
 +    for ty in m.subtypes[..types] {
 +        let cont = ty.comp_kind == wtype::CompositeKind.Cont;
 +        if (!cont && ty.comp_kind != wtype::CompositeKind.Func) || ty.has_super || ty.has_descriptor || ty.has_describes { return false; }
++        // Two types are equal only if their whole recursion groups are.
++        let group = m.type_groups[ty.group_idx];
++        if group.start+group.len > types { return false; }
 +        out.append([cont as u8,ty.final_ as u8]);
++        binary::write_u32le(out,group.len as u32);
 +        binary::write_u32le(out,ty.group_idx);
 +        binary::write_u32le(out,ty.member_idx);
 +        binary::write_u32le(out,if cont { ty.cont_func } else { 0 });
