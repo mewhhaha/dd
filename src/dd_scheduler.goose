@@ -306,6 +306,16 @@ fn admit_fetch(cidx: i64, worker: i64, head: bool, keep: bool, size: i64) -> i64
         } else if script_keys[slot] != key && g_fetch.idle_since[i] < g_fetch.idle_since[slot] { slot = i; }
     }
     assert(slot >= 0);
+    // A paused instance can only wake on the core that saved it.
+    let home = if script_keys[slot] == key { -1 } else { script_paused_core(key) };
+    if home >= 0 && slot % script_core_count != home {
+        var best: i64 = -1;
+        for i in fetch_slots {
+            if i % script_core_count == home && g_fetch.jobs[i].state == FETCH_FREE &&
+                (best < 0 || g_fetch.idle_since[i] < g_fetch.idle_since[best]) { best = i; }
+        }
+        if best >= 0 { slot = best; }
+    }
     g_fetch.idle_since[slot] = 0;
     if g_srv.script_timeout_ms > 0 { dd_guest_interrupt(slot,0); }
     g_fetch.jobs[slot] = FetchJob { worker: worker, conn: cidx, head: head, keep: keep,
@@ -924,13 +934,15 @@ fn wake_fetches() {
 
 fn expire_idle_fetches() {
     if g_srv.script_idle_ms == 0 { return; }
+    script_expire_paused();
     let cutoff = clock_ns() - g_srv.script_idle_ms * 1000000;
     for i in fetch_slots {
         let idle = g_fetch.idle_since[i];
         if idle == 0 || g_fetch.jobs[i].state != FETCH_FREE { continue; }
         let worker = g_fetch.jobs[i].worker;
-        if idle <= cutoff || !g_rt.workers[worker].active || g_rt.workers[worker].scriptw_id != script_keys[i] {
-            script_evict(i);
+        let current = g_rt.workers[worker].active && g_rt.workers[worker].scriptw_id == script_keys[i];
+        if idle <= cutoff || !current {
+            script_evict(i,current);
             g_fetch.idle_since[i] = 0;
         }
     }

@@ -309,6 +309,8 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
     if op == guest::PARK_UNLOAD { park_unload(h); return 0; }
     if op == guest::PARK_OPEN { return shell_open(h) as i64; }
     if op == guest::PARK_CLEAR { return if load(h+D_SHELL) != 0 && shell_clear(h) { 0 } else { -1 }; }
+    if op == guest::PAUSE_LAYOUT { return pause_layout(h,data); }
+    if op == guest::PAUSE_WAKE { pause_wake(h,a); return 0; }
     if op == guest::BODIES_LOAD { return dd_bodies_load(data,len); }
     if op == guest::BODIES_SAVE { return dd_bodies_save(data,len); }
     if op == guest::CLOSE { dd_close(h); return 0; }

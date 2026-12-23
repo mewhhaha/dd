@@ -1,6 +1,7 @@
 // Resume parked workers directly through the host ABI. The build passes the
 // guest library in DD_GUEST, like scripts/build-native.py.
 #include "../host/native/guest.c"
+#include "../host/native/pause.c"
 #include <stdio.h>
 
 enum { READ = 3, INIT_FUEL = 1 << 30, PAGES = 1024 };

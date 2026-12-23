@@ -33,6 +33,10 @@ const PARK_CLEAR: i64 = 24;
 // slice records them during the next compile instead.
 const BODIES_LOAD: i64 = 25;
 const BODIES_SAVE: i64 = 26;
+// Describe the memory of an idle instance, and point a restored one at the
+// interrupt word of its new lane.
+const PAUSE_LAYOUT: i64 = 27;
+const PAUSE_WAKE: i64 = 28;
 
 // Positive events 1..4 use the same IDs as script_host.
 const BRIDGE: i64 = 5;

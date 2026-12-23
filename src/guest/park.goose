@@ -494,3 +494,29 @@ fn shell_resume(h: u64, fuel: u64, pages: u64, interrupt: u64, owner: u64) -> i6
     if load(f+MEM_MAX) > pages { save(f+MEM_MAX,pages); }
     return left as i64;
 }
+
+// Fill in where an idle instance keeps its state. The host saves the pages it
+// wrote and restores them at the same addresses, so nothing is relocated.
+// Fiber stacks and other mappings are not covered, so they rule it out.
+fn pause_layout(h: u64, words: u64) -> i64 {
+    let mod = load(h+D_MODULE);
+    let slot = load(load(h+D_INSTANCE)+8);
+    let f = load(slot+FRAME);
+    let fibers = load(slot+FIBERS);
+    if load(h+D_RESUME) != 0 || load(slot+EXTRA_MEMORIES) != 0 || load(slot+MANAGED_HEAP) != 0 ||
+        load(mod+CODE) != load(mod+IMAGE) || (fibers != 0 && owned_stacks(fibers) != 0) { return -1; }
+    save(words,load(slot+MEMORY));
+    save(words+8,load(f+MEM_BYTES));
+    save(words+16,f);
+    save(words+24,load(f+288)+16-f);
+    save(words+32,load(mod+CODE));
+    save(words+40,load(mod+IMAGE_SIZE));
+    save(words+48,load(mod+MOD_RX));
+    save(words+56,load(mod+MOD_END));
+    return 0;
+}
+
+fn pause_wake(h: u64, interrupt: u64) {
+    let f = load(load(load(h+D_INSTANCE)+8)+FRAME);
+    save(f+(wwasi::CTX as u64)+216,if interrupt != 0 { interrupt } else { load(h+D_ENGINE)+INTERRUPT });
+}

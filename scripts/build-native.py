@@ -14,7 +14,7 @@ cc = shlex.split(os.environ.get("CC", "clang"))
 version = sp.check_output([*cc, "--version"])
 fast = os.environ.get("DD_FAST") == "1"
 flags = ["-pthread", "-fwrapv", "-fno-strict-aliasing", "-w", "-O0" if fast else "-O2"]
-runtime = ["posix", "curl", "sqlite", "crypto", "compiler", "guest"]
+runtime = ["posix", "curl", "sqlite", "crypto", "compiler", "guest", "pause"]
 dependencies = ["sqlite3 >= 3.35", "libcurl >= 7.85", "libcrypto >= 3.0"]
 targets = {
     "dd_cli": (["posix", "curl"], ["libcurl >= 7.85"]),

@@ -1,8 +1,6 @@
 // The private Goose wtime linker emits an ELF shared object. Keep it inside
 // the executable so a release has no runtime toolchain or library path.
-#define _GNU_SOURCE
-#include "bytes.h"
-#include <stdatomic.h>
+#include "guest.h"
 
 // Stable, aligned interrupt words for the native scheduler slots. Only
 // the event loop writes these. wtime polls them at calls and loop headers.
@@ -20,46 +18,9 @@ void dd_guest_interrupt(int64_t lane, int64_t expired) {
 }
 
 #ifdef DD_GUEST
-#include <dlfcn.h>
-#include <fcntl.h>
-#include <limits.h>
-#include <openssl/sha.h>
-#include <string.h>
-#include <sys/stat.h>
-#include <sys/xattr.h>
-#include <errno.h>
-#include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <sys/mman.h>
-#include <sys/resource.h>
-#include <unistd.h>
-
 __asm__(".pushsection .rodata\n.balign 16\ndd_guest_begin:\n"
         ".incbin \"" DD_GUEST "\"\ndd_guest_end:\n.popsection");
 extern const unsigned char dd_guest_begin[], dd_guest_end[];
-// A wtime cdylib serializes entry. Give each opted-in executor an
-// independent mapping. A handle always calls back into its own mapping.
-typedef int64_t (*Dispatch)(int64_t, int64_t, uint64_t, uint64_t, void *, size_t);
-// A parked worker file, mapped once for the whole process. Text and the frame
-// template are shared. Each instance maps the initial memory privately.
-typedef struct {
-    int fd, refs;
-    uint8_t *base;
-    size_t size;
-    Dispatch dispatch[8];
-    int64_t modules[8];
-    // Pages written by the first fetch, as (memory or frame, first, count).
-    // Published once and then immutable.
-    _Atomic int hot_count;
-    struct { uint32_t frame, first, count; } hot[64];
-} Park;
-typedef struct {
-    Park *park;
-    uint64_t bases[3]; // code, memory and frame of a resumed instance
-    Dispatch dispatch;
-    int64_t guest;
-} Guest;
 static Dispatch runtimes[8];
 static void *(*host_error)(const char *);
 // Module references are acquired on the event loop and can be dropped
@@ -237,8 +198,11 @@ void dd_guest_close(int64_t handle) {
 #ifdef DD_GUEST
     if (!handle) return;
     Guest *h = (Guest *)handle;
+    // Without its pages there is nothing to learn from.
+    int paused = h->pause != NULL;
+    dd_pause_forget(h);
     pthread_mutex_lock(&lifetime);
-    if (h->park && h->guest) learn_pages(h);
+    if (h->park && h->guest && !paused) learn_pages(h);
     if (h->guest) h->dispatch(h->guest, 1, 0, 0, NULL, 0);
     if (h->park) drop_park(h->park);
     pthread_mutex_unlock(&lifetime);
@@ -262,13 +226,19 @@ void dd_guest_preload(void) {
 #endif
 }
 
+#ifdef DD_GUEST
+_Atomic uint32_t *dd_interrupt_word(int64_t lane) {
+    return (uint64_t)lane < sizeof interrupts / sizeof interrupts[0] ? &interrupts[lane] : NULL;
+}
+#endif
+
 static _Atomic int64_t resumes;
 
 int64_t dd_guest_resumes(void) { return atomic_load(&resumes); }
 
 int64_t dd_guest_reset(int64_t h, int64_t lane, uint64_t fuel, uint64_t pages) {
 #ifdef DD_GUEST
-    void *word = (uint64_t)lane < sizeof interrupts / sizeof interrupts[0] ? (void *)&interrupts[lane] : NULL;
+    void *word = (void *)dd_interrupt_word(lane);
     Guest *g = (Guest *)h;
     if (g->park) {
         int64_t left = g->dispatch(g->guest, 2, fuel, pages, word, (uintptr_t)g);

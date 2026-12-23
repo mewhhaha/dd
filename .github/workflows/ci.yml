@@ -130,6 +130,8 @@ jobs:
         run: python3 tests/e2e.py
       - name: Check isolation after a failed resume
         run: python3 tests/parked.py
+      - name: Check pausing idle workers to disk
+        run: python3 tests/pause.py
       - name: Compare reused runtime code with newly compiled code
         run: python3 tests/bodies.py
       - name: Run 5-generation SIGKILL durable state crash-recovery verification

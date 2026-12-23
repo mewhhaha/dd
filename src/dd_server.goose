@@ -304,6 +304,14 @@ fn write_metrics_text(out: u8[>..]&) {
     format_int(out, script_cache.parked);
     out.append("\n# TYPE dd_scriptw_resumes counter\ndd_scriptw_resumes ");
     format_int(out, dd_guest_resumes());
+    out.append("\n# TYPE dd_scriptw_paused_workers gauge\ndd_scriptw_paused_workers ");
+    format_int(out, script_pause_count(3));
+    out.append("\n# TYPE dd_scriptw_paused_bytes gauge\ndd_scriptw_paused_bytes ");
+    format_int(out, script_pause_count(2));
+    out.append("\n# TYPE dd_scriptw_pauses counter\ndd_scriptw_pauses ");
+    format_int(out, script_pause_count(0));
+    out.append("\n# TYPE dd_scriptw_wakes counter\ndd_scriptw_wakes ");
+    format_int(out, script_pause_count(1));
     out.append("\n# TYPE dd_scriptw_artifact_hits counter\ndd_scriptw_artifact_hits ");
     format_int(out, script_cache.artifact_hits);
     out.append("\n# TYPE dd_scriptw_compilations counter\ndd_scriptw_compilations ");
@@ -1316,6 +1324,18 @@ fn accept_all(listener: i64, role: i64) {
     }
 }
 
+// Keep idle workers on disk after their lane is needed or their idle time is
+// over. Without a private directory they are closed instead.
+fn script_pause_init() {
+    var keep: i64 = 3600000;
+    var text: u8[>..] = [];
+    if env("DD_SCRIPTW_PAUSE_MS", text) {
+        let n, valid = parse_i64_decimal(text[..]);
+        if valid && n >= 0 && n <= 86400000 { keep = n; }
+    }
+    if g_srv.script_idle_ms > 0 && dd_guest_enabled() { script_pause_open(script_cache.artifact_dir[..],keep); }
+}
+
 fn main() {
     if scriptw_compiler_main() { return; }
     process::install_signals();
@@ -1325,6 +1345,7 @@ fn main() {
         process::exit(1);
         return;
     }
+    script_pause_init();
     rt_restore_from_storage();
     rt_expire_temporary_workers();
     init_fetches();
