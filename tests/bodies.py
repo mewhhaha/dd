@@ -46,8 +46,6 @@ def main():
         damaged = temp / "damaged"
         data = bytearray(bodies.read_bytes())
         data[len(data) // 2] ^= 1
-        damaged.write_bytes(data)
-        damaged.chmod(0o600)
 
         compiled = []
         for i, worker in enumerate(WORKERS):
@@ -55,8 +53,11 @@ def main():
             wasm, image = compile_worker(worker, bodies)
             path.write_bytes(wasm)
             assert (wasm, image) != compile_worker(worker)
-            # A damaged file is ignored.
+            # A damaged file is ignored and removed.
+            damaged.write_bytes(data)
+            damaged.chmod(0o600)
             assert compile_worker(worker, damaged)[0] == wasm
+            assert not damaged.exists() and bodies.exists()
             compiled.append((path, image))
 
         shutil.copytree(source, temp / "src")

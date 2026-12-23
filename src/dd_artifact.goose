@@ -220,7 +220,10 @@ fn scriptw_compiler_main() -> bool {
     var err: u8[>..] = [];
     if argc == 3 {
         var data: u8[>..] = [];
-        if read_bodies(bodies[..],data) { let _loaded = dd_guest_bodies(guest::BODIES_LOAD,data[64..]); }
+        // Remove a damaged file, so the next server start writes a new one.
+        if read_bodies(bodies[..],data) && dd_guest_bodies(guest::BODIES_LOAD,data[64..]) != 0 {
+            let _removed = delete_file(bodies[..]);
+        }
     }
     if !scriptw_emit(request[start+size..],request[COMPILER_HEADER-4..start-4],request[start..start+size],request[64] != 0,out,err) {
         out.clear();

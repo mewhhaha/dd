@@ -1,6 +1,6 @@
 --- /dev/null
 +++ b/src/aot/store_baseline.goose
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,305 @@
 +namespace waot;
 +
 +import std;
@@ -37,7 +37,7 @@
 +// Check the parts of the module that every body depends on. Types can
 +// grow at the end, since canonical IDs follow their first occurrence.
 +fn baseline_head(a: const X64Asm&, m: const wdec::Module&, plan: const StorePlan&, types: i64, floor: u64, out: u8[>..]&) -> bool {
-+    if m.imported_memories != 0 || floor == 0 { return false; }
++    if m.imported_memories != 0 || m.imported_globals != 0 || floor == 0 { return false; }
 +    var buf: u8[>..] = [];
 +    binary::write_u64le(buf,floor);
 +    buf.append([plan.exceptions as u8,plan.continuations as u8,a.caller_guards as u8]);
@@ -150,6 +150,10 @@
 +    return true;
 +}
 +
++fn baseline_intact(d: const u8[:]) -> bool {
++    return d.len >= 72 && d[..8] == BASELINE_MAGIC && binary::u64le(d,d.len-8) == baseline_sum(d[..d.len-8]);
++}
++
 +// Parse the previous baseline and seed the constant pool, so that reused
 +// and newly compiled bodies agree on the address of every constant.
 +fn baseline_begin(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, plan: const StorePlan&) -> bool {
@@ -157,12 +161,12 @@
 +    s.records.clear();
 +    let pages: u64 = if m.memories.len > 0 && m.imported_memories == 0 { m.memories[0].limits.min } else { 0 };
 +    a.memory_floor = pages;
-+    if d.len >= 72 && d[..8] == BASELINE_MAGIC {
++    if baseline_intact(d) {
 +        let end = d.len-8;
 +        let types = binary::u32le(d,8) as i64;
 +        let floor = binary::u64le(d,12);
 +        var head: u8[>..] = [];
-+        if binary::u64le(d,end) == baseline_sum(d[..end]) && types <= m.subtypes.len && floor <= pages &&
++        if types <= m.subtypes.len && floor <= pages &&
 +            baseline_head(a,m,plan,types,floor,head) && head == d[20..52] {
 +            a.memory_floor = floor;
 +            let pool = binary::u32le(d,52) as i64;
