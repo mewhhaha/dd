@@ -160,6 +160,8 @@ extern fn dd_guest_close(handle: i64) = "dd_guest_close";
 extern fn dd_guest_open(peer: i64, tag: u64, wasm: const u8[:], core: i64, image: i64) -> i64 = "dd_guest_open";
 extern fn dd_guest_parked(handle: i64) -> bool = "dd_guest_parked";
 extern fn dd_guest_clear(handle: i64) = "dd_guest_clear";
+// Load the embedded wtime library in the background while the server starts.
+extern fn dd_guest_preload() = "dd_guest_preload";
 extern fn dd_park_capacity() -> i64 = "dd_park_capacity";
 extern fn dd_guest_read(h: i64, op: i64, pos: u64, dst: u8[:]) -> i64 = "dd_guest_bytes";
 extern fn dd_guest_write(h: i64, op: i64, pos: u64, src: const u8[:]) -> i64 = "dd_guest_bytes";

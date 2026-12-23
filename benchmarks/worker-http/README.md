@@ -36,9 +36,31 @@ In a separate three-round instrumented dd build, the first Hono request spent a 
 
 The remaining pre-listen cost grows with the compiled module. On the RSC document, the instrumented build spent about 7 ms preparing and reading the [artifact](../../src/dd_artifact.goose), 11 ms hashing it, 31 ms opening the native image and 24 ms [validating startup](../../src/dd_worker.goose). Validation included 22 ms [instantiating the guest](../../src/guest/driver.goose). The first fetch spent another 15 ms instantiating a separate guest. The [newer comparison](#reusing-worker-initialization) measures the changes to image loading, validation and guest reuse together.
 
+#### Starting a different worker on every request
+
+[churn.py](churn.py) rotates through 32 deployed workers on one connection, so no request finds a warm instance. dd resumes each one from its [parked file](../../docs/architecture.md#parked-workers). The script checks that every timed request started an instance. workerd has no saved form of a worker, so its Worker Loader compiles a new isolate for each request.
+
+| Median | JSON on dd | JSON on workerd | Routing on dd | Routing on workerd |
+| --- | --- | --- | --- | --- |
+| Start a worker and respond | 0.14 ms | 4.25 ms | 0.18 ms | 4.52 ms |
+| Warm response | 0.07 ms | 0.12 ms | 0.08 ms | 0.14 ms |
+
+A cold request on dd took 31 times less time than on workerd for JSON and 25 times less for routing. Both numbers include the HTTP round trip and the request itself. A warm response already accounts for about half of the time on dd. Before parking, the same rotation took about 12.6 ms on dd because only eight modules stayed loaded.
+
+Restarting dd with 32 deployed workers took 11 ms to open the public port, down from about 430 ms, because parked workers need no validation run.
+
+Two costs remain. The first deployment of new source takes about half a second to compile on this machine, while workerd compiles on the first request. And a worker that reads the clock or logs during initialization cannot be parked, so it still takes the slower path.
+
+These [results](churn-results.json) come from a shared four-core Xeon at 2.1 GHz with workerd 2026-12-17. Samples are sequential on one connection and do not measure throughput. To reproduce:
+
+```sh
+./build.sh server cli
+python3 benchmarks/worker-http/churn.py --workerd "$WORKERD" > benchmarks/worker-http/churn-results.json
+```
+
 #### Reusing worker initialization
 
-The native Linux server can [hand the validated instance to its first request](../../docs/architecture.md#reusing-worker-initialization). Later instances can share initialized linear memory with copy-on-write. The loader maps cached artifacts privately, and wtime avoids copying executable text into each new Store. These measurements cover the combined changes. A single-request launch exercises the first handoff and includes the cost of creating the sealed image. It does not measure throughput from sharing the image across concurrent lanes.
+These older measurements predate [parked workers](#starting-a-different-worker-on-every-request). The native Linux server handed the validated instance to its first request. Later instances shared initialized linear memory with copy-on-write. The loader maps cached artifacts privately, and wtime avoids copying executable text into each new Store. These measurements cover the combined changes. A single-request launch exercises the first handoff and includes the cost of creating the sealed image. It does not measure throughput from sharing the image across concurrent lanes.
 
 ![Launch to first response on main and the new build. All nine medians fell.](charts/restore-first.svg)
 

@@ -232,6 +232,22 @@ void dd_guest_close(int64_t handle) {
 #endif
 }
 
+#ifdef DD_GUEST
+static void *preload(void *unused) {
+    pthread_mutex_lock(&lifetime);
+    if (!runtimes[0]) runtimes[0] = load_guest();
+    pthread_mutex_unlock(&lifetime);
+    return NULL;
+}
+#endif
+
+void dd_guest_preload(void) {
+#ifdef DD_GUEST
+    pthread_t thread;
+    if (!pthread_create(&thread, NULL, preload, NULL)) pthread_detach(thread);
+#endif
+}
+
 static _Atomic int64_t resumes;
 
 int64_t dd_guest_resumes(void) { return atomic_load(&resumes); }

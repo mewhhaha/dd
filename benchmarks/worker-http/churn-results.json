@@ -1,0 +1,74 @@
+{
+  "machine": "x86_64",
+  "cpus": 4,
+  "workers": 32,
+  "workerd_version": "workerd 2026-12-17\nv8 16.0.141.12",
+  "json": {
+    "dd": {
+      "deploy_ms": 498.8,
+      "listen_ms": 11.3,
+      "first": {
+        "p50_us": 201.0,
+        "p95_us": 669.3,
+        "samples": 32
+      },
+      "cold": {
+        "p50_us": 137.2,
+        "p95_us": 188.2,
+        "samples": 128
+      },
+      "warm": {
+        "p50_us": 71.0,
+        "p95_us": 97.5,
+        "samples": 200
+      }
+    },
+    "workerd": {
+      "listen_ms": 25.0,
+      "cold": {
+        "p50_us": 4246.8,
+        "p95_us": 4892.0,
+        "samples": 128
+      },
+      "warm": {
+        "p50_us": 121.8,
+        "p95_us": 186.3,
+        "samples": 200
+      }
+    }
+  },
+  "router": {
+    "dd": {
+      "deploy_ms": 488.5,
+      "listen_ms": 10.2,
+      "first": {
+        "p50_us": 397.5,
+        "p95_us": 555.8,
+        "samples": 32
+      },
+      "cold": {
+        "p50_us": 183.4,
+        "p95_us": 299.9,
+        "samples": 128
+      },
+      "warm": {
+        "p50_us": 80.5,
+        "p95_us": 104.4,
+        "samples": 200
+      }
+    },
+    "workerd": {
+      "listen_ms": 24.4,
+      "cold": {
+        "p50_us": 4524.9,
+        "p95_us": 6384.8,
+        "samples": 128
+      },
+      "warm": {
+        "p50_us": 138.0,
+        "p95_us": 249.3,
+        "samples": 200
+      }
+    }
+  }
+}
