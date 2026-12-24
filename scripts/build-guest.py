@@ -9,6 +9,11 @@ root, goosew, aot = map(Path, sys.argv[1:])
 sys.path.insert(0, str(root / "scripts"))
 import build
 
+# The library passes raw memory 0 addresses to the host. Since v2026.6-16
+# goosew can otherwise put data stacks in other memories.
+build.WASM_BIG_FLAGS = [*build.WASM_BIG_FLAGS, "--wasm-fixed-regions"]
+build.WASM_OPT_FLAGS = [*build.WASM_OPT_FLAGS, "--wasm-fixed-regions"]
+
 # The directory name includes the verified upstream revision. Rebuild only
 # when the embedding code, local compiler patches or bootstrap tools change.
 dest = root / "dd-guest.so"

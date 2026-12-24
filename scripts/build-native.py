@@ -49,12 +49,7 @@ with tempfile.TemporaryDirectory(dir=cache) as tmp:
     stage = Path(tmp)
     program = stage / "program.c"
     sp.run([goosew, source, "--target", "c", "-O2", "-o", str(program)], check=True)
-    # GooseW v2026.6-15 leaks the store helper's alias into the next declaration.
-    # Match only the broken output until the release includes upstream 8a5597e5.
     code = program.read_bytes()
-    root_store = (b'#define v (*g_indirect_v)\n'
-                  b'if(memcmp(g_address(p),&v,sizeof v))g_panic("root descriptor cannot be copied");}\n')
-    code = code.replace(root_store + b"static ", root_store + b"#undef v\nstatic ")
     # Clang spends over a minute optimizing Scriptw's multi-megabyte
     # builtin emitter. It only runs at deploy time. Keep fetch code optimized.
     if b"clang" in version:

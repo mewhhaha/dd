@@ -11,8 +11,8 @@ ARCH="$(uname -m)"
 WTIME_BACKEND=x64
 if [[ "$ARCH" == arm64 || "$ARCH" == aarch64 ]]; then WTIME_BACKEND=aarch64; fi
 
-GOOSE_VERSION="v2026.6-15"
-WTIME_VERSION="v0.18.28"
+GOOSE_VERSION="v2026.6-24"
+WTIME_VERSION="v0.18.48"
 
 fetch_verified() {
   local url="$1" dest="$2" sha256="$3"
@@ -40,15 +40,15 @@ resolve_goosew() {
   case "$OS/$ARCH" in
     Linux/x86_64)
       pkg="goose-to-wasm-${GOOSE_VERSION}-linux-x64"
-      sha="01ee2b7e7c26166ecaed89ef3fa690d5f00411f88326e3c1eb3ab3c0d8dbc1b0"
+      sha="f7b77b426273f05e1e5e1770f23d1cf6910ba47cdbbda015a4072328cbe762d3"
       ;;
     Darwin/arm64)
       pkg="goose-to-wasm-${GOOSE_VERSION}-macos-arm64"
-      sha="bf09ab45274a0f14c46d1ced556875686ee2761c66ba75855df589679daac6ca"
+      sha="348687c3068623c759d2a571d9ddc003658d80d0e01acc61fc845ef61506035e"
       ;;
     Darwin/x86_64)
       pkg="goose-to-wasm-${GOOSE_VERSION}-macos-x64"
-      sha="184f368c401dc1c373a99895362d43b833e89dfc4ed6cc3f502516be095920c4"
+      sha="77f7cf5b2896fbdf0416dea76734689021f260ab179464344ea4f16722a5a377"
       ;;
     *)
       echo "unsupported platform for automatic goosew fetch: $OS/$ARCH (set GOOSEW=/path/to/goosew)" >&2
@@ -84,15 +84,15 @@ resolve_wtime_aot() {
   case "$OS/$ARCH" in
     Linux/x86_64)
       asset="wtime-aot-${WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-      sha="2268bc231bd9d533cbc9d847989a634e01f35b783f7be395add390feeb71ffff"
+      sha="b04d8a053ab6a18cbed4049c69792f535a6c6da3633d1044148a8b2d0275e9df"
       ;;
     Linux/aarch64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
-      sha="3cd641c258a8132f0b9edec5229b4b16d671fb5b95d0a55802dab1d71cdb60c5"
+      sha="e00b62cea62c5476d9d4c92703dd039100631c27ae3072068d2f1a0d510e0653"
       ;;
     Darwin/arm64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-apple-darwin.tar.gz"
-      sha="87e574b136c6e930dc8d2a9e6a166cc0bdb1d279f2b02d20a90525f6fcf10e0c"
+      sha="26247231d3f970c4fc9e4a268bbe941e8b2255d97681377dc8a39c0d650707ac"
       ;;
     *)
       if command -v wtime-aot >/dev/null 2>&1; then
