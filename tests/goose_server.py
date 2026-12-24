@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 
-from goose_host import adapt_linux_to_wtime, checkout, extract, ROOT, OUT, PROVIDERS
+from goose_host import extract, sqlite_provider, ROOT, OUT
 
 
 def build(work, goosew, source, wtime, bootstrap, opt):
@@ -39,9 +39,7 @@ def build(work, goosew, source, wtime, bootstrap, opt):
     reference = full_dd.sources(work)
     if (reference/"sqlite/host.goose").read_bytes() != (source/"sqlite/host.goose").read_bytes():
         raise ValueError("Review the SQLite ABI before updating the provider")
-    sql_registration.build(work, checkout("sqlite"), reference, revision=PROVIDERS["sqlite"])
-    # SQL registration uses the Linux provider’s own wtime. Only adapt the final DD link.
-    adapt_linux_to_wtime(work/"linux")
+    sql_registration.build(work, sqlite_provider(work), reference, revision="HEAD")
     extract("https", work/"https", "src", "scripts", "tests", "integrations/dd")
     subprocess.run([sys.executable, "-B", work/"https/scripts/prepare.py"], check=True)
 

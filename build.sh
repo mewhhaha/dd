@@ -12,7 +12,7 @@ WTIME_BACKEND=x64
 if [[ "$ARCH" == arm64 || "$ARCH" == aarch64 ]]; then WTIME_BACKEND=aarch64; fi
 
 GOOSE_VERSION="v2026.6-24"
-WTIME_VERSION="v0.18.48"
+WTIME_VERSION="v0.18.50"
 
 fetch_verified() {
   local url="$1" dest="$2" sha256="$3"
@@ -84,15 +84,15 @@ resolve_wtime_aot() {
   case "$OS/$ARCH" in
     Linux/x86_64)
       asset="wtime-aot-${WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-      sha="b04d8a053ab6a18cbed4049c69792f535a6c6da3633d1044148a8b2d0275e9df"
+      sha="d13c90595484ab4178ff293cd4770dc875a28d427fdc1c1e7d854ef63cf1fbd3"
       ;;
     Linux/aarch64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
-      sha="e00b62cea62c5476d9d4c92703dd039100631c27ae3072068d2f1a0d510e0653"
+      sha="767b971575096277f90dd471ac2cadbdae0430458ef55b237572be99b34d664c"
       ;;
     Darwin/arm64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-apple-darwin.tar.gz"
-      sha="26247231d3f970c4fc9e4a268bbe941e8b2255d97681377dc8a39c0d650707ac"
+      sha="a0e02dd3bd60def5df9ba9743a6d7292c4e7dd2b65d13128d86e56cca674f317"
       ;;
     *)
       if command -v wtime-aot >/dev/null 2>&1; then
@@ -115,26 +115,25 @@ resolve_wtime_aot() {
 prepare_wtime() {
   # Bootstrap the Goose AOT compiler from the same commit as the embedded Wasm runtime.
   if [[ -n "$WTIME_SRC" ]]; then return; fi
-  local rev=e1b9931ede782f70a7f6e3852e88a7622cad3455
+  local rev=ff697973a1f2a501cbdbffdbff2413275becd686
   local archive="$ROOT/toolchain/wtime-$rev.tar.gz"
   WTIME_SRC="$ROOT/out/wtime-$rev"
   fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
-    d7448a71f1209d514aabe76e2a197cf50c91a50bad9f9f3507b4f973087a2605
+    d62300678128a8ce0dd889413e32460392e6f646703d81907bf74e1ca4b5da56
   # A local patch can add files, so unpack over nothing.
   rm -rf "$WTIME_SRC/src"
   mkdir -p "$WTIME_SRC"
   tar -xzf "$archive" -C "$WTIME_SRC" --strip-components=1 "wtime-$rev/src" "wtime-$rev/scripts"
-  git apply --directory="out/wtime-$rev" src/wtime/hoist-module-scan.patch
   git apply --directory="out/wtime-$rev" src/wtime/store-optimization.patch
   git apply --directory="out/wtime-$rev" src/wtime/baseline-reuse.patch
   git apply --directory="out/wtime-$rev" src/wtime/validation-reuse.patch
 }
 
 prepare_scriptw() {
-  local rev=f00aeb4c95234a4d9b5d1587fd75a2875eb54e5e
+  local rev=b7982abdd1b4281894e48ea25c508352b01d9b6a
   local archive="$ROOT/toolchain/scriptw-$rev.tar.gz"
   fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
-    94365e8a3060e6fe75328c77b185dbc1674d76202429942a6054c9d5aca506b1
+    b37d67511034bb698f46c96a1408e1add304fc15a947a67ccead788fa95bafa3
   prepare_wtime
   python3 scripts/prepare-scriptw.py "$archive" "$rev" "$WTIME_SRC/src"
   SCRIPTW_SRC="out/scriptw-$rev"
