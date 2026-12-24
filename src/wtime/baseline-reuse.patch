@@ -1,6 +1,8 @@
+diff --git a/src/aot/store_baseline.goose b/src/aot/store_baseline.goose
+new file mode 100644
 --- /dev/null
 +++ b/src/aot/store_baseline.goose
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,301 @@
 +namespace waot;
 +
 +import std;
@@ -173,13 +175,12 @@
 +            let words = binary::u32le(d,56) as i64;
 +            let count = binary::u32le(d,60) as i64;
 +            var at: i64 = 64;
-+            if at+pool+16*words <= end {
++            if at+pool+8*words <= end {
 +                a.rodata.append(d[at..at+pool]);
 +                at += pool;
 +                for _ in words {
-+                    a.f64_ro_vals.push(binary::u64le(d,at));
-+                    a.f64_ro_offs.push(binary::u64le(d,at+8) as! i64);
-+                    at += 16;
++                    a.f64_ro_offs.push(binary::u64le(d,at) as! i64);
++                    at += 8;
 +                }
 +                for _ in count {
 +                    if end-at < BASELINE_KEY+8 { break; }
@@ -294,21 +295,19 @@
 +    binary::write_u64le(out,a.memory_floor);
 +    out.append(s.key);
 +    binary::write_u32le(out,a.rodata.len as u32);
-+    binary::write_u32le(out,a.f64_ro_vals.len as u32);
++    binary::write_u32le(out,a.f64_ro_offs.len as u32);
 +    binary::write_u32le(out,count as u32);
 +    out.append(a.rodata);
-+    for v,i in a.f64_ro_vals {
-+        binary::write_u64le(out,v);
-+        binary::write_i64le(out,a.f64_ro_offs[i]);
-+    }
++    for off in a.f64_ro_offs { binary::write_i64le(out,off); }
 +    out.append(s.next);
 +    s.next.clear();
 +    s.next.append(out);
 +    binary::write_u64le(s.next,baseline_sum(s.next));
 +}
+diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
 --- a/src/aot/store_compile.goose
 +++ b/src/aot/store_compile.goose
-@@ -8,6 +8,7 @@
+@@ -8,6 +8,7 @@ import types.types;
  import aot.store_layout;
  import aot.store_inline;
  import aot.store_incremental;
@@ -316,7 +315,7 @@
  import aot.store_startup;
  import aot.store_outline;
  import decode.module;
-@@ -279,6 +280,9 @@
+@@ -279,6 +280,9 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
              a.splitting = startup.functions.len > 0;
          }
      }
@@ -326,7 +325,7 @@
      var metadata: u8[>..] = [];
      if !store_supported(m) { return false; }
      if adjacent {
-@@ -325,9 +329,14 @@
+@@ -325,9 +329,14 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
      var defs: i64[>..] = [];
      var hosts: i64[>..] = [];
      var exports: i64[>..] = [];
@@ -343,7 +342,7 @@
      var pgo = Pgo {};
      if inlines.len != 0 {
          a.leaves.resize(m.imported_funcs,X64Leaf {});
-@@ -405,8 +414,12 @@
+@@ -405,8 +414,12 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
          vs_prepare_fast_abi(a, m, fast_lbls, false, false, 3);
          for fi in 0..fast_lbls.len {
              if fi < separate.len && !separate[fi] { fast_lbls[fi] = -1; }
@@ -356,7 +355,7 @@
      defs.resize(m.functions.len,-1);
      for pos in m.functions.len {
          let i = if order.len == 0 { pos } else { order[pos] as i64 };
-@@ -450,11 +463,16 @@
+@@ -450,11 +463,16 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
          // also identifies the owner of a return PC inside the body.
          let save = a.code.len;
          if !separate[idx] {
@@ -375,7 +374,7 @@
              let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
              let local_labels = a.labels.len;
              if pool.index.len != 0 && pool.index[i] >= 0 {
-@@ -469,6 +487,10 @@
+@@ -469,6 +487,10 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
                                                 base.fixes,base.maps,region,error) { return false; }
              }
              if session.enabled { session_save(session,a,base); }
@@ -386,7 +385,7 @@
          }
          a.store_finish = -1;
          a.store_prefix = 0;
-@@ -488,6 +510,7 @@
+@@ -488,6 +510,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
          if a.splitting && profile.debug_info { startup_debug(a,layout,debug,m.imported_funcs); }
      }
      emit_outline_pool(a,pool);
@@ -394,9 +393,10 @@
      let fm_s64 = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
      if all_cold_stubs.memcpy_used {
          vs_emit_fast_memcpy_helper(a, all_cold_stubs.memcpy_lbl, traps.bounds, fm_s64);
+diff --git a/src/aot/store_incremental.goose b/src/aot/store_incremental.goose
 --- a/src/aot/store_incremental.goose
 +++ b/src/aot/store_incremental.goose
-@@ -37,6 +37,14 @@
+@@ -37,6 +37,14 @@ root struct StoreSession {
      staged_at: i64 = 0,
      from_workers: i64 = 0,
  
@@ -411,9 +411,10 @@
  }
  
  fn session_begin(s: StoreSession&, a: X64Asm&, m: const wdec::Module&, dispatch: i64[>..]&) {
+diff --git a/src/aot/x64_asm.goose b/src/aot/x64_asm.goose
 --- a/src/aot/x64_asm.goose
 +++ b/src/aot/x64_asm.goose
-@@ -232,6 +232,8 @@
+@@ -293,6 +293,8 @@ root struct X64Asm {
      optimize_store: bool = true,
      compact_store: bool = false,
      debug_info: bool = false,
@@ -422,8 +423,8 @@
      baseline: bool = false,
      frame_push: i64 = -1,
      frame_end: i64 = 0,
-@@ -1698,7 +1700,26 @@
-     a.code.push(imm);
+@@ -2166,7 +2168,26 @@ fn x64_pinsrd_mem(a: X64Asm&, dst: u8, base: u8, disp: i32, lane: u8) {
+     a.code.push(lane);
  }
  
 +// Find an equal constant that is already in the pool. The pool only holds
@@ -448,42 +449,34 @@
 +    if shared >= 0 { return shared; }
      while (a.rodata.len & 3) != 0 { a.rodata.push(0); }
      let off = a.rodata.len;
-     binary::write_u32le(a.rodata, val);
-@@ -1771,6 +1792,8 @@
- }
- 
- fn x64_add_v128_rodata(a: X64Asm&, lo: u64, hi: u64) -> i64 {
+     { let _u: u32 = val; a.rodata.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
+@@ -2249,6 +2270,8 @@ fn x64_add_v128_rodata(a: X64Asm&, lo: u64, hi: u64) -> i64 {
+     for off in a.vec_ro_offs {
+         if binary::u64le(a.rodata, off) == lo && binary::u64le(a.rodata, off+8) == hi { return off; }
+     }
 +    let shared = x64_shared_rodata(a,[lo as! u32,(lo>>32) as! u32,hi as! u32,(hi>>32) as! u32],16);
 +    if shared >= 0 { return shared; }
      while (a.rodata.len & 15) != 0 { a.rodata.push(0); }
      let off = a.rodata.len;
-     binary::write_u64le(a.rodata, lo);
-@@ -1783,6 +1806,8 @@
-     for i in 0..n {
-         if a.f64_ro_vals[i] == val { return a.f64_ro_offs[i]; }
+     { let _u: u64 = lo; a.rodata.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8, (_u >> 32) as! u8, (_u >> 40) as! u8, (_u >> 48) as! u8, (_u >> 56) as! u8]); }
+@@ -2261,6 +2284,8 @@ fn x64_add_u64_rodata(a: X64Asm&, val: u64) -> i64 {
+     for off in a.f64_ro_offs {
+         if binary::u64le(a.rodata, off) == val { return off; }
      }
 +    let shared = x64_shared_rodata(a,[val as! u32,(val>>32) as! u32],8);
 +    if shared >= 0 { return shared; }
      while (a.rodata.len & 7) != 0 { a.rodata.push(0); }
      let off = a.rodata.len;
-     binary::write_u64le(a.rodata, val);
+     { let _u: u64 = val; a.rodata.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8, (_u >> 32) as! u8, (_u >> 40) as! u8, (_u >> 48) as! u8, (_u >> 56) as! u8]); }
+diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
 --- a/src/aot/x64_codegen.goose
 +++ b/src/aot/x64_codegen.goose
-@@ -3330,7 +3330,7 @@
-             var vs = X64VState {};
-             if a.small || a.baseline { vs.inline_budget = 0; }
-             let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
--                first_memory.limits.min << first_memory.page_size_log2
-+                (if a.memory_floor != 0 { a.memory_floor } else { first_memory.limits.min }) << first_memory.page_size_log2
-             } else { 0 };
-             let cs_traps = cold_stubs;
-             var allow_ct = false;
-@@ -3371,7 +3371,7 @@
-         var vs = X64VState {};
-         if a.small || a.baseline { vs.inline_budget = 0; }
-         let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
--            first_memory.limits.min << first_memory.page_size_log2
-+            (if a.memory_floor != 0 { a.memory_floor } else { first_memory.limits.min }) << first_memory.page_size_log2
-         } else { 0 };
-         let cs_traps2 = cold_stubs;
-         var allow_ct2 = false;
+@@ -3485,7 +3485,7 @@ fn x64_init_registers(a: X64Asm&, vs: X64VState&, sc: VsInitScratch&, m: const w
+     let total_locs = offs.len - 1;
+     if a.small || a.baseline { vs.inline_budget = 0; }
+     let min_mem0: u64 = if m.memories.len > 0 && !first_memory.shared {
+-        first_memory.limits.min << first_memory.page_size_log2
++        (if a.memory_floor != 0 { a.memory_floor } else { first_memory.limits.min }) << first_memory.page_size_log2
+     } else { 0 };
+     let cs_traps = cold_stubs;
+     var allow_ct = false;

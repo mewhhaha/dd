@@ -25,22 +25,25 @@ def extract(name, dest, *paths, strip=0):
     subprocess.run(["tar", "-xf", "-", f"--strip-components={strip}", "-C", dest], input=data, check=True)
 
 
-def adapt_linux_to_wtime(dest):
-    # wtime now packs local slots. Ask the register allocator for each displacement.
-    fast = dest / "support/fast_x64.goose"
-    fast.write_text(fast.read_text().replace("vs_local_disp(offsets,", "vs_ldisp(vs, offsets,"))
-    # The host passes raw memory 0 addresses. Since v2026.6-16 goosew can
-    # otherwise put data stacks in other memories.
-    for name in ("artifact_guest.py", "native_build.py"):
-        path = dest / "integration" / name
-        code = path.read_text()
-        if "--wasm-fixed-regions" not in code:
-            if code.count('"--wasm-memory64",') != 1:
-                raise ValueError(f"Review the goosew flags in {name}")
-            path.write_text(code.replace('"--wasm-memory64",', '"--wasm-memory64", "--wasm-fixed-regions",'))
+def sqlite_provider(work):
+    # Building this revision needs one more goosew flag. The host passes raw
+    # memory 0 addresses, and since v2026.6-16 goosew can otherwise put data
+    # stacks in other memories. The build reads a commit, so make one.
+    repo = work / "sqlite-provider"
+    extract("sqlite", repo)
+    path = repo / "scripts/dd_link.py"
+    code = path.read_text()
+    if code.count('"--wasm-memory64",') != 1:
+        raise ValueError("Review the goosew flags in dd_link.py")
+    path.write_text(code.replace('"--wasm-memory64",', '"--wasm-memory64","--wasm-fixed-regions",'))
+    git = ["git", "-C", repo, "-c", "user.name=dd", "-c", "user.email=dd@localhost", "-c", "commit.gpgsign=false"]
+    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "add", "-Af"], check=True)
+    subprocess.run([*git, "commit", "-qm", "Adapt to goosew"], check=True)
+    return repo
 
 
-def current(goosew, source, work, sqlite):
+def current(goosew, source, work):
     import dd
     import full_dd
     import sql_registration
@@ -50,7 +53,7 @@ def current(goosew, source, work, sqlite):
     reference = full_dd.sources(work)
     if (reference / "sqlite/host.goose").read_bytes() != (source / "sqlite/host.goose").read_bytes():
         raise ValueError("Review the SQLite ABI before updating the provider")
-    elf = sql_registration.build(work, sqlite, reference, revision=PROVIDERS["sqlite"])
+    elf = sql_registration.build(work, sqlite_provider(work), reference, revision="HEAD")
     tree = work / "current"
     # Dereference the build's symlinks before the providers write to the copy.
     shutil.copytree(source, tree)
@@ -101,14 +104,13 @@ def main():
         (stage / "build").mkdir()
         sys.path.insert(0, str(stage / "integration"))
         if tools:
-            adapt_linux_to_wtime(stage)
             wtime, bootstrap = tools
             worker(stage, goosew, source, wtime, bootstrap)
             return
         os.environ["GOOSE_OPT"] = "-O2"
         sqlite, codecs, https = map(checkout, ("sqlite", "codecs", "https"))
         with tempfile.TemporaryDirectory(dir=stage) as work:
-            current(goosew, Path(source), Path(work), sqlite)
+            current(goosew, Path(source), Path(work))
         print("Running the separate pinned DD deployment fixture", flush=True)
         subprocess.run([sys.executable, "-uB", "integration/full_dd_native.py", sqlite, codecs,
                         "--https", https, "--persist", "--deployment"], cwd=stage, check=True)

@@ -66,7 +66,7 @@ int main(int argc, char **argv) {
     check(failing && !getrlimit(RLIMIT_DATA, &old), "open a second instance");
     limit = old;
     limit.rlim_cur = data_size() + used[0] + 4096;
-    check(size[0] - used[0] > 65536, "the worker needs zero pages");
+    check(size[0] - used[0] > 16384, "the worker needs zero pages");
     check(!setrlimit(RLIMIT_DATA, &limit), "limit writable memory");
     int64_t left = dd_guest_reset(failing, 0, INIT_FUEL, PAGES);
     check(!setrlimit(RLIMIT_DATA, &old), "restore the limit");

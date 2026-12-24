@@ -61,7 +61,7 @@ export fn dd_image_watch(id: i64, serial: i64) -> i64 {
 fn dd_image_recipient(id: i64, serial: i64) -> i64 {
     let slot = dd_image_slot(id);
     if slot == 0 || buffer_get(gl_runtime()+8) == 0 ||
-       buffer_get(gl_runtime()+32) != (id-1)%GL_WORKERS+1 ||
+       buffer_get(gl_runtime()+24) != (id-1)%GL_WORKERS+1 ||
        serial < 2 || buffer_get(dd_watch_word(slot)) != 0-serial { return 0; }
     return slot;
 }
