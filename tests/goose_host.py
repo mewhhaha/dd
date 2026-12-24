@@ -29,6 +29,15 @@ def adapt_linux_to_wtime(dest):
     # wtime now packs local slots. Ask the register allocator for each displacement.
     fast = dest / "support/fast_x64.goose"
     fast.write_text(fast.read_text().replace("vs_local_disp(offsets,", "vs_ldisp(vs, offsets,"))
+    # The host passes raw memory 0 addresses. Since v2026.6-16 goosew can
+    # otherwise put data stacks in other memories.
+    for name in ("artifact_guest.py", "native_build.py"):
+        path = dest / "integration" / name
+        code = path.read_text()
+        if "--wasm-fixed-regions" not in code:
+            if code.count('"--wasm-memory64",') != 1:
+                raise ValueError(f"Review the goosew flags in {name}")
+            path.write_text(code.replace('"--wasm-memory64",', '"--wasm-memory64", "--wasm-fixed-regions",'))
 
 
 def current(goosew, source, work, sqlite):
