@@ -127,6 +127,8 @@ prepare_wtime() {
   git apply --directory="out/wtime-$rev" src/wtime/store-optimization.patch
   git apply --directory="out/wtime-$rev" src/wtime/baseline-reuse.patch
   git apply --directory="out/wtime-$rev" src/wtime/validation-reuse.patch
+  # Record operand widths when linking dd-guest.so. Remove with wtime v0.18.53.
+  git apply --directory="out/wtime-$rev" src/wtime/linker-widths.patch
 }
 
 prepare_scriptw() {
