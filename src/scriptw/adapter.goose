@@ -90,19 +90,6 @@ fn dd_exports(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&, ty_f
         wm_set_func_body(wm, init, 0, 2, 0, bi[..]);
     }
     emit_web_exports(wm, rt, m, fetch, get_result, fallback_ptr);
-
-    // Describe the immutable ranges once per fresh instance. A zero
-    // terminates the list. Each other result packs the length and offset.
-    var tables: u8[>..] = [];
-    for i in wm.lookup_tables.len {
-        let span = wm.lookup_tables[i];
-        w_local_get(tables, 0); w_i32_const(tables, i); w_i32_eq(tables);
-        w_if(tables, WT_VOID);
-            w_i64_const(tables, (span.len << 32) | span.offset); w_return(tables);
-        w_end(tables);
-    }
-    w_i64_const(tables, 0);
-    embed_export(wm, "dd_lookup_table", ty_result, 0, 0, tables[..]);
     emit_dd_state(wm, rt);
 }
 

@@ -315,7 +315,16 @@ diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
  import aot.store_startup;
  import aot.store_outline;
  import decode.module;
-@@ -279,6 +280,9 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
+@@ -239,6 +240,8 @@ fn store_init(a: X64Asm&, m: const wdec::Module&, labels: const i64[:], trap: i6
+     return true;
+ }
+ 
++let PASSIVE_RODATA: i64 = 1<<40;
++
+ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile, elf: u8[>..]&, component: bool,
+               order: const u32[:], inlines: const CrossModuleInline[:], error: u8[>..]&,
+                           placement: StorePlacement = StorePlacement {}) -> bool {
+@@ -279,6 +282,9 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
              a.splitting = startup.functions.len > 0;
          }
      }
@@ -325,7 +334,22 @@ diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
      var metadata: u8[>..] = [];
      if !store_supported(m) { return false; }
      if adjacent {
-@@ -325,9 +329,14 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
+@@ -292,6 +298,14 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
+     let n = if adjacent { metadata.len } else { a.rodata.len };
+     var segments: i64[>..] = [];
+     if !store_segments(a,m,segments,plan) { return false; }
++    // Passive segments also differ. Only bodies outside the baseline read
++    // them, through offsets that are final once the constants are known.
++    var passive: u8[>..] = [];
++    if session.seeded {
++        passive.append(a.rodata);
++        a.rodata.clear();
++        for i in segments.len { if segments[i] >= 0 { segments[i] += PASSIVE_RODATA; } }
++    }
+     let first = x64_new_label(a);
+     let end = x64_new_label(a);
+     let init = x64_new_label(a);
+@@ -325,9 +339,14 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
      var defs: i64[>..] = [];
      var hosts: i64[>..] = [];
      var exports: i64[>..] = [];
@@ -342,7 +366,7 @@ diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
      var pgo = Pgo {};
      if inlines.len != 0 {
          a.leaves.resize(m.imported_funcs,X64Leaf {});
-@@ -405,8 +414,12 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
+@@ -405,8 +424,12 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
          vs_prepare_fast_abi(a, m, fast_lbls, false, false, 3);
          for fi in 0..fast_lbls.len {
              if fi < separate.len && !separate[fi] { fast_lbls[fi] = -1; }
@@ -355,7 +379,7 @@ diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
      defs.resize(m.functions.len,-1);
      for pos in m.functions.len {
          let i = if order.len == 0 { pos } else { order[pos] as i64 };
-@@ -450,11 +463,16 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
+@@ -450,11 +473,16 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
          // also identifies the owner of a return PC inside the body.
          let save = a.code.len;
          if !separate[idx] {
@@ -374,7 +398,7 @@ diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
              let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
              let local_labels = a.labels.len;
              if pool.index.len != 0 && pool.index[i] >= 0 {
-@@ -469,6 +487,10 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
+@@ -469,6 +497,10 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
                                                 base.fixes,base.maps,region,error) { return false; }
              }
              if session.enabled { session_save(session,a,base); }
@@ -385,7 +409,7 @@ diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
          }
          a.store_finish = -1;
          a.store_prefix = 0;
-@@ -488,6 +510,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
+@@ -488,6 +520,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
          if a.splitting && profile.debug_info { startup_debug(a,layout,debug,m.imported_funcs); }
      }
      emit_outline_pool(a,pool);
@@ -393,6 +417,22 @@ diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
      let fm_s64 = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
      if all_cold_stubs.memcpy_used {
          vs_emit_fast_memcpy_helper(a, all_cold_stubs.memcpy_lbl, traps.bounds, fm_s64);
+@@ -572,6 +605,15 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
+     if plan.exceptions { flags = flags|2; }
+     if plan.threads { flags = flags|4; }
+     if plan.continuations { flags = flags|16; }
++    if passive.len > 0 {
++        while a.rodata.len%16 != 0 { a.rodata.push(0); }
++        let base = a.rodata.len;
++        for i in a.fixups.len {
++            if a.fixups[i].kind == 2 && a.fixups[i].label >= PASSIVE_RODATA { a.fixups[i].label += base-PASSIVE_RODATA; }
++        }
++        a.rodata.append(passive);
++        while a.rodata.len%16 != 0 { a.rodata.push(0); }
++    }
+     let offset = if adjacent { a.rodata.len } else { 0 };
+     if adjacent { a.rodata.append(metadata); }
+     let getter,tables = store_getter(a,plan.ctx_bytes,flags,first,end,init,offset,n,defs,hosts,exports);
 diff --git a/src/aot/store_incremental.goose b/src/aot/store_incremental.goose
 --- a/src/aot/store_incremental.goose
 +++ b/src/aot/store_incremental.goose
