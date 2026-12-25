@@ -423,7 +423,18 @@ diff --git a/src/aot/x64_asm.goose b/src/aot/x64_asm.goose
      baseline: bool = false,
      frame_push: i64 = -1,
      frame_end: i64 = 0,
-@@ -2185,7 +2187,26 @@ fn x64_pinsrd_mem(a: X64Asm&, dst: u8, base: u8, disp: i32, lane: u8) {
+@@ -353,8 +355,9 @@ fn x64_bind(a: X64Asm&, lbl: i64) {
+ 
+ // A function starts on a 32-byte boundary. One that fits in 32 bytes then never
+ // spreads over two cache lines, which costs up to a third of its time.
++// A body in a shared baseline moves by any distance, so padding would differ.
+ fn x64_align_entry(a: X64Asm&) {
+-    if !a.baseline { x64_align(a, 32); }
++    if !a.baseline && !a.share_constants { x64_align(a, 32); }
+ }
+ fn x64_align16(a: X64Asm&) { x64_align(a, 16); }
+ // Pad with canonical multi-byte NOPs so that the next instruction starts at a
+@@ -2192,7 +2195,26 @@ fn x64_pinsrd_mem(a: X64Asm&, dst: u8, base: u8, disp: i32, lane: u8) {
      a.code.push(lane);
  }
  
@@ -450,7 +461,7 @@ diff --git a/src/aot/x64_asm.goose b/src/aot/x64_asm.goose
      while (a.rodata.len & 3) != 0 { a.rodata.push(0); }
      let off = a.rodata.len;
      { let _u: u32 = val; a.rodata.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8]); }
-@@ -2268,6 +2289,8 @@ fn x64_add_v128_rodata(a: X64Asm&, lo: u64, hi: u64) -> i64 {
+@@ -2275,6 +2297,8 @@ fn x64_add_v128_rodata(a: X64Asm&, lo: u64, hi: u64) -> i64 {
      for off in a.vec_ro_offs {
          if binary::u64le(a.rodata, off) == lo && binary::u64le(a.rodata, off+8) == hi { return off; }
      }
@@ -459,7 +470,7 @@ diff --git a/src/aot/x64_asm.goose b/src/aot/x64_asm.goose
      while (a.rodata.len & 15) != 0 { a.rodata.push(0); }
      let off = a.rodata.len;
      { let _u: u64 = lo; a.rodata.append([_u as! u8, (_u >> 8) as! u8, (_u >> 16) as! u8, (_u >> 24) as! u8, (_u >> 32) as! u8, (_u >> 40) as! u8, (_u >> 48) as! u8, (_u >> 56) as! u8]); }
-@@ -2280,6 +2303,8 @@ fn x64_add_u64_rodata(a: X64Asm&, val: u64) -> i64 {
+@@ -2287,6 +2311,8 @@ fn x64_add_u64_rodata(a: X64Asm&, val: u64) -> i64 {
      for off in a.f64_ro_offs {
          if binary::u64le(a.rodata, off) == val { return off; }
      }

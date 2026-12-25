@@ -12,7 +12,7 @@ WTIME_BACKEND=x64
 if [[ "$ARCH" == arm64 || "$ARCH" == aarch64 ]]; then WTIME_BACKEND=aarch64; fi
 
 GOOSE_VERSION="v2026.6-25"
-WTIME_VERSION="v0.18.52"
+WTIME_VERSION="v0.18.53"
 
 fetch_verified() {
   local url="$1" dest="$2" sha256="$3"
@@ -84,15 +84,15 @@ resolve_wtime_aot() {
   case "$OS/$ARCH" in
     Linux/x86_64)
       asset="wtime-aot-${WTIME_VERSION}-x86_64-unknown-linux-gnu.tar.gz"
-      sha="6c2a5669b9160bdf1ce2d47b8738cf2a0e42525a3524289a272e729ba62fcd28"
+      sha="843e96faff1f481a9513af1bda4ea819085a739702e15426442db4d7b966ae02"
       ;;
     Linux/aarch64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-unknown-linux-gnu.tar.gz"
-      sha="06b29c2896be24942432ea159b652443cfd1c1ae6a11be5f896289de9198c170"
+      sha="e6272ae8f21bcf108de56d47c62c9c695a6649662de74a40e890045236d3b048"
       ;;
     Darwin/arm64)
       asset="wtime-aot-${WTIME_VERSION}-aarch64-apple-darwin.tar.gz"
-      sha="7227fb3e1c4777cef00d1b771c3d269af89c5e15f0cc204a0cf6bea4e9866228"
+      sha="cd71c7a6bdb64ec09d931474748af539f2cc02105e2eee385e54647e70e44beb"
       ;;
     *)
       if command -v wtime-aot >/dev/null 2>&1; then
@@ -115,11 +115,11 @@ resolve_wtime_aot() {
 prepare_wtime() {
   # Bootstrap the Goose AOT compiler from the same commit as the embedded Wasm runtime.
   if [[ -n "$WTIME_SRC" ]]; then return; fi
-  local rev=0790fcd48744f19351fd28f1293884c43b12aed1
+  local rev=8a77eb8a04edd7ce33e3fd877a0ba1c3fc9b2710
   local archive="$ROOT/toolchain/wtime-$rev.tar.gz"
   WTIME_SRC="$ROOT/out/wtime-$rev"
   fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
-    b9122dd4ae5a3b480c396f9f20739b9c1c82c6fc56cd47b2c49d5b4cb05a2501
+    daf5b8d0bec05150f26ffcf3e53713a5d496b3e318a7b966f85aab2f67d8d95b
   # A local patch can add files, so unpack over nothing.
   rm -rf "$WTIME_SRC/src"
   mkdir -p "$WTIME_SRC"
@@ -127,8 +127,6 @@ prepare_wtime() {
   git apply --directory="out/wtime-$rev" src/wtime/store-optimization.patch
   git apply --directory="out/wtime-$rev" src/wtime/baseline-reuse.patch
   git apply --directory="out/wtime-$rev" src/wtime/validation-reuse.patch
-  # Record operand widths when linking dd-guest.so. Remove with wtime v0.18.53.
-  git apply --directory="out/wtime-$rev" src/wtime/linker-widths.patch
 }
 
 prepare_scriptw() {
