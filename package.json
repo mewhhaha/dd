@@ -22,6 +22,6 @@
   "devDependencies": {
     "ajv": "8.20.0",
     "eslint": "^10.17.0",
-    "globals": "^17.15.0"
+    "globals": "^17.15.1"
   }
 }
