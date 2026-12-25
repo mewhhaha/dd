@@ -6,7 +6,7 @@
 +import adapter;
  import ast;
  import generator;
-@@ -1568,5 +1569,7 @@
+@@ -1574,5 +1575,7 @@
  // the key vector match the ordinary JSON key snapshot. The second word
  // points at prequoted key tokens when all names are safe for that path.
 -fn cg_record_shapes(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&) {
@@ -15,7 +15,7 @@
 +fn cg_record_shapes(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&, funcs: const i64[:]) {
      if ir.record_keys.len == 0 { return; }
      rt.record_shapes.resize(ir.record_keys.len, 0);
-@@ -1577,5 +1580,6 @@
+@@ -1583,5 +1586,6 @@
      var buckets: i64[>..] = [];
      buckets.resize(size, -1);
 -    for pos in ir.ops.len {
@@ -23,7 +23,7 @@
 +        let pos = ir.funcs[fid].ops_start + step;
          let op = ir.ops[pos];
          if (op.code != IR_NEW_OBJ && op.code != IR_RECORD_PAIR && op.code != IR_RECORD_CHILD && op.code != IR_PROJECT_OBJ) || op.c == 0 { continue; }
-@@ -1593,6 +1597,6 @@
+@@ -1599,6 +1603,6 @@
              hash = (hash + 1) & (size - 1);
          }
 +        if buckets[hash] < 0 { buckets[hash] = pos; }
@@ -31,14 +31,31 @@
 -        buckets[hash] = pos;
          // Long, escaped and possible array-index keys use the generic
          // serializer. A nonzero token pointer also certifies that a
-@@ -1644,5 +1648,5 @@
+@@ -1651,13 +1655,9 @@
              }
          }
 -    }
 +    } }
  }
-
-@@ -4335,5 +4339,6 @@
+ 
+ // Start every constructor with room for the names it assigns.
+ fn cg_shape_roots(wm: WasmModule&, rt: RtPlan&, ir: const IrModule&) {
+-    let first = rt.js_table_slots[0];
+-    for fid in ir.funcs.len { if rt.js_table_slots[fid] != first + fid { return; } }
+-    rt.shape_root_slot = first;
+-    rt.shape_root_count = ir.funcs.len;
+     for fid in ir.funcs.len {
+         let f = ir.funcs[fid];
+@@ -1675,5 +1675,7 @@
+         if !uses_this || names.len == 0 { continue; }
+         var hint: u8[1] = [names.len as! u8];
+-        wm_add_data(wm, rt.shape_roots + fid * SHAPE_ROOT_BYTES - 4, hint[..]);
++        let index = rt.js_table_slots[fid] - rt.shape_root_slot;
++        if index >= rt.shape_root_count { continue; }
++        wm_add_data(wm, rt.shape_roots + index * SHAPE_ROOT_BYTES - 4, hint[..]);
+     }
+ }
+@@ -4412,5 +4414,6 @@
          if rt.gc_roots == 0 {
              rt.gc_roots = rt_align8(rt.data_end);
 -            rt.data_end = rt.gc_roots + ir.gc_root_count * 4;
@@ -46,28 +63,29 @@
 +            rt.data_end = rt.gc_roots + count * 4;
          }
          // Retain every allocation that could be held by a suspended
-@@ -7580,5 +7585,5 @@
+@@ -7757,5 +7760,5 @@
              ir_block_try.push(try_catch_stack.len);
              if rt.g_intrinsic_dirty >= 0 && op.a < rt.const_lit_globals.len {
 -                let g = rt.const_lit_globals[op.a];
 +                let g = cg_const_lit(wm, rt, op.a);
                  w_global_get(b, rt.g_intrinsic_dirty); w_i32_eqz(b);
                  w_global_get(b, g); w_i64_const(b, 0); w_i64_ne(b); w_i32_and(b);
-@@ -7592,5 +7597,5 @@
+@@ -7769,5 +7772,5 @@
              if ir_block_try.len > 0 { ir_block_try.pop(); }
              if rt.g_intrinsic_dirty >= 0 && op.a < rt.const_lit_globals.len {
 -                let g = rt.const_lit_globals[op.a];
 +                let g = cg_const_lit(wm, rt, op.a);
                  w_local_tee(b, T0);
                  w_global_get(b, rt.g_intrinsic_dirty); w_i32_eqz(b);
-@@ -8838,12 +8843,74 @@
-
+@@ -9040,12 +9043,75 @@
+ 
  fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool, can_block: bool, embedded: bool, chunk_dir: const u8[:]) {
 +    var base = if m.source_start > 0 { PROGRAM_DATA } else { 0 };
 +    while !codegen_layout(m, ir, out, test_host, can_block, embedded, chunk_dir, base) { base += PROGRAM_DATA; }
 +}
 +
-+const PROGRAM_DATA: i64 = 1 << 21;
++// The runtime's own data takes about 470 KB with every built-in.
++const PROGRAM_DATA: i64 = 3 << 18;
 +
 +fn cg_swap_data(rt: RtPlan&) {
 +    if rt.program_base == 0 { return; }
@@ -129,28 +147,28 @@
 -        return;
 +        return true;
      }
-
+ 
      var wm = WasmModule {};
      var rt = RtPlan {};
 +    rt.program_base = program_base;
 +    rt.other_end = program_base;
      rt.empty_constructors = ir.empty_constructors;
-
-@@ -8918,4 +8985,6 @@
+ 
+@@ -9121,4 +9187,6 @@
      }
-
+ 
 +    rt.g_dd_context = wm_add_global_i64(wm, true, JS_UNDEF);
 +    dd_imports(wm, rt);
      // 3. Register JS exception tag.
      rt.tag_js_exn = wm_add_tag(wm, rt.ty_exn_tag);
-@@ -8984,5 +9053,5 @@
+@@ -9189,5 +9257,5 @@
      rt.g_intrinsic_dirty = wm_add_global_i32(wm, true, 1);
      if ir.has_silent_try { rt.g_catch_silent = wm_add_global_i32(wm, true, 0); }
 -    if ir.has_sb { rt.g_sb_busy = wm_add_global_i32(wm, true, 0); }
 +    if program_base > 0 || ir.has_sb { rt.g_sb_busy = wm_add_global_i32(wm, true, 0); }
      rt.g_realm_inited = wm_add_global_i32(wm, true, 0);
      rt.g_gc_requested = wm_add_global_i32(wm, true, 0);
-@@ -9120,5 +9189,6 @@
+@@ -9326,5 +9394,6 @@
      rt.g_try_exn = wm_add_global_i64(wm, true, JS_UNDEF);
      for _ in ir.const_lit_count {
 -        rt.const_lit_globals.push(wm_add_global_i64(wm, true, 0));
@@ -158,21 +176,29 @@
 +        rt.const_lit_globals.push(if program_base > 0 { -1 } else { wm_add_global_i64(wm, true, 0) });
      }
      rt.can_block = can_block;
-@@ -9248,5 +9318,5 @@
+@@ -9458,6 +9527,5 @@
+         rt.shape_state = rt_align8(rt.data_end);
+         rt.shape_arena = rt.shape_state + SHAPE_STATE_BYTES;
+-        rt.shape_roots = rt.shape_arena + SHAPE_ARENA_BYTES + 8;
+-        rt.data_end = rt.shape_roots + ir.funcs.len * SHAPE_ROOT_BYTES;
++        rt.data_end = rt.shape_arena + SHAPE_ARENA_BYTES;
+         rt.fn_new_shaped = wm_reserve_func(wm, ty_i32_i32_i64);
+         rt.fn_shape_append = wm_reserve_func(wm, wm_add_type(wm, p_i32_i64_i64_i32[..3], p_i32[..]));
+@@ -9472,5 +9540,5 @@
      rt.fn_prop_bucket = wm_reserve_func(wm, rt.ty_i32_i64_i32);
      rt.fn_prop_find_own = wm_reserve_func(wm, rt.ty_i32_i64_i32);
 -    if (ir.needs & NEED_PRIVATE_DEF) != 0 { rt.fn_define_private = wm_reserve_func(wm, rt.ty_i64_i64_i64_i32_i64); }
 +    if program_base > 0 || (ir.needs & NEED_PRIVATE_DEF) != 0 { rt.fn_define_private = wm_reserve_func(wm, rt.ty_i64_i64_i64_i32_i64); }
      rt.fn_prop_append = wm_reserve_func(wm, rt.ty_i32_i64_i64_i32_i64);
      rt.fn_prop_def_raw = wm_reserve_func(wm, rt.ty_i32_i64_i64_i32_i64);
-@@ -9339,5 +9409,5 @@
+@@ -9570,5 +9638,5 @@
          rt.data_end = rt.null_proto_obj + 32;
      }
 -    if ir.has_sb {
 +    if program_base > 0 || ir.has_sb {
          rt.str_scratch = rt_align8(rt.data_end);
          rt.data_end = rt.str_scratch + STR_SCRATCH_BYTES;
-@@ -9532,4 +9602,11 @@
+@@ -9763,4 +9831,11 @@
      widths.resize(CAPTURE_LIMIT + 1, 0);
      var calls: i64[5] = [0, 0, 0, 0, 0];
 +    var order: i64[>..] = [];
@@ -184,7 +210,7 @@
 +    var shared_widths: i64[>..] = [];
      for op in ir.ops {
          if rt.g_script_scope < 0 && op.code == IR_GLOBAL_GET {
-@@ -9616,27 +9693,25 @@
+@@ -9847,27 +9922,25 @@
          }
      }
 +    if split {
@@ -227,14 +253,14 @@
 +    cg_global_readers(wm, rt, m, ty_void_i64, split);
      if rt.fn_checked_push >= 0 || rt.fn_batch_append >= 0 {
          rt.g_push_offset = wm_add_global_i32(wm, true, 0);
-@@ -9646,27 +9721,47 @@
+@@ -9877,28 +9950,55 @@
      for argc in 5 {
          var adapter: i64 = -1;
 -        if calls[argc] >= 3 || (argc <= 2 && calls[argc] >= 1) || (argc == 1 && (ir.projections.len > 0 || rt.fn_encode_buffer >= 0)) { adapter = cg_call_adapter(wm, rt, m, argc, 0); }
 +        if split || calls[argc] >= 3 || (argc <= 2 && calls[argc] >= 1) || (argc == 1 && (ir.projections.len > 0 || rt.fn_encode_buffer >= 0)) { adapter = cg_call_adapter(wm, rt, m, argc, 0); }
          rt.call_adapters.push(adapter);
      }
-
+ 
 -    for fid in ir.funcs.len {
 -        let fidx = wm_reserve_func(wm, rt.ty_js_fn);
 -        let slot = wm_add_table_func(wm, fidx);
@@ -264,10 +290,18 @@
 +    } else {
 +        for fid in ir.funcs.len { cg_reserve_js(wm, rt, ir, fid, direct[fid], ty_fast[..]); }
      }
-
+-    if rt.fn_new_shaped >= 0 { cg_shape_roots(wm, rt, ir); }
+ 
      var chunk_sources: WasmDataSeg[>..] = [];
 -    cg_function_sources(wm, rt, m, ir, chunk_sources);
 +    cg_swap_data(rt);
++    if rt.fn_new_shaped >= 0 {
++        // One root per table slot, counted from the top level's.
++        rt.shape_root_slot = rt.js_table_slots[0];
++        rt.shape_root_count = if split { (ir.funcs.len + 1023) & (-1024) } else { ir.funcs.len };
++        rt.shape_roots = rt_align8(rt.data_end) + 8;
++        rt.data_end = rt.shape_roots + rt.shape_root_count * SHAPE_ROOT_BYTES;
++    }
 +    // Reserve one contiguous 16-byte-aligned IC table for cached property reads.
 +    var ic_cap: i64 = 0;
 +    for fid in ir.funcs.len {
@@ -276,8 +310,9 @@
 +            let op = ir.ops[fn_ir.ops_start + i];
 +            if op.code == IR_PROP_GET && op.b >= 0 && op.c == 0 && op.a < PRIVATE_KEY && op.a != ATOM_LENGTH {
 +                let key = model_atom_bytes(m, op.a);
-+                if key.len > 0 && (key[0] < '0' || key[0] > '9') { ic_cap += 1; }
++                if key.len > 0 && (key[0] < '0' || key[0] > '9') { ic_cap += 2; }
 +            }
++            if op.code == IR_PROP_SET && rt.fn_set_cached >= 0 && op.a < PRIVATE_KEY { ic_cap += 2; }
 +        }
 +    }
 +    if ic_cap > 0 {
@@ -289,9 +324,9 @@
 +    if split { rt.function_sources = rt_align8(rt.data_end); }
 +    else { cg_function_sources(wm, rt, m, ir, chunk_sources); }
 +    cg_swap_data(rt);
-
+ 
      // Generic entries can share frame bookkeeping. Keep the prologue
-@@ -9694,5 +9789,11 @@
+@@ -9926,5 +10026,11 @@
      emit_rt_to_num(wm, rt, m);
      // Materialize program string atoms before emitting the pre-seeded short string pool.
 -    for atom in ir.str_atoms { let _ = rt_static_str_atom(wm, rt, m, atom); }
@@ -304,9 +339,9 @@
 +    }
      emit_rt_str_alloc(wm, rt, m);
      emit_rt_num_to_str(wm, rt, m);
-@@ -9935,33 +10036,30 @@
+@@ -10169,34 +10275,31 @@
      if rt.fn_encode_buffer >= 0 { emit_encode_buffer(wm, rt, m); }
-
+ 
 -    cg_record_shapes(wm, rt, m, ir);
 -    // Reserve one contiguous 16-byte-aligned IC table for cached property reads.
 -    var ic_cap: i64 = 0;
@@ -316,14 +351,7 @@
 -            let op = ir.ops[fn_ir.ops_start + i];
 -            if op.code == IR_PROP_GET && op.b >= 0 && op.c == 0 && op.a < PRIVATE_KEY && op.a != ATOM_LENGTH {
 -                let key = model_atom_bytes(m, op.a);
--                if key.len > 0 && (key[0] < '0' || key[0] > '9') { ic_cap += 1; }
--            }
--        }
--    }
--    if ic_cap > 0 {
--        rt.ic_base = rt_align8(rt.data_end);
--        rt.ic_bytes = ic_cap * IC_ENTRY_SIZE;
--        rt.data_end = rt.ic_base + rt.ic_bytes;
+-                if key.len > 0 && (key[0] < '0' || key[0] > '9') { ic_cap += 2; }
 +    if split {
 +        cg_record_shapes(wm, rt, m, ir, order[..prelude]);
 +        for fid in order[..prelude] { cg_emit_js(wm, rt, m, ir, fid); }
@@ -332,14 +360,21 @@
 +        for width in widths.len {
 +            if width >= 2 && widths[width] >= 4 && rt.capture_helpers[width] < 0 {
 +                rt.capture_helpers[width] = cg_capture_helper(wm, rt, width);
-+            }
-+        }
+             }
+-            if op.code == IR_PROP_SET && rt.fn_set_cached >= 0 && op.a < PRIVATE_KEY { ic_cap += 2; }
+         }
 +        for fid in order[prelude..] { cg_reserve_js(wm, rt, ir, fid, direct[fid], ty_fast[..]); }
 +        cg_function_sources(wm, rt, m, ir, chunk_sources);
 +        cg_global_readers(wm, rt, m, ty_void_i64, false);
 +        for atom in ir.str_atoms { let _ = rt_static_str_atom(wm, rt, m, atom); }
      }
+-    if ic_cap > 0 {
+-        rt.ic_base = rt_align8(rt.data_end);
+-        rt.ic_bytes = ic_cap * IC_ENTRY_SIZE;
+-        rt.data_end = rt.ic_base + rt.ic_bytes;
+-    }
 +    cg_record_shapes(wm, rt, m, ir, order[..]);
++    if rt.fn_new_shaped >= 0 { cg_shape_roots(wm, rt, ir); }
 +
      // 8. Emit all compiled JavaScript functions (fast-entry + generic wrapper when eligible).
 -    for fid in ir.funcs.len {
@@ -352,7 +387,7 @@
 -        }
 -    }
 +    for fid in (if split { order[prelude..] } else { order[..] }) { cg_emit_js(wm, rt, m, ir, fid); }
-
+ 
 +    if program_base > 0 {
 +        cg_swap_data(rt);
 +        if rt.data_end > program_base { return false; }
@@ -361,12 +396,13 @@
 +    }
      // 9. Emit `_start` last (after all static string data segments are placed!).
      if embedded { emit_embedded(wm, rt, m, ir, ty_void_i64); }
-@@ -9972,13 +10070,16 @@
+@@ -10208,14 +10311,17 @@
      if loader >= 0 { load_error = TAG_STR | rt_static_str(wm, rt, m, "Module chunk was not loaded"); }
      cg_emit_start(wm, rt, m, ir, embedded);
 +    dd_exports(wm, rt, m, ir, ty_i32_i32_i64, ty_i32_i64);
      emit_gc(wm, rt);
-
+     emit_lazy_table(wm, rt);
+ 
 +    if program_base > 0 { seed_short_strings(wm, rt, m); }
      if ir.explain { cg_effect_symbols(rt, ir); }
      if loader >= 0 && !emit_chunks(wm, rt, ir, m, chunk_dir, chunk_sources[..], loader, load_error) {
@@ -378,12 +414,12 @@
      wm_emit(wm, out);
 +    return true;
  }
-
+ 
 --- a/early_errors.goose
 +++ b/early_errors.goose
 @@ -92,4 +92,23 @@
  }
-
+ 
 +// Calls, assignments and declarations by the name they refer to, each in
 +// source order. Speculative parsing only appends to the arenas and only
 +// removes what it appended, so entries stay valid once they are indexed.
@@ -417,15 +453,15 @@
      aliases: i64[>..] = [],
 --- a/ir.goose
 +++ b/ir.goose
-@@ -597,4 +597,5 @@
+@@ -603,4 +603,5 @@
      // Ordered list of static string atoms referenced in the IR (mapped to Wasm data offsets).
      str_atoms: i64[>..] = [],
 +    prelude_strs: i64 = 0, // leading str_atoms used by the host prelude
      atom_to_str_idx: i64[>..] = [],
  }
-@@ -608,4 +609,22 @@
+@@ -614,4 +615,22 @@
  }
-
+ 
 +// Function IDs in emission order, with the host prelude's functions first.
 +// Returns their count. Parsing numbers the prelude before the program. The
 +// top level (ID 0) mixes both, so it counts as part of the program.
@@ -478,7 +514,7 @@
      has_error: bool = false,
 +    speculative: bool = false, // diagnostics are discarded, only their kind matters
  }
-
+ 
 @@ -296,5 +300,5 @@
      var col: i64 = 1;
      let limit = min(pos, m.src.len);
@@ -506,7 +542,7 @@
  import model;
 @@ -266,5 +266,5 @@
  }
-
+ 
 -fn module_collect(m: Model&, a: Ast&, owner: i64, expr_start: i64, decl_start: i64) {
 +fn module_collect(m: Model&, a: Ast&, owner: i64, expr_start: i64, decl_start: i64, files: const WorkerManifest&) {
      let unit = a.units[owner];
@@ -525,7 +561,7 @@
      }
 @@ -381,5 +382,5 @@
  }
-
+ 
 -fn discover_modules(m: Model&, a: Ast&, source_name: const u8[:]) {
 +fn discover_modules(m: Model&, a: Ast&, source_name: const u8[:], files: const WorkerManifest&) {
      var needed = a.is_module || a.entry_unit > 0;
@@ -561,15 +597,15 @@
          if m.has_error {
 --- a/opt.goose
 +++ b/opt.goose
-@@ -21032,7 +21032,4 @@
+@@ -32357,7 +32357,4 @@
      // Always reserve index 0 for empty string if any strings are used.
      let _ = ir_intern_str_atom(ir, m, ATOM_EMPTY);
 -    for v in ir.const_table_vals {
 -        if v.code == IR_STR { let _ = ir_intern_str_atom(ir, m, v.a); }
 -    }
-
+ 
      var origins: i64[>..] = [];
-@@ -21043,5 +21040,9 @@
+@@ -32368,5 +32365,9 @@
      var records = false;
      ir.gc_root_count = 0;
 -    for f in ir.funcs {
@@ -580,7 +616,7 @@
 +        let f = ir.funcs[fid];
          var has_loop = false;
          if f.name_atom >= 0 { let _ = ir_intern_str_atom(ir, m, f.name_atom); }
-@@ -21090,4 +21091,7 @@
+@@ -32410,4 +32411,7 @@
          }
      }
 +    for v in ir.const_table_vals {
@@ -605,7 +641,7 @@
          let syntax = m.diags[0].kind == DIAG_SYNTAX || m.diags[0].kind == DIAG_EARLY;
 @@ -361,4 +364,48 @@
  }
-
+ 
 +fn ee_add_use(ec: EeChecker&, list: UseList&, id: i64) {
 +    let slot = ec.uses.len;
 +    ec.uses.push(SourceUse { id: id });
@@ -710,13 +746,13 @@
 +import web;
  import rt_foreign;
  import rt_utf8;
-@@ -1523,4 +1524,5 @@
-
+@@ -1391,4 +1392,5 @@
+ 
      // Global functions & values
 +    web_install(b, wm, rt, m);
      w_def_builtin(b, wm, rt, m, 0, "print", BI_PRINT, 1);
      w_def_builtin(b, wm, rt, m, 0, "isNaN", BI_IS_NAN, 1);
-@@ -2382,7 +2384,8 @@
+@@ -2276,7 +2278,8 @@
      w_else(b); w_local_get(b, 10); w_i32_load(b, 28); w_end(b);
      w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
 -    w_i32_const(b, 2); w_call(b, rt.fn_new_arr);
@@ -726,24 +762,15 @@
 +    w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
      w_call(b, rt.fn_arr_push); w_drop(b);
      w_local_get(b, 15); w_return(b);
-@@ -2737,4 +2740,5 @@
+@@ -2631,4 +2634,5 @@
      if rt.utf8 { emit_utf8_methods(b, wm, rt, m); }
      if rt.extended_globals && rt.utf8 { builtin_group(b, wm, rt, plan, "host"); }
 +    web_dispatch(b, rt);
      foreign_dispatch(b, wm, rt, m);
      if rt.extended_globals {
---- a/rt_calendar.goose
-+++ b/rt_calendar.goose
-@@ -358,5 +358,5 @@
-     let dangi = rt.data_end + bytes.len; calendar_dangi(bytes);
-     let bases: i64[2] = [chinese, dangi];
--    wm_add_data(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
-+    wm_add_lookup_table(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
-     var b: u8[>..] = [];
-     emit_pingqi(wm, rt);
 --- a/rt_extra.goose
 +++ b/rt_extra.goose
-@@ -3271,8 +3271,9 @@
+@@ -3270,8 +3270,9 @@
                  w_if(b, WT_VOID);
                      w_global_get(b, rt.g_microtasks); w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
 -                    w_i32_const(b, 3); w_call(b, rt.fn_new_arr);
@@ -754,7 +781,7 @@
 +                    w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
                      w_call(b, rt.fn_arr_push); w_drop(b);
                      w_local_get(b, 0); w_return(b);
-@@ -3329,8 +3330,9 @@
+@@ -3328,8 +3329,9 @@
          w_else(b); w_local_get(b, 4); w_i32_load(b, 28); w_end(b);
          w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
 -        w_i32_const(b, 5); w_call(b, rt.fn_new_arr);
@@ -765,14 +792,14 @@
 +        w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
          w_call(b, rt.fn_arr_push); w_drop(b);
          w_local_get(b, 5);
-@@ -3344,4 +3346,6 @@
+@@ -3343,4 +3345,6 @@
          w_global_get(b, rt.g_microtasks); w_local_tee(b, 0); w_i32_eqz(b);
          w_if(b, WT_VOID); w_return(b); w_end(b);
 +        // Preserve the caller's context across a re-entrant drain.
 +        w_global_get(b, rt.g_dd_context); w_local_set(b, 17);
          w_block(b, WT_VOID);
          w_loop(b, WT_VOID);
-@@ -3385,6 +3389,11 @@
+@@ -3384,6 +3388,11 @@
              w_local_get(b, 2); w_i32_load(b, 32); w_i64_load(b, 0); w_local_set(b, 11);
              w_local_get(b, 2); w_i32_load(b, 32); w_i64_load(b, 8); w_local_set(b, 12);
 -            // Internal await reaction [promise, async generator].
@@ -786,14 +813,14 @@
 +            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 3); w_i32_eq(b);
              w_if(b, WT_VOID);
                  w_global_get(b, rt.g_arg_sp); w_local_tee(b, 6); w_local_get(b, 11); w_i64_store(b, 0);
-@@ -3397,5 +3406,5 @@
+@@ -3396,5 +3405,5 @@
              // Thenable job [target, receiver, then]. The record holds
              // both arguments needed to create fresh resolving functions.
 -            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 3); w_i32_eq(b);
 +            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 4); w_i32_eq(b);
              w_if(b, WT_VOID);
                  w_i32_const(b, BI_PROMISE_THENABLE); w_local_get(b, 11);
-@@ -3452,9 +3461,10 @@
+@@ -3451,9 +3460,10 @@
                                  w_else(b); w_local_get(b, 7); w_i32_load(b, 28); w_end(b);
                                  w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
 -                                w_i32_const(b, 5); w_call(b, rt.fn_new_arr);
@@ -805,7 +832,7 @@
 +                                w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
                                  w_call(b, rt.fn_arr_push); w_drop(b);
                                  w_br(b, 4);
-@@ -3473,5 +3483,6 @@
+@@ -3472,5 +3482,6 @@
          w_local_get(b, 0); w_i32_const(b, 0); w_i32_store(b, 20);
          w_local_get(b, 0); w_i32_const(b, 0); w_i32_store(b, 24);
 -        wm_set_func_body(wm, rt.fn_promise_drain, 11, 6, 0, b[..]);
@@ -815,15 +842,15 @@
      // rt_await(v: i64) -> i64: drains microtasks; if Promise, returns fulfilled value or throws rejection!
 --- a/rt_layout.goose
 +++ b/rt_layout.goose
-@@ -1011,4 +1011,6 @@
+@@ -1025,4 +1025,6 @@
  struct GlobalSlot {
      reads: i64 = 0,
 +    shared: bool = false, // read by the host prelude
 +    cached: bool = false,
      declared: bool = false,
      cache: i64 = -1,
-@@ -1065,4 +1067,9 @@
-
+@@ -1079,4 +1081,9 @@
+ 
      // Tag.
 +    g_dd_context: i64 = -1,
 +    tag_dd_bridge: i64 = -1,
@@ -831,8 +858,8 @@
 +    fn_web: i64 = -1,
 +    fn_worker_fetch: i64 = -1,
      tag_js_exn: i64 = -1,
-
-@@ -1632,4 +1639,9 @@
+ 
+@@ -1675,4 +1682,9 @@
      print_lit_len: i64[>..] = [],
      data_end: i64 = MEM_DATA_START,
 +    // Program data goes above the runtime's, so that one worker's literals
@@ -842,23 +869,10 @@
 +    short_strings: i64 = 0,
      arg_stack_base: i64 = 0,
      heap_start: i64 = 0,
---- a/rt_locale.goose
-+++ b/rt_locale.goose
-@@ -65,8 +65,8 @@
-         w_local_get(b, 1); w_i32_const(b, k); w_i32_eq(b);
-         w_if(b, WT_VOID); w_i32_const(b, offset); w_local_set(b, 2); w_end(b);
--        if !rt.intl_globals { wm_add_data(wm, offset, bytes[index[k]..end]); }
-+        if !rt.intl_globals { wm_add_lookup_table(wm, offset, bytes[index[k]..end]); }
-         offset += end - index[k];
-     }
--    if rt.intl_globals { wm_add_data(wm, start, bytes[..]); }
-+    if rt.intl_globals { wm_add_lookup_table(wm, start, bytes[..]); }
-     rt.data_end = rt_align8(offset);
-     loc_expand(b, rt);
 --- a/rt_obj.goose
 +++ b/rt_obj.goose
-@@ -499,15 +499,5 @@
-
+@@ -501,15 +501,5 @@
+ 
  // rt_str_alloc(src_ptr: i32, len: i32) -> i64 (TAG_STR)
 -fn emit_rt_str_alloc(wm: WasmModule&, rt: RtPlan&, m: const Model&) {
 -    var b: u8[>..] = [];
@@ -874,7 +888,7 @@
 +fn seed_short_strings(wm: WasmModule&, rt: const RtPlan&, m: const Model&) {
      var seeded: bool[>..] = [];
      seeded.resize(512, false);
-@@ -527,6 +517,22 @@
+@@ -529,6 +519,22 @@
          for k in 4 { entry_bytes.push(((s.len >> (8 * k)) & 255) as! u8); }
          for k in 4 { entry_bytes.push(((ptr >> (8 * k)) & 255) as! u8); }
 -        wm_add_data(wm, index_table + slot * 16, entry_bytes[..]);
@@ -896,23 +910,23 @@
 +    rt.short_strings = index_table;
 +    // A split layout seeds the table once the program's strings are placed too.
 +    if rt.program_base == 0 { seed_short_strings(wm, rt, m); }
-
+ 
      // params: 0=src, 1=len; locals i32: 2=entry/ptr, 3=slot_off/dst, 4=tmp1, 5=tmp2; local i64: 6=word
-@@ -3387,5 +3393,5 @@
+@@ -3519,5 +3525,5 @@
          w_local_get(b, 5); w_i64_load(b, 8); w_return(b);
      w_end(b);
 -    w_local_get(b, 0); w_local_get(b, 1); w_call(b, rt.fn_prop_get);
 +    w_local_get(b, 0); w_local_get(b, 1); w_return_call(b, rt.fn_prop_get);
      wm_set_func_body(wm, rt.fn_cached_get, 3, 0, 0, b[..]);
-
-@@ -3614,5 +3620,5 @@
+ 
+@@ -3745,5 +3751,5 @@
  fn emit_rt_prop_get(wm: WasmModule&, rt: RtPlan&, m: Model&) {
      var b: u8[>..] = [];
 -    w_local_get(b, 0); w_local_get(b, 1); w_local_get(b, 0); w_call(b, rt.fn_get_receiver);
 +    w_local_get(b, 0); w_local_get(b, 1); w_local_get(b, 0); w_return_call(b, rt.fn_get_receiver);
      wm_set_func_body(wm, rt.fn_prop_get, 0, 0, 0, b[..]);
      b.clear();
-@@ -3620,4 +3626,18 @@
+@@ -3751,4 +3757,18 @@
      // locals i32: 3=cur_ptr, 4=entry, 5=idx, 6=tmp, 7=kind, 8=elem_ptr
      // locals i64: 9=norm_key, 10=getter. Local f64: 11=tmp_f
 +    // Length on primitive strings and real arrays needs no key conversion
@@ -931,7 +945,7 @@
 +    w_end(b);
      w_get_byte_element(b);
      w_private_access(b, wm, rt, m, false);
-@@ -5193,4 +5213,31 @@
+@@ -5268,4 +5288,31 @@
      w_if(b, WT_VOID);
          if rt.fn_call_builtin >= 0 {
 +            // Forward an existing argument window directly. The target still
@@ -963,65 +977,18 @@
 +            w_end(b);
              // Fast paths only after builtin identity, proxy and realm dispatch.
              // No arguments need coercion here. Byte offsets are UTF-16 indices
-@@ -5356,5 +5403,5 @@
+@@ -5431,5 +5478,5 @@
              w_if(b, WT_VOID); w_local_get(b, 5); w_i64_load(b, 40); w_local_set(b, 1); w_end(b);
              w_local_get(b, 6); w_local_get(b, 1); w_local_get(b, 2); w_local_get(b, 3); w_local_get(b, 4);
 -            w_call(b, rt.fn_call_builtin); w_return(b);
 +            w_return_call(b, rt.fn_call_builtin);
          }
          w_i64_const(b, JS_UNDEF); w_return(b);
---- a/rt_segmenter.goose
-+++ b/rt_segmenter.goose
-@@ -20,5 +20,5 @@
-     var data: u8[>..] = [];
-     let base = rt.data_end;
--    break_data_bytes(data); wm_add_data(wm, base, data[..]); rt.data_end = rt_align8(base + data.len);
-+    break_data_bytes(data); wm_add_lookup_table(wm, base, data[..]); rt.data_end = rt_align8(base + data.len);
-     var b: u8[>..] = [];
-     let offsets: i64[3] = [BREAK_TABLE_0,BREAK_TABLE_1,BREAK_TABLE_2];
---- a/rt_timezone.goose
-+++ b/rt_timezone.goose
-@@ -201,5 +201,5 @@
-     zone_data(bytes);
-     let base = rt.data_end;
--    wm_add_data(wm, base, bytes[..]); rt.data_end = rt_align8(base + bytes.len);
-+    wm_add_lookup_table(wm, base, bytes[..]); rt.data_end = rt_align8(base + bytes.len);
-     emit_zone_table(wm, rt, base); emit_zone_names(wm, rt, base); emit_zone_query(wm, rt, base); emit_zone_wall(wm, rt);
- }
---- a/rt_unicode.goose
-+++ b/rt_unicode.goose
-@@ -83,5 +83,5 @@
-         rt.uc_pairs = rt.data_end + bytes.len; unicode_pairs(bytes);
-     }
--    wm_add_data(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
-+    wm_add_lookup_table(wm, rt.data_end, bytes[..]); rt.data_end = rt_align8(rt.data_end + bytes.len);
-     emit_unicode_lookup(wm, rt); emit_case_context(wm, rt);
-     if normalize { emit_uc_compose(wm, rt); emit_normalize(wm, rt, m); }
 --- a/wasm_enc.goose
 +++ b/wasm_enc.goose
-@@ -157,4 +157,5 @@
+@@ -158,4 +158,5 @@
  fn w_if(b: u8[>..]&, bt: u8) { b.push(0x04); b.push(bt); }
  fn w_else(b: u8[>..]&) { b.push(0x05); }
 +fn w_suspend(b: u8[>..]&, tag_idx: i64) { wb_op_u32(b, 0xE2, tag_idx); }
  fn w_throw(b: u8[>..]&, tag_idx: i64) { wb_op_u32(b, 0x08, tag_idx); }
  fn w_end(b: u8[>..]&) { b.push(0x0B); }
-@@ -357,4 +358,5 @@
-     data_bytes: u8[>..] = [],
-     data_segs: WasmDataSeg[>..] = [],
-+    lookup_tables: WasmDataSeg[>..] = [],
-     // Memory initial pages.
-     shared: bool = false,
-@@ -486,4 +488,13 @@
- }
-
-+// Only mark static, read-only compiler tables that cannot be exposed
-+// as writable JavaScript values. All other data participates in reset.
-+fn wm_add_lookup_table(wm: WasmModule&, offset: i64, bytes: const u8[:]) {
-+    wm_add_data(wm, offset, bytes);
-+    if bytes.len >= 4096 {
-+        wm.lookup_tables.push(WasmDataSeg { offset: offset, len: bytes.len });
-+    }
-+}
-+
- fn wm_emit(wm: const WasmModule&, out: u8[>..]&) {
-     // Magic + version 1.
