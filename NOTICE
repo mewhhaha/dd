@@ -10,5 +10,5 @@ This repository includes adapted components from the following projects:
 
 - wtime decoder, validator and interpreter, native compiler
   and embedding library (Linux x86-64 builds)
-  https://github.com/mewhhaha/wtime/commit/8a77eb8a04edd7ce33e3fd877a0ba1c3fc9b2710
+  https://github.com/mewhhaha/wtime/commit/f634d3899ebb3f01a8995cbdf0bf3c5bf0453c65
   MIT license in src/wtime/LICENSE-MIT
