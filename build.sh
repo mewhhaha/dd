@@ -11,7 +11,7 @@ ARCH="$(uname -m)"
 WTIME_BACKEND=x64
 if [[ "$ARCH" == arm64 || "$ARCH" == aarch64 ]]; then WTIME_BACKEND=aarch64; fi
 
-GOOSE_VERSION="v2026.6-34"
+GOOSE_VERSION="v2026.6-35"
 WTIME_VERSION="v0.18.59"
 
 fetch_verified() {
@@ -40,15 +40,15 @@ resolve_goosew() {
   case "$OS/$ARCH" in
     Linux/x86_64)
       pkg="goose-to-wasm-${GOOSE_VERSION}-linux-x64"
-      sha="9abc61139cf2efe3eeb2a1800fade9225e68623037ec4792c837dda31b7f15a9"
+      sha="3031d5fd6b13976c18bf4c27ea1fca973a9f5c173fd15617305a548939081695"
       ;;
     Darwin/arm64)
       pkg="goose-to-wasm-${GOOSE_VERSION}-macos-arm64"
-      sha="77febc73372f62f84c413398c36a806bda97d76297372a2ec33e5e86907be588"
+      sha="f0a0de3d68004b0d360c4bc2b0d7171d356c20feeffffd41a5a14dfa77f30451"
       ;;
     Darwin/x86_64)
       pkg="goose-to-wasm-${GOOSE_VERSION}-macos-x64"
-      sha="4cdd8f3a362131832b45af0ebf96b26787e1ad018241891b4f72562fbd3cb450"
+      sha="bb3a9f1bd4214aed5d53dac96fffc17c159c6974a8dcd8b27ecfad8255beb240"
       ;;
     *)
       echo "unsupported platform for automatic goosew fetch: $OS/$ARCH (set GOOSEW=/path/to/goosew)" >&2

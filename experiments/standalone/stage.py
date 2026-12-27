@@ -227,6 +227,9 @@ def install(work, src, tree, provider, deps, opt):
     live_registered.install(src, fault_controls=False)
     live_registered.watch_sql(src)
     native_build.prepare_driver(src,tree)
+    # dd's patches change src/aot, so goose-linux doesn't know this digest. They
+    # use no context word of 840..1023. Check that again when the digest changes.
+    build.CONTEXT_PINS["e058dab39b073cc149d19bbe2a02dced0d49737baee50a539ecc02e27710070d"] = "c118bd54"
     build.install_runner_bindings(tree)
     full_guest.install(tree,src,artifacts=True)
     artifact_guest.cache_binding(tree)
