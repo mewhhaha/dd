@@ -367,7 +367,7 @@ diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
      if inlines.len != 0 {
          a.leaves.resize(m.imported_funcs,X64Leaf {});
 @@ -405,8 +424,12 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
-         vs_prepare_fast_abi(a, m, fast_lbls, false, false, 3);
+         vs_prepare_fast_abi(a, m, fast_lbls, false, false, [], 3);
          for fi in 0..fast_lbls.len {
              if fi < separate.len && !separate[fi] { fast_lbls[fi] = -1; }
 +            if based && fast_lbls[fi] >= 0 { fast_lbls[fi] = baseline_slot(fi,1); }

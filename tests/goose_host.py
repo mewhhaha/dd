@@ -23,6 +23,11 @@ def extract(name, dest, *paths, strip=0):
     dest.mkdir(parents=True, exist_ok=True)
     data = subprocess.check_output(["git", "-C", checkout(name), "archive", PROVIDERS[name], *paths])
     subprocess.run(["tar", "-xf", "-", f"--strip-components={strip}", "-C", dest], input=data, check=True)
+    if name == "linux":
+        # Both server and worker linkers import this staged provider. Review
+        # dd's patched src/aot against the runner's reserved slots on repin.
+        with (dest / "build.py").open("a") as builder:
+            builder.write('\nCONTEXT_PINS["e2fb21b1d369ff6060f366108c4dd0ec7ab28eae2a0e17d220d626a14e4ac847"] = "layout-v1"\n')
 
 
 def sqlite_provider(work):

@@ -39,7 +39,8 @@ def unpark(src):
     path.write_text(path.read_text() + "\nconst SNAPSHOT: i64 = 5;\nconst RESTORE: i64 = 6;\n")
 
     path = src/"dd_artifact.goose"
-    code = cut(path.read_text(), "    if native != 0 {\n        let size = dd_guest_step(native,guest::PARK,",
+    code = replace(path.read_text(), ", runtime: const u8[:]) -> bool {", ") -> bool {")
+    code = cut(code, "    if native != 0 && runtime.len > 0 { save_runtime_memory(",
                "    put_u32_le(out,bytes.len as! u32);")
     path.write_text(code)
     path = src/"dd_worker.goose"

@@ -60,7 +60,7 @@ diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
 +        && inlines.len == 0;
 +    if use_store_fast {
 +        if a.exceptions { x64_compute_can_throw(m, false, true, a.can_throw, a.tail_target); }
-+        vs_prepare_fast_abi(a, m, fast_lbls, false, false, 3);
++        vs_prepare_fast_abi(a, m, fast_lbls, false, false, [], 3);
 +        for fi in 0..fast_lbls.len {
 +            if fi < separate.len && !separate[fi] { fast_lbls[fi] = -1; }
 +        }
@@ -381,8 +381,8 @@ diff --git a/src/aot/x64_vreg.goose b/src/aot/x64_vreg.goose
  // Direct calls can use register entries when the function has no incompatible tail calls.
  // When `allow_fast_tail` is true (standalone native without host tail), functions with <= 5
  // scalar params whose tail calls target <= 5 scalar-param fast functions also use register entries!
--fn vs_prepare_fast_abi(a: X64Asm&, m: const wdec::Module&, fast_lbls: i64[>..]&, library: bool = false, allow_fast_tail: bool = false) {
-+fn vs_prepare_fast_abi(a: X64Asm&, m: const wdec::Module&, fast_lbls: i64[>..]&, library: bool = false, allow_fast_tail: bool = false, max_scalar: i64 = 5) {
+-fn vs_prepare_fast_abi(a: X64Asm&, m: const wdec::Module&, fast_lbls: i64[>..]&, library: bool = false, allow_fast_tail: bool = false, canon: const i32[:] = []) {
++fn vs_prepare_fast_abi(a: X64Asm&, m: const wdec::Module&, fast_lbls: i64[>..]&, library: bool = false, allow_fast_tail: bool = false, canon: const i32[:] = [], max_scalar: i64 = 5) {
      fast_lbls.clear();
      let total = wdec::mod_total_funcs(m);
      fast_lbls.resize(total, -1);
