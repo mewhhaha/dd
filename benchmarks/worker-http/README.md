@@ -1,5 +1,38 @@
 # Worker HTTP benchmark
 
+## ScriptW and Wtime update at `3ecd899`
+
+Across nine workers, CPU time per request changed by **−0.1% on native dd** and **−0.9% on standalone Goose**. Warm p95 latency rose **1.3%** on native dd and fell **2.2%** on standalone. The largest apparent slowdown, native routing p95, shrank from +20.7% to +0.2% in a longer run.
+
+[The update](https://github.com/mewhhaha/dd/compare/7a07ae5...3ecd899) moved ScriptW from `11c9512f` to `46663897` and Wtime from `c118bd54` to `a9227743`. It also updated the standalone Linux provider to `556d446`. Both builds used GooseW v2026.6-35 and the Wtime v0.18.59 bootstrap compiler.
+
+![Change across nine workers from 7a07ae5 to 3ecd899. CPU and memory changed by less than 1% overall on both servers.](charts/scriptw-update.svg)
+
+**React Router caveat.** Both timed versions returned HTTP 200 but emitted invalid JavaScript for scroll restoration in React Router and React Server Components (RSC) HTML. The [subsequent fix](https://github.com/mewhhaha/dd/commit/ecaf469c1cf72cb5fa8bb2ef23a65960d79750eb) restored the original 376-byte script on both servers. A separate check executed it against a saved scroll position. These timings predate that fix.
+
+### Which slowdowns repeated?
+
+| Workload and metric | Six rounds | Longer check | Slower rounds in check |
+| --- | ---: | ---: | ---: |
+| Native routing p95 | +20.7% | +0.21% | 4/8 |
+| Native hot KV read p95 | −2.0% | −1.01% | 4/8 |
+| Standalone Hono cart median | +1.5% | +0.65% | 4/6 |
+| Standalone Hono cart p95 | +4.3% | −2.64% | 3/6 |
+| Native Solid start | +3.4% | −0.93% | 4/16 |
+| Native RSC payload start | −4.1% | +0.96% | 9/16 |
+| Native routing start | +1.6% | −0.67% | 7/16 |
+
+Standalone durable counter p95 rose 2.8% and Solid p95 rose 1.8%, each in five of six rounds. Standalone Hono startup rose 8.4%. These three observations lack longer follow-ups. The Hono recheck measured warm requests only.
+
+### Reading the measurements
+
+The [per-round CSV](scriptw-update.csv) pairs rows by series, server, workload and round. Divide the newer value by the older value in each round, take the median ratio and convert it to a percentage change. The overall row uses the geometric mean of the nine workload ratios. Lower is better throughout. The shared 16-thread Linux host had variable load, so small changes may reflect scheduling.
+
+- **Update.** Six rounds used the [HTTP workloads](edge.py) on loopback. Each round restored a copy of each deployment, rotated launch order and alternated requests. We checked responses, storefront counters, fixed sessions, matching shard counts and artifact reuse with zero recompilations. Start covers launch through the first checked response, excluding deployment. After 11 more warmups, each build served 120 timed requests per worker, or 60 for each React workload. CPU covers the server process tree. p95 is the time by which 95% of responses completed.
+- **Warm and start.** Longer runs used 3,200 requests per build for each native workload in the warm recheck and 900 for standalone Hono. Startup rechecks used 16 paired launches per workload.
+- **Memory.** Proportional set size (PSS) counts each process's share of resident memory. Standalone executable mappings differed by several MiB in the original runs. The chart uses the separate memory series for standalone, with four pairs of fresh executable copies per workload measured after 20 requests each. The CSV retains both sets of readings.
+- **Prior.** The [earlier comparison](charts/before-scriptw-update.svg) covers the starting checkout `5f386e5` through `7a07ae5` in a separate three-build rotation. Native startup fell 19.0% and native PSS fell 27.5% before the dependency update. Only the older build in this comparison emitted a working scroll script, so the two HTML responses differed.
+
 ## Scriptw AOT
 
 The README uses the [edge measurements](aot-edge-results.json) and [framework measurements](aot-framework-results.json) from the default Linux x86-64 release build of [dd at `dcd190e`](https://github.com/mewhhaha/dd/commit/dcd190e3be35f443a22c57e00699cc487decf4b1) with [Scriptw `c8653ea` and wtime `5287bd3`](https://github.com/mewhhaha/dd/blob/dcd190e3be35f443a22c57e00699cc487decf4b1/NOTICE). The reference was workerd 2026-12-14. The runner alternates engine order across rounds and validates responses. It measures local HTTP after deployment with one connection, including artifact restore on restart. The two servers use their respective local storage implementations. The host was shared during the run, so small differences can be noise.
