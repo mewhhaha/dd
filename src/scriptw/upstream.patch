@@ -77,7 +77,7 @@
 +                let g = cg_const_lit(wm, rt, op.a);
                  w_local_tee(b, T0);
                  w_global_get(b, rt.g_intrinsic_dirty); w_i32_eqz(b);
-@@ -9040,12 +9043,75 @@
+@@ -9040,12 +9043,77 @@
  
  fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool, can_block: bool, embedded: bool, chunk_dir: const u8[:]) {
 +    var base = if m.source_start > 0 { PROGRAM_DATA } else { 0 };
@@ -124,7 +124,9 @@
 +    if rt.js_wasm_funcs[fid] >= 0 { return; }
 +    let fidx = wm_reserve_func(wm, rt.ty_js_fn);
 +    rt.js_wasm_funcs[fid] = fidx;
-+    rt.js_table_slots[fid] = wm_add_table_func(wm, fidx);
++    let slot = rt.js_table_slots[fid];
++    if slot < 0 { rt.js_table_slots[fid] = wm_add_table_func(wm, fidx); }
++    else { wm.table_funcs[slot] = fidx; }
 +    let fk = if direct { ir_fast_arity(ir, fid) } else { -1 };
 +    if fk >= 0 {
 +        rt.js_fast_funcs[fid] = wm_reserve_func(wm, types[fk]);
@@ -154,21 +156,21 @@
 +    rt.other_end = program_base;
      rt.empty_constructors = ir.empty_constructors;
  
-@@ -9121,4 +9187,6 @@
+@@ -9121,4 +9189,6 @@
      }
  
 +    rt.g_dd_context = wm_add_global_i64(wm, true, JS_UNDEF);
 +    dd_imports(wm, rt);
      // 3. Register JS exception tag.
      rt.tag_js_exn = wm_add_tag(wm, rt.ty_exn_tag);
-@@ -9189,5 +9257,5 @@
+@@ -9189,5 +9259,5 @@
      rt.g_intrinsic_dirty = wm_add_global_i32(wm, true, 1);
      if ir.has_silent_try { rt.g_catch_silent = wm_add_global_i32(wm, true, 0); }
 -    if ir.has_sb { rt.g_sb_busy = wm_add_global_i32(wm, true, 0); }
 +    if program_base > 0 || ir.has_sb { rt.g_sb_busy = wm_add_global_i32(wm, true, 0); }
      rt.g_realm_inited = wm_add_global_i32(wm, true, 0);
      rt.g_gc_requested = wm_add_global_i32(wm, true, 0);
-@@ -9326,5 +9394,6 @@
+@@ -9326,5 +9396,6 @@
      rt.g_try_exn = wm_add_global_i64(wm, true, JS_UNDEF);
      for _ in ir.const_lit_count {
 -        rt.const_lit_globals.push(wm_add_global_i64(wm, true, 0));
@@ -176,7 +178,7 @@
 +        rt.const_lit_globals.push(if program_base > 0 { -1 } else { wm_add_global_i64(wm, true, 0) });
      }
      rt.can_block = can_block;
-@@ -9458,6 +9527,5 @@
+@@ -9458,6 +9529,5 @@
          rt.shape_state = rt_align8(rt.data_end);
          rt.shape_arena = rt.shape_state + SHAPE_STATE_BYTES;
 -        rt.shape_roots = rt.shape_arena + SHAPE_ARENA_BYTES + 8;
@@ -184,21 +186,21 @@
 +        rt.data_end = rt.shape_arena + SHAPE_ARENA_BYTES;
          rt.fn_new_shaped = wm_reserve_func(wm, ty_i32_i32_i64);
          rt.fn_shape_append = wm_reserve_func(wm, wm_add_type(wm, p_i32_i64_i64_i32[..3], p_i32[..]));
-@@ -9472,5 +9540,5 @@
+@@ -9472,5 +9542,5 @@
      rt.fn_prop_bucket = wm_reserve_func(wm, rt.ty_i32_i64_i32);
      rt.fn_prop_find_own = wm_reserve_func(wm, rt.ty_i32_i64_i32);
 -    if (ir.needs & NEED_PRIVATE_DEF) != 0 { rt.fn_define_private = wm_reserve_func(wm, rt.ty_i64_i64_i64_i32_i64); }
 +    if program_base > 0 || (ir.needs & NEED_PRIVATE_DEF) != 0 { rt.fn_define_private = wm_reserve_func(wm, rt.ty_i64_i64_i64_i32_i64); }
      rt.fn_prop_append = wm_reserve_func(wm, rt.ty_i32_i64_i64_i32_i64);
      rt.fn_prop_def_raw = wm_reserve_func(wm, rt.ty_i32_i64_i64_i32_i64);
-@@ -9570,5 +9638,5 @@
+@@ -9570,5 +9640,5 @@
          rt.data_end = rt.null_proto_obj + 32;
      }
 -    if ir.has_sb {
 +    if program_base > 0 || ir.has_sb {
          rt.str_scratch = rt_align8(rt.data_end);
          rt.data_end = rt.str_scratch + STR_SCRATCH_BYTES;
-@@ -9763,4 +9831,11 @@
+@@ -9763,4 +9833,11 @@
      widths.resize(CAPTURE_LIMIT + 1, 0);
      var calls: i64[5] = [0, 0, 0, 0, 0];
 +    var order: i64[>..] = [];
@@ -210,7 +212,7 @@
 +    var shared_widths: i64[>..] = [];
      for op in ir.ops {
          if rt.g_script_scope < 0 && op.code == IR_GLOBAL_GET {
-@@ -9847,27 +9922,25 @@
+@@ -9847,27 +9924,25 @@
          }
      }
 +    if split {
@@ -253,7 +255,7 @@
 +    cg_global_readers(wm, rt, m, ty_void_i64, split);
      if rt.fn_checked_push >= 0 || rt.fn_batch_append >= 0 {
          rt.g_push_offset = wm_add_global_i32(wm, true, 0);
-@@ -9877,28 +9950,55 @@
+@@ -9877,28 +9952,59 @@
      for argc in 5 {
          var adapter: i64 = -1;
 -        if calls[argc] >= 3 || (argc <= 2 && calls[argc] >= 1) || (argc == 1 && (ir.projections.len > 0 || rt.fn_encode_buffer >= 0)) { adapter = cg_call_adapter(wm, rt, m, argc, 0); }
@@ -287,6 +289,11 @@
 +        if ir.empty_constructors > 0 {
 +            for i in 4 { cg_reserve_js(wm, rt, ir, ir.empty_constructors + i, false, ty_fast[..]); }
          }
++        // Function.toString needs the full source table and its storage mode
++        // when we emit the runtime. Only defer the program's Wasm indices.
++        for fid in order[prelude..] {
++            if rt.js_table_slots[fid] < 0 { rt.js_table_slots[fid] = wm_add_table_func(wm, -1); }
++        }
 +    } else {
 +        for fid in ir.funcs.len { cg_reserve_js(wm, rt, ir, fid, direct[fid], ty_fast[..]); }
      }
@@ -321,12 +328,11 @@
 +        if program_base > 0 { rt.ic_bytes = (rt.ic_bytes + 32767) & (-32768); }
 +        rt.data_end = rt.ic_base + rt.ic_bytes;
 +    }
-+    if split { rt.function_sources = rt_align8(rt.data_end); }
-+    else { cg_function_sources(wm, rt, m, ir, chunk_sources); }
++    cg_function_sources(wm, rt, m, ir, chunk_sources);
 +    cg_swap_data(rt);
  
      // Generic entries can share frame bookkeeping. Keep the prologue
-@@ -9926,5 +10026,11 @@
+@@ -9926,5 +10032,11 @@
      emit_rt_to_num(wm, rt, m);
      // Materialize program string atoms before emitting the pre-seeded short string pool.
 -    for atom in ir.str_atoms { let _ = rt_static_str_atom(wm, rt, m, atom); }
@@ -339,7 +345,7 @@
 +    }
      emit_rt_str_alloc(wm, rt, m);
      emit_rt_num_to_str(wm, rt, m);
-@@ -10169,34 +10275,31 @@
+@@ -10169,34 +10281,30 @@
      if rt.fn_encode_buffer >= 0 { emit_encode_buffer(wm, rt, m); }
  
 -    cg_record_shapes(wm, rt, m, ir);
@@ -364,7 +370,6 @@
 -            if op.code == IR_PROP_SET && rt.fn_set_cached >= 0 && op.a < PRIVATE_KEY { ic_cap += 2; }
          }
 +        for fid in order[prelude..] { cg_reserve_js(wm, rt, ir, fid, direct[fid], ty_fast[..]); }
-+        cg_function_sources(wm, rt, m, ir, chunk_sources);
 +        cg_global_readers(wm, rt, m, ty_void_i64, false);
 +        for atom in ir.str_atoms { let _ = rt_static_str_atom(wm, rt, m, atom); }
      }
@@ -396,7 +401,7 @@
 +    }
      // 9. Emit `_start` last (after all static string data segments are placed!).
      if embedded { emit_embedded(wm, rt, m, ir, ty_void_i64); }
-@@ -10208,14 +10311,17 @@
+@@ -10208,14 +10316,17 @@
      if loader >= 0 { load_error = TAG_STR | rt_static_str(wm, rt, m, "Module chunk was not loaded"); }
      cg_emit_start(wm, rt, m, ir, embedded);
 +    dd_exports(wm, rt, m, ir, ty_i32_i32_i64, ty_i32_i64);

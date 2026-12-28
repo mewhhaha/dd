@@ -2592,6 +2592,7 @@ async function nested(text) {
 }
 export default {
   async fetch(req, env) {
+    if (req.url.endsWith("/source")) return new Response((x => x * x).toString());
     count++;
     const old = await env.STORE.get("k");
     if (req.url.endsWith("/spin")) { while (true) {} }
@@ -2623,6 +2624,10 @@ export default {
                 assert json.loads(body) == {
                     "old": old, "count": 1, "result": text + "!", "path": "/check", "test": "present"
                 }, body
+
+            # React Router embeds a worker function's source in its scroll restoration script.
+            st, _, body = http_req(pub_port, "GET", "/source", compiled_host)
+            assert (st, body) == (200, b"x => x * x"), (st, body)
 
             # Memory is shared across worker instances. Exercise the same
             # entity on multiple lanes and check that repeated GETs stay live.
