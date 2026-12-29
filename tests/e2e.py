@@ -368,11 +368,8 @@ def wasm_str(s: str) -> bytes:
     return leb_u32(len(b)) + b
 
 
-def build_pure_wasm_handle_worker() -> bytes:
-    """Minimal pure-Wasm worker exporting memory, dd_alloc(i32)->i32, dd_handle(i32,i32)->i64.
-    Writes static response "wasm-handle-ok" at offset 64 and returns (len << 32) | 64.
-    """
-    msg = b"wasm-handle-ok"
+def build_static_wasm_worker(export: str, msg: bytes) -> bytes:
+    """Return a static frame at offset 64, keeping the request at offset 256."""
     # Types: 0=(i32)->(i32), 1=(i32,i32)->(i64)
     t0 = b"\x60\x01\x7f\x01\x7f"
     t1 = b"\x60\x02\x7f\x7f\x01\x7e"
@@ -385,13 +382,13 @@ def build_pure_wasm_handle_worker() -> bytes:
             [
                 wasm_str("memory") + b"\x02\x00",
                 wasm_str("dd_alloc") + b"\x00\x00",
-                wasm_str("dd_handle") + b"\x00\x01",
+                wasm_str(export) + b"\x00\x01",
             ]
         ),
     )
     # fn 0: dd_alloc -> i32.const 256
     f0 = b"\x00\x41\x80\x02\x0b"
-    # fn 1: dd_handle -> i64.const ((len << 32) | 64)
+    # fn 1: worker -> i64.const ((len << 32) | 64)
     packed = (len(msg) << 32) | 64
     # signed LEB128 for i64
     leb = bytearray()
@@ -414,6 +411,23 @@ def build_pure_wasm_handle_worker() -> bytes:
     return b"\x00asm\x01\x00\x00\x00" + type_sec + func_sec + mem_sec + exp_sec + code_sec + data_sec
 
 
+def build_pure_wasm_handle_worker() -> bytes:
+    return build_static_wasm_worker("dd_handle", b"wasm-handle-ok")
+
+
+def wasm_pairs(headers: list[tuple[bytes, bytes]]) -> bytes:
+    return b"".join(struct.pack("<II", len(k), len(v)) + k + v for k, v in headers)
+
+
+def wasm_response(status: int, headers: list[tuple[bytes, bytes]], body: bytes) -> bytes:
+    return struct.pack("<III", status, len(headers), len(body)) + wasm_pairs(headers) + body
+
+
+def build_pure_wasm_fetch_worker() -> bytes:
+    frame = wasm_response(201, [(b"x-wasm", b"yes")], b"wasm-fetch-ok")
+    return build_static_wasm_worker("dd_fetch", frame)
+
+
 def build_wasm_sum_worker() -> bytes:
     """Sum a nonempty POST body backwards and return its little-endian i32 sum."""
     code = bytes.fromhex(
@@ -424,12 +438,16 @@ def build_wasm_sum_worker() -> bytes:
         "41 00 20 02 36 02 00 "           # store sum at 0
         "42 80 80 80 80 c0 00 0b"         # return 4 << 32
     )
+    return build_wasm_function("dd_handle", code)
+
+
+def build_wasm_function(export: str, code: bytes) -> bytes:
     return (
         b"\x00asm\x01\x00\x00\x00"
         + wasm_section(1, wasm_vec([b"\x60\x02\x7f\x7f\x01\x7e"]))
         + wasm_section(3, wasm_vec([b"\x00"]))
         + wasm_section(5, wasm_vec([b"\x00\x01"]))
-        + wasm_section(7, wasm_vec([wasm_str("memory") + b"\x02\x00", wasm_str("dd_handle") + b"\x00\x00"]))
+        + wasm_section(7, wasm_vec([wasm_str("memory") + b"\x02\x00", wasm_str(export) + b"\x00\x00"]))
         + wasm_section(10, wasm_vec([leb_u32(len(code)) + code]))
     )
 
@@ -453,19 +471,37 @@ def build_wasm_request_echo() -> bytes:
     )
 
 
-def check_wasm_request_headers(cli, directory, private, token, public):
-    wasm = directory / "echo.wasm"
-    wasm.write_bytes(build_wasm_request_echo())
-    run_cli(cli, private, token, ["deploy", "echo-frame", str(wasm), "--public"])
+def check_wasm_frames(cli, directory, private, token, public):
+    def deploy(name, module):
+        wasm = directory / (name + ".wasm")
+        wasm.write_bytes(module)
+        run_cli(cli, private, token, ["deploy", name, str(wasm), "--public"])
+
+    deploy("echo-frame", build_wasm_request_echo())
+    # No allocator. Return the incoming body at address zero with its original length.
+    deploy("echo-body", build_wasm_function("dd_handle", bytes.fromhex("00 20 01 ad 42 20 86 0b")))
+    cookies = [(b"set-cookie", b"a=1"), (b"set-cookie", b"b=2")]
+    data = b"\0a\xff"
+    reply = wasm_response(201, cookies, data) + b"unused"
+    # Return the request body as the reply frame. Exercise malformed frames
+    # without consuming one deployment history entry for each case.
+    deploy("echo-reply", build_wasm_function("dd_fetch", bytes.fromhex(
+        "01 01 7f "                        # local body length
+        "20 00 28 02 0c 22 02 ad 42 20 86 "  # load32(ptr + 12) << 32
+        "20 00 20 01 6a 20 02 6b ad 84 0b"   # | (ptr + size - body length)
+    )))
     proxy = directory / "proxy.js"
     proxy.write_text("""
-export default {fetch(r, env) {
+export default {async fetch(r, env) {
+  if (r.url.endsWith("/body")) return env.BODY.fetch("http://internal/", {method:"POST", body:await r.arrayBuffer()});
+  if (r.url.endsWith("/reply")) return env.REPLY.fetch("http://internal/", {method:"POST", body:await r.arrayBuffer()});
   return env.ECHO.fetch("http://internal/input", {
     method: "POST", headers: {"X-Source": "service", "Content-Type": "text/plain"}, body: "payload"
   });
 }};
 """)
-    run_cli(cli, private, token, ["deploy", "echo-proxy", str(proxy), "--public", "--service-binding", "ECHO=echo-frame"])
+    run_cli(cli, private, token, ["deploy", "echo-proxy", str(proxy), "--public", "--service-binding", "ECHO=echo-frame",
+                                  "--service-binding", "BODY=echo-body", "--service-binding", "REPLY=echo-reply"])
     for worker, source in [("echo-frame", "direct"), ("echo-proxy", "service")]:
         st, _, frame = http_req(public, "POST", "/input", {
             "Host": worker + ".example.com", "X-Source": "direct", "Content-Type": "text/plain"
@@ -482,6 +518,52 @@ export default {fetch(r, env) {
             offset += k + v
         assert (b"x-source", source.encode()) in headers and (b"content-type", b"text/plain") in headers, headers
         assert size == 7 and frame[offset:] == b"payload", frame
+
+    # Verify the full ordered input frame, including bytes outside ASCII. The
+    # development transport headers have no special meaning on a public server.
+    host = b"echo-frame.example.com"
+    fields = [(b"host", host), (b"x-tag", b"caf\xe9"), (b"x-tag", b'caf\xc3\xa9"\\\tend'),
+              (b"x-dd-dev-request-host", b"visible"), (b"x-dd-dev-request-url", b"visible"),
+              (b"content-length", str(len(data)).encode())]
+    # Exercise the next byte of the little-endian field count.
+    fields.extend((b"x-index", str(i).encode()) for i in range(252))
+    url = b"http://" + host + b"/input?q=1"
+    expected = struct.pack("<IIII", 4, len(url), len(fields), len(data)) + b"POST" + url + wasm_pairs(fields) + data
+    with closing(http.client.HTTPConnection("127.0.0.1", public, timeout=15)) as conn:
+        conn.putrequest("POST", "/input?q=1", skip_host=True, skip_accept_encoding=True)
+        for name, value in fields:
+            conn.putheader(name, value)
+        conn.endheaders(data)
+        res = conn.getresponse()
+        assert (res.status, res.read()) == (200, expected)
+        for worker in ("echo-reply", "echo-proxy"):
+            conn.request("POST", "/reply", reply, {"Host": worker + ".example.com"})
+            res = conn.getresponse()
+            assert (res.status, res.read()) == (201, data)
+            assert res.headers.get_all("set-cookie") == ["a=1", "b=2"]
+
+    page = bytes(range(256)) * 256
+    for worker in ("echo-body", "echo-proxy"):
+        for payload in (b"", page):
+            st, response_headers, body = http_req(public, "POST", "/body", {"Host": worker + ".example.com"}, payload)
+            assert (st, body) == (200, payload), (worker, st, body[:100])
+            assert response_headers["content-type"] == "application/octet-stream", response_headers
+
+    st, _, body = http_req(public, "POST", "/body", {"Host": "echo-body.example.com"}, page + b"\0")
+    assert st == 500 and b"out of bounds" in body, (st, body[:100])
+
+    bad_name = [(b"bad name", b"x")]
+    for frame, error in [
+        (b"\0" * 11, "truncated dd_fetch response"),
+        (struct.pack("<III", 200, 1, 0), "truncated dd_fetch header"),
+        (wasm_response(200, cookies, b"")[:-1], "truncated dd_fetch header value"),
+        (wasm_response(200, [], b"x")[:-1], "truncated dd_fetch body"),
+        (wasm_response(200, bad_name, b"x")[:-1], "truncated dd_fetch body"),
+        (wasm_response(200, bad_name, b""), "invalid worker header"),
+        (wasm_response(200, [(b"x", b"a\nb")], b""), "invalid worker header"),
+    ]:
+        st, _, body = http_req(public, "POST", "/", {"Host": "echo-reply.example.com"}, frame)
+        assert st == 500 and json.loads(body)["error"] == error, (st, error, body)
 
 
 def build_wasm_clock_worker() -> bytes:
@@ -504,56 +586,6 @@ def build_wasm_clock_worker() -> bytes:
         + wasm_section(9, wasm_vec([b"\x00\x41\x00\x0b\x01\x00"]))  # slot 0 = imported clock
         + wasm_section(10, wasm_vec([leb_u32(len(code)) + code]))
     )
-
-
-def build_pure_wasm_fetch_worker() -> bytes:
-    """Minimal pure-Wasm worker exporting memory, dd_alloc(i32)->i32, dd_fetch(i32,i32)->i64.
-    Returns binary HTTP frame: status=201, 1 header ("x-wasm":"yes"), body="wasm-fetch-ok".
-    """
-    k = b"x-wasm"
-    v = b"yes"
-    body = b"wasm-fetch-ok"
-    frame = (
-        struct.pack("<III", 201, 1, len(body))
-        + struct.pack("<II", len(k), len(v))
-        + k
-        + v
-        + body
-    )
-    t0 = b"\x60\x01\x7f\x01\x7f"
-    t1 = b"\x60\x02\x7f\x7f\x01\x7e"
-    type_sec = wasm_section(1, wasm_vec([t0, t1]))
-    func_sec = wasm_section(3, wasm_vec([b"\x00", b"\x01"]))
-    mem_sec = wasm_section(5, wasm_vec([b"\x00\x01"]))
-    exp_sec = wasm_section(
-        7,
-        wasm_vec(
-            [
-                wasm_str("memory") + b"\x02\x00",
-                wasm_str("dd_alloc") + b"\x00\x00",
-                wasm_str("dd_fetch") + b"\x00\x01",
-            ]
-        ),
-    )
-    f0 = b"\x00\x41\x80\x02\x0b"
-    packed = (len(frame) << 32) | 64
-    leb = bytearray()
-    val = packed
-    while True:
-        b = val & 0x7F
-        val >>= 7
-        if (val == 0 and (b & 0x40) == 0) or (val == -1 and (b & 0x40) != 0):
-            leb.append(b)
-            break
-        leb.append(b | 0x80)
-    f1 = b"\x00\x42" + bytes(leb) + b"\x0b"
-    code_sec = wasm_section(
-        10,
-        wasm_vec([leb_u32(len(f0)) + f0, leb_u32(len(f1)) + f1]),
-    )
-    data_seg = b"\x00\x41\xc0\x00\x0b" + leb_u32(len(frame)) + frame
-    data_sec = wasm_section(11, wasm_vec([data_seg]))
-    return b"\x00asm\x01\x00\x00\x00" + type_sec + func_sec + mem_sec + exp_sec + code_sec + data_sec
 
 
 def build_add_wasm_module() -> bytes:
@@ -2558,7 +2590,7 @@ export default {
                 hdrs,
                 body,
             )
-            check_wasm_request_headers(args.cli, tmp_path, priv_url, admin_token, pub_port)
+            check_wasm_frames(args.cli, tmp_path, priv_url, admin_token, pub_port)
             # Fill the 16-module pool and reuse both original slots with a
             # different worker. A stale handle must reload the original worker.
             clock_path = tmp_path / "clock.wasm"

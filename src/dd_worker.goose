@@ -357,7 +357,7 @@ fn rt_service_call(idx: i64, binding: const u8[:], input: const u8[:], out: u8[>
                 if other < 0 || other == idx { return false; }
                 var error_msg: u8[>..] = [];
                 return if g_rt.workers[other].scriptw { scriptw_service(other, input, out, error_msg) }
-                    else { rt_direct_wasm(other, input, out, error_msg) };
+                    else { wasm_service(other, input, out, error_msg) };
             }
         }
         item .= item.next;
@@ -435,23 +435,17 @@ fn rt_web_call(idx: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8[:]
     return cache_put(g_storage, ns[..], b, status, headers[..], body[..], vary, expires);
 }
 
-fn rt_run_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
+fn rt_run_scriptw(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
     let w = g_rt.workers[idx];
-    if !w.scriptw { return rt_direct_wasm(idx, request, out, err); }
     // The development runtime owns lane zero. The server already has its
     // own async scheduler and uses this path for sync requests only.
     if g_rt.dev_mode { return scriptw_run(0, w.scriptw_id, idx, request, out, err, rt_service_call); }
     return scriptw_run(SYNC_LANE, w.scriptw_id, idx, request, out, err, no_service);
 }
 
-fn rt_direct_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
-    var w = g_rt.workers[idx];
-    let wasm = g_rt.str_buf[w.code_off..w.code_off + w.code_len];
-    if !wrt::module_handle_valid(g_wtime, w.wasm_module) {
-        w.wasm_module = wasm_compile(wasm, err);
-        if w.wasm_module.index < 0 { return false; }
-        g_rt.workers[idx].wasm_module = w.wasm_module;
-    }
+// A service binding passes a JSON envelope. Direct HTTP calls already
+// have the request body and headers, so they bypass this conversion.
+fn wasm_service(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) -> bool {
     var doc: json::Node[>..] = [];
     var dec: u8[>..] = [];
     let root, parse_err = json::parse(request, doc, dec);
@@ -463,8 +457,76 @@ fn rt_direct_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) 
     let method, _ = json::as_string(mn);
     let url, _ = json::as_string(un);
     let encoded, _ = json::as_string(bn);
+    var req = HttpRequest {};
+    if !base64::decode(req.body, encoded) { err.append("invalid Wasm body"); return false; }
+    var status: i64 = 0;
+    var pairs: u8[>..] = [];
     var body: u8[>..] = [];
-    if !base64::decode(body, encoded) { err.append("invalid Wasm body"); return false; }
+    if !rt_direct_wasm(idx, req, method, url, root, status, pairs, body, err) { return false; }
+    service_response(status, pairs[..], body[..], out);
+    return true;
+}
+
+fn wasm_header(payload: u8[>..]&, name: const u8[:], value: const u8[:]) -> bool {
+    if !worker_header_valid(name, value) { return false; }
+    put_u32_le(payload, name.len as! u32);
+    put_u32_le(payload, value.len as! u32);
+    payload.append(name);
+    payload.append(value);
+    return true;
+}
+
+fn wasm_request_headers(req: const HttpRequest&, service: const json::Node?, payload: u8[>..]&, err: u8[>..]&) -> bool {
+    var count: i64 = 0;
+    if service {
+        let headers = json::member(service, "headers");
+        if !headers { err.append("missing Wasm request headers"); return false; }
+        if !json_is_arr(headers) { err.append("invalid Wasm request headers"); return false; }
+        var pair .= headers.first;
+        while pair {
+            let name .= pair.first;
+            if !json_is_arr(pair) || !name { err.append("invalid Wasm header pair"); return false; }
+            let value .= name.next;
+            if !value || value.next { err.append("invalid Wasm header pair"); return false; }
+            let k, key_ok = json::as_string(name);
+            let v, value_ok = json::as_string(value);
+            if !key_ok || !value_ok || !wasm_header(payload, k, v) {
+                err.append("invalid Wasm request header");
+                return false;
+            }
+            count += 1;
+            pair .= pair.next;
+        }
+    } else {
+        var host: u8[>..] = [];
+        let override = g_rt.dev_mode && http_req_header(req, "x-dd-dev-request-host", host) && host.len > 0;
+        for h in req.headers {
+            let name = req.hdr_buf[h.name_off..h.name_off + h.name_len];
+            let value = req.hdr_buf[h.val_off..h.val_off + h.val_len];
+            if g_rt.dev_mode && (name == "x-dd-dev-request-url" || name == "x-dd-dev-request-host") { continue; }
+            if override && name == "host" { continue; }
+            if !wasm_header(payload, name, value) { err.append("invalid Wasm request header"); return false; }
+            count += 1;
+        }
+        if override {
+            if !wasm_header(payload, "host", host[..]) { err.append("invalid Wasm request header"); return false; }
+            count += 1;
+        }
+    }
+    // Count the fields actually sent, including any replacement Host.
+    for i in 4 { payload[8 + i] = ((count >> (8 * i)) & 0xff) as! u8; }
+    return true;
+}
+
+fn rt_direct_wasm(idx: i64, req: const HttpRequest&, method: const u8[:], url: const u8[:],
+    service: const json::Node?, status: i64&, headers: u8[>..]&, body: u8[>..]&, err: u8[>..]&) -> bool {
+    var w = g_rt.workers[idx];
+    let wasm = g_rt.str_buf[w.code_off..w.code_off + w.code_len];
+    if !wrt::module_handle_valid(g_wtime, w.wasm_module) {
+        w.wasm_module = wasm_compile(wasm, err);
+        if w.wasm_module.index < 0 { return false; }
+        g_rt.workers[idx].wasm_module = w.wasm_module;
+    }
     var s = wrt::Store {};
     let inst, e = wasm_start(s, w.wasm_module);
     if !wtype::err_is_ok(e) { wtype::format_error(err, e); return false; }
@@ -475,74 +537,51 @@ fn rt_direct_wasm(idx: i64, request: const u8[:], out: u8[>..]&, err: u8[>..]&) 
     if fetch {
         put_u32_le(payload, method.len as! u32);
         put_u32_le(payload, url.len as! u32);
-        let headers = json::member(root, "headers");
-        if !headers { err.append("missing Wasm request headers"); return false; }
-        match headers.val {
-            json::Arr list => { put_u32_le(payload, list.count as! u32); },
-            _ => { err.append("invalid Wasm request headers"); return false; },
-        }
-        put_u32_le(payload, body.len as! u32);
+        put_u32_le(payload, 0);
+        put_u32_le(payload, req.body.len as! u32);
         payload.append(method);
         payload.append(url);
-        var pair .= headers.first;
-        while pair {
-            let name .= pair.first;
-            if !json_is_arr(pair) || !name { err.append("invalid Wasm header pair"); return false; }
-            let value .= name.next;
-            if !value || value.next { err.append("invalid Wasm header pair"); return false; }
-            let k, key_ok = json::as_string(name);
-            let v, value_ok = json::as_string(value);
-            if !key_ok || !value_ok || !worker_header_valid(k, v) {
-                err.append("invalid Wasm request header");
-                return false;
-            }
-            put_u32_le(payload, k.len as! u32);
-            put_u32_le(payload, v.len as! u32);
-            payload.append(k);
-            payload.append(v);
-            pair .= pair.next;
-        }
+        if !wasm_request_headers(req, service, payload, err) { return false; }
+        payload.append(req.body[..]);
     }
-    payload.append(body[..]);
-    let ptr = wasm_copy_in(s, inst, mem.addr, payload[..], err);
+    let input = if fetch { payload[..] } else { req.body[..] };
+    let ptr = wasm_copy_in(s, inst, mem.addr, input, err);
     if err.len > 0 { return false; }
-    let args: wtype::Value[>..] = [wtype::val_u32(ptr), wtype::val_u32(payload.len as! u32)];
+    let args: wtype::Value[>..] = [wtype::val_u32(ptr), wtype::val_u32(input.len as! u32)];
     let fn_name: const u8[:] = if fetch { "dd_fetch" } else { "dd_handle" };
     let packed = wasm_invoke(s, inst, fn_name, args, wtype::ValKind.I64, err);
-    var raw: u8[>..] = [];
-    if !wasm_copy_out(s, mem.addr, packed, raw, err) { return false; }
-    var pos: i64 = 0;
-    var len = raw.len;
-    if fetch {
-        if len < 12 { err.append("truncated dd_fetch response"); return false; }
-        let status: i64 = get_u32_le(raw[..], 0);
-        let count: i64 = get_u32_le(raw[..], 4);
-        len = get_u32_le(raw[..], 8);
-        format(out, "{\"status\":", status, ",\"headers\":[");
-        pos = 12;
-        for i in count {
-            if pos + 8 > raw.len { err.append("truncated dd_fetch header"); return false; }
-            let kl: i64 = get_u32_le(raw[..], pos);
-            let vl: i64 = get_u32_le(raw[..], pos + 4);
-            pos += 8;
-            if pos + kl + vl > raw.len { err.append("truncated dd_fetch header value"); return false; }
-            if i > 0 { out.push(','); }
-            out.push('[');
-            json::format_string(out, raw[pos..pos + kl]);
-            out.push(',');
-            json::format_string(out, raw[pos + kl..pos + kl + vl]);
-            out.push(']');
-            pos += kl + vl;
-        }
-        if pos + len > raw.len { err.append("truncated dd_fetch body"); return false; }
-    } else {
-        out.append("{\"status\":200,\"headers\":[[\"content-type\",\"application/octet-stream\"]");
+    if !fetch {
+        if !wasm_copy_out(s, mem.addr, packed, body, err) { return false; }
+        status = 200;
+        worker_response_header(headers, "content-type", "application/octet-stream", service != null);
+        return true;
     }
-    out.append("],\"body_b64\":\"");
-    var b64: u8[>..] = [];
-    base64::encode(b64, raw[pos..pos + len]);
-    out.append(b64[..]);
-    out.append("\"}");
+    // Guest memory owns the input now. Reuse its host buffer for the reply.
+    payload.clear();
+    if !wasm_copy_out(s, mem.addr, packed, payload, err) { return false; }
+    let raw = payload[..];
+    if raw.len < 12 { err.append("truncated dd_fetch response"); return false; }
+    status = get_u32_le(raw, 0);
+    let count: i64 = get_u32_le(raw, 4);
+    let len: i64 = get_u32_le(raw, 8);
+    var pos: i64 = 12;
+    var valid = true;
+    for _ in count {
+        if pos + 8 > raw.len { err.append("truncated dd_fetch header"); return false; }
+        let kl: i64 = get_u32_le(raw, pos);
+        let vl: i64 = get_u32_le(raw, pos + 4);
+        pos += 8;
+        if pos + kl + vl > raw.len { err.append("truncated dd_fetch header value"); return false; }
+        let name = raw[pos..pos + kl];
+        let value = raw[pos + kl..pos + kl + vl];
+        // Preserve framing errors before reporting an invalid HTTP field.
+        if !service && !worker_header_valid(name, value) { valid = false; }
+        if valid { worker_response_header(headers, name, value, service != null); }
+        pos += kl + vl;
+    }
+    if pos + len > raw.len { err.append("truncated dd_fetch body"); return false; }
+    if !valid { err.append("invalid worker header"); return false; }
+    body.append(raw[pos..pos + len]);
     return true;
 }
 
@@ -1039,10 +1078,14 @@ fn scriptw_service(idx: i64, data: const u8[:], out: u8[>..]&, err: u8[>..]&) ->
         err.append("invalid Scriptw service response");
         return false;
     }
-    out.append("{\"status\":"); format_int(out, status);
-    out.append(",\"headers\":["); out.append(pairs[..]);
-    out.append("],\"body_b64\":\""); base64::encode(out, raw[..]); out.append("\"}");
+    service_response(status, pairs[..], raw[..], out);
     return true;
+}
+
+fn service_response(status: i64, pairs: const u8[:], raw: const u8[:], out: u8[>..]&) {
+    out.append("{\"status\":"); format_int(out, status);
+    out.append(",\"headers\":["); out.append(pairs);
+    out.append("],\"body_b64\":\""); base64::encode(out, raw); out.append("\"}");
 }
 
 fn scriptw_request(req: const HttpRequest&, method: const u8[:], url: const u8[:], out: u8[>..]&) -> bool {
@@ -1099,16 +1142,20 @@ fn scriptw_response_headers(data: const u8[:], status: i64&, headers: u8[>..]&, 
         if pos + m > data.len { return -1; }
         let value = data[pos..pos + m];
         if !worker_header_valid(name, value) { return -1; }
-        if service {
-            if headers.len > 0 { headers.push(','); }
-            headers.push('['); json::format_string(headers, name); headers.push(',');
-            json::format_string(headers, value); headers.push(']');
-        } else {
-            headers.append(name); headers.append(": "); headers.append(value); headers.push('\n');
-        }
+        worker_response_header(headers, name, value, service);
         pos += m;
     }
     return pos;
+}
+
+fn worker_response_header(headers: u8[>..]&, name: const u8[:], value: const u8[:], service: bool) {
+    if service {
+        if headers.len > 0 { headers.push(','); }
+        headers.push('['); json::format_string(headers, name); headers.push(',');
+        json::format_string(headers, value); headers.push(']');
+    } else {
+        headers.append(name); headers.append(": "); headers.append(value); headers.push('\n');
+    }
 }
 
 // --- Invoke a worker's fetch(request, env, ctx) ---
@@ -1141,7 +1188,7 @@ fn rt_invoke_fetch(
         var output: u8[>..] = [];
         if !scriptw_request(req, method, full_url, input) { err_out.append("invalid request header"); return false; }
         if http_is_websocket_upgrade(req) { g_rt.ws_pending_conn = conn_handle; }
-        let ok = rt_run_wasm(worker_idx, input[..], output, err_out);
+        let ok = rt_run_scriptw(worker_idx, input[..], output, err_out);
         g_rt.ws_pending_conn = -1;
         let accepted = g_rt.script_accept;
         g_rt.script_accept = -1;
@@ -1160,93 +1207,8 @@ fn rt_invoke_fetch(
         return valid;
     }
 
-    // Direct Wasm workers receive the dd_fetch JSON envelope.
-    var req_json: u8[>..] = [];
-    req_json.append("{\"method\":");
-    json::format_string(req_json, method);
-    req_json.append(",\"url\":");
-    json::format_string(req_json, full_url);
-    req_json.append(",\"headers\":[");
-    var dev_host: u8[>..] = [];
-    let has_dev_host = g_rt.dev_mode && http_req_header(req, "x-dd-dev-request-host", dev_host) && dev_host.len > 0;
-    var hfirst = true;
-    for i in req.headers.len {
-        let h = req.headers[i];
-        let hn = req.hdr_buf[h.name_off..h.name_off + h.name_len];
-        let hv = req.hdr_buf[h.val_off..h.val_off + h.val_len];
-        // Strip internal dev transport headers (and loopback host when overridden) before passing to worker.
-        if g_rt.dev_mode && (hn == "x-dd-dev-request-url" || hn == "x-dd-dev-request-host") { continue; }
-        if has_dev_host && hn == "host" { continue; }
-        if !hfirst { req_json.push(','); }
-        hfirst = false;
-        req_json.push('[');
-        json::format_string(req_json, hn);
-        req_json.push(',');
-        json::format_string(req_json, hv);
-        req_json.push(']');
-    }
-    if has_dev_host {
-        if !hfirst { req_json.push(','); }
-        req_json.append("[\"host\",");
-        json::format_string(req_json, dev_host[..]);
-        req_json.push(']');
-    }
-    req_json.push(']');
-    var b64: u8[>..] = [];
-    if req.body.len > 0 { base64::encode(b64, req.body[..]); }
-    req_json.append(",\"body_b64\":");
-    json::format_string(req_json, b64[..]);
-    req_json.push('}');
-
-    var res_json: u8[>..] = [];
     g_rt.ws_pending_conn = -1;
-    if !rt_run_wasm(worker_idx, req_json[..], res_json, err_out) { return false; }
-    return decode_response(res_json[..], out_status, out_headers, out_body, out_ws_handle, err_out);
-}
-
-fn decode_response(res_json: const u8[:], out_status: i64&, out_headers: u8[>..]&, out_body: u8[>..]&,
-    out_ws_handle: u8[>..]&, err_out: u8[>..]&) -> bool {
-    var rdoc: json::Node[>..] = [];
-    var rdec: u8[>..] = [];
-    let rroot, rerr = json::parse(res_json, rdoc, rdec);
-    if rerr.len > 0 || !rroot {
-        err_out.append("invalid worker response envelope");
-        return false;
-    }
-    let stn = json::member(rroot, "status");
-    out_status = 200;
-    if stn { let n, ok = json::as_i64(stn); if ok { out_status = n; } }
-    let hdn = json::member(rroot, "headers");
-    if hdn {
-        var cur .= hdn.first;
-        while cur {
-            let f0 .= cur.first;
-            if f0 {
-                let k, _ok0 = json::as_string(f0);
-                let f1 .= f0.next;
-                if f1 {
-                    let v, _ok1 = json::as_string(f1);
-                    if !worker_header_valid(k, v) { err_out.append("invalid worker header"); return false; }
-                    out_headers.append(k);
-                    out_headers.append(": ");
-                    out_headers.append(v);
-                    out_headers.push('\n');
-                }
-            }
-            cur .= cur.next;
-        }
-    }
-    let bn = json::member(rroot, "body_b64");
-    if bn {
-        let sb64, okb = json::as_string(bn);
-        if okb && sb64.len > 0 { let _d = base64::decode(out_body, sb64); }
-    }
-    let wsn = json::member(rroot, "ws_handle");
-    if wsn {
-        let sh, okw = json::as_string(wsn);
-        if okw && sh.len > 0 { out_ws_handle.append(sh); }
-    }
-    return true;
+    return rt_direct_wasm(worker_idx, req, method, full_url, null, out_status, out_headers, out_body, err_out);
 }
 
 // --- Invoke a worker's wake(event) for WebSocket messages & close ---
