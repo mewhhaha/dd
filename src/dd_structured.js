@@ -58,9 +58,21 @@ globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
         for (const sv of v.values()) items.push(walk(sv));
         objs[id] = { $t: "set", e: items };
       } else if (Array.isArray(v)) {
-        const arr = [];
-        for (let i = 0; i < v.length; i++) arr.push(walk(v[i]));
-        objs[id] = { $t: "arr", e: arr };
+        // Snapshot length and enumerable keys before reading any getters.
+        const length = v.length;
+        const prefix = [];
+        const props = [];
+        for (const key of Object.keys(v)) {
+          // A previous getter may have deleted a later property.
+          if (!Object.hasOwn(v, key)) continue;
+          const value = walk(v[key]);
+          if (key === String(prefix.length)) prefix.push(value);
+          else props.push([key, value]);
+        }
+        // Preserve the v1 dense encoding. Older decoders iterate e directly,
+        // so an extended record must reject instead of yielding a partial array.
+        const entries = prefix.length === length && !props.length ? prefix : { length, prefix, props };
+        objs[id] = { $t: "arr", e: entries };
       } else {
         const entries = [];
         for (const k of Object.keys(v)) entries.push([k, walk(v[k])]);
@@ -122,10 +134,16 @@ globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
         for (const [mk, mv] of o.e) made[i].set(rev(mk), rev(mv));
       } else if (o.$t === "set") {
         for (const sv of o.e) made[i].add(rev(sv));
-      } else if (o.$t === "arr") {
-        for (const av of o.e) made[i].push(rev(av));
-      } else if (o.$t === "obj") {
-        for (const [key, value] of o.e) {
+      } else if (o.$t === "obj" || o.$t === "arr") {
+        let entries = o.e;
+        if (o.$t === "arr") {
+          const dense = Array.isArray(o.e);
+          for (const av of dense ? o.e : o.e.prefix) made[i].push(rev(av));
+          if (dense) continue;
+          made[i].length = o.e.length;
+          entries = o.e.props;
+        }
+        for (const [key, value] of entries) {
           Object.defineProperty(made[i], key, {
             value: rev(value), enumerable: true, writable: true, configurable: true
           });

@@ -56,6 +56,8 @@ export default {
 };
 ```
 
+Memory and `structuredClone` preserve an array's length, holes, explicit `undefined` elements and own enumerable string properties. Existing dense array records keep their encoding. Older servers cannot read newly written arrays with holes or named properties. Upgrade all readers before storing those values. Holes already stored as `undefined` by an older server cannot be recovered.
+
 [The Hono benchmark](../benchmarks/worker-http/README.md#stateful-hono-cart) uses the regular server with a bundled storefront worker.
 
 Scriptw uses [Goose code](../src/scriptw/web.goose) to emit the worker’s `Request`, `Response`, `Headers`, `waitUntil` and storage methods as Wasm. It shares the [URL implementation](../src/dd_url.js) and [readable streams](../src/dd_readable.js) with the default runtime.

@@ -1549,6 +1549,11 @@ export default {async fetch(r, env) {
   f[0] = 2.5;
   const invalid = new Date(NaN);
   const x = {i, f, u, again: i, b, invalid, same: invalid, epoch: new Date(0), valid: new Date(37)};
+  const a = x.array = new Array(6);
+  a[0] = undefined;
+  a[2] = i;
+  a[4] = a;
+  a.label = i;
   if (typeof DataView === "function") x.v = new DataView(b, 3, 10);
   const room = env.M.get("views");
   await room.atomic(tx => tx.put("x", x));
@@ -1558,6 +1563,8 @@ export default {async fetch(r, env) {
       z.b !== b, z.i.byteOffset, z.i.length, z.i[0], z.f[0], z.u.byteOffset, z.u.length,
       z.invalid instanceof Date, Number.isNaN(z.invalid.getTime()), z.invalid === z.same,
       z.epoch.getTime(), z.valid.getTime(),
+      z.array.length, Object.keys(z.array), z.array[0] === undefined,
+      z.array[2] === z.i, z.array[4] === z.array, z.array.label === z.i,
       z.v ? [z.v instanceof DataView, z.v.buffer === z.b, z.v.byteOffset, z.v.byteLength] : null];
   }
   const stored = await room.read(tx => tx.get("x"));
@@ -1569,7 +1576,8 @@ export default {async fetch(r, env) {
         st, _, body = http_req(public, "GET", "/", {"Host": name + ".example.com"})
         assert st == 200, (name, st, body)
         stored, clone = json.loads(body)
-        expected = [True] * 6 + [4, 2, -42, 2.5, 2, 6, True, True, True, 0, 37, [True, True, 3, 10]]
+        expected = [True] * 6 + [4, 2, -42, 2.5, 2, 6, True, True, True, 0, 37,
+                                6, ["0", "2", "4", "label"], True, True, True, True, [True, True, 3, 10]]
         assert stored == expected, (name, body)
         if not flags or clone is not None:
             assert clone == expected, (name, body)
