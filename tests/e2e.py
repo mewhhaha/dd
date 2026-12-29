@@ -3450,7 +3450,9 @@ export default {
             # whose attempted replacement failed to compile or link.
             proc.terminate()
             proc.wait(timeout=5)
-            proc = start_server(data_dir)
+            # Eviction must discard the lane's globals here. A slow first
+            # request can otherwise qualify it for restoration from disk.
+            proc = start_server(data_dir, DD_SCRIPTW_PAUSE_MS="0")
             # A fresh process must restore compiled code but create new
             # stores, including for the stateful workers checked below.
             wait_ready(proc, 60)
@@ -3565,8 +3567,9 @@ export default {
             # suspended fetch is still busy even after the timeout elapses.
             proc.terminate()
             proc.wait(timeout=5)
-            proc = start_server(tmp_path / "expiry", DD_SCRIPTW_IDLE_MS="250", DD_PUBLIC_SCHEME="https",
-                                DD_WS_WAKE_TIMEOUT_MS="2000", DD_DRAIN_TIMEOUT_MS="1200")
+            # Test a cold start after expiry. tests/pause.py covers resuming.
+            proc = start_server(tmp_path / "expiry", DD_SCRIPTW_IDLE_MS="250", DD_SCRIPTW_PAUSE_MS="0",
+                                DD_PUBLIC_SCHEME="https", DD_WS_WAKE_TIMEOUT_MS="2000", DD_DRAIN_TIMEOUT_MS="1200")
             wait_ready(proc)
             changing.write_text("""
 let n = 0;
@@ -3634,14 +3637,23 @@ export default { async fetch(req, env) {
                 blocked.unlink()
             assert http_req(pub_port, "GET", "/read", host)[2] == b"0"
 
-            # This module loads now, then fails initialization on the next boot.
-            # Leave time for a cold standalone AOT build before the cutoff.
-            cutoff = int(time.time() * 1000) + (5000 if args.standalone else 1500)
             startup = tmp_path / "startup.js"
-            startup.write_text(f'if (Date.now() >= {cutoff}) throw new Error("offline");\n'
-                               'export default { fetch() { return new Response("ok"); } }')
-            run_cli(args.cli, priv_url, admin_token, ["deploy", "startup", str(startup), "--public"])
-            time.sleep(max(0, cutoff / 1000 - time.time() + 0.05))
+            deploy_startup = ["deploy", "startup", str(startup), "--public"]
+            startup.write_text('export default { fetch() { return new Response("ok"); } }')
+            run_cli(args.cli, priv_url, admin_token, deploy_startup)
+            # Compile the faulty module and verify why it fails. A rejected
+            # deployment must leave the live worker alone.
+            faulty = 'throw new Error("offline");\n' + startup.read_text()
+            startup.write_text(faulty)
+            rejected = run_cli(args.cli, priv_url, admin_token, deploy_startup, expect_ok=False)
+            assert rejected.returncode and json.loads(rejected.stdout)["error"] == "Error: offline", rejected
+            startup_host = {"Host": "startup.example.com"}
+            assert http_req(pub_port, "GET", "/", startup_host)[::2] == (200, b"ok")
+            # Point the saved fixture at that same module for the next boot.
+            # A wall-clock cutoff could expire during the first compilation.
+            with closing(sqlite3.connect(tmp_path / "expiry" / "control.db")) as db, db:
+                updated = db.execute("UPDATE deployments SET source = ? WHERE worker_name = 'startup'", (faulty,))
+                assert updated.rowcount == 1
             public2, private2 = free_port(), free_port()
             peer = start_server(tmp_path / "expiry", public2, private2)
             try:
@@ -3657,9 +3669,8 @@ export default { async fetch(req, env) {
                 assert not status["ready"] and status["restoration_failures"] == ["startup"], status
                 assert b"\ndd_ready 0\n" in http_req(private2, "GET", "/metrics", auth)[2]
                 startup.write_text('export default { fetch() { return new Response("fixed"); } }')
-                run_cli(args.cli, f"http://127.0.0.1:{private2}", admin_token,
-                        ["deploy", "startup", str(startup), "--public"])
-                assert http_req(public2, "GET", "/", {"Host": "startup.example.com"})[2] == b"fixed"
+                run_cli(args.cli, f"http://127.0.0.1:{private2}", admin_token, deploy_startup)
+                assert http_req(public2, "GET", "/", startup_host)[::2] == (200, b"fixed")
                 st, _, body = http_req(private2, "GET", "/readyz")
                 assert st == 200 and json.loads(body)["restore_failure_count"] == 0, body
 
