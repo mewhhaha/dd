@@ -471,7 +471,8 @@ def build_wasm_request_echo() -> bytes:
     )
 
 
-def check_wasm_frames(cli, directory, private, token, public):
+def check_wasm_request_headers(cli, directory, private, token, public):
+    """Check request headers and the full binary exchange on direct and service calls."""
     def deploy(name, module):
         wasm = directory / (name + ".wasm")
         wasm.write_bytes(module)
@@ -2590,7 +2591,7 @@ export default {
                 hdrs,
                 body,
             )
-            check_wasm_frames(args.cli, tmp_path, priv_url, admin_token, pub_port)
+            check_wasm_request_headers(args.cli, tmp_path, priv_url, admin_token, pub_port)
             # Fill the 16-module pool and reuse both original slots with a
             # different worker. A stale handle must reload the original worker.
             clock_path = tmp_path / "clock.wasm"
