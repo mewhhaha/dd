@@ -2361,6 +2361,9 @@ def main() -> None:
             check_cli_logins(args.cli, tmp_path / "cli-home", priv_url, admin_token)
             print("PASS 1/10: healthz, readyz, metrics, auth enforcement")
 
+            # Check the native dependencies for the restart fixture early.
+            subprocess.run([ROOT / "build.sh", "restore-fixture"], check=True, env=dict(os.environ, DD_FAST="1"))
+
             # 2. Deploy & invoke hello.js + router.js via CLI
             res = run_cli(
                 args.cli, priv_url, admin_token, ["deploy", "hello", "examples/hello.js", "--public"]
@@ -3649,11 +3652,9 @@ export default { async fetch(req, env) {
             assert rejected.returncode and json.loads(rejected.stdout)["error"] == "Error: offline", rejected
             startup_host = {"Host": "startup.example.com"}
             assert http_req(pub_port, "GET", "/", startup_host)[::2] == (200, b"ok")
-            # Point the saved fixture at that same module for the next boot.
-            # A wall-clock cutoff could expire during the first compilation.
-            with closing(sqlite3.connect(tmp_path / "expiry" / "control.db")) as db, db:
-                updated = db.execute("UPDATE deployments SET source = ? WHERE worker_name = 'startup'", (faulty,))
-                assert updated.rowcount == 1
+            # Use the store's native save path to stage the rejected module
+            # for the next boot, independent of how long compilation took.
+            subprocess.run([ROOT / "out/dd_restore_fixture"], cwd=tmp_path, check=True)
             public2, private2 = free_port(), free_port()
             peer = start_server(tmp_path / "expiry", public2, private2)
             try:

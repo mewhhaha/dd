@@ -247,11 +247,14 @@ for target in "${TARGETS[@]}"; do
     storage-bench)
       build_native src/dd_storage_bench.goose dd_storage_bench
       ;;
+    restore-fixture)
+      build_native src/dd_restore_fixture.goose dd_restore_fixture
+      ;;
     test)
       build_standalone_test
       ;;
     *)
-      echo "unknown target: $target (expected: all, server, server-codecs, server-goose, test-goose-server, scriptw-preview, wtime-preview, dev, cli, test, test-https, test-goose-worker, test-goose-host, test-bootstrap, storage-bench)" >&2
+      echo "unknown target: $target (expected: all, server, server-codecs, server-goose, test-goose-server, scriptw-preview, wtime-preview, dev, cli, test, test-https, test-goose-worker, test-goose-host, test-bootstrap, storage-bench, restore-fixture)" >&2
       exit 1
       ;;
   esac
