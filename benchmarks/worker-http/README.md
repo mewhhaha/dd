@@ -367,7 +367,7 @@ taskset -c 0 python3 -B benchmarks/worker-http/uploads.py out/dd-before out/dd_s
 
 Each round starts both builds in alternating order and deploys a Scriptw echo worker. The client pre-encodes each POST, alternates which build goes first on each request and checks every response byte. The cases include a 1 KiB upload that fits in one read, a GET, a 1 MiB `Content-Length` control and chunked uploads up to 8 MiB. A zero chunk size on a POST denotes the fixed-length control.
 
-Each JSON line reports the first request for that case, warm median wall time and mean server CPU per request in microseconds. The warm measurements exclude two initial requests. Wall time includes the loopback round trip and response checks. CPU covers all threads of the server process. Peak RSS in KiB is cumulative since server launch and includes earlier cases.
+For each large upload the benchmark compares 4 or 16 KiB chunks with the same payload in 256-byte chunks. Each JSON line reports the first request for that case and the warm mean and median in microseconds. The warm measurements exclude two initial requests. Wall time (`mean_us`, `p50_us`) includes the loopback round trip and response checks. CPU (`cpu_us`, `p50_cpu_us`) covers all threads of the server process. Peak RSS in KiB is cumulative since server launch and includes earlier cases.
 
 ## Streaming response latency
 

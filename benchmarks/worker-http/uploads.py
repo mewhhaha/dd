@@ -3,9 +3,9 @@
 Run from the repo root after building both servers and out/dd.
     python3 benchmarks/worker-http/uploads.py out/dd-before out/dd_server --rounds 6
 
-Each JSON line reports the first request for that case, then the median wall
-and mean server CPU time of the timed requests after two warmups. Peak RSS
-is the server's cumulative high-water mark since launch.
+Each JSON line reports the first request for that case, then mean and
+median wall and server CPU times after two warmups. Peak RSS is the
+server's cumulative high-water mark since launch.
 """
 import argparse
 from contextlib import ExitStack
@@ -37,7 +37,7 @@ def upload(clients, size, chunk_size, requests):
 
     order = list(clients)
     times = {name: [] for name in order}
-    cpu = dict.fromkeys(order, 0)
+    cpu = {name: [] for name in order}
     for i in range(requests + 2):
         for name in order:
             client, pid = clients[name]
@@ -50,16 +50,17 @@ def upload(clients, size, chunk_size, requests):
             if reply.status != 200 or data != payload:
                 raise ValueError(f"{name}, {size} bytes, chunk {chunk_size}, HTTP {reply.status}: {data[:120]!r}")
             times[name].append(time.perf_counter_ns() - start)
-            if i >= 2:
-                cpu[name] += time.clock_gettime_ns(clock) - cpu_start
+            cpu[name].append(time.clock_gettime_ns(clock) - cpu_start)
         order.reverse()
 
     for name, (_, pid) in clients.items():
         status = Path(f"/proc/{pid}/status").read_text().splitlines()
         peak = next(int(line.split()[1]) for line in status if line.startswith("VmHWM:"))
+        warm, server_cpu = times[name][2:], cpu[name][2:]
         yield dict(build=name, method=method, size=size, chunk=chunk_size, requests=requests,
-                   first_us=times[name][0] / 1000, p50_us=statistics.median(times[name][2:]) / 1000,
-                   cpu_us=cpu[name] / (requests * 1000), peak_kib=peak)
+                   first_us=times[name][0] / 1000, peak_kib=peak,
+                   mean_us=statistics.fmean(warm) / 1000, p50_us=statistics.median(warm) / 1000,
+                   cpu_us=statistics.fmean(server_cpu) / 1000, p50_cpu_us=statistics.median(server_cpu) / 1000)
 
 
 def main():
@@ -73,8 +74,8 @@ def main():
     env = {k: v for k, v in os.environ.items() if not k.startswith("DD_")}
     env["DD_PRIVATE_TOKEN"] = secrets.token_hex(24)
     mib = 1 << 20
-    cases = [(1024, 1024, 200), (0, 0, 200), (mib, 0, 10), (mib, 16384, 10),
-             (mib, 256, 10), (4 * mib, 4096, 6), (8 * mib, 16384, 4)]
+    cases = [(1024, 1024, 200), (0, 0, 200), (mib, 0, 32), (mib, 16384, 32), (mib, 256, 32),
+             (4 * mib, 4096, 10), (4 * mib, 256, 10), (8 * mib, 16384, 8), (8 * mib, 256, 8)]
     binaries = {"before": args.before, "after": args.after}
     order = list(binaries)
     for i in range(args.rounds):
