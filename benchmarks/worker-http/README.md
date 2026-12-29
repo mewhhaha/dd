@@ -22,8 +22,6 @@ Across nine workers, CPU time per request changed by **−0.1% on native dd** an
 | Native RSC payload start | −4.1% | +0.96% | 9/16 |
 | Native routing start | +1.6% | −0.67% | 7/16 |
 
-Standalone durable counter p95 rose 2.8% and Solid p95 rose 1.8%, each in five of six rounds. Standalone Hono startup rose 8.4%. These three observations lack longer follow-ups. The Hono recheck measured warm requests only.
-
 ### Reading the measurements
 
 The [per-round CSV](scriptw-update.csv) pairs rows by series, server, workload and round. Divide the newer value by the older value in each round, take the median ratio and convert it to a percentage change. The overall row uses the geometric mean of the nine workload ratios. Lower is better throughout. The shared 16-thread Linux host had variable load, so small changes may reflect scheduling.
@@ -32,6 +30,28 @@ The [per-round CSV](scriptw-update.csv) pairs rows by series, server, workload a
 - **Warm and start.** Longer runs used 3,200 requests per build for each native workload in the warm recheck and 900 for standalone Hono. Startup rechecks used 16 paired launches per workload.
 - **Memory.** Proportional set size (PSS) counts each process's share of resident memory. Standalone executable mappings differed by several MiB in the original runs. The chart uses the separate memory series for standalone, with four pairs of fresh executable copies per workload measured after 20 requests each. The CSV retains both sets of readings.
 - **Prior.** The [earlier comparison](charts/before-scriptw-update.svg) covers the starting checkout `5f386e5` through `7a07ae5` in a separate three-build rotation. Native startup fell 19.0% and native PSS fell 27.5% before the dependency update. Only the older build in this comparison emitted a working scroll script, so the two HTML responses differed.
+
+### How uncertain are the standalone results?
+
+| Workload and metric | Median paired change | Range across pairs | Slower rounds | Two-sided sign test |
+| --- | ---: | ---: | ---: | ---: |
+| Hono cart start | +8.39% | −25.66% to +57.81% | 4/6 | 0.68750 |
+| Durable counter p95 | +2.80% | −0.28% to +19.88% | 5/6 | 0.21875 |
+| Solid SSR p95 | +1.77% | −5.76% to +9.78% | 5/6 | 0.21875 |
+
+Run `python3 benchmarks/worker-http/scriptw_pairs.py` from the repository root to reproduce these figures. Each p95 in this table comes from 120 requests. The unit of comparison is the paired round. Under independent sampling from a continuous distribution, the smallest and largest of six changes bracket the population median with probability 1 − 2/64 = 96.875%. All three intervals include zero. These are exploratory, per-metric intervals. Shared host load can correlate rounds and weaken that coverage.
+
+The Hono warm recheck also logged six launches in `start_ms` (+0.15% median, three slower). The baseline median start was 208 ms there versus 511 ms in the update series. Keep those observations separate. The dedicated `start` series covers only native workloads.
+
+### Proposed follow-up
+
+First compare Hono startup with fresh storage and after reopening the same storage. Record launch to listen and listen to first checked response separately. In the slowest relative round, 89 ms of the 298 ms increase came before listening and 209 ms after. Next repeat Durable counter and Solid SSR p95 with 1,000 timed requests per build per round. Retain individual latencies and process-tree CPU to investigate occasional stalls.
+
+To isolate the dependency update, compare `ecaf469` with `7a07ae5` carrying just the scroll fix. This backport still needs build and correctness checks. Verify function source and execute the React Router and RSC document scripts against a saved scroll position on both servers before timing. Separately compare `3ecd899` with `ecaf469` on the three workloads above to measure the fix itself. Neither comparison has been timed here.
+
+Use an idle host and identical worker bundles. Restore separate deployments built by each revision, require one artifact hit and zero recompilations, and check shard counts, sessions and counters. For each primary metric, schedule 48 pairs across three sessions, randomizing order with eight launches of each build first per session. For warm latency, keep the warmup and alternating request protocol above.
+
+Choose slowdown limits before collecting data. For the three primary comparisons (fresh Hono start and both warm p95s), sort each set of 48 paired changes and report the 16th and 33rd values as interval endpoints. Under the same independence assumption, each interval has 98.67% coverage, giving at least 95% simultaneous coverage by the union bound. If an interval straddles its limit, the result is inconclusive.
 
 ## Scriptw AOT
 
