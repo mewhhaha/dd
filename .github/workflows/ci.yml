@@ -122,6 +122,9 @@ jobs:
       - run: pnpm check:worker-js
       - name: Build the native reference binaries
         run: ./build.sh server cli dev storage-bench
+      - name: Compare Scriptw staging with the full updated archive
+        if: github.event_name == 'schedule'
+        run: python3 tests/scriptw-archive.py toolchain/scriptw-*.tar.gz
       - name: Check CLI profile switches and source invalidation
         run: python3 tests/native-build.py
       - name: Verify KV values and version ordering

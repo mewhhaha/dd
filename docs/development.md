@@ -77,6 +77,8 @@ Scriptw compiles every JavaScript worker and its private modules to Wasm at depl
 
 Run `just update-compilers` with the GitHub CLI installed to refresh the verified revisions from Scriptw and wtime on `main` and the latest stable goosew and wtime-aot binaries, then run the test suites. Use `python3 scripts/update-compilers.py --check` to check for drift. Scheduled CI builds try the newest revisions daily. Regular builds use the recorded revisions and SHA-256 digests in `build.sh`. Commit the updated pins and notices after validating any adapter changes.
 
+After building a new Scriptw pin, run `python3 tests/scriptw-archive.py toolchain/scriptw-*.tar.gz` to compare extraction with a full scan. The build verifies the entire archive, then stops reading Git's contiguous `src/` tree once it has the sources and notices. This avoids walking the vendored Test262 corpus on every rebuild.
+
 `./build.sh` downloads pinned tools. It emits C for the threaded programs, compiles independent units in parallel, and reuses unchanged objects under `out/native/` in separate fast and optimized directories. The resulting binaries run directly. Run a normal build after using `DD_FAST=1` to restore optimization.
 
 ```sh

@@ -8,6 +8,35 @@ import tarfile
 from pathlib import Path
 
 
+def extract_compiler(archive, revision, compiler):
+    prefix = f"scriptw-{revision}/"
+    notices = {"LICENSE", "THIRD-PARTY-NOTICES.md"}
+    sources = []
+    with tarfile.open(archive, "r:gz") as tar:
+        for member in tar:
+            # Git archives emit each directory as a contiguous subtree. Once
+            # we have both notices and leave src/, don't walk all of Test262.
+            if sources and not notices and not member.name.startswith(prefix + "src/"):
+                break
+            if not member.isfile() or not member.name.startswith(prefix):
+                continue
+            name = member.name.removeprefix(prefix)
+            if name in notices:
+                notices.remove(name)
+                path = compiler / name
+            elif re.fullmatch(r"src/\w+\.goose", name) and name != "src/main.goose":
+                path = compiler / Path(name).name
+                sources.append(path)
+            else:
+                continue
+            path.write_bytes(tar.extractfile(member).read())
+    if notices:
+        raise RuntimeError(f"Missing Scriptw notices: {sorted(notices)}")
+    if not sources:
+        raise RuntimeError("Missing Scriptw compiler sources")
+    return sources
+
+
 def main(archive, revision, wtime):
     source = Path("src")
     adapters = source / "scriptw"
@@ -27,22 +56,7 @@ def main(archive, revision, wtime):
     subprocess.run(["git", "apply", f"--directory={runtime}", source / "wtime/upstream.patch"], check=True)
 
     # Keep the linker, replacing its filesystem loader with the deployment manifest.
-    prefix = f"scriptw-{revision}/"
-    sources = []
-    with tarfile.open(archive, "r:gz") as tar:
-        for member in tar:
-            if not member.isfile() or not member.name.startswith(prefix):
-                continue
-            name = member.name.removeprefix(prefix)
-            if name in {"LICENSE", "THIRD-PARTY-NOTICES.md"}:
-                path = compiler / name
-            elif re.fullmatch(r"src/\w+\.goose", name) and name != "src/main.goose":
-                path = compiler / Path(name).name
-                sources.append(path)
-            else:
-                continue
-            path.write_bytes(tar.extractfile(member).read())
-
+    sources = extract_compiler(archive, revision, compiler)
     subprocess.run(["git", "apply", f"--directory={compiler}", adapters / "upstream.patch"], check=True)
     linker = (compiler / "modules.goose").read_text()
     if "read_file(" in linker or "import os;" in linker or "manifest_read(" not in linker:
