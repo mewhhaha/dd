@@ -124,6 +124,9 @@ jobs:
         run: ./build.sh server cli dev storage-bench
       - name: Check CLI profile switches and source invalidation
         run: python3 tests/native-build.py
+      - name: Compare native units with full server preprocessing on new compiler pins
+        if: github.event_name == 'schedule'
+        run: python3 tests/native-build.py --compare-server
       - name: Verify KV values and version ordering
         run: ./out/dd_storage_bench
       - name: Test AOT workers and standalone Wasm

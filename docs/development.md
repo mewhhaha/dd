@@ -79,6 +79,10 @@ Run `just update-compilers` with the GitHub CLI installed to refresh the verifie
 
 `./build.sh` downloads pinned tools. It emits C for the threaded programs, compiles independent units in parallel, and reuses unchanged objects under `out/native/` in separate fast and optimized directories. The resulting binaries run directly. Run a normal build after using `DD_FAST=1` to restore optimization.
 
+The server and dev runtime share each target's Goose translation across profiles. In `out/native/<target>/goose`, goosew checks compiler and input contents, including embedded files. The build keeps the latest C blob for each target (about 57 MiB for the server). Remove the target's cache directory for a fresh build.
+
+The compiler emits one C file with sections guarded by `G_IN_UNIT`. Each C preprocessor still reads the declarations, includes and guards, but sees a short error directive in place of large inactive bodies. A changed layout falls back to the full file. After changing goosew, run `./build.sh server` and `python3 tests/native-build.py --compare-server` to compare all 17 preprocessed units against the full generated program under both optimization levels. The default `python3 tests/native-build.py` runs the small layout and CLI checks.
+
 ```sh
 ./build.sh server      # rebuild only dd_server
 DD_FAST=1 ./build.sh server  # quick build without C optimization

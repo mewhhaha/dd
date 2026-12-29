@@ -3,11 +3,12 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import os
 from pathlib import Path
-import re
 import shlex
 import subprocess as sp
 import sys
 import tempfile
+
+from native_units import prepare_c, stage_units
 
 goosew, source, output = sys.argv[1:]
 cc = shlex.split(os.environ.get("CC", "clang"))
@@ -34,7 +35,7 @@ units = 16
 
 def compile_unit(name):
     defines = ["-DG_RUNTIME_UNIT"] if name == "runtime" else [f"-DG_UNITS={units}", f"-DG_UNIT={name}"]
-    preprocessed = sp.check_output([*cc, *flags, *defines, "-E", "-P", str(program)])
+    preprocessed = sp.check_output([*cc, *flags, *defines, "-E", "-P", str(files.get(name, program))])
     digest = sha256(version + repr((cc, flags)).encode() + preprocessed).hexdigest()
     obj = cache / f"{name}-{digest}.o"
     if not obj.exists():
@@ -48,16 +49,24 @@ def compile_unit(name):
 with tempfile.TemporaryDirectory(dir=cache) as tmp:
     stage = Path(tmp)
     program = stage / "program.c"
-    sp.run([goosew, source, "--target", "c", "-O2", "-o", str(program)], check=True)
+    # Only the targets embedding Scriptw generate tens of MiB of C.
+    # Both profiles share the translation. goosew validates sources and
+    # embedded files on reuse, including files with unchanged timestamps.
+    large = "compiler" in names
+    generated = cache.parent / "goose"
+    options = ["--cache-dir", str(generated)] if large else []
+    sp.run([goosew, source, "--target", "c", "-O2", *options, "-o", str(program)], check=True)
     code = program.read_bytes()
-    # Clang spends over a minute optimizing Scriptw's multi-megabyte
-    # builtin emitter. It only runs at deploy time. Keep fetch code optimized.
-    if b"clang" in version:
-        starts = [m.start() for m in re.finditer(rb"^G_L\d+ g_t\d+ g_fn\d+\(.*\) \{$", code, re.M)]
-        for start, end in reversed(list(zip(starts, starts[1:] + [len(code)]))):
-            if end - start > 2_000_000:
-                code = code[:start] + b"__attribute__((optnone, noinline)) " + code[start:]
-    program.write_bytes(code)
+    if large:
+        # Keep only the current translation blob (about 57 MiB per server).
+        current = generated / f"b_{sha256(code).hexdigest()}.bin"
+        for old in generated.glob("b_*.bin"):
+            if old != current:
+                old.unlink(missing_ok=True)
+    code = prepare_c(code, version)
+    files = stage_units(program, code, units) if large else {}
+    if not files:
+        program.write_bytes(code)
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
         objects = list(pool.map(compile_unit, ["runtime", *range(units)]))
     # BuildKit can mount the object cache on a separate filesystem.
@@ -68,7 +77,7 @@ with tempfile.TemporaryDirectory(dir=cache) as tmp:
         embed = [f'-DDD_GUEST="{guest}"', "-ldl"] if guest else []
         # Include the translated compiler, embedded helpers, host ABI and
         # actual native guest image in the persistent module cache key.
-        abi = sha256(program.read_bytes())
+        abi = sha256(code)
         abi.update(version + repr((cc, flags, libraries)).encode())
         for path in [*adapters, *sorted(Path("host/native").glob("*.h"))]:
             abi.update(sha256(path.read_bytes()).digest())
