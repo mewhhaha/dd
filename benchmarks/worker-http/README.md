@@ -356,6 +356,19 @@ We deployed each worker once and alternated the two builds across four restarts 
 
 The URL worker’s peak resident memory through its first response rose from 17.32 to 18.45 MiB. The RSC document’s peak dropped from 41.93 to 32.35 MiB. Peak RSS and the warm PSS readings above measure different points in the worker lifecycle.
 
+## Buffered uploads
+
+The [upload benchmark](uploads.py) compares two native Linux servers. Save the baseline as `out/dd-before` and run the following from the repository root.
+
+```sh
+./build.sh server cli
+taskset -c 0 python3 -B benchmarks/worker-http/uploads.py out/dd-before out/dd_server --rounds 6
+```
+
+Each round starts both builds in alternating order and deploys a Scriptw echo worker. The client pre-encodes each POST, alternates which build goes first on each request and checks every response byte. The cases include a 1 KiB upload that fits in one read, a GET, a 1 MiB `Content-Length` control and chunked uploads up to 8 MiB. A zero chunk size on a POST denotes the fixed-length control.
+
+Each JSON line reports the first request for that case, warm median wall time and mean server CPU per request in microseconds. The warm measurements exclude two initial requests. Wall time includes the loopback round trip and response checks. CPU covers all threads of the server process. Peak RSS in KiB is cumulative since server launch and includes earlier cases.
+
 ## Streaming response latency
 
 The [follow-up](https://github.com/mewhhaha/dd/commit/2d3d1c8) sends queued bytes directly to the socket loop. In the Flight workload this turned six data chunks into one. The server still sends live data immediately and waits for each write to drain before pulling more. The RSC document already used one data chunk.

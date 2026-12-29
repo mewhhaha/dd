@@ -3206,6 +3206,13 @@ export default {
                 # The next response must start exactly after the terminating chunk.
                 conn.request("POST", "/binary", body=b"a\0\x80\xffz", headers=api_host)
                 assert conn.getresponse().read() == b"\0\x80\xff"
+                # Exceed the server's 64 KiB read size and reuse the same
+                # connection for a different sequence of chunks.
+                upload = [bytes([i]) * 4096 for i in range(40)]
+                for parts in (upload, upload[::-1]):
+                    conn.request("POST", "/binary", body=parts, headers=api_host, encode_chunked=True)
+                    response = conn.getresponse()
+                    assert response.status == 200 and response.read() == b"".join(parts)[1:-1]
                 conn.request("GET", "/broken", headers=api_host)
                 response = conn.getresponse()
                 assert response.read(7) == b"partial"

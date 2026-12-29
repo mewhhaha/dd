@@ -96,45 +96,81 @@ fn http_query_param(query: const u8[:], key: const u8[:], out: u8[>..]&) -> bool
     return false;
 }
 
-// Parse one HTTP/1.x request from `buf`.
+// Per connection, remember only the complete chunks in the unconsumed
+// request. Offsets are relative to the body so slab growth is harmless.
+struct HttpChunks {
+    wire: i64 = 0,
+    decoded: i64 = 0,
+}
+
+// Return the end offset and size of the next payload. End 0 means more
+// input, -1 is malformed. A successful empty chunk includes the trailers.
+fn http_chunk_span(buf: const u8[:], limit: i64, streaming: bool) -> i64, i64 {
+    let crlf = find_sub(buf, "\r\n", 0);
+    if crlf < 0 {
+        if streaming && buf.len > 1024 { return -1, 0; }
+        return 0, 0;
+    }
+    var token = buf[..crlf];
+    let semi = find_byte(token, ';', 0);
+    if semi >= 0 { token = token[..semi]; }
+    let count, valid = parse_hex_u64(token);
+    let size = count as! i64;
+    if !valid || size < 0 || size > limit { return -1, 0; }
+    let start = crlf + 2;
+    if size == 0 {
+        if start + 2 > buf.len { return 0, 0; }
+        if buf[start..start + 2] == "\r\n" { return start + 2, 0; }
+        let trailers = find_sub(buf, "\r\n\r\n", start);
+        if trailers < 0 { return 0, 0; }
+        return trailers + 4, 0;
+    }
+    if size > buf.len - start { return 0, 0; }
+    return start + size, size;
+}
+
+fn http_parse_chunks(buf: const u8[:], limit: i64, chunks: HttpChunks&, body: u8[>..]&) -> i64 {
+    // A one-read upload can be collected immediately. After a partial
+    // read, scan only newly completed chunks until the terminator arrives.
+    var collect = chunks.wire == 0;
+    loop {
+        let span, size = http_chunk_span(buf[chunks.wire..], limit - chunks.decoded, false);
+        if span <= 0 { return span; }
+        let end = chunks.wire + span;
+        if size == 0 {
+            chunks = HttpChunks {};
+            if collect { return end; }
+            // A prior read advanced the cursor. The entire body is now
+            // available. Fill the shared request buffer in a single pass.
+            collect = true;
+            continue;
+        }
+        if end + 2 > buf.len { return 0; }
+        if buf[end..end + 2] != "\r\n" { return -1; }
+        if collect { body.append(buf[end - size..end]); }
+        chunks.wire = end + 2;
+        chunks.decoded += size;
+    }
+}
+
+// Retry an incomplete request with its original prefix intact and the
+// same cursor. The request itself may be shared across connections.
 // Returns: 1 = complete request parsed (req.consumed bytes), 0 = need more bytes, -1 = bad request.
-fn http_parse_request(buf: const u8[:], max_body_bytes: i64, req: HttpRequest&) -> i64 {
+fn http_parse_request(buf: const u8[:], max_body_bytes: i64, req: HttpRequest&, chunks: HttpChunks&) -> i64 {
     let rc = http_parse_headers(buf, req);
     if rc != 1 { return rc; }
+    return http_parse_body(buf, max_body_bytes, req, chunks);
+}
+
+fn http_parse_body(buf: const u8[:], max_body_bytes: i64, req: HttpRequest&, chunks: HttpChunks&) -> i64 {
     let body_start = req.consumed;
     let content_len = req.content_length;
     req.consumed = 0;
     if req.is_chunked {
-        var cpos = body_start;
-        loop {
-            let crlf = find_sub(buf, "\r\n", cpos);
-            if crlf < 0 { return 0; }
-            var size_slice = buf[cpos..crlf];
-            let semi = find_byte(size_slice, ';', 0);
-            if semi >= 0 { size_slice = size_slice[..semi]; }
-            let chunk_size_u, ok_hex = parse_hex_u64(size_slice);
-            if !ok_hex { return -1; }
-            let chunk_size: i64 = chunk_size_u as! i64;
-            if chunk_size < 0 { return -1; }
-            let data_start = crlf + 2;
-            if chunk_size == 0 {
-                // Consume trailing headers until CRLF (or empty CRLF).
-                if data_start + 2 > buf.len { return 0; }
-                if buf[data_start..data_start + 2] == "\r\n" {
-                    req.consumed = data_start + 2;
-                    return 1;
-                }
-                let trail_end = find_sub(buf, "\r\n\r\n", data_start);
-                if trail_end < 0 { return 0; }
-                req.consumed = trail_end + 4;
-                return 1;
-            }
-            if req.body.len + chunk_size > max_body_bytes { return -1; }
-            if data_start + chunk_size + 2 > buf.len { return 0; }
-            if buf[data_start + chunk_size..data_start + chunk_size + 2] != "\r\n" { return -1; }
-            req.body.append(buf[data_start..data_start + chunk_size]);
-            cpos = data_start + chunk_size + 2;
-        }
+        let used = http_parse_chunks(buf[body_start..], max_body_bytes, chunks, req.body);
+        if used <= 0 { return used; }
+        req.consumed = body_start + used;
+        return 1;
     } else if content_len > 0 {
         if content_len > max_body_bytes { return -1; }
         if body_start + content_len > buf.len { return 0; }
@@ -239,40 +275,15 @@ fn http_parse_headers(buf: const u8[:], req: HttpRequest&) -> i64 {
     return 1;
 }
 
-// Decode a single incremental HTTP/1.1 chunk from `buf`.
-// Returns: 1 = decoded chunk into `out_chunk`, 2 = final 0-chunk reached, 0 = need more bytes, -1 = error.
+// Decode one payload for duplex uploads. A sender can defer the
+// delimiter until the next write, so leave it for the next pull.
 fn http_decode_chunk_step(buf: const u8[:], out_chunk: u8[>..]&, out_consumed: i64&) -> i64 {
     out_chunk.clear();
-    out_consumed = 0;
-    let crlf = find_sub(buf, "\r\n", 0);
-    if crlf < 0 {
-        if buf.len > 1024 { return -1; }
-        return 0;
-    }
-    var size_slice = buf[..crlf];
-    let semi = find_byte(size_slice, ';', 0);
-    if semi >= 0 { size_slice = size_slice[..semi]; }
-    let chunk_size_u, ok_hex = parse_hex_u64(size_slice);
-    if !ok_hex { return -1; }
-    let chunk_size: i64 = chunk_size_u as! i64;
-    if chunk_size < 0 || chunk_size > 67108864 { return -1; }
-    let data_start = crlf + 2;
-    if chunk_size == 0 {
-        if data_start + 2 > buf.len { return 0; }
-        if buf[data_start..data_start + 2] == "\r\n" {
-            out_consumed = data_start + 2;
-            return 2;
-        }
-        let trail_end = find_sub(buf, "\r\n\r\n", data_start);
-        if trail_end < 0 { return 0; }
-        out_consumed = trail_end + 4;
-        return 2;
-    }
-    // A duplex sender can defer the delimiter until the next write.
-    // Leave it for the next pull so the response can make progress.
-    if data_start + chunk_size > buf.len { return 0; }
-    out_chunk.append(buf[data_start..data_start + chunk_size]);
-    out_consumed = data_start + chunk_size;
+    let used, size = http_chunk_span(buf, 67108864, true);
+    out_consumed = max(0, used);
+    if used <= 0 { return used; }
+    if size == 0 { return 2; }
+    out_chunk.append(buf[used - size..used]);
     return 1;
 }
 

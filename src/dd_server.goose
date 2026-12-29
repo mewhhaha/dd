@@ -1286,7 +1286,7 @@ fn process_connection_input(cidx: i64, req: HttpRequest&) {
         if !g_srv.draining && g_pool.conns[cidx].role == ROLE_PUBLIC && memo_serve(cidx, repeated) { break; }
         let raw = pool_slot_slice(g_pool, g_pool.conns[cidx].in_slot);
         if raw.len == 0 { break; }
-        let rc = http_parse_request(raw, g_srv.max_body_bytes, req);
+        let rc = http_parse_request(raw, g_srv.max_body_bytes, req, g_pool.conns[cidx].chunks);
         if rc == 0 { break; }
         if rc < 0 {
             send_error(cidx, ERR_BAD_REQUEST, "malformed HTTP request", false, false);

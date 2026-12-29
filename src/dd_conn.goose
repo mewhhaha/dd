@@ -26,6 +26,7 @@ struct ConnEntry {
     encoding_pending: bool = false,
     fetch_deferred: bool = false,
     eof: bool = false,
+    chunks: HttpChunks = HttpChunks {},
     ws_fragments: i64 = -1,
     ws_opcode: i64 = 0,
     // Read buffer stored in per-connection slot or flat arena:

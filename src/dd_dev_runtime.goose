@@ -259,31 +259,25 @@ fn dev_process_conn(cidx: i64) {
     var req = HttpRequest {};
     loop {
         if !g_dev_pool.conns[cidx].active || g_dev_pool.conns[cidx].mode != CONN_HTTP { break; }
-        let raw_len = g_dev_pool.slots[g_dev_pool.conns[cidx].in_slot].len;
+        let slot = g_dev_pool.conns[cidx].in_slot;
+        let raw_len = g_dev_pool.slots[slot].len;
         if raw_len == 0 { break; }
-        let hrc = http_parse_headers(pool_slot_slice(g_dev_pool, g_dev_pool.conns[cidx].in_slot), req);
-        if hrc == 0 { break; }
-        if hrc < 0 {
-            var eresp: u8[>..] = [];
-            http_write_response(400, "text/plain", "", "malformed HTTP request", false, false, eresp);
-            pool_queue_write(g_dev_pool, cidx, eresp[..]);
-            g_dev_pool.conns[cidx].close_after_write = true;
-            pool_flush_write(g_dev_pool, cidx);
-            break;
-        }
         let widx = g_dev_pool.conns[cidx].role - 100;
         let valid_w = widx >= 0 && widx < g_rt.workers.len && g_rt.workers[widx].active;
-        if valid_w && req.is_chunked && g_rt.workers[widx].scriptw && !http_is_websocket_upgrade(req) {
-            g_rt.dev_upload = true;
-            g_rt.dev_received = 0;
-            let slot = g_dev_pool.conns[cidx].in_slot;
-            g_rt.dev_input.append(pool_slot_slice(g_dev_pool, slot)[req.consumed..]);
-            pool_slot_consume(g_dev_pool, slot, raw_len);
-            dev_handle_worker_http(cidx, widx, req);
-            if g_dev_pool.conns[cidx].close_after_write { break; }
-            continue;
+        var rc = http_parse_headers(pool_slot_slice(g_dev_pool, slot), req);
+        if rc == 1 {
+            if valid_w && req.is_chunked && g_rt.workers[widx].scriptw && !http_is_websocket_upgrade(req) {
+                g_rt.dev_upload = true;
+                g_rt.dev_received = 0;
+                g_dev_pool.conns[cidx].chunks = HttpChunks {};
+                g_rt.dev_input.append(pool_slot_slice(g_dev_pool, slot)[req.consumed..]);
+                pool_slot_consume(g_dev_pool, slot, raw_len);
+                dev_handle_worker_http(cidx, widx, req);
+                if g_dev_pool.conns[cidx].close_after_write { break; }
+                continue;
+            }
+            rc = http_parse_body(pool_slot_slice(g_dev_pool, slot), 67108864, req, g_dev_pool.conns[cidx].chunks);
         }
-        let rc = http_parse_request(pool_slot_slice(g_dev_pool, g_dev_pool.conns[cidx].in_slot), 67108864, req);
         if rc == 0 { break; }
         if rc < 0 {
             var eresp: u8[>..] = [];
@@ -293,7 +287,7 @@ fn dev_process_conn(cidx: i64) {
             pool_flush_write(g_dev_pool, cidx);
             break;
         }
-        pool_slot_consume(g_dev_pool, g_dev_pool.conns[cidx].in_slot, req.consumed);
+        pool_slot_consume(g_dev_pool, slot, req.consumed);
         if valid_w {
             dev_handle_worker_http(cidx, widx, req);
         } else {
