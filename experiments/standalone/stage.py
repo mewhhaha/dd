@@ -103,8 +103,8 @@ def compiler(src):
 def deployment(src):
     # Only deployment uploads use the larger HTTP budget.
     path = src/"dd_http.goose"
-    code = replace(path.read_text(), "fn http_parse_request(buf: const u8[:], max_body_bytes: i64,",
-                   "fn http_parse_request(buf: const u8[:], limit: i64,")
+    code = replace(path.read_text(), "fn http_parse_body(buf: const u8[:], max_body_bytes: i64,",
+                   "fn http_parse_body(buf: const u8[:], limit: i64,")
     code = replace(code, "    let body_start = req.consumed;", """    let max_body_bytes = if req.method[..] == "POST" && req.path[..] == "/v1/deploy" {
         limit
     } else { min(limit,524288) };

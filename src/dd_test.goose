@@ -183,7 +183,8 @@ fn test_http() {
     // Parse GET with query and headers
     var req = HttpRequest {};
     let raw_get = "GET /items/42?a=1&b=hello%20world HTTP/1.1\r\nHost: demo.example.com\r\nX-Custom: val\r\n\r\n";
-    let st1 = http_parse_request(raw_get, 1048576, req);
+    var chunks = HttpChunks {};
+    let st1 = http_parse_request(raw_get, 1048576, req, chunks);
     check_eq_i64(st1, 1, "http get status ok");
     check_eq_i64(req.consumed, raw_get.len, "http get consumed");
     check_eq_str(req.method[..], "GET", "http method");
@@ -201,7 +202,7 @@ fn test_http() {
     // Parse chunked POST
     var req2 = HttpRequest {};
     let raw_chunked = "POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-    let st2 = http_parse_request(raw_chunked, 1048576, req2);
+    let st2 = http_parse_request(raw_chunked, 1048576, req2, chunks);
     check_eq_i64(st2, 1, "chunked status ok");
     check_eq_i64(req2.consumed, raw_chunked.len, "chunked consumed");
     check_eq_str(req2.body[..], "hello world", "chunked body decoded");
@@ -239,6 +240,52 @@ fn test_http() {
     check_eq_str(ws_out[2..7], "World", "ws encode payload");
 }
 
+fn test_chunked_upload() {
+    let upload = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n3;foo=1\r\nabc\r\n2\r\nde\r\n0\r\nX-End: yes\r\n\r\n";
+    let second = "POST /two HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n";
+    let next = "GET /next HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    var req = HttpRequest {};
+    var chunks = HttpChunks {};
+    var other = HttpChunks {};
+
+    // Every prefix is incomplete, including splits inside CRLF and trailers.
+    // The first read may copy a prefix. Later reads must not rebuild it.
+    var copied: i64 = 0;
+    var pending = true;
+    for end in upload.len {
+        let rc = http_parse_request(upload[..end], 5, req, chunks);
+        if rc != 0 || req.consumed != 0 { pending = false; }
+        copied += req.body.len;
+    }
+    check(pending && copied <= 5, "partial uploads avoid repeated body copies");
+    check_eq_i64(http_parse_request(second[..second.len - 2], 1, req, other), 0, "other upload pending");
+    var wire: u8[>..] = [];
+    wire.append(upload);
+    wire.append(next);
+    check_eq_i64(http_parse_request(wire[..], 5, req, chunks), 1, "resume upload at exact limit");
+    check_eq_str(req.body[..], "abcde", "resumed chunk data");
+    check_eq_i64(req.consumed, upload.len, "trailers leave pipeline intact");
+    check_eq_i64(http_parse_request(wire[req.consumed..], 5, req, chunks), 1, "next request");
+    check_eq_str(req.path[..], "/next", "next path");
+    check_eq_i64(http_parse_request(second, 1, req, other), 1, "other upload resumes");
+    check_eq_str(req.body[..], "x", "independent upload data");
+
+    let split = find_sub(upload, "2\r\nde", 0);
+    check_eq_i64(http_parse_request(upload[..split], 4, req, chunks), 0, "first chunk fits");
+    check_eq_i64(http_parse_request(upload, 4, req, chunks), -1, "cumulative body limit");
+
+    // Duplex development uploads can make progress before the trailing CRLF.
+    let chunk = "3;foo=1\r\nabc";
+    var used: i64 = 0;
+    check_eq_i64(http_decode_chunk_step(chunk, req.body, used), 1, "duplex first pull");
+    check_eq_str(req.body[..], "abc", "duplex chunk data");
+    check_eq_i64(used, chunk.len, "duplex leaves delimiter");
+    let tail = "0\r\nX-End: yes\r\n\r\n";
+    check_eq_i64(http_decode_chunk_step(tail[..tail.len - 1], req.body, used), 0, "duplex partial trailer");
+    check_eq_i64(http_decode_chunk_step(tail, req.body, used), 2, "duplex trailers complete");
+    check_eq_i64(used, tail.len, "duplex trailers consumed");
+}
+
 fn test_socket_scope() {
     let buf = "chatROOMblueid";
     var sessions: WsSessionRec[>..] = [WsSessionRec {
@@ -261,6 +308,7 @@ fn main() {
     test_crypto();
     test_common();
     test_http();
+    test_chunked_upload();
 
     var summary: u8[>..] = [];
     summary.append("dd_test: ");

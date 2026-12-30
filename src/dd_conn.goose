@@ -26,6 +26,7 @@ struct ConnEntry {
     encoding_pending: bool = false,
     fetch_deferred: bool = false,
     eof: bool = false,
+    chunks: HttpChunks = HttpChunks {},
     ws_fragments: i64 = -1,
     ws_opcode: i64 = 0,
     // Read buffer stored in per-connection slot or flat arena:
@@ -79,15 +80,13 @@ fn pool_slot_append(p: ConnPool&, idx: i64, data: const u8[:]) {
         if new_cap < s.len + data.len { new_cap = s.len + data.len + 4096; }
         let new_off = p.slab.len;
         p.slab.resize(new_off + new_cap, 0);
-        for i in s.len { p.slab[new_off + i] = p.slab[s.off + i]; }
+        p.slab[new_off..new_off + s.len].move_from(p.slab[s.off..s.off + s.len]);
         p.slots[idx].off = new_off;
         p.slots[idx].cap = new_cap;
     }
-    let cur = p.slots[idx];
-    for i in data.len {
-        p.slab[cur.off + cur.len + i] = data[i];
-    }
-    p.slots[idx].len = cur.len + data.len;
+    let start = p.slots[idx].off + s.len;
+    p.slab[start..start + data.len].move_from(data);
+    p.slots[idx].len = s.len + data.len;
 }
 
 fn pool_slot_consume(p: ConnPool&, idx: i64, n: i64) {
