@@ -90,9 +90,12 @@ DD_FAST=1 ./build.sh server  # quick build without C optimization
 ./out/dd_test                                                # standalone Goose unit tests
 ./out/dd_storage_bench                                       # storage checks and timings
 python3 tests/e2e.py                                         # 10-suite server + CLI E2E tests
+python3 tests/e2e.py --only storage-views                    # one independent worker check
 python3 scripts/verify-durable-state.py --server out/dd_server # 5-gen SIGKILL crash recovery
 node scripts/check-dd-dev-transport.mjs                      # dd-vite dev runtime + streaming + WS + chat
 ```
+
+For a quick rerun, `python3 tests/e2e.py --help` lists the checks available with `--only`. Each starts a fresh server and uses a temporary data directory. Add `--standalone` to exercise the same check on the standalone Goose server. Run without `--only` for the full ten groups, including the tests that depend on earlier deployments and restarts.
 
 The server embeds the decoder, validator and interpreter from the [pinned wtime revision](../NOTICE). Linux x86-64 builds also include its native guest library. Use `DD_BUILD_NATIVE_GUEST=0 ./build.sh server` to omit the library.
 

@@ -2285,15 +2285,37 @@ export default { fetch(r) {
     assert get("warm")[2] in (b"warm1", b"warm2")  # May have reached the 250 ms idle limit.
 
 
+# These checks deploy their own workers on a fresh server. Keep tests that
+# depend on earlier deployments, restarts or different settings in the full run.
+WORKER_CHECKS = {
+    "web-apis": check_web_apis,
+    "http-bodies": check_http_bodies,
+    "storage-values": check_storage_values,
+    "storage-views": check_storage_views,
+    "memory-effects": check_memory_effects,
+    "writable-order": check_writable_order,
+}
+MODULE_CHECKS = {
+    "config-modules": check_config_modules,
+    "scriptw-modules": check_scriptw_modules,
+}
+FOCUSED_CHECKS = {**WORKER_CHECKS, "wasm-headers": check_wasm_request_headers, **MODULE_CHECKS}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     server = parser.add_mutually_exclusive_group()
     server.add_argument("--server", default=str(ROOT / "out" / "dd_server"))
     server.add_argument("--standalone", action="store_true", help="Run out/dd_server_goose with a static loopback HTTP route")
     parser.add_argument("--cli", default=str(ROOT / "out" / "dd"))
+    parser.add_argument("--only", choices=FOCUSED_CHECKS, action="append",
+                        help="run one independent worker check on a fresh server instead of the full suite")
     # Older callers pass this flag. The regular compiler now runs these cases.
     parser.add_argument("--scriptw-preview", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.only and len(args.only) > 1:
+        parser.error("--only accepts one check per run")
+    selected = args.only[0] if args.only else None
 
     warm_workers = os.environ.get("DD_SCRIPTW_IDLE_MS") != "0"
     pub_port = free_port()
@@ -2342,10 +2364,19 @@ def main() -> None:
                 raise RuntimeError(f"dd_server exited during startup with status {proc.returncode}")
             raise RuntimeError(f"dd_server startup exceeded {timeout}s")
 
-        check_temporary_deployments(args.cli, tmp_path, priv_url, admin_token, pub_port, start_server, wait_ready)
+        def run_check(check):
+            extra = (data_dir,) if check in (check_storage_values, check_memory_effects) else ()
+            check(args.cli, tmp_path, priv_url, admin_token, pub_port, *extra)
+
+        if not selected:
+            check_temporary_deployments(args.cli, tmp_path, priv_url, admin_token, pub_port, start_server, wait_ready)
         proc = start_server(data_dir)
         try:
             wait_ready(proc)
+            if selected:
+                run_check(FOCUSED_CHECKS[selected])
+                print(f"PASS focused check: {selected}")
+                return
 
             # 1. Health, metrics, unauthorized deploy check
             st, _, body = http_req(pub_port, "GET", "/healthz")
@@ -2385,12 +2416,8 @@ def main() -> None:
             assert st == 404, st
             print("PASS 2/10: CLI deploy/invoke + public Host routing (hello, router)")
 
-            check_web_apis(args.cli, tmp_path, priv_url, admin_token, pub_port)
-            check_http_bodies(args.cli, tmp_path, priv_url, admin_token, pub_port)
-            check_storage_values(args.cli, tmp_path, priv_url, admin_token, pub_port, data_dir)
-            check_storage_views(args.cli, tmp_path, priv_url, admin_token, pub_port)
-            check_memory_effects(args.cli, tmp_path, priv_url, admin_token, pub_port, data_dir)
-            check_writable_order(args.cli, tmp_path, priv_url, admin_token, pub_port)
+            for check in WORKER_CHECKS.values():
+                run_check(check)
             # 3. Memory + structured values (Date, Map, Set, Uint8Array, BigInt) + waitUntil KV
             run_cli(
                 args.cli,
@@ -2561,7 +2588,7 @@ export default {
                 hdrs,
                 body,
             )
-            check_wasm_request_headers(args.cli, tmp_path, priv_url, admin_token, pub_port)
+            run_check(check_wasm_request_headers)
             # Fill the 16-module pool and reuse both original slots with a
             # different worker. A stale handle must reload the original worker.
             clock_path = tmp_path / "clock.wasm"
@@ -3241,8 +3268,8 @@ export default {
 
             print("PASS 6/10: wtime Wasm ABI, Scriptw async fetch, KV, and deployment validation")
 
-            check_config_modules(args.cli, tmp_path, priv_url, admin_token, pub_port)
-            check_scriptw_modules(args.cli, tmp_path, priv_url, admin_token, pub_port)
+            for check in MODULE_CHECKS.values():
+                run_check(check)
             # 7. ES multi-module graph (ESModule + Json + Text + Data) + Service bindings (JS->JS & JS->Wasm)
             helper_js = tmp_path / "helper.js"
             helper_js.write_text("export function greet(x) { return 'hi:' + x; }\n")
