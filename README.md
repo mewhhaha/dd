@@ -56,29 +56,29 @@ curl -X POST -H 'Host: counter.example.com' 'http://127.0.0.1:8080/inc?user=ada'
 
 On **December 30, 2026**, we compared [dd `8add3d32`](https://github.com/mewhhaha/dd/commit/8add3d32095143a62bc31882b9fec648e4d2be59) with [Cloudflare’s workerd](https://github.com/cloudflare/workerd) 2026-12-27. The default Linux build of dd used [Scriptw `dfddbfcc` and wtime `47afe324`](https://github.com/mewhhaha/dd/blob/8add3d32095143a62bc31882b9fec648e4d2be59/NOTICE). Both servers ran the same worker bundles and shared CPUs 0–3 with the client on an AMD EPYC 9V74 VM.
 
-Each bar shows the median of **20 paired rounds**. Lower is better on all six graphs. Warm latency is the median of 60 requests per round on one connection. Cold start runs from process launch through the first complete response after deployment. For storefronts it includes [creating storage and loading the catalog](benchmarks/worker-http/README.md#where-cold-start-time-goes). Memory is the server’s proportional set size (PSS) 250 ms after disconnect.
+Each bar shows the median of **20 paired rounds**. Lower is better on all six graphs. Warm latency is the median of 60 requests per round on one connection. Cold start runs from process launch through the first complete response after deployment. For storefronts it includes [creating storage and loading the catalog](benchmarks/worker-http/README.md#where-cold-start-time-goes). Memory is the proportional set size (PSS) of the server and its child processes, sampled 250 ms after disconnect.
 
 ### Edge workloads
 
-A hot KV read took 849 µs on dd and 1,788 µs on workerd. The Hono cart was close at 4,323 µs on dd and 4,335 µs on workerd. dd had a lower median cold start on four of the five edge workloads.
+dd had lower median warm latency and cold start times for routing, JSON filtering, KV reads and the durable counter. A hot KV read took 933 µs on dd and 2,236 µs on workerd. The Hono cart took 5,609 µs on dd and 4,855 µs on workerd, with workerd faster in 12 of 20 warm pairs.
 
-![Warm latency in microseconds, dd vs workerd. URL routing 789 vs 1,152. JSON filter 759 vs 1,076. Hot KV read 849 vs 1,788. Durable counter 3,300 vs 3,791. Hono cart 4,323 vs 4,335.](benchmarks/worker-http/charts/edge-warm.svg)
+![Warm latency in microseconds, dd vs workerd. URL routing 821 vs 1,285. JSON filter 972 vs 1,417. Hot KV read 933 vs 2,236. Durable counter 3,255 vs 4,236. Hono cart 5,609 vs 4,855.](benchmarks/worker-http/charts/edge-warm.svg)
 
-![Cold start in milliseconds, dd vs workerd. URL routing 29.8 vs 67.8. JSON filter 23.9 vs 63.4. Hot KV read 24.5 vs 63.4. Durable counter 37.4 vs 60.3. Hono cart 98.8 vs 98.0.](benchmarks/worker-http/charts/edge-cold.svg)
+![Cold start in milliseconds, dd vs workerd. URL routing 24.7 vs 93.3. JSON filter 25.2 vs 73.9. Hot KV read 30.5 vs 61.7. Durable counter 31.9 vs 59.9. Hono cart 110.8 vs 96.0.](benchmarks/worker-http/charts/edge-cold.svg)
 
-![Server memory in MiB, dd vs workerd. URL routing 18.4 vs 57.2. JSON filter 18.6 vs 62.2. Hot KV read 18.6 vs 63.8. Durable counter 20.0 vs 64.0. Hono cart 24.8 vs 70.8.](benchmarks/worker-http/charts/edge-memory.svg)
+![Server memory in MiB, dd vs workerd. URL routing 18.3 vs 57.4. JSON filter 18.2 vs 62.3. Hot KV read 18.5 vs 63.7. Durable counter 19.7 vs 63.9. Hono cart 24.5 vs 70.8.](benchmarks/worker-http/charts/edge-memory.svg)
 
 ### Framework workloads
 
-workerd had lower median warm latency on all four framework routes. Rendering the React Server Components (RSC) document took 30.91 ms on dd and 15.54 ms on workerd. Serving the Flight payload alone took 14.36 ms on dd and 8.65 ms on workerd.
+workerd had lower median warm latency on all four framework routes. Rendering the React Server Components (RSC) document took 27.30 ms on dd and 12.81 ms on workerd. Serving the Flight payload alone took 10.98 ms on dd and 7.40 ms on workerd.
 
-![Warm latency in milliseconds, dd vs workerd. Solid 2.0 SSR 8.64 vs 6.84. React Router 20.17 vs 10.86. RSC document 30.91 vs 15.54. RSC Flight payload 14.36 vs 8.65.](benchmarks/worker-http/charts/framework-warm.svg)
+![Warm latency in milliseconds, dd vs workerd. Solid 2.0 SSR 6.82 vs 5.38. React Router 15.60 vs 8.83. RSC document 27.30 vs 12.81. RSC Flight payload 10.98 vs 7.40.](benchmarks/worker-http/charts/framework-warm.svg)
 
-![Cold start in milliseconds, dd vs workerd. Solid 2.0 SSR 153.3 vs 148.7. React Router 199.5 vs 239.7. RSC document 213.0 vs 284.9. RSC Flight payload 188.4 vs 215.0.](benchmarks/worker-http/charts/framework-cold.svg)
+![Cold start in milliseconds, dd vs workerd. Solid 2.0 SSR 112.3 vs 116.5. React Router 164.1 vs 163.4. RSC document 146.4 vs 194.6. RSC Flight payload 126.5 vs 141.7.](benchmarks/worker-http/charts/framework-cold.svg)
 
-![Server memory in MiB, dd vs workerd. Solid 2.0 SSR 26.2 vs 72.8. React Router 37.5 vs 90.5. RSC document 41.3 vs 115.1. RSC Flight payload 35.0 vs 87.7.](benchmarks/worker-http/charts/framework-memory.svg)
+![Server memory in MiB, dd vs workerd. Solid 2.0 SSR 25.9 vs 72.8. React Router 37.2 vs 90.4. RSC document 41.0 vs 115.2. RSC Flight payload 35.1 vs 87.8.](benchmarks/worker-http/charts/framework-memory.svg)
 
-dd used less memory in all 180 pairs across the nine workloads. These local HTTP measurements exclude TLS, internet latency and browser rendering. Small differences can reflect contention on the shared host. See the [benchmark report](benchmarks/worker-http/README.md#scriptw-aot) for the raw rounds, server order and reproduction commands.
+dd used less memory in 173 of the 180 pairs and had lower median memory use on all nine workloads. These local HTTP measurements exclude TLS, internet latency and browser rendering. Small differences can reflect contention on the shared host. See the [benchmark report](benchmarks/worker-http/README.md#scriptw-aot) for the raw rounds, server order and reproduction commands.
 
 ## Architecture
 

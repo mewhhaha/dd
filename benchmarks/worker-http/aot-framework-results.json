@@ -2,1533 +2,1533 @@
   "requests": 60,
   "medians": {
     "dd solid /projects/runtime": {
-      "restart_ms": 153.295387,
-      "first_ms": 119.500668,
-      "warm_p50_us": 8642.20725,
-      "warm_p95_us": 28645.127500000002,
-      "pss_mib": 26.1953125,
+      "restart_ms": 112.3213035,
+      "first_ms": 80.992827,
+      "warm_p50_us": 6821.1404999999995,
+      "warm_p95_us": 17172.4945,
+      "pss_mib": 25.890625,
       "response_bytes": 753.0,
-      "cpu_us_per_request": 4658.9715166666665
+      "cpu_us_per_request": 4098.864891666666
     },
     "workerd solid /projects/runtime": {
-      "restart_ms": 148.7295685,
-      "first_ms": 73.95644,
-      "warm_p50_us": 6839.28225,
-      "warm_p95_us": 23829.009,
-      "pss_mib": 72.8037109375,
+      "restart_ms": 116.48192549999999,
+      "first_ms": 54.300703,
+      "warm_p50_us": 5381.94225,
+      "warm_p95_us": 10338.819,
+      "pss_mib": 72.806640625,
       "response_bytes": 753.0,
-      "cpu_us_per_request": 5146.214533333334
+      "cpu_us_per_request": 3425.703575
     },
     "dd react-router /projects/runtime": {
-      "restart_ms": 199.461112,
-      "first_ms": 162.7598075,
-      "warm_p50_us": 20165.4405,
-      "warm_p95_us": 52212.4085,
-      "pss_mib": 37.548828125,
+      "restart_ms": 164.138847,
+      "first_ms": 128.838458,
+      "warm_p50_us": 15598.498749999999,
+      "warm_p95_us": 33722.2125,
+      "pss_mib": 37.23046875,
       "response_bytes": 14351.0,
-      "cpu_us_per_request": 20428.296475
+      "cpu_us_per_request": 14127.365216666667
     },
     "workerd react-router /projects/runtime": {
-      "restart_ms": 239.7028045,
-      "first_ms": 161.186431,
-      "warm_p50_us": 10858.57725,
-      "warm_p95_us": 26186.102,
-      "pss_mib": 90.4794921875,
+      "restart_ms": 163.4449035,
+      "first_ms": 100.5620515,
+      "warm_p50_us": 8827.411750000001,
+      "warm_p95_us": 19590.044,
+      "pss_mib": 90.4189453125,
       "response_bytes": 14351.0,
-      "cpu_us_per_request": 15040.5989
+      "cpu_us_per_request": 10046.301908333333
     },
     "dd react-router-rsc /projects/runtime": {
-      "restart_ms": 213.03750150000002,
-      "first_ms": 172.1899045,
-      "warm_p50_us": 30905.1135,
-      "warm_p95_us": 70709.32949999999,
-      "pss_mib": 41.314453125,
+      "restart_ms": 146.379964,
+      "first_ms": 112.6409765,
+      "warm_p50_us": 27295.255250000002,
+      "warm_p95_us": 52434.71799999999,
+      "pss_mib": 40.970703125,
       "response_bytes": 28018.0,
-      "cpu_us_per_request": 30566.5121
+      "cpu_us_per_request": 29946.551325
     },
     "workerd react-router-rsc /projects/runtime": {
-      "restart_ms": 284.8728645,
-      "first_ms": 201.071846,
-      "warm_p50_us": 15540.2375,
-      "warm_p95_us": 32512.914,
-      "pss_mib": 115.099609375,
+      "restart_ms": 194.60903100000002,
+      "first_ms": 125.085102,
+      "warm_p50_us": 12813.78675,
+      "warm_p95_us": 24288.953,
+      "pss_mib": 115.1630859375,
       "response_bytes": 28018.0,
-      "cpu_us_per_request": 19667.55906666667
+      "cpu_us_per_request": 14355.577433333334
     },
     "dd react-router-rsc /projects/runtime.rsc": {
-      "restart_ms": 188.443961,
-      "first_ms": 149.1295755,
-      "warm_p50_us": 14363.7125,
-      "warm_p95_us": 38613.2495,
-      "pss_mib": 34.9609375,
+      "restart_ms": 126.4675245,
+      "first_ms": 100.3962685,
+      "warm_p50_us": 10977.105,
+      "warm_p95_us": 32070.4885,
+      "pss_mib": 35.103515625,
       "response_bytes": 16481.0,
-      "cpu_us_per_request": 11919.527549999999
+      "cpu_us_per_request": 11511.738975
     },
     "workerd react-router-rsc /projects/runtime.rsc": {
-      "restart_ms": 215.04126100000002,
-      "first_ms": 147.88503550000001,
-      "warm_p50_us": 8645.881249999999,
-      "warm_p95_us": 20156.489999999998,
-      "pss_mib": 87.6904296875,
+      "restart_ms": 141.744421,
+      "first_ms": 84.710125,
+      "warm_p50_us": 7402.53275,
+      "warm_p95_us": 15030.993999999999,
+      "pss_mib": 87.7626953125,
       "response_bytes": 16481.0,
-      "cpu_us_per_request": 8110.361291666666
+      "cpu_us_per_request": 7209.675975
     }
   },
   "rounds": {
     "dd solid /projects/runtime": [
       {
-        "restart_ms": 122.686525,
-        "first_ms": 99.173438,
-        "warm_p50_us": 6235.1155,
-        "warm_p95_us": 33291.676,
-        "pss_mib": 25.955078125,
+        "restart_ms": 84.770089,
+        "first_ms": 67.109034,
+        "warm_p50_us": 5884.1955,
+        "warm_p95_us": 12617.985,
+        "pss_mib": 26.197265625,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 6453.374533333334
+        "cpu_us_per_request": 3119.1987
       },
       {
-        "restart_ms": 171.980584,
-        "first_ms": 153.633284,
-        "warm_p50_us": 10812.8325,
-        "warm_p95_us": 37717.777,
+        "restart_ms": 117.935466,
+        "first_ms": 81.322815,
+        "warm_p50_us": 6460.1145,
+        "warm_p95_us": 15100.703,
+        "pss_mib": 25.916015625,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 4020.0466333333334
+      },
+      {
+        "restart_ms": 222.038666,
+        "first_ms": 149.919428,
+        "warm_p50_us": 8480.925,
+        "warm_p95_us": 19351.927,
+        "pss_mib": 26.267578125,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 4669.528516666666
+      },
+      {
+        "restart_ms": 110.719616,
+        "first_ms": 87.238441,
+        "warm_p50_us": 5363.758,
+        "warm_p95_us": 10091.927,
+        "pss_mib": 26.599609375,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 2892.9295333333334
+      },
+      {
+        "restart_ms": 154.633453,
+        "first_ms": 121.796541,
+        "warm_p50_us": 7906.573,
+        "warm_p95_us": 21920.029,
+        "pss_mib": 25.611328125,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 4177.68315
+      },
+      {
+        "restart_ms": 100.100424,
+        "first_ms": 74.968229,
+        "warm_p50_us": 8804.253,
+        "warm_p95_us": 22714.002,
+        "pss_mib": 25.865234375,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 5886.32945
+      },
+      {
+        "restart_ms": 144.543588,
+        "first_ms": 101.374149,
+        "warm_p50_us": 8067.6759999999995,
+        "warm_p95_us": 21865.546,
+        "pss_mib": 25.740234375,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 4601.3535
+      },
+      {
+        "restart_ms": 104.131264,
+        "first_ms": 80.662839,
+        "warm_p50_us": 5865.7735,
+        "warm_p95_us": 19792.28,
+        "pss_mib": 25.935546875,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 3892.5576166666665
+      },
+      {
+        "restart_ms": 144.10465,
+        "first_ms": 119.700505,
+        "warm_p50_us": 6873.5745,
+        "warm_p95_us": 16957.172,
+        "pss_mib": 26.021484375,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 4875.119233333333
+      },
+      {
+        "restart_ms": 92.108594,
+        "first_ms": 66.903057,
+        "warm_p50_us": 4388.0195,
+        "warm_p95_us": 6457.045,
+        "pss_mib": 25.279296875,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 2408.926
+      },
+      {
+        "restart_ms": 99.653269,
+        "first_ms": 76.926755,
+        "warm_p50_us": 6978.505999999999,
+        "warm_p95_us": 17387.817,
         "pss_mib": 25.908203125,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 6460.1418
+        "cpu_us_per_request": 5780.417783333333
       },
       {
-        "restart_ms": 138.237655,
-        "first_ms": 108.535856,
-        "warm_p50_us": 8531.3775,
-        "warm_p95_us": 19817.524,
-        "pss_mib": 26.607421875,
+        "restart_ms": 85.440848,
+        "first_ms": 66.699439,
+        "warm_p50_us": 4264.6275000000005,
+        "warm_p95_us": 5651.117,
+        "pss_mib": 26.560546875,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 3268.531933333333
+        "cpu_us_per_request": 1861.8473333333334
       },
       {
-        "restart_ms": 177.998919,
-        "first_ms": 148.696286,
-        "warm_p50_us": 7211.6245,
-        "warm_p95_us": 39650.404,
-        "pss_mib": 25.373046875,
+        "restart_ms": 254.752653,
+        "first_ms": 219.996591,
+        "warm_p50_us": 9704.9655,
+        "warm_p95_us": 28485.693,
+        "pss_mib": 25.869140625,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 5053.1034
+        "cpu_us_per_request": 9208.520166666667
       },
       {
-        "restart_ms": 337.398643,
-        "first_ms": 314.847109,
-        "warm_p50_us": 8985.843,
-        "warm_p95_us": 15382.199,
-        "pss_mib": 25.779296875,
+        "restart_ms": 77.477065,
+        "first_ms": 58.814369,
+        "warm_p50_us": 4806.3265,
+        "warm_p95_us": 7328.386,
+        "pss_mib": 25.873046875,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 3967.4103666666665
+        "cpu_us_per_request": 2505.0859333333333
       },
       {
-        "restart_ms": 155.074697,
-        "first_ms": 121.296648,
-        "warm_p50_us": 9974.9955,
-        "warm_p95_us": 37765.565,
-        "pss_mib": 26.326171875,
+        "restart_ms": 113.922991,
+        "first_ms": 93.216378,
+        "warm_p50_us": 5987.3009999999995,
+        "warm_p95_us": 15540.289,
+        "pss_mib": 26.119140625,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 8584.447083333333
+        "cpu_us_per_request": 3017.1405666666665
       },
       {
-        "restart_ms": 1969.668631,
-        "first_ms": 1948.647499,
-        "warm_p50_us": 7062.115,
-        "warm_p95_us": 26295.508,
-        "pss_mib": 26.478515625,
+        "restart_ms": 160.594243,
+        "first_ms": 120.691506,
+        "warm_p50_us": 7602.521500000001,
+        "warm_p95_us": 13944.648,
+        "pss_mib": 25.251953125,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 4823.6019166666665
+        "cpu_us_per_request": 3928.29985
       },
       {
-        "restart_ms": 98.757119,
-        "first_ms": 77.867546,
-        "warm_p50_us": 6755.834,
-        "warm_p95_us": 30994.747,
-        "pss_mib": 26.208984375,
+        "restart_ms": 126.962195,
+        "first_ms": 80.487056,
+        "warm_p50_us": 6768.7065,
+        "warm_p95_us": 15182.589,
+        "pss_mib": 25.630859375,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 3993.604783333333
+        "cpu_us_per_request": 3329.898166666667
       },
       {
-        "restart_ms": 340.313188,
-        "first_ms": 311.285912,
-        "warm_p50_us": 12160.0165,
-        "warm_p95_us": 126737.125,
-        "pss_mib": 26.494140625,
+        "restart_ms": 95.279545,
+        "first_ms": 74.244878,
+        "warm_p50_us": 7042.5165,
+        "warm_p95_us": 21866.784,
+        "pss_mib": 26.443359375,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 5303.371883333333
+        "cpu_us_per_request": 6516.056933333333
       },
       {
-        "restart_ms": 221.656066,
-        "first_ms": 152.025677,
-        "warm_p50_us": 9890.314999999999,
-        "warm_p95_us": 55025.565,
-        "pss_mib": 25.607421875,
+        "restart_ms": 98.638403,
+        "first_ms": 71.188487,
+        "warm_p50_us": 6297.041499999999,
+        "warm_p95_us": 22235.008,
+        "pss_mib": 25.400390625,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 6544.289916666667
+        "cpu_us_per_request": 5717.0113
       },
       {
-        "restart_ms": 116.531138,
-        "first_ms": 90.169136,
-        "warm_p50_us": 8900.269,
-        "warm_p95_us": 17067.955,
-        "pss_mib": 26.181640625,
+        "restart_ms": 171.429585,
+        "first_ms": 139.529076,
+        "warm_p50_us": 7330.183,
+        "warm_p95_us": 20431.334,
+        "pss_mib": 25.611328125,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 4250.773183333334
-      },
-      {
-        "restart_ms": 326.294452,
-        "first_ms": 307.596735,
-        "warm_p50_us": 10722.899,
-        "warm_p95_us": 96712.065,
-        "pss_mib": 26.521484375,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 2936.27815
-      },
-      {
-        "restart_ms": 111.480449,
-        "first_ms": 90.465759,
-        "warm_p50_us": 8134.337,
-        "warm_p95_us": 19014.375,
-        "pss_mib": 26.224609375,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 6276.055633333333
-      },
-      {
-        "restart_ms": 151.516077,
-        "first_ms": 117.704688,
-        "warm_p50_us": 11287.303,
-        "warm_p95_us": 33634.671,
-        "pss_mib": 26.048828125,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 5106.1622333333335
-      },
-      {
-        "restart_ms": 216.570459,
-        "first_ms": 189.094647,
-        "warm_p50_us": 8753.037,
-        "warm_p95_us": 22027.872,
-        "pss_mib": 26.603515625,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 4494.3411166666665
-      },
-      {
-        "restart_ms": 93.863073,
-        "first_ms": 69.425751,
-        "warm_p50_us": 8990.714,
-        "warm_p95_us": 66292.368,
-        "pss_mib": 25.861328125,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 7038.0195
-      },
-      {
-        "restart_ms": 86.621672,
-        "first_ms": 68.270471,
-        "warm_p50_us": 6661.4145,
-        "warm_p95_us": 19527.043,
-        "pss_mib": 26.494140625,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 4401.1689
-      },
-      {
-        "restart_ms": 69.360936,
-        "first_ms": 48.370147,
-        "warm_p50_us": 4881.5,
-        "warm_p95_us": 9979.747,
-        "pss_mib": 25.541015625,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 2508.81365
-      },
-      {
-        "restart_ms": 101.567974,
-        "first_ms": 85.7719,
-        "warm_p50_us": 5723.0775,
-        "warm_p95_us": 10872.8,
-        "pss_mib": 26.634765625,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 2952.3737666666666
-      },
-      {
-        "restart_ms": 337.249646,
-        "first_ms": 312.59138,
-        "warm_p50_us": 5627.383,
-        "warm_p95_us": 10860.795,
-        "pss_mib": 25.728515625,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 2732.0343166666667
+        "cpu_us_per_request": 5557.932116666667
       }
     ],
     "workerd solid /projects/runtime": [
       {
-        "restart_ms": 117.767712,
-        "first_ms": 70.606413,
-        "warm_p50_us": 5321.0125,
-        "warm_p95_us": 23691.376,
-        "pss_mib": 72.7333984375,
+        "restart_ms": 152.436125,
+        "first_ms": 56.430261,
+        "warm_p50_us": 5747.241,
+        "warm_p95_us": 15673.727,
+        "pss_mib": 71.6298828125,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 4485.963633333334
+        "cpu_us_per_request": 9176.841216666666
       },
       {
-        "restart_ms": 204.904832,
-        "first_ms": 80.393178,
-        "warm_p50_us": 5956.705,
-        "warm_p95_us": 17827.585,
-        "pss_mib": 71.7099609375,
+        "restart_ms": 98.447105,
+        "first_ms": 45.338863,
+        "warm_p50_us": 5273.554,
+        "warm_p95_us": 12652.67,
+        "pss_mib": 72.4990234375,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 4041.4493333333335
+        "cpu_us_per_request": 3364.757633333333
       },
       {
-        "restart_ms": 57.66829,
-        "first_ms": 32.669416,
-        "warm_p50_us": 6082.4130000000005,
-        "warm_p95_us": 39451.349,
-        "pss_mib": 73.1533203125,
+        "restart_ms": 211.249315,
+        "first_ms": 131.928557,
+        "warm_p50_us": 5396.939,
+        "warm_p95_us": 9511.64,
+        "pss_mib": 73.0810546875,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 8576.866166666667
+        "cpu_us_per_request": 3168.3899666666666
       },
       {
-        "restart_ms": 459.831818,
-        "first_ms": 430.689908,
-        "warm_p50_us": 6495.698,
-        "warm_p95_us": 22799.51,
-        "pss_mib": 72.8857421875,
+        "restart_ms": 94.681424,
+        "first_ms": 46.772951,
+        "warm_p50_us": 3507.3514999999998,
+        "warm_p95_us": 5320.593,
+        "pss_mib": 73.2822265625,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 3992.5173
+        "cpu_us_per_request": 1964.41065
       },
       {
-        "restart_ms": 207.294463,
-        "first_ms": 140.10142,
-        "warm_p50_us": 9429.251,
-        "warm_p95_us": 63087.633,
-        "pss_mib": 73.5380859375,
+        "restart_ms": 123.856313,
+        "first_ms": 97.798022,
+        "warm_p50_us": 5641.339,
+        "warm_p95_us": 11608.539,
+        "pss_mib": 72.8291015625,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 11649.266616666666
+        "cpu_us_per_request": 9687.569816666666
       },
       {
-        "restart_ms": 340.951638,
-        "first_ms": 267.293425,
-        "warm_p50_us": 7182.4935000000005,
-        "warm_p95_us": 17539.401,
-        "pss_mib": 72.8525390625,
+        "restart_ms": 163.384082,
+        "first_ms": 101.830308,
+        "warm_p50_us": 5638.306500000001,
+        "warm_p95_us": 9723.376,
+        "pss_mib": 72.5888671875,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 4336.316383333334
+        "cpu_us_per_request": 4152.570516666667
       },
       {
-        "restart_ms": 116.671303,
-        "first_ms": 68.946734,
-        "warm_p50_us": 7086.877,
-        "warm_p95_us": 23964.1,
-        "pss_mib": 71.6923828125,
+        "restart_ms": 147.752573,
+        "first_ms": 74.077771,
+        "warm_p50_us": 6455.858,
+        "warm_p95_us": 18339.968,
+        "pss_mib": 72.9326171875,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 3356.7751166666667
+        "cpu_us_per_request": 8624.90145
       },
       {
-        "restart_ms": 105.485085,
-        "first_ms": 45.66691,
-        "warm_p50_us": 5057.4529999999995,
-        "warm_p95_us": 10280.39,
-        "pss_mib": 73.0888671875,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 2803.3266
-      },
-      {
-        "restart_ms": 266.037146,
-        "first_ms": 190.864366,
-        "warm_p50_us": 9656.435,
-        "warm_p95_us": 29711.344,
-        "pss_mib": 71.7490234375,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 5404.396866666667
-      },
-      {
-        "restart_ms": 169.05685,
-        "first_ms": 76.152795,
-        "warm_p50_us": 8291.443,
-        "warm_p95_us": 36096.238,
-        "pss_mib": 72.8505859375,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 11021.038533333332
-      },
-      {
-        "restart_ms": 1004.817006,
-        "first_ms": 948.856082,
-        "warm_p50_us": 17203.7485,
-        "warm_p95_us": 64820.182,
-        "pss_mib": 71.7685546875,
-        "response_bytes": 754.0,
-        "cpu_us_per_request": 8861.334183333332
-      },
-      {
-        "restart_ms": 116.140134,
-        "first_ms": 71.760085,
-        "warm_p50_us": 8753.357,
-        "warm_p95_us": 29018.899,
-        "pss_mib": 72.6318359375,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 4888.0322
-      },
-      {
-        "restart_ms": 250.598098,
-        "first_ms": 150.24212,
-        "warm_p50_us": 13582.9055,
-        "warm_p95_us": 37961.078,
-        "pss_mib": 72.8095703125,
-        "response_bytes": 754.0,
-        "cpu_us_per_request": 5464.78355
-      },
-      {
-        "restart_ms": 301.01543,
-        "first_ms": 153.04768,
-        "warm_p50_us": 7234.327499999999,
-        "warm_p95_us": 16839.962,
-        "pss_mib": 72.9658203125,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 4214.892733333333
-      },
-      {
-        "restart_ms": 125.947861,
-        "first_ms": 64.874747,
-        "warm_p50_us": 5635.0535,
-        "warm_p95_us": 23693.918,
-        "pss_mib": 73.0986328125,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 8722.561266666668
-      },
-      {
-        "restart_ms": 361.333009,
-        "first_ms": 302.041092,
-        "warm_p50_us": 11889.638500000001,
-        "warm_p95_us": 87341.3,
-        "pss_mib": 72.5400390625,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 9165.078216666667
-      },
-      {
-        "restart_ms": 128.402287,
-        "first_ms": 68.435456,
-        "warm_p50_us": 5743.6025,
-        "warm_p95_us": 10007.64,
-        "pss_mib": 71.8583984375,
-        "response_bytes": 753.0,
-        "cpu_us_per_request": 3778.315883333333
-      },
-      {
-        "restart_ms": 102.047739,
-        "first_ms": 61.280323,
-        "warm_p50_us": 4863.3945,
-        "warm_p95_us": 7597.422,
+        "restart_ms": 389.559047,
+        "first_ms": 186.877068,
+        "warm_p50_us": 4459.4845000000005,
+        "warm_p95_us": 5950.122,
         "pss_mib": 72.8388671875,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 3352.805766666667
+        "cpu_us_per_request": 2757.3840833333334
       },
       {
-        "restart_ms": 71.992445,
-        "first_ms": 37.305731,
-        "warm_p50_us": 4368.005499999999,
-        "warm_p95_us": 16247.221,
-        "pss_mib": 72.7978515625,
+        "restart_ms": 122.475259,
+        "first_ms": 50.682759,
+        "warm_p50_us": 5366.9455,
+        "warm_p95_us": 10254.026,
+        "pss_mib": 72.5927734375,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 6730.5633
+        "cpu_us_per_request": 3797.77455
       },
       {
-        "restart_ms": 108.632642,
-        "first_ms": 55.999719,
-        "warm_p50_us": 6591.6875,
-        "warm_p95_us": 38909.269,
-        "pss_mib": 72.6064453125,
+        "restart_ms": 115.94348,
+        "first_ms": 70.127829,
+        "warm_p50_us": 4333.0064999999995,
+        "warm_p95_us": 10348.801,
+        "pss_mib": 72.0458984375,
         "response_bytes": 753.0,
-        "cpu_us_per_request": 7671.58655
+        "cpu_us_per_request": 3264.138466666667
+      },
+      {
+        "restart_ms": 88.39808,
+        "first_ms": 40.266263,
+        "warm_p50_us": 4450.755999999999,
+        "warm_p95_us": 7701.966,
+        "pss_mib": 71.4326171875,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 2799.3614
+      },
+      {
+        "restart_ms": 93.066835,
+        "first_ms": 46.187931,
+        "warm_p50_us": 5219.283,
+        "warm_p95_us": 7375.143,
+        "pss_mib": 73.2099609375,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 3178.9235166666667
+      },
+      {
+        "restart_ms": 151.439825,
+        "first_ms": 97.88347,
+        "warm_p50_us": 5539.3745,
+        "warm_p95_us": 10757.694,
+        "pss_mib": 72.9794921875,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 3139.9423833333335
+      },
+      {
+        "restart_ms": 116.841084,
+        "first_ms": 70.361886,
+        "warm_p50_us": 5506.3845,
+        "warm_p95_us": 15199.414,
+        "pss_mib": 72.7841796875,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 10177.919016666667
+      },
+      {
+        "restart_ms": 101.335403,
+        "first_ms": 52.171145,
+        "warm_p50_us": 5843.3825,
+        "warm_p95_us": 10769.601,
+        "pss_mib": 73.1552734375,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 4243.256166666667
+      },
+      {
+        "restart_ms": 51.903386,
+        "first_ms": 26.740229,
+        "warm_p50_us": 4716.836499999999,
+        "warm_p95_us": 10404.74,
+        "pss_mib": 72.4111328125,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 3494.6198666666664
+      },
+      {
+        "restart_ms": 77.105212,
+        "first_ms": 44.960635,
+        "warm_p50_us": 4347.532999999999,
+        "warm_p95_us": 7425.57,
+        "pss_mib": 71.7138671875,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 2841.8547
+      },
+      {
+        "restart_ms": 108.986949,
+        "first_ms": 48.596366,
+        "warm_p50_us": 5231.2105,
+        "warm_p95_us": 9963.994,
+        "pss_mib": 73.1689453125,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 3486.649516666667
+      },
+      {
+        "restart_ms": 116.122767,
+        "first_ms": 66.265824,
+        "warm_p50_us": 5527.419,
+        "warm_p95_us": 10438.49,
+        "pss_mib": 71.9404296875,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 4015.71135
+      },
+      {
+        "restart_ms": 120.564403,
+        "first_ms": 51.865276,
+        "warm_p50_us": 5474.094499999999,
+        "warm_p95_us": 10328.837,
+        "pss_mib": 72.9541015625,
+        "response_bytes": 753.0,
+        "cpu_us_per_request": 3210.2898333333333
       }
     ],
     "dd react-router /projects/runtime": [
       {
-        "restart_ms": 108.515202,
-        "first_ms": 79.749375,
-        "warm_p50_us": 12708.188,
-        "warm_p95_us": 36810.876,
-        "pss_mib": 37.775390625,
+        "restart_ms": 109.013934,
+        "first_ms": 77.399817,
+        "warm_p50_us": 13876.647,
+        "warm_p95_us": 29674.526,
+        "pss_mib": 36.251953125,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 13787.60295
+        "cpu_us_per_request": 11908.960816666666
       },
       {
-        "restart_ms": 199.673632,
-        "first_ms": 164.748034,
-        "warm_p50_us": 19476.858500000002,
-        "warm_p95_us": 55953.369,
-        "pss_mib": 37.474609375,
+        "restart_ms": 138.287303,
+        "first_ms": 112.744379,
+        "warm_p50_us": 14186.782500000001,
+        "warm_p95_us": 40892.291,
+        "pss_mib": 37.349609375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 23723.658166666668
+        "cpu_us_per_request": 13049.033716666667
       },
       {
-        "restart_ms": 1044.417221,
-        "first_ms": 1020.543876,
-        "warm_p50_us": 20253.218999999997,
-        "warm_p95_us": 48471.448,
-        "pss_mib": 37.509765625,
+        "restart_ms": 209.998285,
+        "first_ms": 155.670384,
+        "warm_p50_us": 16453.244,
+        "warm_p95_us": 55078.887,
+        "pss_mib": 37.076171875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 25121.214916666668
+        "cpu_us_per_request": 20055.948366666667
       },
       {
-        "restart_ms": 121.953676,
-        "first_ms": 103.442121,
-        "warm_p50_us": 20176.631,
-        "warm_p95_us": 29164.35,
-        "pss_mib": 37.943359375,
+        "restart_ms": 326.138295,
+        "first_ms": 305.476308,
+        "warm_p50_us": 17115.7195,
+        "warm_p95_us": 41199.471,
+        "pss_mib": 37.396484375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 13688.58575
+        "cpu_us_per_request": 15832.776516666667
       },
       {
-        "restart_ms": 443.619984,
-        "first_ms": 370.796173,
-        "warm_p50_us": 15409.594000000001,
-        "warm_p95_us": 34249.112,
-        "pss_mib": 37.505859375,
+        "restart_ms": 508.009556,
+        "first_ms": 228.415504,
+        "warm_p50_us": 15875.315999999999,
+        "warm_p95_us": 34767.903,
+        "pss_mib": 37.380859375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 13314.718916666667
+        "cpu_us_per_request": 13441.630816666666
       },
       {
-        "restart_ms": 243.724029,
-        "first_ms": 198.067926,
-        "warm_p50_us": 11566.4565,
-        "warm_p95_us": 17979.527,
-        "pss_mib": 38.349609375,
+        "restart_ms": 224.266882,
+        "first_ms": 194.058118,
+        "warm_p50_us": 15930.893499999998,
+        "warm_p95_us": 35031.351,
+        "pss_mib": 36.478515625,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 9639.621733333333
+        "cpu_us_per_request": 16596.280183333332
       },
       {
-        "restart_ms": 189.535543,
-        "first_ms": 166.522956,
-        "warm_p50_us": 14541.6405,
-        "warm_p95_us": 37015.619,
-        "pss_mib": 37.767578125,
+        "restart_ms": 162.055723,
+        "first_ms": 136.753243,
+        "warm_p50_us": 17980.358,
+        "warm_p95_us": 41677.056,
+        "pss_mib": 35.849609375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 15508.528716666666
+        "cpu_us_per_request": 17138.4471
       },
       {
-        "restart_ms": 199.248592,
-        "first_ms": 160.771581,
-        "warm_p50_us": 16552.9755,
-        "warm_p95_us": 46357.211,
+        "restart_ms": 84.195538,
+        "first_ms": 63.850211,
+        "warm_p50_us": 13158.694,
+        "warm_p95_us": 23815.381,
         "pss_mib": 37.763671875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 17069.164416666667
+        "cpu_us_per_request": 12020.042666666666
       },
       {
-        "restart_ms": 3512.0108,
-        "first_ms": 3486.961407,
-        "warm_p50_us": 21386.0155,
-        "warm_p95_us": 170488.336,
-        "pss_mib": 37.587890625,
+        "restart_ms": 329.561391,
+        "first_ms": 174.023723,
+        "warm_p50_us": 16920.184999999998,
+        "warm_p95_us": 32676.522,
+        "pss_mib": 37.291015625,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 20567.00405
+        "cpu_us_per_request": 18261.572783333333
       },
       {
-        "restart_ms": 156.536614,
-        "first_ms": 103.839098,
-        "warm_p50_us": 22400.3805,
-        "warm_p95_us": 72162.515,
-        "pss_mib": 37.224609375,
+        "restart_ms": 115.164838,
+        "first_ms": 94.417717,
+        "warm_p50_us": 10911.2015,
+        "warm_p95_us": 16462.437,
+        "pss_mib": 37.169921875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 23002.74081666667
+        "cpu_us_per_request": 9019.369433333333
       },
       {
-        "restart_ms": 364.705432,
-        "first_ms": 318.676404,
-        "warm_p50_us": 25470.7925,
-        "warm_p95_us": 164925.273,
-        "pss_mib": 37.279296875,
+        "restart_ms": 166.221971,
+        "first_ms": 127.544552,
+        "warm_p50_us": 18094.764499999997,
+        "warm_p95_us": 47156.609,
+        "pss_mib": 37.919921875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 27557.225833333334
+        "cpu_us_per_request": 21337.121516666666
       },
       {
-        "restart_ms": 407.718731,
-        "first_ms": 383.075521,
-        "warm_p50_us": 20432.593500000003,
-        "warm_p95_us": 34748.955,
-        "pss_mib": 37.966796875,
+        "restart_ms": 227.388685,
+        "first_ms": 179.076325,
+        "warm_p50_us": 17285.995499999997,
+        "warm_p95_us": 29072.396,
+        "pss_mib": 37.115234375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 18241.048466666667
+        "cpu_us_per_request": 14507.852633333334
       },
       {
-        "restart_ms": 808.557629,
-        "first_ms": 782.954832,
-        "warm_p50_us": 25893.9175,
-        "warm_p95_us": 179962.465,
-        "pss_mib": 38.154296875,
+        "restart_ms": 98.361678,
+        "first_ms": 68.430584,
+        "warm_p50_us": 10088.573499999999,
+        "warm_p95_us": 18103.413,
+        "pss_mib": 37.107421875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 23423.725783333335
+        "cpu_us_per_request": 8490.059783333334
       },
       {
-        "restart_ms": 198.470077,
-        "first_ms": 152.019462,
-        "warm_p50_us": 37820.083,
-        "warm_p95_us": 351353.839,
-        "pss_mib": 36.998046875,
+        "restart_ms": 144.136901,
+        "first_ms": 103.858324,
+        "warm_p50_us": 10983.75,
+        "warm_p95_us": 17595.451,
+        "pss_mib": 37.314453125,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 29960.35125
+        "cpu_us_per_request": 9118.859466666667
       },
       {
-        "restart_ms": 233.073615,
-        "first_ms": 112.220729,
-        "warm_p50_us": 25076.807999999997,
-        "warm_p95_us": 63607.851,
-        "pss_mib": 37.259765625,
+        "restart_ms": 180.557398,
+        "first_ms": 130.132364,
+        "warm_p50_us": 14805.4485,
+        "warm_p95_us": 45433.563,
+        "pss_mib": 37.662109375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 26383.977333333332
+        "cpu_us_per_request": 14706.636133333333
       },
       {
-        "restart_ms": 140.57664,
-        "first_ms": 121.032854,
-        "warm_p50_us": 20366.2755,
-        "warm_p95_us": 66186.053,
-        "pss_mib": 37.322265625,
+        "restart_ms": 736.858291,
+        "first_ms": 673.389648,
+        "warm_p50_us": 15321.681499999999,
+        "warm_p95_us": 27776.191,
+        "pss_mib": 36.869140625,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 22408.429533333332
+        "cpu_us_per_request": 13746.8778
       },
       {
-        "restart_ms": 227.889858,
-        "first_ms": 193.007551,
-        "warm_p50_us": 20154.25,
-        "warm_p95_us": 70730.273,
-        "pss_mib": 37.482421875,
+        "restart_ms": 126.511264,
+        "first_ms": 104.951049,
+        "warm_p50_us": 22575.403,
+        "warm_p95_us": 55863.585,
+        "pss_mib": 36.837890625,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 22780.717116666667
+        "cpu_us_per_request": 26829.303516666667
       },
       {
-        "restart_ms": 121.650381,
-        "first_ms": 94.300359,
-        "warm_p50_us": 12567.2875,
-        "warm_p95_us": 22965.778,
-        "pss_mib": 37.447265625,
+        "restart_ms": 361.47419,
+        "first_ms": 177.056411,
+        "warm_p50_us": 16475.6405,
+        "warm_p95_us": 60051.355,
+        "pss_mib": 37.107421875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 10770.749816666666
+        "cpu_us_per_request": 16876.9308
       },
       {
-        "restart_ms": 90.601928,
-        "first_ms": 68.915629,
-        "warm_p50_us": 10795.1175,
-        "warm_p95_us": 19519.995,
-        "pss_mib": 37.763671875,
+        "restart_ms": 100.16257,
+        "first_ms": 64.332168,
+        "warm_p50_us": 11095.9065,
+        "warm_p95_us": 21304.529,
+        "pss_mib": 37.740234375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 9196.166116666667
+        "cpu_us_per_request": 9235.819683333333
       },
       {
-        "restart_ms": 113.618182,
-        "first_ms": 92.320355,
-        "warm_p50_us": 16783.2595,
-        "warm_p95_us": 63349.445,
-        "pss_mib": 38.240234375,
+        "restart_ms": 143.210352,
+        "first_ms": 125.846251,
+        "warm_p50_us": 11957.8265,
+        "warm_p95_us": 20071.39,
+        "pss_mib": 37.908203125,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 20289.5889
+        "cpu_us_per_request": 10242.8534
       }
     ],
     "workerd react-router /projects/runtime": [
       {
-        "restart_ms": 156.45035,
-        "first_ms": 88.937976,
-        "warm_p50_us": 7118.704,
-        "warm_p95_us": 12114.901,
-        "pss_mib": 91.1982421875,
+        "restart_ms": 167.326889,
+        "first_ms": 112.033928,
+        "warm_p50_us": 7568.906,
+        "warm_p95_us": 30256.16,
+        "pss_mib": 90.6005859375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 6477.834483333333
+        "cpu_us_per_request": 12152.4216
       },
       {
-        "restart_ms": 318.443211,
-        "first_ms": 209.104198,
-        "warm_p50_us": 8177.889999999999,
-        "warm_p95_us": 22008.269,
-        "pss_mib": 90.2802734375,
+        "restart_ms": 159.562918,
+        "first_ms": 126.760951,
+        "warm_p50_us": 7363.5985,
+        "warm_p95_us": 13078.427,
+        "pss_mib": 91.0341796875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 15163.639983333333
+        "cpu_us_per_request": 6702.561066666667
       },
       {
-        "restart_ms": 251.613752,
-        "first_ms": 163.903766,
-        "warm_p50_us": 12054.3875,
-        "warm_p95_us": 59750.206,
-        "pss_mib": 91.4814453125,
+        "restart_ms": 226.483777,
+        "first_ms": 157.85539,
+        "warm_p50_us": 8785.623500000002,
+        "warm_p95_us": 46651.724,
+        "pss_mib": 90.9873046875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 15416.088566666667
+        "cpu_us_per_request": 13566.17765
       },
       {
-        "restart_ms": 147.809658,
-        "first_ms": 83.748452,
-        "warm_p50_us": 7278.053,
-        "warm_p95_us": 20221.162,
-        "pss_mib": 90.3544921875,
+        "restart_ms": 174.401365,
+        "first_ms": 103.225165,
+        "warm_p50_us": 8869.2,
+        "warm_p95_us": 14836.295,
+        "pss_mib": 90.7568359375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 7594.141933333333
+        "cpu_us_per_request": 8079.590783333333
       },
       {
-        "restart_ms": 1815.550214,
-        "first_ms": 1411.886169,
-        "warm_p50_us": 17762.6395,
-        "warm_p95_us": 52022.056,
-        "pss_mib": 90.5654296875,
+        "restart_ms": 211.477727,
+        "first_ms": 122.160299,
+        "warm_p50_us": 9160.568,
+        "warm_p95_us": 13989.806,
+        "pss_mib": 90.2841796875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 15786.858516666667
+        "cpu_us_per_request": 7801.33945
       },
       {
-        "restart_ms": 245.186797,
-        "first_ms": 216.302745,
-        "warm_p50_us": 7828.976500000001,
-        "warm_p95_us": 12713.563,
-        "pss_mib": 90.7841796875,
+        "restart_ms": 171.914353,
+        "first_ms": 113.423913,
+        "warm_p50_us": 9800.7015,
+        "warm_p95_us": 23884.191,
+        "pss_mib": 90.9599609375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 6483.542383333333
+        "cpu_us_per_request": 17480.848116666668
       },
       {
-        "restart_ms": 181.64528,
-        "first_ms": 129.746147,
-        "warm_p50_us": 10849.726,
-        "warm_p95_us": 24398.502,
-        "pss_mib": 90.1962890625,
+        "restart_ms": 170.545671,
+        "first_ms": 97.898938,
+        "warm_p50_us": 9305.593,
+        "warm_p95_us": 32163.153,
+        "pss_mib": 89.6376953125,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 13866.538616666667
+        "cpu_us_per_request": 17532.23975
       },
       {
-        "restart_ms": 249.223356,
-        "first_ms": 198.059049,
-        "warm_p50_us": 10867.4285,
-        "warm_p95_us": 55312.656,
-        "pss_mib": 89.8271484375,
+        "restart_ms": 119.828042,
+        "first_ms": 86.112547,
+        "warm_p50_us": 7833.3805,
+        "warm_p95_us": 22774.477,
+        "pss_mib": 91.2763671875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 8438.29765
+        "cpu_us_per_request": 14368.829966666666
       },
       {
-        "restart_ms": 169.324918,
-        "first_ms": 93.608009,
-        "warm_p50_us": 9886.7585,
-        "warm_p95_us": 16724.308,
-        "pss_mib": 90.6279296875,
+        "restart_ms": 96.558634,
+        "first_ms": 53.400621,
+        "warm_p50_us": 7001.934,
+        "warm_p95_us": 10050.459,
+        "pss_mib": 90.6630859375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 7230.4431
+        "cpu_us_per_request": 5835.0363333333335
       },
       {
-        "restart_ms": 930.43846,
-        "first_ms": 884.933188,
-        "warm_p50_us": 13797.618999999999,
-        "warm_p95_us": 43274.311,
-        "pss_mib": 90.3935546875,
+        "restart_ms": 148.498295,
+        "first_ms": 85.495725,
+        "warm_p50_us": 10456.017,
+        "warm_p95_us": 22707.934,
+        "pss_mib": 90.0185546875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 17980.935533333333
+        "cpu_us_per_request": 11693.557866666666
       },
       {
-        "restart_ms": 618.491396,
-        "first_ms": 567.28849,
-        "warm_p50_us": 13521.353,
-        "warm_p95_us": 77199.277,
-        "pss_mib": 91.0927734375,
+        "restart_ms": 209.302476,
+        "first_ms": 130.236965,
+        "warm_p50_us": 8506.593,
+        "warm_p95_us": 14625.403,
+        "pss_mib": 90.3193359375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 12890.897183333333
+        "cpu_us_per_request": 8038.492016666667
       },
       {
-        "restart_ms": 759.163146,
-        "first_ms": 581.664974,
-        "warm_p50_us": 18280.421000000002,
-        "warm_p95_us": 220565.453,
-        "pss_mib": 90.2294921875,
+        "restart_ms": 93.222009,
+        "first_ms": 62.02045,
+        "warm_p50_us": 6776.2955,
+        "warm_p95_us": 9058.049,
+        "pss_mib": 90.4013671875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 17113.909716666665
+        "cpu_us_per_request": 5804.723883333333
       },
       {
-        "restart_ms": 342.353247,
-        "first_ms": 165.889505,
-        "warm_p50_us": 18382.6855,
-        "warm_p95_us": 55951.534,
-        "pss_mib": 90.3505859375,
-        "response_bytes": 14352.0,
-        "cpu_us_per_request": 15051.53
+        "restart_ms": 82.99531,
+        "first_ms": 53.539384,
+        "warm_p50_us": 6647.6245,
+        "warm_p95_us": 14897.128,
+        "pss_mib": 91.1396484375,
+        "response_bytes": 14351.0,
+        "cpu_us_per_request": 8866.624716666667
       },
       {
-        "restart_ms": 164.484749,
-        "first_ms": 109.821693,
-        "warm_p50_us": 11376.2265,
-        "warm_p95_us": 27973.702,
-        "pss_mib": 90.6865234375,
+        "restart_ms": 95.747266,
+        "first_ms": 64.67186,
+        "warm_p50_us": 6922.6605,
+        "warm_p95_us": 8875.454,
+        "pss_mib": 90.6552734375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 17078.381233333334
+        "cpu_us_per_request": 6213.386216666667
       },
       {
-        "restart_ms": 231.732514,
-        "first_ms": 158.469096,
-        "warm_p50_us": 14778.559,
-        "warm_p95_us": 31908.251,
-        "pss_mib": 90.0498046875,
+        "restart_ms": 203.139852,
+        "first_ms": 149.921448,
+        "warm_p50_us": 9276.923999999999,
+        "warm_p95_us": 22550.915,
+        "pss_mib": 89.9658203125,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 17525.665633333334
+        "cpu_us_per_request": 9672.391633333333
       },
       {
-        "restart_ms": 433.803823,
-        "first_ms": 325.689273,
-        "warm_p50_us": 13352.127499999999,
-        "warm_p95_us": 64680.815,
-        "pss_mib": 91.8818359375,
+        "restart_ms": 191.898072,
+        "first_ms": 138.603072,
+        "warm_p50_us": 9394.966499999999,
+        "warm_p95_us": 39933.854,
+        "pss_mib": 90.1162109375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 16734.95855
+        "cpu_us_per_request": 14482.079816666666
       },
       {
-        "restart_ms": 158.709266,
-        "first_ms": 103.011796,
-        "warm_p50_us": 9297.214,
-        "warm_p95_us": 18520.177,
-        "pss_mib": 90.1376953125,
+        "restart_ms": 126.758374,
+        "first_ms": 76.858192,
+        "warm_p50_us": 9640.7905,
+        "warm_p95_us": 15006.813,
+        "pss_mib": 89.3212890625,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 16512.057933333333
+        "cpu_us_per_request": 8319.04045
       },
       {
-        "restart_ms": 234.218812,
-        "first_ms": 123.477456,
-        "warm_p50_us": 8764.7725,
-        "warm_p95_us": 14867.333,
-        "pss_mib": 90.7451171875,
+        "restart_ms": 125.660768,
+        "first_ms": 85.506974,
+        "warm_p50_us": 10667.4185,
+        "warm_p95_us": 28289.06,
+        "pss_mib": 90.3427734375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 8233.2063
+        "cpu_us_per_request": 20641.979766666667
       },
       {
-        "restart_ms": 102.151337,
-        "first_ms": 67.571694,
-        "warm_p50_us": 8938.038,
-        "warm_p95_us": 22438.986,
-        "pss_mib": 90.7314453125,
+        "restart_ms": 117.361276,
+        "first_ms": 83.199666,
+        "warm_p50_us": 8742.162499999999,
+        "warm_p95_us": 16629.173,
+        "pss_mib": 90.0263671875,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 15029.6678
+        "cpu_us_per_request": 14785.922766666667
       },
       {
-        "restart_ms": 157.013584,
-        "first_ms": 98.182803,
-        "warm_p50_us": 8152.518,
-        "warm_p95_us": 19503.321,
-        "pss_mib": 90.2529296875,
+        "restart_ms": 219.403904,
+        "first_ms": 144.855888,
+        "warm_p50_us": 10426.931,
+        "warm_p95_us": 25613.291,
+        "pss_mib": 90.4365234375,
         "response_bytes": 14351.0,
-        "cpu_us_per_request": 11761.30885
+        "cpu_us_per_request": 10420.212183333333
       }
     ],
     "dd react-router-rsc /projects/runtime": [
       {
-        "restart_ms": 172.443111,
-        "first_ms": 148.684727,
-        "warm_p50_us": 22828.9955,
-        "warm_p95_us": 40601.884,
-        "pss_mib": 40.724609375,
+        "restart_ms": 124.85125,
+        "first_ms": 100.633909,
+        "warm_p50_us": 27040.5285,
+        "warm_p95_us": 53767.314,
+        "pss_mib": 41.498046875,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 24041.8317
+        "cpu_us_per_request": 30088.568916666667
       },
       {
-        "restart_ms": 148.725938,
-        "first_ms": 120.131039,
-        "warm_p50_us": 24924.206,
-        "warm_p95_us": 71982.473,
-        "pss_mib": 42.404296875,
+        "restart_ms": 122.722135,
+        "first_ms": 91.109454,
+        "warm_p50_us": 30243.6725,
+        "warm_p95_us": 58396.046,
+        "pss_mib": 40.908203125,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 28366.924883333333
+        "cpu_us_per_request": 33503.127166666665
       },
       {
-        "restart_ms": 276.658089,
-        "first_ms": 237.445251,
-        "warm_p50_us": 33633.337499999994,
-        "warm_p95_us": 88249.36,
-        "pss_mib": 41.111328125,
+        "restart_ms": 174.309752,
+        "first_ms": 138.684159,
+        "warm_p50_us": 28152.908,
+        "warm_p95_us": 51399.323,
+        "pss_mib": 41.548828125,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 40225.0948
+        "cpu_us_per_request": 32281.564466666667
       },
       {
-        "restart_ms": 174.845915,
-        "first_ms": 154.420255,
-        "warm_p50_us": 29571.7025,
-        "warm_p95_us": 59557.43,
+        "restart_ms": 126.372175,
+        "first_ms": 92.730839,
+        "warm_p50_us": 38846.994,
+        "warm_p95_us": 119237.328,
+        "pss_mib": 40.826171875,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 47671.365
+      },
+      {
+        "restart_ms": 147.157711,
+        "first_ms": 112.860152,
+        "warm_p50_us": 28304.259,
+        "warm_p95_us": 77305.139,
+        "pss_mib": 40.548828125,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 30330.61265
+      },
+      {
+        "restart_ms": 181.502723,
+        "first_ms": 150.615007,
+        "warm_p50_us": 24883.633,
+        "warm_p95_us": 43912.761,
+        "pss_mib": 41.306640625,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 26233.800066666667
+      },
+      {
+        "restart_ms": 150.632514,
+        "first_ms": 112.421801,
+        "warm_p50_us": 28954.3035,
+        "warm_p95_us": 58286.685,
+        "pss_mib": 40.591796875,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 29804.533733333334
+      },
+      {
+        "restart_ms": 145.602217,
+        "first_ms": 123.884606,
+        "warm_p50_us": 27299.2355,
+        "warm_p95_us": 43651.495,
+        "pss_mib": 41.130859375,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 29292.771966666667
+      },
+      {
+        "restart_ms": 151.74176,
+        "first_ms": 115.10263,
+        "warm_p50_us": 23804.262000000002,
+        "warm_p95_us": 36896.483,
+        "pss_mib": 41.130859375,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 27413.878966666667
+      },
+      {
+        "restart_ms": 112.678132,
+        "first_ms": 79.368605,
+        "warm_p50_us": 26616.338499999998,
+        "warm_p95_us": 50383.269,
         "pss_mib": 41.173828125,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 28425.65095
+        "cpu_us_per_request": 32716.31015
       },
       {
-        "restart_ms": 527.637433,
-        "first_ms": 457.858076,
-        "warm_p50_us": 33765.023,
-        "warm_p95_us": 75420.81,
-        "pss_mib": 40.455078125,
+        "restart_ms": 167.195252,
+        "first_ms": 145.575656,
+        "warm_p50_us": 25390.1825,
+        "warm_p95_us": 53470.113,
+        "pss_mib": 40.806640625,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 35624.10626666667
+        "cpu_us_per_request": 27354.734833333332
       },
       {
-        "restart_ms": 415.784221,
-        "first_ms": 380.686019,
-        "warm_p50_us": 25784.6175,
-        "warm_p95_us": 45575.922,
-        "pss_mib": 41.646484375,
+        "restart_ms": 102.258106,
+        "first_ms": 81.827123,
+        "warm_p50_us": 29356.616,
+        "warm_p95_us": 66864.289,
+        "pss_mib": 41.330078125,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 26337.500733333334
+        "cpu_us_per_request": 30699.4501
       },
       {
-        "restart_ms": 187.944689,
-        "first_ms": 126.529499,
-        "warm_p50_us": 36670.1855,
-        "warm_p95_us": 103378.451,
-        "pss_mib": 41.419921875,
+        "restart_ms": 161.074663,
+        "first_ms": 138.812982,
+        "warm_p50_us": 20715.395,
+        "warm_p95_us": 35238.991,
+        "pss_mib": 40.728515625,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 33239.1707
+        "cpu_us_per_request": 19460.685666666668
       },
       {
-        "restart_ms": 750.217693,
-        "first_ms": 664.286743,
-        "warm_p50_us": 35092.9725,
-        "warm_p95_us": 194718.895,
-        "pss_mib": 41.775390625,
+        "restart_ms": 128.667476,
+        "first_ms": 102.93343,
+        "warm_p50_us": 27291.275,
+        "warm_p95_us": 57589.736,
+        "pss_mib": 40.634765625,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 43440.5694
+        "cpu_us_per_request": 28891.75276666667
       },
       {
-        "restart_ms": 207.875133,
-        "first_ms": 151.999194,
-        "warm_p50_us": 31050.182,
-        "warm_p95_us": 166486.321,
-        "pss_mib": 41.611328125,
+        "restart_ms": 196.675368,
+        "first_ms": 162.944816,
+        "warm_p50_us": 31439.996,
+        "warm_p95_us": 64498.127,
+        "pss_mib": 41.810546875,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 25441.77585
+        "cpu_us_per_request": 32155.9602
       },
       {
-        "restart_ms": 218.19987,
-        "first_ms": 186.467002,
-        "warm_p50_us": 34638.5165,
-        "warm_p95_us": 107536.539,
-        "pss_mib": 40.810546875,
+        "restart_ms": 383.447234,
+        "first_ms": 148.872158,
+        "warm_p50_us": 22257.968500000003,
+        "warm_p95_us": 41258.921,
+        "pss_mib": 40.517578125,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 34962.444233333335
+        "cpu_us_per_request": 23447.87245
       },
       {
-        "restart_ms": 281.741011,
-        "first_ms": 247.190488,
-        "warm_p50_us": 36701.5705,
-        "warm_p95_us": 75489.122,
-        "pss_mib": 41.529296875,
+        "restart_ms": 118.727727,
+        "first_ms": 94.923423,
+        "warm_p50_us": 28293.211499999998,
+        "warm_p95_us": 50987.067,
+        "pss_mib": 40.298828125,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 37015.648433333336
+        "cpu_us_per_request": 30187.311183333335
       },
       {
-        "restart_ms": 198.088901,
-        "first_ms": 157.912807,
-        "warm_p50_us": 30760.045,
-        "warm_p95_us": 69436.186,
-        "pss_mib": 40.666015625,
+        "restart_ms": 158.344658,
+        "first_ms": 133.257747,
+        "warm_p50_us": 29967.6565,
+        "warm_p95_us": 75963.612,
+        "pss_mib": 40.533203125,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 30657.6225
+        "cpu_us_per_request": 32123.987316666666
       },
       {
-        "restart_ms": 1217.392494,
-        "first_ms": 1189.36581,
-        "warm_p50_us": 39905.156,
-        "warm_p95_us": 65193.234,
-        "pss_mib": 41.900390625,
+        "restart_ms": 87.559982,
+        "first_ms": 69.99353,
+        "warm_p50_us": 20722.3855,
+        "warm_p95_us": 41902.542,
+        "pss_mib": 41.541015625,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 30475.4017
+        "cpu_us_per_request": 21847.433166666666
       },
       {
-        "restart_ms": 111.598422,
-        "first_ms": 79.061448,
-        "warm_p50_us": 39070.1185,
-        "warm_p95_us": 106800.888,
-        "pss_mib": 40.880859375,
+        "restart_ms": 118.423668,
+        "first_ms": 92.514524,
+        "warm_p50_us": 21404.939,
+        "warm_p95_us": 34963.914,
+        "pss_mib": 41.033203125,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 40935.957716666664
-      },
-      {
-        "restart_ms": 523.281625,
-        "first_ms": 439.136705,
-        "warm_p50_us": 41344.3815,
-        "warm_p95_us": 83754.735,
-        "pss_mib": 41.259765625,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 40420.8279
-      },
-      {
-        "restart_ms": 251.250767,
-        "first_ms": 190.706478,
-        "warm_p50_us": 27661.9585,
-        "warm_p95_us": 65847.501,
-        "pss_mib": 41.482421875,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 31308.895116666667
-      },
-      {
-        "restart_ms": 145.364761,
-        "first_ms": 122.339868,
-        "warm_p50_us": 29972.163999999997,
-        "warm_p95_us": 51503.129,
-        "pss_mib": 41.369140625,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 29757.62685
-      },
-      {
-        "restart_ms": 188.820666,
-        "first_ms": 143.732584,
-        "warm_p50_us": 26065.764000000003,
-        "warm_p95_us": 57347.07,
-        "pss_mib": 40.294921875,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 26781.666983333333
-      },
-      {
-        "restart_ms": 435.195539,
-        "first_ms": 402.531225,
-        "warm_p50_us": 28508.792500000003,
-        "warm_p95_us": 43813.308,
-        "pss_mib": 41.142578125,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 28838.316183333332
-      },
-      {
-        "restart_ms": 117.461483,
-        "first_ms": 72.876901,
-        "warm_p50_us": 20896.2765,
-        "warm_p95_us": 36427.876,
-        "pss_mib": 41.451171875,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 19285.575766666665
+        "cpu_us_per_request": 22762.3937
       }
     ],
     "workerd react-router-rsc /projects/runtime": [
       {
-        "restart_ms": 508.798997,
-        "first_ms": 468.010282,
-        "warm_p50_us": 11691.947,
-        "warm_p95_us": 22630.565,
-        "pss_mib": 115.0419921875,
+        "restart_ms": 164.947859,
+        "first_ms": 125.217168,
+        "warm_p50_us": 15072.594000000001,
+        "warm_p95_us": 44471.956,
+        "pss_mib": 115.2490234375,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 13996.655066666666
+        "cpu_us_per_request": 25464.255483333334
       },
       {
-        "restart_ms": 202.094601,
-        "first_ms": 140.219011,
-        "warm_p50_us": 16080.574499999999,
-        "warm_p95_us": 31803.524,
+        "restart_ms": 186.747809,
+        "first_ms": 105.099124,
+        "warm_p50_us": 11380.89,
+        "warm_p95_us": 21943.293,
+        "pss_mib": 115.1162109375,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 11977.523083333333
+      },
+      {
+        "restart_ms": 300.970176,
+        "first_ms": 195.671661,
+        "warm_p50_us": 12114.818,
+        "warm_p95_us": 27261.777,
+        "pss_mib": 115.2802734375,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 18804.548533333334
+      },
+      {
+        "restart_ms": 166.309836,
+        "first_ms": 104.595941,
+        "warm_p50_us": 13013.583999999999,
+        "warm_p95_us": 21231.969,
+        "pss_mib": 115.1943359375,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 13707.402516666667
+      },
+      {
+        "restart_ms": 282.078174,
+        "first_ms": 200.033996,
+        "warm_p50_us": 14581.401000000002,
+        "warm_p95_us": 45519.644,
+        "pss_mib": 114.8427734375,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 21952.7365
+      },
+      {
+        "restart_ms": 170.179183,
+        "first_ms": 117.074234,
+        "warm_p50_us": 13158.3755,
+        "warm_p95_us": 25282.455,
+        "pss_mib": 114.7861328125,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 21292.274
+      },
+      {
+        "restart_ms": 215.732184,
+        "first_ms": 139.221099,
+        "warm_p50_us": 13944.567,
+        "warm_p95_us": 27062.794,
+        "pss_mib": 115.8701171875,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 17987.176966666666
+      },
+      {
+        "restart_ms": 141.276136,
+        "first_ms": 104.54028,
+        "warm_p50_us": 13906.747,
+        "warm_p95_us": 23295.451,
+        "pss_mib": 116.1826171875,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 15935.559616666667
+      },
+      {
+        "restart_ms": 368.426103,
+        "first_ms": 323.350391,
+        "warm_p50_us": 14200.0175,
+        "warm_p95_us": 27138.778,
+        "pss_mib": 114.8154296875,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 16051.289066666666
+      },
+      {
+        "restart_ms": 109.289127,
+        "first_ms": 67.20107,
+        "warm_p50_us": 12559.3215,
+        "warm_p95_us": 20871.347,
+        "pss_mib": 114.7314453125,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 13037.6361
+      },
+      {
+        "restart_ms": 302.707392,
+        "first_ms": 179.379676,
+        "warm_p50_us": 10406.4505,
+        "warm_p95_us": 20539.623,
+        "pss_mib": 115.4443359375,
+        "response_bytes": 28018.0,
+        "cpu_us_per_request": 11559.87355
+      },
+      {
+        "restart_ms": 500.764159,
+        "first_ms": 373.154746,
+        "warm_p50_us": 11690.378499999999,
+        "warm_p95_us": 20714.247,
         "pss_mib": 114.4951171875,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 23649.978616666667
+        "cpu_us_per_request": 13613.683383333333
       },
       {
-        "restart_ms": 285.215224,
-        "first_ms": 200.364059,
-        "warm_p50_us": 19758.714,
-        "warm_p95_us": 66819.434,
-        "pss_mib": 115.4404296875,
+        "restart_ms": 202.470253,
+        "first_ms": 124.953036,
+        "warm_p50_us": 10149.333999999999,
+        "warm_p95_us": 15115.537,
+        "pss_mib": 114.8642578125,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 26466.52566666667
+        "cpu_us_per_request": 10987.69435
       },
       {
-        "restart_ms": 250.453711,
-        "first_ms": 166.826057,
-        "warm_p50_us": 17625.495000000003,
-        "warm_p95_us": 38499.429,
-        "pss_mib": 114.6826171875,
+        "restart_ms": 146.781124,
+        "first_ms": 96.626569,
+        "warm_p50_us": 14811.392,
+        "warm_p95_us": 36359.546,
+        "pss_mib": 115.4052734375,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 24627.4756
+        "cpu_us_per_request": 17511.814466666667
       },
       {
-        "restart_ms": 603.989876,
-        "first_ms": 419.254966,
-        "warm_p50_us": 15016.5995,
-        "warm_p95_us": 29312.898,
-        "pss_mib": 115.1064453125,
+        "restart_ms": 294.041261,
+        "first_ms": 183.767553,
+        "warm_p50_us": 12613.9895,
+        "warm_p95_us": 21265.689,
+        "pss_mib": 115.2958984375,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 16080.23075
+        "cpu_us_per_request": 13339.9289
       },
       {
-        "restart_ms": 330.464098,
-        "first_ms": 293.102647,
-        "warm_p50_us": 10664.5975,
-        "warm_p95_us": 13976.453,
-        "pss_mib": 115.2509765625,
+        "restart_ms": 816.025852,
+        "first_ms": 132.523069,
+        "warm_p50_us": 13581.3525,
+        "warm_p95_us": 26148.567,
+        "pss_mib": 115.1591796875,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 10393.4517
+        "cpu_us_per_request": 15003.75235
       },
       {
-        "restart_ms": 410.075318,
-        "first_ms": 329.149577,
-        "warm_p50_us": 15511.431,
-        "warm_p95_us": 36075.727,
-        "pss_mib": 115.0732421875,
+        "restart_ms": 531.375436,
+        "first_ms": 440.953379,
+        "warm_p50_us": 12306.045999999998,
+        "warm_p95_us": 31392.188,
+        "pss_mib": 113.5185546875,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 24198.338783333333
+        "cpu_us_per_request": 11935.0125
       },
       {
-        "restart_ms": 168.517581,
-        "first_ms": 130.646043,
-        "warm_p50_us": 16932.993000000002,
-        "warm_p95_us": 38457.008,
-        "pss_mib": 115.7021484375,
+        "restart_ms": 170.156687,
+        "first_ms": 105.295661,
+        "warm_p50_us": 15105.1165,
+        "warm_p95_us": 29477.372,
+        "pss_mib": 114.5048828125,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 20592.69175
+        "cpu_us_per_request": 23464.736933333334
       },
       {
-        "restart_ms": 690.547498,
-        "first_ms": 608.575478,
-        "warm_p50_us": 11389.711500000001,
-        "warm_p95_us": 28710.071,
-        "pss_mib": 115.4580078125,
+        "restart_ms": 159.72785,
+        "first_ms": 99.816157,
+        "warm_p50_us": 9109.397,
+        "warm_p95_us": 14019.615,
+        "pss_mib": 115.1669921875,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 11828.749166666666
+        "cpu_us_per_request": 9571.86555
       },
       {
-        "restart_ms": 1073.195131,
-        "first_ms": 1002.632392,
-        "warm_p50_us": 18038.4845,
-        "warm_p95_us": 32409.857,
-        "pss_mib": 115.8818359375,
+        "restart_ms": 153.410791,
+        "first_ms": 102.839207,
+        "warm_p50_us": 10296.574499999999,
+        "warm_p95_us": 19241.231,
+        "pss_mib": 115.1787109375,
         "response_bytes": 28018.0,
-        "cpu_us_per_request": 18742.42638333333
-      },
-      {
-        "restart_ms": 403.112638,
-        "first_ms": 306.080677,
-        "warm_p50_us": 25807.474000000002,
-        "warm_p95_us": 128922.118,
-        "pss_mib": 114.4560546875,
-        "response_bytes": 28021.0,
-        "cpu_us_per_request": 22495.546216666666
-      },
-      {
-        "restart_ms": 278.254773,
-        "first_ms": 221.660449,
-        "warm_p50_us": 15324.875,
-        "warm_p95_us": 64839.181,
-        "pss_mib": 114.2451171875,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 22822.537066666668
-      },
-      {
-        "restart_ms": 593.298156,
-        "first_ms": 478.109078,
-        "warm_p50_us": 17504.666,
-        "warm_p95_us": 39754.266,
-        "pss_mib": 116.0615234375,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 18535.718316666665
-      },
-      {
-        "restart_ms": 222.593654,
-        "first_ms": 142.107786,
-        "warm_p50_us": 16759.9135,
-        "warm_p95_us": 40639.849,
-        "pss_mib": 115.6318359375,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 25084.66515
-      },
-      {
-        "restart_ms": 284.530505,
-        "first_ms": 201.779633,
-        "warm_p50_us": 15569.044,
-        "warm_p95_us": 32615.971,
-        "pss_mib": 114.9013671875,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 22028.400116666668
-      },
-      {
-        "restart_ms": 194.198588,
-        "first_ms": 114.137407,
-        "warm_p50_us": 17631.889000000003,
-        "warm_p95_us": 33578.067,
-        "pss_mib": 114.4912109375,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 25364.198133333335
-      },
-      {
-        "restart_ms": 290.657216,
-        "first_ms": 137.662443,
-        "warm_p50_us": 11008.650000000001,
-        "warm_p95_us": 16421.291,
-        "pss_mib": 115.5302734375,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 11814.222316666666
-      },
-      {
-        "restart_ms": 219.144983,
-        "first_ms": 141.602665,
-        "warm_p50_us": 11015.864,
-        "warm_p95_us": 14807.817,
-        "pss_mib": 115.0146484375,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 11222.143066666667
-      },
-      {
-        "restart_ms": 157.945713,
-        "first_ms": 110.787306,
-        "warm_p50_us": 12579.9475,
-        "warm_p95_us": 24626.368,
-        "pss_mib": 115.0927734375,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 15249.323016666667
-      },
-      {
-        "restart_ms": 207.454472,
-        "first_ms": 127.402852,
-        "warm_p50_us": 10551.904,
-        "warm_p95_us": 28956.483,
-        "pss_mib": 115.9755859375,
-        "response_bytes": 28018.0,
-        "cpu_us_per_request": 15048.04375
+        "cpu_us_per_request": 11763.673133333334
       }
     ],
     "dd react-router-rsc /projects/runtime.rsc": [
       {
-        "restart_ms": 364.969546,
-        "first_ms": 108.829768,
-        "warm_p50_us": 11616.288,
-        "warm_p95_us": 17715.868,
-        "pss_mib": 34.751953125,
+        "restart_ms": 180.976325,
+        "first_ms": 148.140837,
+        "warm_p50_us": 9024.8265,
+        "warm_p95_us": 38628.722,
+        "pss_mib": 34.564453125,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 8530.053216666667
+        "cpu_us_per_request": 11287.509716666667
       },
       {
-        "restart_ms": 99.217001,
-        "first_ms": 77.996166,
-        "warm_p50_us": 13474.443,
-        "warm_p95_us": 56144.642,
-        "pss_mib": 34.888671875,
+        "restart_ms": 71.980011,
+        "first_ms": 55.170424,
+        "warm_p50_us": 10912.341,
+        "warm_p95_us": 38668.998,
+        "pss_mib": 35.037109375,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 15890.71675
+        "cpu_us_per_request": 11735.968233333333
       },
       {
-        "restart_ms": 137.500053,
-        "first_ms": 105.161796,
-        "warm_p50_us": 14499.091,
-        "warm_p95_us": 55838.807,
-        "pss_mib": 35.427734375,
-        "response_bytes": 16481.0,
-        "cpu_us_per_request": 14882.440916666666
-      },
-      {
-        "restart_ms": 212.106391,
-        "first_ms": 190.368897,
-        "warm_p50_us": 9799.1255,
-        "warm_p95_us": 16362.601,
-        "pss_mib": 35.462890625,
-        "response_bytes": 16481.0,
-        "cpu_us_per_request": 6526.118966666667
-      },
-      {
-        "restart_ms": 128.761571,
-        "first_ms": 109.859155,
-        "warm_p50_us": 8873.3755,
-        "warm_p95_us": 24047.542,
-        "pss_mib": 35.787109375,
-        "response_bytes": 16481.0,
-        "cpu_us_per_request": 9521.680466666667
-      },
-      {
-        "restart_ms": 2385.882142,
-        "first_ms": 2350.208708,
-        "warm_p50_us": 18500.7475,
-        "warm_p95_us": 63069.089,
-        "pss_mib": 35.021484375,
-        "response_bytes": 16481.0,
-        "cpu_us_per_request": 15257.716533333334
-      },
-      {
-        "restart_ms": 183.442714,
-        "first_ms": 148.101144,
-        "warm_p50_us": 15178.343,
-        "warm_p95_us": 30078.194,
-        "pss_mib": 34.923828125,
-        "response_bytes": 16481.0,
-        "cpu_us_per_request": 7669.59855
-      },
-      {
-        "restart_ms": 189.808573,
-        "first_ms": 165.620521,
-        "warm_p50_us": 16310.212500000001,
-        "warm_p95_us": 35034.628,
-        "pss_mib": 34.244140625,
-        "response_bytes": 16481.0,
-        "cpu_us_per_request": 9232.455416666666
-      },
-      {
-        "restart_ms": 316.497024,
-        "first_ms": 224.418857,
-        "warm_p50_us": 12113.5685,
-        "warm_p95_us": 22680.684,
-        "pss_mib": 35.068359375,
-        "response_bytes": 16481.0,
-        "cpu_us_per_request": 7809.42585
-      },
-      {
-        "restart_ms": 845.401783,
-        "first_ms": 811.212117,
-        "warm_p50_us": 29231.8185,
-        "warm_p95_us": 72839.025,
-        "pss_mib": 35.025390625,
-        "response_bytes": 16481.0,
-        "cpu_us_per_request": 15671.3012
-      },
-      {
-        "restart_ms": 154.899186,
-        "first_ms": 129.573836,
-        "warm_p50_us": 13322.1695,
-        "warm_p95_us": 44932.917,
+        "restart_ms": 143.243714,
+        "first_ms": 116.603596,
+        "warm_p50_us": 11041.869,
+        "warm_p95_us": 25375.788,
         "pss_mib": 35.275390625,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 11694.073
+        "cpu_us_per_request": 13974.311533333334
       },
       {
-        "restart_ms": 474.214233,
-        "first_ms": 383.15375,
-        "warm_p50_us": 18113.209,
-        "warm_p95_us": 134467.62,
-        "pss_mib": 34.849609375,
+        "restart_ms": 86.649627,
+        "first_ms": 67.137155,
+        "warm_p50_us": 9952.341499999999,
+        "warm_p95_us": 39457.648,
+        "pss_mib": 35.318359375,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 12144.9821
+        "cpu_us_per_request": 12855.769466666667
       },
       {
-        "restart_ms": 175.899828,
-        "first_ms": 150.158007,
-        "warm_p50_us": 12243.174500000001,
-        "warm_p95_us": 21475.807,
-        "pss_mib": 35.177734375,
+        "restart_ms": 126.356034,
+        "first_ms": 104.516105,
+        "warm_p50_us": 10048.2665,
+        "warm_p95_us": 28481.68,
+        "pss_mib": 35.205078125,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 8615.5339
+        "cpu_us_per_request": 7853.144066666667
       },
       {
-        "restart_ms": 338.078354,
-        "first_ms": 303.535284,
-        "warm_p50_us": 18397.1365,
-        "warm_p95_us": 42191.871,
-        "pss_mib": 34.318359375,
+        "restart_ms": 117.037511,
+        "first_ms": 92.21815,
+        "warm_p50_us": 11110.014500000001,
+        "warm_p95_us": 45946.625,
+        "pss_mib": 35.650390625,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 14265.438666666667
+        "cpu_us_per_request": 13903.339133333333
       },
       {
-        "restart_ms": 275.063925,
-        "first_ms": 233.537722,
-        "warm_p50_us": 15495.4,
-        "warm_p95_us": 45717.977,
-        "pss_mib": 34.876953125,
+        "restart_ms": 126.579015,
+        "first_ms": 99.212371,
+        "warm_p50_us": 12323.0515,
+        "warm_p95_us": 48944.14,
+        "pss_mib": 34.822265625,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 16179.209883333333
+        "cpu_us_per_request": 12476.131733333334
       },
       {
-        "restart_ms": 275.118481,
-        "first_ms": 143.341815,
-        "warm_p50_us": 15289.713,
-        "warm_p95_us": 93969.373,
-        "pss_mib": 34.990234375,
+        "restart_ms": 75.31011,
+        "first_ms": 55.174103,
+        "warm_p50_us": 8437.721,
+        "warm_p95_us": 15295.226,
+        "pss_mib": 35.181640625,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 16240.950483333334
+        "cpu_us_per_request": 6083.341666666666
       },
       {
-        "restart_ms": 187.079349,
-        "first_ms": 161.964765,
-        "warm_p50_us": 14228.333999999999,
-        "warm_p95_us": 51437.624,
-        "pss_mib": 34.931640625,
+        "restart_ms": 127.461874,
+        "first_ms": 104.158902,
+        "warm_p50_us": 10794.587,
+        "warm_p95_us": 42448.803,
+        "pss_mib": 34.619140625,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 16369.030683333332
+        "cpu_us_per_request": 10624.217916666666
       },
       {
-        "restart_ms": 117.895744,
-        "first_ms": 88.446661,
-        "warm_p50_us": 15028.318,
-        "warm_p95_us": 25427.97,
-        "pss_mib": 34.201171875,
+        "restart_ms": 71.321433,
+        "first_ms": 53.835129,
+        "warm_p50_us": 13552.268,
+        "warm_p95_us": 28960.099,
+        "pss_mib": 35.099609375,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 15039.53605
+        "cpu_us_per_request": 10323.8145
       },
       {
-        "restart_ms": 140.065537,
-        "first_ms": 77.863863,
-        "warm_p50_us": 13772.872500000001,
-        "warm_p95_us": 26339.032,
-        "pss_mib": 34.931640625,
+        "restart_ms": 153.490254,
+        "first_ms": 111.618042,
+        "warm_p50_us": 11685.4455,
+        "warm_p95_us": 31027.298,
+        "pss_mib": 35.275390625,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 7981.796716666667
+        "cpu_us_per_request": 13025.1126
       },
       {
-        "restart_ms": 96.836177,
-        "first_ms": 78.144918,
-        "warm_p50_us": 9473.5295,
-        "warm_p95_us": 16541.255,
-        "pss_mib": 35.232421875,
+        "restart_ms": 99.121012,
+        "first_ms": 78.034879,
+        "warm_p50_us": 13089.246,
+        "warm_p95_us": 59567.935,
+        "pss_mib": 35.107421875,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 9937.605916666667
+        "cpu_us_per_request": 17039.108783333333
+      },
+      {
+        "restart_ms": 80.165936,
+        "first_ms": 60.014211,
+        "warm_p50_us": 8710.722,
+        "warm_p95_us": 17311.307,
+        "pss_mib": 35.244140625,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 7133.11685
+      },
+      {
+        "restart_ms": 260.688153,
+        "first_ms": 228.470247,
+        "warm_p50_us": 11779.253499999999,
+        "warm_p95_us": 18916.345,
+        "pss_mib": 35.130859375,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 9238.698366666667
+      },
+      {
+        "restart_ms": 131.417005,
+        "first_ms": 92.663299,
+        "warm_p50_us": 9933.0515,
+        "warm_p95_us": 27418.375,
+        "pss_mib": 34.626953125,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 10180.99525
+      },
+      {
+        "restart_ms": 74.796285,
+        "first_ms": 52.5334,
+        "warm_p50_us": 8424.437999999998,
+        "warm_p95_us": 15505.556,
+        "pss_mib": 34.884765625,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 6138.961366666666
+      },
+      {
+        "restart_ms": 133.814221,
+        "first_ms": 109.708077,
+        "warm_p50_us": 15910.9405,
+        "warm_p95_us": 27799.79,
+        "pss_mib": 35.373046875,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 8659.319566666667
+      },
+      {
+        "restart_ms": 152.090021,
+        "first_ms": 131.142218,
+        "warm_p50_us": 10864.723999999998,
+        "warm_p95_us": 33113.679,
+        "pss_mib": 34.455078125,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 12616.3533
+      },
+      {
+        "restart_ms": 124.842162,
+        "first_ms": 101.580166,
+        "warm_p50_us": 15182.210500000001,
+        "warm_p95_us": 48763.077,
+        "pss_mib": 34.541015625,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 14447.933116666667
+      },
+      {
+        "restart_ms": 149.114099,
+        "first_ms": 128.014999,
+        "warm_p50_us": 11235.539499999999,
+        "warm_p95_us": 76854.556,
+        "pss_mib": 35.013671875,
+        "response_bytes": 16481.0,
+        "cpu_us_per_request": 14319.783633333333
       }
     ],
     "workerd react-router-rsc /projects/runtime.rsc": [
       {
-        "restart_ms": 127.092329,
-        "first_ms": 70.829787,
-        "warm_p50_us": 10760.8595,
-        "warm_p95_us": 33972.053,
-        "pss_mib": 87.8544921875,
+        "restart_ms": 120.671503,
+        "first_ms": 71.606523,
+        "warm_p50_us": 7893.5095,
+        "warm_p95_us": 16318.081,
+        "pss_mib": 87.7373046875,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 17802.0097
+        "cpu_us_per_request": 6964.535133333334
       },
       {
-        "restart_ms": 108.622853,
-        "first_ms": 61.915182,
-        "warm_p50_us": 7822.6965,
-        "warm_p95_us": 13743.903,
-        "pss_mib": 87.2939453125,
+        "restart_ms": 148.544609,
+        "first_ms": 85.647941,
+        "warm_p50_us": 6618.244500000001,
+        "warm_p95_us": 10012.027,
+        "pss_mib": 87.4482421875,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 5095.058983333333
+        "cpu_us_per_request": 5640.4975
       },
       {
-        "restart_ms": 585.667641,
-        "first_ms": 530.208575,
-        "warm_p50_us": 8495.744999999999,
-        "warm_p95_us": 47030.55,
-        "pss_mib": 87.5498046875,
+        "restart_ms": 126.310145,
+        "first_ms": 77.77677,
+        "warm_p50_us": 8389.685,
+        "warm_p95_us": 28746.105,
+        "pss_mib": 87.3779296875,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 13888.166683333333
+        "cpu_us_per_request": 14446.976616666667
       },
       {
-        "restart_ms": 196.103494,
-        "first_ms": 156.314875,
-        "warm_p50_us": 10360.106,
-        "warm_p95_us": 31722.337,
-        "pss_mib": 86.9814453125,
+        "restart_ms": 165.556,
+        "first_ms": 103.300491,
+        "warm_p50_us": 6992.075,
+        "warm_p95_us": 10808.12,
+        "pss_mib": 88.1552734375,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 14360.347533333334
+        "cpu_us_per_request": 6313.072966666667
       },
       {
-        "restart_ms": 117.863455,
-        "first_ms": 65.187447,
-        "warm_p50_us": 10039.833,
-        "warm_p95_us": 21491.63,
-        "pss_mib": 87.1318359375,
+        "restart_ms": 77.944916,
+        "first_ms": 48.78025,
+        "warm_p50_us": 7553.468,
+        "warm_p95_us": 23532.284,
+        "pss_mib": 88.8232421875,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 6181.908066666667
+        "cpu_us_per_request": 13716.234216666666
       },
       {
-        "restart_ms": 223.720819,
-        "first_ms": 139.455196,
-        "warm_p50_us": 8318.674500000001,
-        "warm_p95_us": 19243.162,
-        "pss_mib": 87.0849609375,
+        "restart_ms": 163.756146,
+        "first_ms": 86.50987,
+        "warm_p50_us": 8063.2635,
+        "warm_p95_us": 18159.303,
+        "pss_mib": 88.0771484375,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 8792.509166666667
+        "cpu_us_per_request": 16401.363266666667
       },
       {
-        "restart_ms": 261.271406,
-        "first_ms": 203.98291,
-        "warm_p50_us": 7458.5095,
-        "warm_p95_us": 16536.596,
-        "pss_mib": 87.9130859375,
+        "restart_ms": 144.721275,
+        "first_ms": 83.772309,
+        "warm_p50_us": 9846.514,
+        "warm_p95_us": 38695.314,
+        "pss_mib": 88.0576171875,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 5935.659266666667
+        "cpu_us_per_request": 13296.370833333332
       },
       {
-        "restart_ms": 186.518783,
-        "first_ms": 113.910317,
-        "warm_p50_us": 8796.0175,
-        "warm_p95_us": 20216.697,
-        "pss_mib": 88.2568359375,
+        "restart_ms": 115.801197,
+        "first_ms": 70.395289,
+        "warm_p50_us": 5841.5875,
+        "warm_p95_us": 9371.931,
+        "pss_mib": 88.3955078125,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 6023.353566666667
+        "cpu_us_per_request": 4773.298333333333
       },
       {
-        "restart_ms": 324.075733,
-        "first_ms": 280.311111,
-        "warm_p50_us": 12064.171,
-        "warm_p95_us": 20096.283,
-        "pss_mib": 87.8662109375,
+        "restart_ms": 143.96477,
+        "first_ms": 87.805724,
+        "warm_p50_us": 6197.217000000001,
+        "warm_p95_us": 10466.506,
+        "pss_mib": 88.0263671875,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 8160.9989
+        "cpu_us_per_request": 6160.8901
       },
       {
-        "restart_ms": 157.06942,
-        "first_ms": 92.71412,
-        "warm_p50_us": 6593.7415,
-        "warm_p95_us": 30385.227,
-        "pss_mib": 87.5087890625,
+        "restart_ms": 140.867407,
+        "first_ms": 82.289354,
+        "warm_p50_us": 6431.413500000001,
+        "warm_p95_us": 13179.635,
+        "pss_mib": 87.0185546875,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 8059.723683333334
+        "cpu_us_per_request": 11568.642016666667
       },
       {
-        "restart_ms": 258.956874,
-        "first_ms": 208.621659,
-        "warm_p50_us": 13919.679499999998,
-        "warm_p95_us": 29110.98,
-        "pss_mib": 88.0693359375,
+        "restart_ms": 141.564287,
+        "first_ms": 80.7847,
+        "warm_p50_us": 6945.641,
+        "warm_p95_us": 11770.938,
+        "pss_mib": 87.5439453125,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 11282.222783333333
+        "cpu_us_per_request": 6332.288816666667
       },
       {
-        "restart_ms": 336.917419,
-        "first_ms": 244.070581,
-        "warm_p50_us": 12006.284,
-        "warm_p95_us": 36736.087,
-        "pss_mib": 88.2958984375,
+        "restart_ms": 565.714685,
+        "first_ms": 355.995623,
+        "warm_p50_us": 6801.309499999999,
+        "warm_p95_us": 13345.4,
+        "pss_mib": 87.3837890625,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 14362.909266666667
+        "cpu_us_per_request": 6307.325883333333
       },
       {
-        "restart_ms": 499.038565,
-        "first_ms": 443.421917,
-        "warm_p50_us": 7935.233,
-        "warm_p95_us": 15652.657,
-        "pss_mib": 86.8115234375,
+        "restart_ms": 129.859294,
+        "first_ms": 62.574747,
+        "warm_p50_us": 6197.2945,
+        "warm_p95_us": 9378.725,
+        "pss_mib": 88.0732421875,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 7907.446966666666
+        "cpu_us_per_request": 5245.7536
       },
       {
-        "restart_ms": 197.002738,
-        "first_ms": 116.783881,
-        "warm_p50_us": 13502.1675,
-        "warm_p95_us": 33924.516,
-        "pss_mib": 87.8310546875,
+        "restart_ms": 115.149029,
+        "first_ms": 67.647378,
+        "warm_p50_us": 7646.3495,
+        "warm_p95_us": 15587.14,
+        "pss_mib": 87.8193359375,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 18017.461883333333
+        "cpu_us_per_request": 7358.88215
       },
       {
-        "restart_ms": 586.74383,
-        "first_ms": 478.858684,
-        "warm_p50_us": 8039.0015,
-        "warm_p95_us": 17263.945,
-        "pss_mib": 88.3779296875,
+        "restart_ms": 140.229869,
+        "first_ms": 91.031889,
+        "warm_p50_us": 7262.9555,
+        "warm_p95_us": 18055.439,
+        "pss_mib": 87.7880859375,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 6645.96675
+        "cpu_us_per_request": 7060.4698
       },
       {
-        "restart_ms": 490.438469,
-        "first_ms": 382.421957,
-        "warm_p50_us": 11360.579,
-        "warm_p95_us": 72579.681,
-        "pss_mib": 88.2021484375,
+        "restart_ms": 139.678927,
+        "first_ms": 79.650339,
+        "warm_p50_us": 6070.3615,
+        "warm_p95_us": 27490.8,
+        "pss_mib": 87.2294921875,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 12306.606533333334
+        "cpu_us_per_request": 10528.91525
       },
       {
-        "restart_ms": 206.361703,
-        "first_ms": 96.59403,
-        "warm_p50_us": 8941.1255,
-        "warm_p95_us": 19407.758,
-        "pss_mib": 86.8544921875,
+        "restart_ms": 509.064325,
+        "first_ms": 450.665792,
+        "warm_p50_us": 8033.5625,
+        "warm_p95_us": 14262.709,
+        "pss_mib": 87.5107421875,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 8372.879233333333
+        "cpu_us_per_request": 7545.094666666667
       },
       {
-        "restart_ms": 133.187179,
-        "first_ms": 68.680718,
-        "warm_p50_us": 6652.2145,
-        "warm_p95_us": 9512.02,
-        "pss_mib": 87.9326171875,
+        "restart_ms": 500.281326,
+        "first_ms": 94.549627,
+        "warm_p50_us": 7542.110000000001,
+        "warm_p95_us": 14474.848,
+        "pss_mib": 87.6787109375,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 5478.190166666666
+        "cpu_us_per_request": 6667.716983333334
       },
       {
-        "restart_ms": 586.642741,
-        "first_ms": 524.376819,
-        "warm_p50_us": 6491.764999999999,
-        "warm_p95_us": 17338.347,
-        "pss_mib": 87.1669921875,
+        "restart_ms": 193.221376,
+        "first_ms": 97.08878,
+        "warm_p50_us": 8749.4445,
+        "warm_p95_us": 17047.513,
+        "pss_mib": 87.4248046875,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 5265.183383333333
+        "cpu_us_per_request": 7668.49435
       },
       {
-        "restart_ms": 133.355625,
-        "first_ms": 85.983782,
-        "warm_p50_us": 6960.9259999999995,
-        "warm_p95_us": 14844.07,
-        "pss_mib": 87.0263671875,
+        "restart_ms": 141.924555,
+        "first_ms": 91.633748,
+        "warm_p50_us": 9264.380000000001,
+        "warm_p95_us": 16951.722,
+        "pss_mib": 88.3408203125,
         "response_bytes": 16481.0,
-        "cpu_us_per_request": 6610.788733333334
+        "cpu_us_per_request": 15081.641716666667
       }
     ]
   },

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="336" viewBox="0 0 880 336" role="img" aria-labelledby="title description">
 <title id="title">Edge · Cold start (ms)</title>
-<desc id="description">Lower is better. URL routing — dd 29.8, workerd 67.8. JSON filter — dd 23.9, workerd 63.4. Hot KV read — dd 24.5, workerd 63.4. Durable counter — dd 37.4, workerd 60.3. Hono cart — dd 98.8, workerd 98.0.</desc>
+<desc id="description">Lower is better. URL routing — dd 24.7, workerd 93.3. JSON filter — dd 25.2, workerd 73.9. Hot KV read — dd 30.5, workerd 61.7. Durable counter — dd 31.9, workerd 59.9. Hono cart — dd 110.8, workerd 96.0.</desc>
 <style>
 text { font-family: Arial, Helvetica, sans-serif; font-weight: 700; fill: #14213d }
 .panel { fill: #ffffff; stroke: #dee4ee }
@@ -28,39 +28,39 @@ text { font-family: Arial, Helvetica, sans-serif; font-weight: 700; fill: #14213
 <path class="grid" d="M68 284.5H856"/>
 <text class="tick" x="56" y="289" text-anchor="end" font-size="15">0</text>
 <path class="grid" d="M68 244.5H856"/>
-<text class="tick" x="56" y="249" text-anchor="end" font-size="15">20</text>
+<text class="tick" x="56" y="249" text-anchor="end" font-size="15">25</text>
 <path class="grid" d="M68 204.5H856"/>
-<text class="tick" x="56" y="209" text-anchor="end" font-size="15">40</text>
+<text class="tick" x="56" y="209" text-anchor="end" font-size="15">50</text>
 <path class="grid" d="M68 164.5H856"/>
-<text class="tick" x="56" y="169" text-anchor="end" font-size="15">60</text>
+<text class="tick" x="56" y="169" text-anchor="end" font-size="15">75</text>
 <path class="grid" d="M68 124.5H856"/>
-<text class="tick" x="56" y="129" text-anchor="end" font-size="15">80</text>
+<text class="tick" x="56" y="129" text-anchor="end" font-size="15">100</text>
 <path class="grid" d="M68 84.5H856"/>
-<text class="tick" x="56" y="89" text-anchor="end" font-size="15">100</text>
+<text class="tick" x="56" y="89" text-anchor="end" font-size="15">125</text>
 <g text-anchor="middle" font-size="18">
 <text x="147" y="315">URL routing</text>
-<rect class="dd" x="91" y="224.36" width="52" height="59.64" rx="4"/>
-<text class="value" x="117" y="215.36">29.8</text>
-<rect class="workerd" x="151" y="148.48" width="52" height="135.52" rx="4"/>
-<text class="value" x="177" y="139.48">67.8</text>
+<rect class="dd" x="91" y="244.4" width="52" height="39.6" rx="4"/>
+<text class="value" x="117" y="235.40">24.7</text>
+<rect class="workerd" x="151" y="134.75" width="52" height="149.25" rx="4"/>
+<text class="value" x="177" y="125.75">93.3</text>
 <text x="304" y="315">JSON filter</text>
-<rect class="dd" x="248" y="236.29" width="52" height="47.71" rx="4"/>
-<text class="value" x="274" y="227.29">23.9</text>
-<rect class="workerd" x="308" y="157.1" width="52" height="126.9" rx="4"/>
-<text class="value" x="334" y="148.10">63.4</text>
+<rect class="dd" x="248" y="243.72" width="52" height="40.28" rx="4"/>
+<text class="value" x="274" y="234.72">25.2</text>
+<rect class="workerd" x="308" y="165.74" width="52" height="118.26" rx="4"/>
+<text class="value" x="334" y="156.74">73.9</text>
 <text x="462" y="315">Hot KV read</text>
-<rect class="dd" x="406" y="234.98" width="52" height="49.02" rx="4"/>
-<text class="value" x="432" y="225.98">24.5</text>
-<rect class="workerd" x="466" y="157.18" width="52" height="126.82" rx="4"/>
-<text class="value" x="492" y="148.18">63.4</text>
+<rect class="dd" x="406" y="235.23" width="52" height="48.77" rx="4"/>
+<text class="value" x="432" y="226.23">30.5</text>
+<rect class="workerd" x="466" y="185.34" width="52" height="98.66" rx="4"/>
+<text class="value" x="492" y="176.34">61.7</text>
 <text x="620" y="315">Durable counter</text>
-<rect class="dd" x="564" y="209.2" width="52" height="74.8" rx="4"/>
-<text class="value" x="590" y="200.20">37.4</text>
-<rect class="workerd" x="624" y="163.45" width="52" height="120.55" rx="4"/>
-<text class="value" x="650" y="154.45">60.3</text>
+<rect class="dd" x="564" y="232.9" width="52" height="51.1" rx="4"/>
+<text class="value" x="590" y="223.90">31.9</text>
+<rect class="workerd" x="624" y="188.13" width="52" height="95.87" rx="4"/>
+<text class="value" x="650" y="179.13">59.9</text>
 <text x="777" y="315">Hono cart</text>
-<rect class="dd" x="721" y="86.31" width="52" height="197.69" rx="4"/>
-<text class="value" x="747" y="77.31">98.8</text>
-<rect class="workerd" x="781" y="88.03" width="52" height="195.97" rx="4"/>
-<text class="value" x="807" y="79.03">98.0</text>
+<rect class="dd" x="721" y="106.7" width="52" height="177.3" rx="4"/>
+<text class="value" x="747" y="97.70">110.8</text>
+<rect class="workerd" x="781" y="130.36" width="52" height="153.64" rx="4"/>
+<text class="value" x="807" y="121.36">96.0</text>
 </g></svg>

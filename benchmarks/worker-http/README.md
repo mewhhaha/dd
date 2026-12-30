@@ -69,35 +69,36 @@ The [runner](edge.py) rotated the workloads and alternated the server order acro
 
 - **Cold start** spans process launch through the first complete, checked HTTP response. The client probed for an open TCP port. The storefronts created storage and populated their catalog on first use.
 - **Warm latency** is the median of 20 round medians. After the first response and ten warmups, each round timed 60 sequential requests over one persistent connection with a 3 ms pause before each request. The pause is outside the latency sample. This gives 1,200 timed warm responses per server per workload.
-- **Server memory** is the median proportional set size (PSS) in MiB, sampled 250 ms after the client closed the connection. The runner sampled Linux `smaps_rollup`. A separate check found no child processes for either server at the sampling point. Peak memory during execution can be higher.
+- **Server memory** is the median proportional set size (PSS) of the server and its live descendants, in MiB. Sampling starts 250 ms after disconnect. The [sampler](run.py) reads Linux `smaps_rollup` and retries if the process tree changes. On this host the kernel omits per-thread child lists, so the sampler finds descendants using parent IDs. A background compiler can still be active even when the deployed worker loads from cache. Peak memory can be higher.
 
 The bars show each server’s median. To see how often the difference held within a pair, the table counts **rounds in which dd had the lower value**, out of 20. A count near ten means each server had the lower value in about half the pairs.
 
 | Workload | Warm latency | Cold start | Memory |
 | --- | ---: | ---: | ---: |
-| URL routing | 17 | 18 | 20 |
-| JSON filter | 17 | 19 | 20 |
-| Hot KV read | 19 | 17 | 20 |
-| Durable counter | 14 | 18 | 20 |
-| Hono cart | 11 | 12 | 20 |
-| Solid 2.0 SSR | 6 | 10 | 20 |
-| React Router | 1 | 13 | 20 |
-| RSC document | 0 | 14 | 20 |
-| RSC Flight payload | 3 | 12 | 20 |
+| URL routing | 17 | 19 | 17 |
+| JSON filter | 18 | 19 | 17 |
+| Hot KV read | 19 | 19 | 19 |
+| Durable counter | 14 | 16 | 20 |
+| Hono cart | 8 | 7 | 20 |
+| Solid 2.0 SSR | 2 | 9 | 20 |
+| React Router | 0 | 11 | 20 |
+| RSC document | 0 | 17 | 20 |
+| RSC Flight payload | 0 | 14 | 20 |
 
-The median cold start for the Hono cart was 98.8 ms on dd and 98.0 ms on workerd, yet dd started faster in 12 of the 20 pairs. The warm medians differed by just 12 µs. Treat both gaps as inconclusive on this shared host.
+The JSON filter illustrates how much memory use can vary between launches. On dd its median was 18.2 MiB. Three of the 20 samples exceeded 100 MiB, with a high of 130.0 MiB. Across the nine workloads, dd used less memory in 173 of 180 pairs.
 
-The timed requests include response status, body and media type checks where applicable. After stopping the timer, the runner checked each storefront counter and saved the first response’s session cookie for reuse. In an independent three-request check per workload, all 15 edge response pairs were byte-identical. The 12 framework pairs matched after accounting for generated session IDs, timer values and Flight chunk boundaries. All nine dd deployments restored a cached artifact with zero recompilations. The React Router and RSC documents contained the same 376-byte scroll restoration code on both servers. Running it with a saved position restored the expected offset.
+The timed requests include response status, body and media type checks where applicable. After stopping the timer, the runner checked each storefront counter and saved the first response’s session cookie for reuse. A separate check replayed all 71 requests on each engine for every workload. All 355 edge response pairs were byte-identical. All 284 framework pairs matched after accounting for generated session IDs, timer values and Flight chunk boundaries. All nine dd deployments restored a cached worker artifact with zero worker recompilations. The React Router and RSC documents contained the same 376-byte scroll restoration code on both servers. Running it with a saved position restored the expected offset.
 
 ### Reproduce the December 30 comparison
 
 To regenerate the graphs from the checked-in JSON alone, run `python3 benchmarks/worker-http/plot_readme.py` from the repository root.
 
-To repeat the measurements, check out dd `8add3d32` on Linux x86-64. Install the [native build dependencies](../../README.md#quickstart), `taskset` from util-linux, Node 24.22.3, pnpm 12.8.1 and Bun 1.5.0. Start at the repository root and choose four available CPUs for `CPUS`. The final two commands replace the recorded results and graphs with your own.
+To repeat the measurements on Linux x86-64, check out [`67fd08c4`](https://github.com/mewhhaha/dd/commit/67fd08c4b245a1956edcd4a6e994b5b04298e50c). It adds the [process-tree memory fix](https://github.com/mewhhaha/dd/pull/126) to the same server sources as `8add3d32`. Install the [native build dependencies](../../README.md#quickstart), `taskset` from util-linux, Node 24.22.3, pnpm 12.8.1 and Bun 1.5.0. Start at the repository root and choose four available CPUs for `CPUS`. The final two commands replace the recorded results and graphs with your own.
 
 ```sh
 set -eu
 CPUS=0-3
+python3 -B benchmarks/worker-http/test_process_tree.py
 pnpm install --frozen-lockfile
 ./build.sh server cli storage-bench
 npm install --prefix out/workerd --ignore-scripts --no-audit --no-fund workerd@1.20261227.1
