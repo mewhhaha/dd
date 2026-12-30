@@ -196,8 +196,8 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
      var step: i64 = 0;
      while step < count {
          let cur_step = step;
-@@ -1630,7 +1632,7 @@ fn x64_compile_func_body(
-         }
+@@ -1654,7 +1656,7 @@ fn x64_compile_func_body(
+         if count_heads.len != 0 && count_heads[cur_step] { x64_count_block(a, ip); }
          var ins = m.insns[ip];
          if steps.len > 0 && ins.opcode == 0x0d && cur_step+1 < steps.len && steps[cur_step+1] != ip+1 { ins.opcode = 0x1a; }
 -        let fixed = fuel_trap >= 0 && ins.opcode == 0x11 && ip < a.fixed_calls.len && a.fixed_calls[ip] >= 0;

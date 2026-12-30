@@ -115,11 +115,11 @@ resolve_wtime_aot() {
 prepare_wtime() {
   # Bootstrap the Goose AOT compiler from the same commit as the embedded Wasm runtime.
   if [[ -n "$WTIME_SRC" ]]; then return; fi
-  local rev=a922774326c8887908fd5cc28c7e7c88b0ef06fc
+  local rev=47afe32494665893ec676c0fc2d19ba48904875c
   local archive="$ROOT/toolchain/wtime-$rev.tar.gz"
   WTIME_SRC="$ROOT/out/wtime-$rev"
   fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$rev" "$archive" \
-    017c12760d3287cc6a83f57e93e9a732ac1678b2f5dbe311f76ddc1e1a229492
+    d6dd5f025ce9adc7ded2c1b22f0cc90f8da30c3d13e5f3a9dc9e9608198ba9e3
   # A local patch can add files, so unpack over nothing.
   rm -rf "$WTIME_SRC/src"
   mkdir -p "$WTIME_SRC"
@@ -130,10 +130,10 @@ prepare_wtime() {
 }
 
 prepare_scriptw() {
-  local rev=46663897d3921f1c01c3d0ee748eb50f7a9dd40d
+  local rev=dfddbfcc58c10e201e445650ca40900f33a8b2b5
   local archive="$ROOT/toolchain/scriptw-$rev.tar.gz"
   fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
-    bec4496afa7a46d576445fd09700b54c163c44c88891380d40044cbbc1d5c1ca
+    7581de774d265893950ed7b2381258039dd4a8f3f20237673f67a46876fa0008
   prepare_wtime
   python3 scripts/prepare-scriptw.py "$archive" "$rev" "$WTIME_SRC/src"
   SCRIPTW_SRC="out/scriptw-$rev"
