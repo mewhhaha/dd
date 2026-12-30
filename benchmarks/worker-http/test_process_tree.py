@@ -113,6 +113,19 @@ class ProcessTreePssTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             run.process_tree_pss_kib(10)
 
+    def test_server_exits_after_its_memory_is_read(self):
+        root = self.process(10, 1, 100)
+        read = run._pss_kib
+
+        def exit_after_read(pid):
+            value = read(pid)
+            (root / "stat").unlink()
+            return value
+
+        with patch.object(run, "_pss_kib", exit_after_read):
+            with self.assertRaises(ProcessLookupError):
+                run.process_tree_pss_kib(10)
+
     def test_missing_pss_is_not_a_zero_measurement(self):
         root = self.process(10, 1, 100)
         (root / "smaps_rollup").write_text("Rss: 999 kB\n")

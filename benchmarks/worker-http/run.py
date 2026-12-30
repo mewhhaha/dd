@@ -98,6 +98,9 @@ def process_tree_pss_kib(pid):
         # A child exiting redistributes shared pages. Resample the whole tree.
         after = _process_tree(pid)
         if after == members:
+            # Both walks start at pid even if the server has since exited.
+            if _live_parent(PROC_ROOT / str(pid)) is None:
+                raise ProcessLookupError(f"Server PID {pid} exited during the PSS sample")
             return total
         members = after
     raise RuntimeError(f"Unstable process tree while sampling PID {pid}")
