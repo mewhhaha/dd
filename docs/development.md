@@ -96,6 +96,8 @@ node scripts/check-dd-dev-transport.mjs                      # dd-vite dev runti
 
 The server embeds the decoder, validator and interpreter from the [pinned wtime revision](../NOTICE). Linux x86-64 builds also include its native guest library. Use `DD_BUILD_NATIVE_GUEST=0 ./build.sh server` to omit the library.
 
+The full E2E suite builds a small native helper with `DD_FAST=1 ./build.sh restore-fixture`. It uses the SQLite adapter to save a worker that fails during initialization on restart. The suite needs a C compiler, pkg-config and SQLite development headers even with `--standalone` or a prebuilt server.
+
 On Linux x86-64, the released `wtime-aot` bootstraps the pinned Goose compiler, which builds `out/dd_test`. Other hosts use the release compiler directly. Run `./build.sh test-bootstrap && ./out/dd_test_bootstrap` to check the release compiler separately.
 
 When updating wtime, check the three patches applied by `prepare_wtime` in `build.sh`. The first lets the x64 compiler keep worker values in registers across more instructions. The second reuses the runtime's machine code between workers, and `python3 tests/bodies.py` compares it with newly compiled code. The third skips validating the runtime functions that already passed. A new validation rule must be covered by `reuse_context` or `reuse_op` in that patch. Run `./build.sh test-goose-server` to check exception handling, suspended storage calls and recovery after a worker exhausts its execution budget.

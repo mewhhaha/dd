@@ -19,6 +19,7 @@ dependencies = ["sqlite3 >= 3.35", "libcurl >= 7.85", "libcrypto >= 3.0"]
 targets = {
     "dd_cli": (["posix", "curl"], ["libcurl >= 7.85"]),
     "dd_storage_bench": (["posix", "sqlite"], ["sqlite3 >= 3.35"]),
+    "dd_restore_fixture": (["posix", "sqlite"], ["sqlite3 >= 3.35"]),
     "dd_dev_runtime": (runtime, dependencies),
     "dd_server": ([*runtime, "encoding"], [*dependencies, "libbrotlienc", "libzstd >= 1.4", "zlib"]),
 }
@@ -29,7 +30,8 @@ adapters = [Path("host/native") / f"{name}.c" for name in names]
 libraries = shlex.split(sp.check_output(["pkg-config", "--cflags", "--libs", *packages], text=True))
 cache = Path("out/native") / Path(output).name / ("fast" if fast else "optimized")
 cache.mkdir(parents=True, exist_ok=True)
-units = 16
+# Keep the tiny restart helper cheap to build as part of the E2E suite.
+units = 1 if Path(source).stem == "dd_restore_fixture" else 16
 
 
 def compile_unit(name):
