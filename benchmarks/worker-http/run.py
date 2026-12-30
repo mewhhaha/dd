@@ -16,6 +16,7 @@ import tempfile
 import time
 
 WORKER = Path(__file__).with_name("worker.js").resolve()
+PROC_ROOT = Path("/proc")
 HOST = "hello.example.com"
 EXPECTED = {"/text": b"hello", "/json": b'{"count":128,"total":2709}'}
 
@@ -26,33 +27,80 @@ def port():
         return s.getsockname()[1]
 
 
-def process_tree_pss_kib(pid):
-    """Linux proportional resident memory, including child processes."""
+def _live_parent(proc):
+    try:
+        stat = (proc / "stat").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    # The command in field 2 can contain spaces and closing parentheses.
+    state, parent = stat.rsplit(b")", 1)[1].split(None, 2)[:2]
+    return None if state in (b"Z", b"X") else int(parent)
+
+
+def _children_by_parent():
+    """Kernels without task/*/children need one PPID index per snapshot."""
+    children = {}
+    for proc in PROC_ROOT.iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            parent = _live_parent(proc)
+        except PermissionError:
+            continue  # An unrelated process may be hidden.
+        if parent is not None:
+            children.setdefault(parent, []).append(int(proc.name))
+    return children
+
+
+def _task_children(pid):
+    for task in (PROC_ROOT / str(pid) / "task").glob("*/children"):
+        try:
+            children = task.read_text().split()
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # A helper thread finished while sampling.
+        for child in children:
+            # A zombie may remain listed until waitpid, after losing its pages.
+            if _live_parent(PROC_ROOT / child) == pid:
+                yield int(child)
+
+
+def _process_tree(pid):
+    has_children = (PROC_ROOT / str(pid) / "task" / str(pid) / "children").is_file()
+    index = None if has_children else _children_by_parent()
     pending = [pid]
     visited = set()
-    total = 0
     while pending:
         current = pending.pop()
         if current in visited:
             continue
         visited.add(current)
-        root = Path("/proc") / str(current)
+        pending.extend(_task_children(current) if index is None else index.get(current, ()))
+    return visited
+
+
+def _pss_kib(pid):
+    for line in (PROC_ROOT / str(pid) / "smaps_rollup").read_text().splitlines():
+        if line.startswith("Pss:"):
+            return int(line.split()[1])
+    raise RuntimeError(f"No Pss field for PID {pid}")
+
+
+def process_tree_pss_kib(pid):
+    """Linux proportional resident memory, including child processes."""
+    members = _process_tree(pid)
+    for _ in range(3):
+        total = _pss_kib(pid)
         try:
-            for line in (root / "smaps_rollup").read_text().splitlines():
-                if line.startswith("Pss:"):
-                    total += int(line.split()[1])
-                    break
-            for children in (root / "task").glob("*/children"):
-                try:
-                    pending.extend(map(int, children.read_text().split()))
-                except FileNotFoundError:
-                    pass  # A helper thread finished while sampling.
-        except ProcessLookupError:
-            pass
-        except FileNotFoundError:
-            if current == pid:
-                raise
-    return total
+            total += sum(_pss_kib(child) for child in members if child != pid)
+        except (FileNotFoundError, ProcessLookupError):
+            members = _process_tree(pid)
+            continue
+        # A child exiting redistributes shared pages. Resample the whole tree.
+        after = _process_tree(pid)
+        if after == members:
+            return total
+        members = after
+    raise RuntimeError(f"Unstable process tree while sampling PID {pid}")
 
 
 def thread_runtime_ns(pid):
