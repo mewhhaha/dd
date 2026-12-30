@@ -8,7 +8,7 @@ RUN apt-get update \
 
 WORKDIR /workspace
 COPY build.sh ./
-COPY scripts/build-native.py scripts/build-guest.py scripts/prepare-scriptw.py ./scripts/
+COPY scripts/build-native.py scripts/native_units.py scripts/build-guest.py scripts/prepare-scriptw.py ./scripts/
 COPY host/native ./host/native
 COPY src ./src
 RUN --mount=type=cache,target=/workspace/toolchain \
