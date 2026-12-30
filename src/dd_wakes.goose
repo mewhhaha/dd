@@ -138,7 +138,7 @@ fn pump_wakes() {
             script_wake_payload(job, input);
             var output: u8[>..] = [];
             var err: u8[>..] = [];
-            let _ok = rt_run_wasm(idx, input[..], output, err);
+            let _ok = rt_run_scriptw(idx, input[..], output, err);
             wake_done(job.id, err[..]);
         } else { wake_done(job.id, "worker has no wake handler"); }
     }
