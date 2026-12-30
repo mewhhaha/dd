@@ -414,6 +414,7 @@ def check_http(elf):
 
 def check_module_transfer(elf):
     from live_registered import launch
+    from test_dd import children as process_children
 
     def deployment(name, version):
         source = ('let n = 0; export default { fetch() { return new Response("'
@@ -429,8 +430,7 @@ def check_module_transfer(elf):
         wrapper.chmod(0o700)
         with launch(wrapper, root) as (port, post, proc):
             def children():
-                path = Path(f"/proc/{proc.pid}/task/{proc.pid}/children")
-                return set(map(int, path.read_text().split()))
+                return set(map(int, process_children(proc)))
 
             def visit(name, expected):
                 value = get(port, "", worker=name)
