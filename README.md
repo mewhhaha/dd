@@ -54,7 +54,7 @@ curl -X POST -H 'Host: counter.example.com' 'http://127.0.0.1:8080/inc?user=ada'
 
 ## Benchmarks
 
-On **December 30, 2026**, we compared [dd `8add3d32`](https://github.com/mewhhaha/dd/commit/8add3d32095143a62bc31882b9fec648e4d2be59) with [Cloudflare’s workerd](https://github.com/cloudflare/workerd) 2026-12-27. The default Linux build of dd used [Scriptw `dfddbfcc` and wtime `47afe324`](https://github.com/mewhhaha/dd/blob/8add3d32095143a62bc31882b9fec648e4d2be59/NOTICE). Both servers ran the same worker bundles on a shared AMD EPYC 9V74 VM with four CPUs.
+On **December 30, 2026**, we compared [dd `8add3d32`](https://github.com/mewhhaha/dd/commit/8add3d32095143a62bc31882b9fec648e4d2be59) with [Cloudflare’s workerd](https://github.com/cloudflare/workerd) 2026-12-27. The default Linux build of dd used [Scriptw `dfddbfcc` and wtime `47afe324`](https://github.com/mewhhaha/dd/blob/8add3d32095143a62bc31882b9fec648e4d2be59/NOTICE). Both servers ran the same worker bundles and shared CPUs 0–3 with the client on an AMD EPYC 9V74 VM.
 
 Each bar shows the median of **20 paired rounds**. Lower is better on all six graphs. Warm latency is the median of 60 requests per round on one connection. Cold start runs from process launch through the first complete response after deployment. For storefronts it includes [creating storage and loading the catalog](benchmarks/worker-http/README.md#where-cold-start-time-goes). Memory is the server’s proportional set size (PSS) 250 ms after disconnect.
 
