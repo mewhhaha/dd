@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="336" viewBox="0 0 880 336" role="img" aria-labelledby="title description">
 <title id="title">Frameworks · Warm latency (ms)</title>
-<desc id="description">Lower is better. Solid 2.0 SSR — dd 2.99, workerd 2.77. React Router — dd 11.09, workerd 3.42. RSC document — dd 29.51, workerd 4.50. RSC Flight payload — dd 8.54, workerd 3.02.</desc>
+<desc id="description">Lower is better. Solid 2.0 SSR — dd 6.82, workerd 5.38. React Router — dd 15.60, workerd 8.83. RSC document — dd 27.30, workerd 12.81. RSC Flight payload — dd 10.98, workerd 7.40.</desc>
 <style>
 text { font-family: Arial, Helvetica, sans-serif; font-weight: 700; fill: #14213d }
 .panel { fill: #ffffff; stroke: #dee4ee }
@@ -39,23 +39,23 @@ text { font-family: Arial, Helvetica, sans-serif; font-weight: 700; fill: #14213
 <text class="tick" x="56" y="89" text-anchor="end" font-size="15">30</text>
 <g text-anchor="middle" font-size="18">
 <text x="166" y="315">Solid 2.0 SSR</text>
-<rect class="dd" x="110" y="264.05" width="52" height="19.95" rx="4"/>
-<text class="value" x="136" y="255.05">2.99</text>
-<rect class="workerd" x="170" y="265.52" width="52" height="18.48" rx="4"/>
-<text class="value" x="196" y="256.52">2.77</text>
+<rect class="dd" x="110" y="238.53" width="52" height="45.47" rx="4"/>
+<text class="value" x="136" y="229.53">6.82</text>
+<rect class="workerd" x="170" y="248.12" width="52" height="35.88" rx="4"/>
+<text class="value" x="196" y="239.12">5.38</text>
 <text x="364" y="315">React Router</text>
-<rect class="dd" x="308" y="210.05" width="52" height="73.95" rx="4"/>
-<text class="value" x="334" y="201.05">11.09</text>
-<rect class="workerd" x="368" y="261.23" width="52" height="22.77" rx="4"/>
-<text class="value" x="394" y="252.23">3.42</text>
+<rect class="dd" x="308" y="180.01" width="52" height="103.99" rx="4"/>
+<text class="value" x="334" y="171.01">15.60</text>
+<rect class="workerd" x="368" y="225.15" width="52" height="58.85" rx="4"/>
+<text class="value" x="394" y="216.15">8.83</text>
 <text x="560" y="315">RSC document</text>
-<rect class="dd" x="504" y="87.26" width="52" height="196.74" rx="4"/>
-<text class="value" x="530" y="78.26">29.51</text>
-<rect class="workerd" x="564" y="254.01" width="52" height="29.99" rx="4"/>
-<text class="value" x="590" y="245.01">4.50</text>
+<rect class="dd" x="504" y="102.03" width="52" height="181.97" rx="4"/>
+<text class="value" x="530" y="93.03">27.30</text>
+<rect class="workerd" x="564" y="198.57" width="52" height="85.43" rx="4"/>
+<text class="value" x="590" y="189.57">12.81</text>
 <text x="758" y="315">RSC Flight payload</text>
-<rect class="dd" x="702" y="227.06" width="52" height="56.94" rx="4"/>
-<text class="value" x="728" y="218.06">8.54</text>
-<rect class="workerd" x="762" y="263.9" width="52" height="20.1" rx="4"/>
-<text class="value" x="788" y="254.90">3.02</text>
+<rect class="dd" x="702" y="210.82" width="52" height="73.18" rx="4"/>
+<text class="value" x="728" y="201.82">10.98</text>
+<rect class="workerd" x="762" y="234.65" width="52" height="49.35" rx="4"/>
+<text class="value" x="788" y="225.65">7.40</text>
 </g></svg>

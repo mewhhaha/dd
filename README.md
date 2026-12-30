@@ -54,33 +54,31 @@ curl -X POST -H 'Host: counter.example.com' 'http://127.0.0.1:8080/inc?user=ada'
 
 ## Benchmarks
 
-We compared dd’s default Linux server with [Cloudflare’s workerd](https://github.com/cloudflare/workerd) on nine workloads. Both ran the same worker bundles and private modules on a shared Ryzen 7 7800X3D. Each bar shows the median of three paired rounds. **Lower is better** on all six graphs.
+On **December 30, 2026**, we compared [dd `8add3d32`](https://github.com/mewhhaha/dd/commit/8add3d32095143a62bc31882b9fec648e4d2be59) with [Cloudflare’s workerd](https://github.com/cloudflare/workerd) 2026-12-27. The default Linux build of dd used [Scriptw `dfddbfcc` and wtime `47afe324`](https://github.com/mewhhaha/dd/blob/8add3d32095143a62bc31882b9fec648e4d2be59/NOTICE). Both servers ran the same worker bundles and shared CPUs 0–3 with the client on an AMD EPYC 9V74 VM.
 
-Warm latency is the median of 60 requests per round on one persistent connection. Cold start runs from process launch to the first complete response with a worker already deployed. For storefronts this includes [creating storage and loading the catalog](benchmarks/worker-http/README.md#where-cold-start-time-goes). Memory is the server’s proportional set size (PSS) 250 ms after disconnect.
-
-These graphs predate [SQLite schema batching](benchmarks/worker-http/README.md#sqlite-schema-batching) and [worker initialization reuse](benchmarks/worker-http/README.md#reusing-worker-initialization). In the newer comparison, reusing initialization and reducing artifact copies cut cold-start time by a median of 21% across the nine workloads. Since then dd [parks initialized workers on disk](docs/architecture.md#parked-workers). Starting a different small worker on every request took 0.14 ms on dd and 4.25 ms on workerd in a [newer comparison](benchmarks/worker-http/README.md#starting-a-different-worker-on-every-request).
+Each bar shows the median of **20 paired rounds**. Lower is better on all six graphs. Warm latency is the median of 60 requests per round on one connection. Cold start runs from process launch through the first complete response after deployment. For storefronts it includes [creating storage and loading the catalog](benchmarks/worker-http/README.md#where-cold-start-time-goes). Memory is the proportional set size (PSS) of the server and its child processes, sampled 250 ms after disconnect.
 
 ### Edge workloads
 
-A hot KV read took 143 µs on dd and 303 µs on workerd. Both servers took about 1.28 ms to increment a durable counter. Across all five workloads, workerd started faster and dd used less memory.
+dd had lower median warm latency and cold start times for routing, JSON filtering, KV reads and the durable counter. A hot KV read took 933 µs on dd and 2,236 µs on workerd. The Hono cart took 5,609 µs on dd and 4,855 µs on workerd, with workerd faster in 12 of 20 warm pairs.
 
-![Warm edge latency in microseconds. dd was faster on hot KV reads and the Hono cart.](benchmarks/worker-http/charts/edge-warm.svg)
+![Warm latency in microseconds, dd vs workerd. URL routing 821 vs 1,285. JSON filter 972 vs 1,417. Hot KV read 933 vs 2,236. Durable counter 3,255 vs 4,236. Hono cart 5,609 vs 4,855.](benchmarks/worker-http/charts/edge-warm.svg)
 
-![Edge cold starts in milliseconds. The largest gap was the Hono cart at 124.2 ms on dd and 40.3 ms on workerd.](benchmarks/worker-http/charts/edge-cold.svg)
+![Cold start in milliseconds, dd vs workerd. URL routing 24.7 vs 93.3. JSON filter 25.2 vs 73.9. Hot KV read 30.5 vs 61.7. Durable counter 31.9 vs 59.9. Hono cart 110.8 vs 96.0.](benchmarks/worker-http/charts/edge-cold.svg)
 
-![Edge server memory. dd used 48–65 MiB and workerd used 61–80 MiB.](benchmarks/worker-http/charts/edge-memory.svg)
+![Server memory in MiB, dd vs workerd. URL routing 18.3 vs 57.4. JSON filter 18.2 vs 62.3. Hot KV read 18.5 vs 63.7. Durable counter 19.7 vs 63.9. Hono cart 24.5 vs 70.8.](benchmarks/worker-http/charts/edge-memory.svg)
 
 ### Framework workloads
 
-The largest warm latency gap was the React Server Components (RSC) document. Rendering it took 29.51 ms on dd and 4.50 ms on workerd. Serving the Flight payload alone took 8.54 ms and 3.02 ms, respectively.
+workerd had lower median warm latency on all four framework routes. Rendering the React Server Components (RSC) document took 27.30 ms on dd and 12.81 ms on workerd. Serving the Flight payload alone took 10.98 ms on dd and 7.40 ms on workerd.
 
-![Warm framework latency in milliseconds. Solid SSR was closest at 2.99 ms on dd and 2.77 ms on workerd.](benchmarks/worker-http/charts/framework-warm.svg)
+![Warm latency in milliseconds, dd vs workerd. Solid 2.0 SSR 6.82 vs 5.38. React Router 15.60 vs 8.83. RSC document 27.30 vs 12.81. RSC Flight payload 10.98 vs 7.40.](benchmarks/worker-http/charts/framework-warm.svg)
 
-![Framework cold starts. dd took 148–193 ms and workerd took 52–65 ms.](benchmarks/worker-http/charts/framework-cold.svg)
+![Cold start in milliseconds, dd vs workerd. Solid 2.0 SSR 112.3 vs 116.5. React Router 164.1 vs 163.4. RSC document 146.4 vs 194.6. RSC Flight payload 126.5 vs 141.7.](benchmarks/worker-http/charts/framework-cold.svg)
 
-![Framework server memory in MiB. React Router used about 100 MiB on both servers.](benchmarks/worker-http/charts/framework-memory.svg)
+![Server memory in MiB, dd vs workerd. Solid 2.0 SSR 25.9 vs 72.8. React Router 37.2 vs 90.4. RSC document 41.0 vs 115.2. RSC Flight payload 35.1 vs 87.8.](benchmarks/worker-http/charts/framework-memory.svg)
 
-The runs include host contention and exclude TLS, internet latency and browser rendering. See the [benchmark report](benchmarks/worker-http/README.md#scriptw-aot) for commands, raw results and limitations.
+dd used less memory in 173 of the 180 pairs and had lower median memory use on all nine workloads. These local HTTP measurements exclude TLS, internet latency and browser rendering. Small differences can reflect contention on the shared host. See the [benchmark report](benchmarks/worker-http/README.md#scriptw-aot) for the raw rounds, server order and reproduction commands.
 
 ## Architecture
 
