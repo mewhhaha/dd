@@ -54,33 +54,31 @@ curl -X POST -H 'Host: counter.example.com' 'http://127.0.0.1:8080/inc?user=ada'
 
 ## Benchmarks
 
-We compared dd’s default Linux server with [Cloudflare’s workerd](https://github.com/cloudflare/workerd) on nine workloads. Both ran the same worker bundles and private modules on a shared Ryzen 7 7800X3D. Each bar shows the median of three paired rounds. **Lower is better** on all six graphs.
+On **December 30, 2026**, we compared [dd `8add3d32`](https://github.com/mewhhaha/dd/commit/8add3d32095143a62bc31882b9fec648e4d2be59) with [Cloudflare’s workerd](https://github.com/cloudflare/workerd) 2026-12-27. The default Linux build of dd used [Scriptw `dfddbfcc` and wtime `47afe324`](https://github.com/mewhhaha/dd/blob/8add3d32095143a62bc31882b9fec648e4d2be59/NOTICE). Both servers ran the same worker bundles on a shared AMD EPYC 9V74 VM with four CPUs.
 
-Warm latency is the median of 60 requests per round on one persistent connection. Cold start runs from process launch to the first complete response with a worker already deployed. For storefronts this includes [creating storage and loading the catalog](benchmarks/worker-http/README.md#where-cold-start-time-goes). Memory is the server’s proportional set size (PSS) 250 ms after disconnect.
-
-These graphs predate [SQLite schema batching](benchmarks/worker-http/README.md#sqlite-schema-batching) and [worker initialization reuse](benchmarks/worker-http/README.md#reusing-worker-initialization). In the newer comparison, reusing initialization and reducing artifact copies cut cold-start time by a median of 21% across the nine workloads. Since then dd [parks initialized workers on disk](docs/architecture.md#parked-workers). Starting a different small worker on every request took 0.14 ms on dd and 4.25 ms on workerd in a [newer comparison](benchmarks/worker-http/README.md#starting-a-different-worker-on-every-request).
+Each bar shows the median of **20 paired rounds**. Lower is better on all six graphs. Warm latency is the median of 60 requests per round on one connection. Cold start runs from process launch through the first complete response after deployment. For storefronts it includes [creating storage and loading the catalog](benchmarks/worker-http/README.md#where-cold-start-time-goes). Memory is the server’s proportional set size (PSS) 250 ms after disconnect.
 
 ### Edge workloads
 
-A hot KV read took 143 µs on dd and 303 µs on workerd. Both servers took about 1.28 ms to increment a durable counter. Across all five workloads, workerd started faster and dd used less memory.
+A hot KV read took 849 µs on dd and 1,788 µs on workerd. The Hono cart was close at 4,323 µs on dd and 4,335 µs on workerd. dd had a lower median cold start on four of the five edge workloads.
 
-![Warm edge latency in microseconds. dd was faster on hot KV reads and the Hono cart.](benchmarks/worker-http/charts/edge-warm.svg)
+![Warm latency in microseconds, dd vs workerd. URL routing 789 vs 1,152. JSON filter 759 vs 1,076. Hot KV read 849 vs 1,788. Durable counter 3,300 vs 3,791. Hono cart 4,323 vs 4,335.](benchmarks/worker-http/charts/edge-warm.svg)
 
-![Edge cold starts in milliseconds. The largest gap was the Hono cart at 124.2 ms on dd and 40.3 ms on workerd.](benchmarks/worker-http/charts/edge-cold.svg)
+![Cold start in milliseconds, dd vs workerd. URL routing 29.8 vs 67.8. JSON filter 23.9 vs 63.4. Hot KV read 24.5 vs 63.4. Durable counter 37.4 vs 60.3. Hono cart 98.8 vs 98.0.](benchmarks/worker-http/charts/edge-cold.svg)
 
-![Edge server memory. dd used 48–65 MiB and workerd used 61–80 MiB.](benchmarks/worker-http/charts/edge-memory.svg)
+![Server memory in MiB, dd vs workerd. URL routing 18.4 vs 57.2. JSON filter 18.6 vs 62.2. Hot KV read 18.6 vs 63.8. Durable counter 20.0 vs 64.0. Hono cart 24.8 vs 70.8.](benchmarks/worker-http/charts/edge-memory.svg)
 
 ### Framework workloads
 
-The largest warm latency gap was the React Server Components (RSC) document. Rendering it took 29.51 ms on dd and 4.50 ms on workerd. Serving the Flight payload alone took 8.54 ms and 3.02 ms, respectively.
+workerd had lower median warm latency on all four framework routes. Rendering the React Server Components (RSC) document took 30.91 ms on dd and 15.54 ms on workerd. Serving the Flight payload alone took 14.36 ms on dd and 8.65 ms on workerd.
 
-![Warm framework latency in milliseconds. Solid SSR was closest at 2.99 ms on dd and 2.77 ms on workerd.](benchmarks/worker-http/charts/framework-warm.svg)
+![Warm latency in milliseconds, dd vs workerd. Solid 2.0 SSR 8.64 vs 6.84. React Router 20.17 vs 10.86. RSC document 30.91 vs 15.54. RSC Flight payload 14.36 vs 8.65.](benchmarks/worker-http/charts/framework-warm.svg)
 
-![Framework cold starts. dd took 148–193 ms and workerd took 52–65 ms.](benchmarks/worker-http/charts/framework-cold.svg)
+![Cold start in milliseconds, dd vs workerd. Solid 2.0 SSR 153.3 vs 148.7. React Router 199.5 vs 239.7. RSC document 213.0 vs 284.9. RSC Flight payload 188.4 vs 215.0.](benchmarks/worker-http/charts/framework-cold.svg)
 
-![Framework server memory in MiB. React Router used about 100 MiB on both servers.](benchmarks/worker-http/charts/framework-memory.svg)
+![Server memory in MiB, dd vs workerd. Solid 2.0 SSR 26.2 vs 72.8. React Router 37.5 vs 90.5. RSC document 41.3 vs 115.1. RSC Flight payload 35.0 vs 87.7.](benchmarks/worker-http/charts/framework-memory.svg)
 
-The runs include host contention and exclude TLS, internet latency and browser rendering. See the [benchmark report](benchmarks/worker-http/README.md#scriptw-aot) for commands, raw results and limitations.
+dd used less memory in all 180 pairs across the nine workloads. These local HTTP measurements exclude TLS, internet latency and browser rendering. Small differences can reflect contention on the shared host. See the [benchmark report](benchmarks/worker-http/README.md#scriptw-aot) for the raw rounds, server order and reproduction commands.
 
 ## Architecture
 
