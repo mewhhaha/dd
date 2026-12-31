@@ -60,6 +60,7 @@ struct FetchJob {
     order: i64 = 0,
     position: i64 = 0,
     same_read: bool = false,
+    missing: bool = false,
     write_db: i64 = -1,
     memory_db: i64 = -1,
     reader: i64 = -1,
@@ -88,6 +89,7 @@ root struct FetchQueue {
     local_reads: i64 = 0,
     local_points: i64 = 0,
     parallel_reads: i64 = 0,
+    inline_reads: i64 = 0,
     max_group: i64 = 0,
     snapshot_hits: i64 = 0,
     pipelined: i64 = 0,
@@ -266,7 +268,9 @@ fn submit_fetch_reply(slot: i64, module_key: i64, input: const u8[:], status: i6
     var token = StorageToken {};
     if job.op == 4 && job.read_only { token.expected = job.expected; }
     let read = job.op == 1 || token.expected >= 0;
-    if module_key == 0 && status == 0 && read && job.external_version >= 0 &&
+    token.missing = job.missing;
+    g_fetch.jobs[slot].missing = false;
+    if module_key == 0 && (status == 0 || token.missing) && read && job.external_version >= 0 &&
         g_srv.script_idle_ms > 0 && !g_storage.memory_mode {
         token.observer = sql_observer(g_storage.shard_dbs[job.shard]);
         token.version = job.external_version;
@@ -484,9 +488,9 @@ fn handle_bridge(slot: i64, op: i64, transfer: StorageToken, a: const u8[:], b: 
             return;
         }
         var reply: u8[>..] = [];
-        if op == 15 || op == 17 { finish_storage_batches(); }
+        if op == 15 || op == 17 || (op == 18 && !LOCAL_STORAGE) { finish_storage_batches(); }
         let ok = if op == 15 { rt_service_call(job.worker, a, b, reply) }
-            else { rt_web_call(job.worker, op, a, b, c, reply) };
+            else { rt_web_call(job.worker, op, a, b, c, reply, g_fetch.busy[..]) };
         submit_fetch(slot, 0, reply[..], if ok { 0 } else { -3 });
         return;
     }
@@ -666,6 +670,16 @@ fn start_batch(shard: i64) -> bool {
             request.batch.append(g_rt.str_buf[w.name_off..w.name_off + w.name_len]);
             request.batch.append(pool_slot_slice(g_pending, slot));
         }
+        // A lookup in an idle shard takes less time than waking a SQL thread
+        // and being woken by it. Commits wait for the disk, so never here.
+        if LOCAL_STORAGE && db >= 0 && request.memory && memory_lookup(pool_slot_slice(g_pending, slot)[job.key_end..]) {
+            var rows: u8[>..] = [];
+            var memory = MemoryResult {};
+            let ok = run_memory(request, memory, rows);
+            g_fetch.inline_reads += 1;
+            finish_batch(shard, ok, if ok { rows[..] } else { "" }, memory);
+            return false;
+        }
         if db < 0 || !enqueue_sql(copy(request)) {
             finish_batch(shard, false, "", MemoryResult {});
             return false;
@@ -736,6 +750,13 @@ fn start_batch(shard: i64) -> bool {
     if write {
         for i in slots { pool_slot_consume(g_pending, i, g_pending.slots[i].len); }
         kv_batch_end(batch);
+    }
+    if LOCAL_STORAGE && db >= 0 && !write {
+        var rows: u8[>..] = [];
+        let ok = db_batch(db, false, batch[..], rows);
+        g_fetch.inline_reads += 1;
+        finish_batch(shard, ok, if ok { rows[..] } else { "" }, MemoryResult {});
+        return false;
     }
     let rc = if db < 0 { -1 } else { dd_db_submit(db, shard, if write { 1 } else { 0 }, batch[..]) };
     if rc < 0 {
@@ -849,6 +870,7 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
         return;
     }
     var found = false;
+    var absent = false;
     var encoded: u8[>..] = [];
     var generation: i64 = 0;
     for i in count {
@@ -857,11 +879,12 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
         if !job.same_read {
             let valid = ok && sql_batch_next(data, off, res) && res.col_count == 2;
             found = valid && res.row_count == 1;
+            absent = valid && res.row_count == 0;
             if found {
                 encoded.clear();
                 kv_reply(sql_cell_bytes(res, 0, 0), sql_cell_bytes(res, 0, 1), encoded);
                 generation = memo_save_row(job, pool_slot_slice(g_pending, slot), encoded[..], false);
-            } else if valid && res.row_count == 0 {
+            } else if absent {
                 let _ = memo_save_row(job, pool_slot_slice(g_pending, slot), "", true);
             }
         }
@@ -871,7 +894,10 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
             submit_kv_read(slot, encoded[..], generation, false);
         } else {
             g_fetch.jobs[slots[i]].can_memoize = false;
-            submit_fetch(slots[i], 0, "", -2);
+            // Absence can be reused by the lane like a value, but a failed
+            // read says nothing about the key.
+            g_fetch.jobs[slot].missing = absent;
+            submit_fetch(slot, 0, "", -2);
         }
     }
 }

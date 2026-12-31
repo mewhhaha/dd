@@ -161,8 +161,15 @@ def process_storage(src):
     # The process SQL owner supplies its own dispatch and recovery protocol.
     code = replace(code, "WRITE_GROUP_BYTES: i64 = 1 << 20", "WRITE_GROUP_BYTES: i64 = 49152")
     path.write_text(replace(code, "!enqueue_sql(copy(request))", "!qput(request)"))
+    path = src/"platform/process.goose"
+    code = replace(path.read_text(), 'extern fn cpus() -> i64 = "posix_cpus";', "fn cpus() -> i64 { return 1; }")
+    code = replace(code, 'extern fn rename_new(from: const u8[:], to: const u8[:]) -> bool = "posix_rename_new";',
+                   "fn rename_new(from: const u8[:], to: const u8[:]) -> bool { return false; }")
+    path.write_text(code)
     path = src/"dd_storage.goose"
     code = cut(path.read_text(), "        if job.token >= STATE_SHARDS {", "        var rows: u8[>..] = [];", "")
+    # The event loop never opens a shard here, so it cannot read one itself.
+    code = replace(code, "const LOCAL_STORAGE: bool = true;", "const LOCAL_STORAGE: bool = false;")
     path.write_text(replace(code, "return if enqueue_sql(SqlJob", "return if qput(SqlJob"))
 
 

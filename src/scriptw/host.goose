@@ -335,7 +335,7 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
     }
     let pos = r.results_start;
     let op = wtype::val_as_u32(s.last_results[pos]);
-    if op == SCRIPTW_RELEASE_READ || op > 17 { return wrt::host_error("invalid Scriptw operation"); }
+    if op == SCRIPTW_RELEASE_READ || op > 18 { return wrt::host_error("invalid Scriptw operation"); }
     io.reply.clear();
     var status: i64 = 0;
     if op == 5 {
@@ -364,6 +364,7 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
         let first = memory && buf[ends[1]] == 'p';
         var transfer = StorageToken {};
         var local = false;
+        var missing = false;
         if io.scheduled_read && memory && buf[ends[1]..] == "a" {
             // Ordered before the next request or final response on this lane.
             // There is no database work or result to wait for on release.
@@ -385,7 +386,7 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
                 transfer = io.point.token;
             } else { return wrt::host_error("unexpected Memory read command"); }
             io.pinned = false;
-        } else if op == 1 && read_local_kv(io.kv,buf[..],ends[0],io.reply) {
+        } else if op == 1 && read_local_kv(io.kv,buf[..],ends[0],io.reply,missing) {
             io.local_reads += 1;
             local = true;
         } else if first && read_local_row(io.point,buf[..],ends[0],ends[1],io.reply) {
@@ -394,7 +395,7 @@ fn script_resume(eng: wrt::Engine&, s: wrt::Store&, io: ScriptIO&, lane: i64, r:
             local = true;
         }
         if local {
-            status = io.reply.len;
+            status = if missing { -2 } else { io.reply.len };
         } else {
             if io.multiplex {
                 io.waiting = true;
@@ -658,7 +659,7 @@ fn script_load(msg: ScriptTask&, resident: bool) -> bool {
         script_cache.modules[i].used = script_cache.tick;
         if resident { return true; }
         if entry.native != 0 {
-            let core = if script_pin == 0 || msg.lane == SYNC_LANE { 0 } else { msg.lane % script_core_count };
+            let core = if msg.lane == SYNC_LANE { 0 } else { msg.lane % script_core_count % script_libraries };
             msg.native = dd_guest_open(entry.native,entry.tag,"",core,0);
             if msg.native == 0 { msg.code_len = -1; return true; }
         }
@@ -884,6 +885,8 @@ thread_fn script_thread(lane: i64) {
 
 var script_core_count: i64 = 1;
 var script_pin: i64 = 0;
+// Executors with a library of their own run guests at the same time.
+var script_libraries: i64 = 1;
 var core_threads: i64[8] = [-1; 8];
 var script_owners: i64[SYNC_LANE+1] = [-1; SYNC_LANE+1];
 // The native instance in each lane, for pausing it.

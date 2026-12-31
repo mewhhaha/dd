@@ -308,19 +308,6 @@ fn rt_scriptw_kv(idx: i64, op: i32, binding: const u8[:], key: const u8[:], valu
     return -2;
 }
 
-// Ordinary text stays on the direct byte path. Only non-text values and
-// strings beginning with NUL need a type prefix on the guest interface.
-fn kv_reply(val: const u8[:], enc: const u8[:], out: u8[>..]&) {
-    if enc == "bytes" || enc == "arrayBuffer" {
-        out.push(0); out.push(if enc == "bytes" { 'b' } else { 'a' });
-        base64::encode(out, val);
-        return;
-    }
-    if enc == "json" { out.push(0); out.push('j'); }
-    else if val.len > 0 && val[0] == 0 { out.push(0); out.push('t'); }
-    out.append(val);
-}
-
 fn kv_decode(val: const u8[:], out: u8[>..]&) -> const u8[:] {
     if val.len >= 2 && val[0] == 0 {
         if val[1] == 'b' || val[1] == 'a' {
@@ -367,7 +354,7 @@ fn rt_service_call(idx: i64, binding: const u8[:], input: const u8[:], out: u8[>
 
 // Calls originate in generated Wasm. Always use the invoking worker's
 // identity, egress rules and cache namespace, including on the dev lane.
-fn rt_web_call(idx: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8[:], out: u8[>..]&) -> bool {
+fn rt_web_call(idx: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8[:], out: u8[>..]&, busy: const bool[:]) -> bool {
     let w = g_rt.workers[idx];
     if op == 17 {
         if !rt_scriptw_bound(idx, a, false) { return false; }
@@ -385,6 +372,10 @@ fn rt_web_call(idx: i64, op: i64, a: const u8[:], b: const u8[:], c: const u8[:]
         if cn { let v, ok = json::as_string(cn); if !ok { return false; } cursor.append(v); }
         return ok1 && ok2 && state_kv_list_json(g_storage, g_rt.str_buf[w.name_off..w.name_off+w.name_len],
             a, prefix, limit, cn != null, cursor[..], out);
+    }
+    if op == 18 {
+        if !rt_scriptw_bound(idx, a, false) { return false; }
+        return state_kv_get_many(g_storage, busy, g_rt.str_buf[w.name_off..w.name_off+w.name_len], a, b, out);
     }
     if op == 12 {
         transfer_one(-1, a, g_rt.str_buf[w.rules_off..w.rules_off + w.rules_len], out);
@@ -714,6 +705,7 @@ fn rt_init(data_dir: const u8[:], in_memory: bool, dev_mode: bool) -> bool {
     dd_guest_preload();
     if !in_memory { scriptw_prepare_bodies(); }
     let _events = tcp::completion_fd();
+    start_shard_spares(g_storage);
     g_rt.initialized = true;
     return true;
 }

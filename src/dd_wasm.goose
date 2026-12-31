@@ -263,6 +263,7 @@ fn scriptw_run<Service>(lane: i64, module_key: i64, worker: i64, request: const 
     var arg: u8[>..] = [];
     var key: u8[>..] = [];
     var value: u8[>..] = [];
+    let idle: bool[STATE_SHARDS] = [false; STATE_SHARDS];
     var reply: u8[>..] = [];
     let warm = worker >= 0;
     var delay_ms: i64 = 0;
@@ -293,7 +294,7 @@ fn scriptw_run<Service>(lane: i64, module_key: i64, worker: i64, request: const 
             rc = 0;
         } else if op >= 9 && worker >= 0 && expected < 0 {
             if op == 15 && Service(worker, arg[..], key[..], reply) { rc = 0; }
-            else if rt_web_call(worker, op, arg[..], key[..], value[..], reply) { rc = 0; }
+            else if rt_web_call(worker, op, arg[..], key[..], value[..], reply, idle) { rc = 0; }
         } else if op == 4 && rt_scriptw_bound(worker, arg[..], true) {
             let w = g_rt.workers[worker];
             var id: u8[>..] = [];

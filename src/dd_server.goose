@@ -79,8 +79,15 @@ fn parse_server_args() -> bool {
         let n, valid = parse_i64_decimal(cores[..]);
         if valid && n >= 1 && n <= SCRIPTW_SLOTS {
             g_srv.script_threads = n;
+            script_libraries = SCRIPTW_SLOTS;
             script_pin = 1;
         }
+    } else if threads.len == 0 && dd_guest_enabled() && process::cpus() >= 4 {
+        // The second library loads when requests first overlap, so a worker
+        // with one request at a time costs no extra memory. Leave two CPUs
+        // to the event loop and SQLite, and let the OS place every thread.
+        g_srv.script_threads = 2;
+        script_libraries = 2;
     }
     script_core_count = g_srv.script_threads;
     var idle: u8[>..] = [];
@@ -278,6 +285,7 @@ fn write_metrics_text(out: u8[>..]&) {
     format_int(out, g_storage.memory_group_commits);
     out.append("\ndd_memory_largest_commit "); format_int(out,g_fetch.max_group);
     out.append("\ndd_memory_parallel_reads "); format_int(out,g_fetch.parallel_reads);
+    out.append("\ndd_storage_inline_reads "); format_int(out,g_fetch.inline_reads);
     out.append("\ndd_memory_snapshot_hits "); format_int(out,g_fetch.snapshot_hits);
     out.append("\ndd_memory_pipelined "); format_int(out,g_fetch.pipelined);
     out.append("\n# TYPE dd_scriptw_parallel_requests counter\ndd_scriptw_parallel_requests ");

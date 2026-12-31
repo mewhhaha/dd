@@ -1,6 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "bytes.h"
+#define CURL_DISABLE_TYPECHECK
 #include <curl/curl.h>
+#include <dlfcn.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <pthread.h>
@@ -11,11 +13,37 @@ typedef struct { uint8_t *ptr; size_t len, cap; } Sink;
 static _Thread_local Sink response[3];
 static _Thread_local CURL *easy;
 static pthread_once_t once = PTHREAD_ONCE_INIT;
-static CURLcode initialized;
-static void init(void) { initialized = curl_global_init(CURL_GLOBAL_DEFAULT); }
+static CURLcode initialized = CURLE_FAILED_INIT;
+
+// libcurl brings some 25 more libraries. Load them with the first transfer,
+// so that a server that makes none starts faster and stays smaller.
+#undef curl_easy_setopt
+#undef curl_easy_getinfo
+#define CURL_CALLS(X) \
+    X(global_init) X(easy_init) X(easy_cleanup) X(easy_perform) X(easy_reset) \
+    X(easy_setopt) X(easy_getinfo) X(easy_strerror) X(slist_append) \
+    X(slist_free_all) X(url) X(url_set) X(url_get) X(url_cleanup) X(free)
+static struct {
+#define X(name) __typeof__(curl_##name) *name;
+    CURL_CALLS(X)
+#undef X
+} api;
+
+static void init(void) {
+#ifdef __APPLE__
+    void *lib = dlopen("libcurl.4.dylib", RTLD_LAZY | RTLD_LOCAL);
+#else
+    void *lib = dlopen("libcurl.so.4", RTLD_LAZY | RTLD_LOCAL);
+#endif
+    if (!lib) return;
+#define X(name) if (!(*(void **)&api.name = dlsym(lib, "curl_" #name))) return;
+    CURL_CALLS(X)
+#undef X
+    initialized = api.global_init(CURL_GLOBAL_DEFAULT);
+}
 
 void http_close(void) {
-    if (easy) curl_easy_cleanup(easy);
+    if (easy) api.easy_cleanup(easy);
     easy = NULL;
 }
 
@@ -57,11 +85,11 @@ int64_t http_authority(Bytes src, Bytes dst) {
     if (pthread_once(&once, init) || initialized != CURLE_OK) return -1;
     const char *url = terminated(src);
     char *host = NULL, *port = NULL;
-    CURLU *u = curl_url();
+    CURLU *u = api.url();
     int64_t n = -1;
-    if (u && url && !curl_url_set(u, CURLUPART_URL, url, CURLU_DISALLOW_USER)
-        && !curl_url_get(u, CURLUPART_HOST, &host, 0)
-        && !curl_url_get(u, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT)) {
+    if (u && url && !api.url_set(u, CURLUPART_URL, url, CURLU_DISALLOW_USER)
+        && !api.url_get(u, CURLUPART_HOST, &host, 0)
+        && !api.url_get(u, CURLUPART_PORT, &port, CURLU_DEFAULT_PORT)) {
         size_t h = strlen(host), p = strlen(port);
         if (h + 1 + p <= dst.len) {
             memcpy(dst.ptr, host, h);
@@ -70,9 +98,9 @@ int64_t http_authority(Bytes src, Bytes dst) {
             n = h + 1 + p;
         }
     }
-    curl_free(port);
-    curl_free(host);
-    curl_url_cleanup(u);
+    api.free(port);
+    api.free(host);
+    api.url_cleanup(u);
     return n;
 }
 
@@ -96,7 +124,7 @@ int64_t http_perform(Bytes method, Bytes url, Bytes headers, Bytes body,
                      int64_t timeout, int64_t redirects, int64_t slot) {
     if (!easy) {
         if (pthread_once(&once, init) || initialized != CURLE_OK) return -1;
-        easy = curl_easy_init();
+        easy = api.easy_init();
         if (!easy) return -1;
     }
     Sink *effective = response, *head = response+1, *data = response+2;
@@ -109,12 +137,12 @@ int64_t http_perform(Bytes method, Bytes url, Bytes headers, Bytes body,
     for (size_t pos = 0; pos < headers.len; ) {
         const char *line = (const char *)headers.ptr + pos;
         pos += strlen(line) + 1;
-        struct curl_slist *next = curl_slist_append(list, line);
+        struct curl_slist *next = api.slist_append(list, line);
         if (!next) { rc = CURLE_OUT_OF_MEMORY; goto done; }
         list = next;
     }
 
-#define SET(opt, val) do { rc = curl_easy_setopt(easy, CURLOPT_##opt, val); if (rc) goto done; } while (0)
+#define SET(opt, val) do { rc = api.easy_setopt(easy, CURLOPT_##opt, val); if (rc) goto done; } while (0)
     SET(NOSIGNAL, 1L);
     if (slot >= 0) {
         if ((uint64_t)slot >= sizeof cancelled / sizeof *cancelled) abort();
@@ -145,17 +173,17 @@ int64_t http_perform(Bytes method, Bytes url, Bytes headers, Bytes body,
             SET(CUSTOMREQUEST, verb);
     }
 #undef SET
-    rc = curl_easy_perform(easy);
+    rc = api.easy_perform(easy);
     if (rc) goto done;
-    rc = curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
+    rc = api.easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
     if (rc) goto done;
-    rc = curl_easy_getinfo(easy, CURLINFO_EFFECTIVE_URL, &final_url);
+    rc = api.easy_getinfo(easy, CURLINFO_EFFECTIVE_URL, &final_url);
     if (!rc && final_url) append(final_url, 1, strlen(final_url), effective);
 done:
-    curl_easy_reset(easy);
-    curl_slist_free_all(list);
+    api.easy_reset(easy);
+    api.slist_free_all(list);
     if (rc) {
-        const char *msg = curl_easy_strerror(rc);
+        const char *msg = api.easy_strerror(rc);
         append((char *)msg, 1, strlen(msg), effective);
         return -1;
     }

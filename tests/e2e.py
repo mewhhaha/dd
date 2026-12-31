@@ -3708,11 +3708,13 @@ export default { async fetch(req, env) {
             # return a fabricated value to the callback.
             host = {"Host": "counter.example.com"}
             blocked = tmp_path / "expiry" / "state"
+            prepared = blocked.rename(tmp_path / "prepared-state")
             blocked.touch(exist_ok=False)
             try:
                 assert http_req(pub_port, "GET", "/offline", host)[2] == b"0/2"
             finally:
                 blocked.unlink()
+                prepared.rename(blocked)
             assert http_req(pub_port, "GET", "/read", host)[2] == b"0"
 
             startup = tmp_path / "startup.js"

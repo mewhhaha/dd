@@ -1,6 +1,6 @@
 # SQLite storage in the Goose server
 
-The server uses `control.db`, `cache.db` and 32 lazily opened shard files in `state/shard-00.db` through `state/shard-31.db`. See [storage and durability](architecture.md) for version ordering.
+The server uses `control.db`, `cache.db` and 32 lazily opened shard files in `state/shard-00.db` through `state/shard-31.db`. Files named `shard-NN.db.new` are empty shards prepared for first use. They hold no data and can be deleted. See [storage and durability](architecture.md) for version ordering.
 
 For a migration, stop the old server cleanly, keep a backup of the entire data directory, and test the new binary on a copy. Check `/readyz`, deployed workers and representative KV, memory and cache entries. A local test restored a Scriptw deployment and read and updated a KV row written by the preceding Goose branch with Turso. That check covers a clean shutdown on this branch. It does not establish compatibility with every historical format or an unrecovered Turso WAL.
 

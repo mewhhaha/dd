@@ -29,6 +29,8 @@ if Path(output).name == "dd_server_codecs":
     names, packages = runtime, dependencies
 adapters = [Path("host/native") / f"{name}.c" for name in names]
 libraries = shlex.split(sp.check_output(["pkg-config", "--cflags", "--libs", *packages], text=True))
+# Checked here, but loaded by the first transfer (host/native/curl.c).
+libraries = [flag for flag in libraries if flag != "-lcurl"]
 cache = Path("out/native") / Path(output).name / ("fast" if fast else "optimized")
 cache.mkdir(parents=True, exist_ok=True)
 # Keep the tiny restart helper cheap to build as part of the E2E suite.
@@ -76,7 +78,7 @@ with tempfile.TemporaryDirectory(dir=cache) as tmp:
     with tempfile.TemporaryDirectory(dir=Path(output).parent) as dest:
         binary = Path(dest) / "binary"
         guest = os.environ.get("DD_GUEST_LIB")
-        embed = [f'-DDD_GUEST="{guest}"', "-ldl"] if guest else []
+        embed = [f'-DDD_GUEST="{guest}"'] if guest else []
         # Include the translated compiler, embedded helpers, host ABI and
         # actual native guest image in the persistent module cache key.
         abi = sha256(code)
@@ -87,7 +89,7 @@ with tempfile.TemporaryDirectory(dir=cache) as tmp:
             abi.update(sha256(Path(guest).read_bytes()).digest())
         embed.append(f'-DDD_ARTIFACT_ID="{abi.hexdigest()}"')
         sp.run([*cc, "-O2", "-pthread", *embed, *objects, *adapters,
-                "-lm", *libraries, "-o", binary], check=True)
+                "-lm", "-ldl", *libraries, "-o", binary], check=True)
         binary.replace(output)
     for old in cache.glob("*.o"):
         if old not in objects:
