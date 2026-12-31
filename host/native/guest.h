@@ -17,10 +17,12 @@ typedef struct {
 #include <sys/xattr.h>
 #include <errno.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <ucontext.h>
 #include <unistd.h>
 
 // A wtime cdylib serializes entry. Give each opted-in executor an
@@ -51,6 +53,7 @@ typedef struct {
     uint64_t bases[3]; // code, memory and frame of a resumed instance
     Dispatch dispatch;
     int64_t guest;
+    uint64_t code[2]; // where its machine code is, for guard faults
 } Guest;
 
 void dd_guest_clear(int64_t h);

@@ -3,7 +3,7 @@
 #include "guest.h"
 
 // Stable, aligned interrupt words for the native scheduler slots. Only
-// the event loop writes these. wtime polls them at calls and loop headers.
+// the event loop writes these. Compiled code reads them once per slice of fuel.
 static _Atomic uint32_t interrupts[128];
 _Bool dd_guest_enabled(void) {
 #ifdef DD_GUEST
@@ -262,10 +262,71 @@ int64_t dd_guest_bytes(int64_t h, int64_t op, uint64_t offset, Bytes bytes) {
 #endif
 }
 
+#ifdef DD_GUEST
+// Compiled code reads and writes its memory without comparing the address with
+// the size. An address outside faults: a reservation covers every address that
+// 32 bits plus an offset can reach, and only the memory itself is accessible.
+enum { FAULT_STACK = 65536 };
+#define RESERVATION 8590000128ull // c_api/layout.goose
+static __thread Guest *running;
+static __thread char guarded;
+static struct sigaction before;
+
+// Leave the worker like its own trap exits do, see store_restore in wtime: the
+// stack goes back to RBX, where the entry saved six registers.
+static void on_fault(int sig, siginfo_t *info, void *context) {
+    greg_t *r = ((ucontext_t *)context)->uc_mcontext.gregs;
+    uint64_t pc = r[REG_RIP], at = (uint64_t)info->si_addr;
+    Guest *g = running;
+    if (!g || pc < g->code[0] || pc >= g->code[1] || at - (uint64_t)r[REG_R12] >= RESERVATION) {
+        // Not ours. The instruction runs again and faults for good.
+        sigaction(sig, &before, NULL);
+        return;
+    }
+    greg_t *saved = (greg_t *)r[REG_RBX];
+    r[REG_R15] = saved[0];
+    r[REG_R14] = saved[1];
+    r[REG_R13] = saved[2];
+    r[REG_R12] = saved[3];
+    r[REG_RBP] = saved[4];
+    r[REG_RBX] = saved[5];
+    r[REG_RIP] = saved[6];
+    r[REG_RSP] = (greg_t)(saved + 7);
+    r[REG_RAX] = r[REG_R11] = 2; // out of bounds memory access
+}
+
+static void install_faults(void) {
+    struct sigaction action = { 0 };
+    action.sa_sigaction = on_fault;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGSEGV, &action, &before)) abort();
+}
+
+// Each thread that runs workers takes the signal on a stack of its own, since
+// the worker's stack may be full. It lasts as long as the thread.
+static void guard_thread(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, install_faults);
+    stack_t stack = { .ss_size = FAULT_STACK };
+    stack.ss_sp = mmap(NULL, FAULT_STACK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stack.ss_sp == MAP_FAILED || sigaltstack(&stack, NULL)) {
+        perror("dd: could not set up a stack for memory faults");
+        abort();
+    }
+    guarded = 1;
+}
+#endif
+
 int64_t dd_guest_step(int64_t h, int64_t op, uint64_t a, uint64_t b, Bytes words) {
 #ifdef DD_GUEST
     Guest *g = (Guest *)h;
-    return g->dispatch(g->guest, op, a, b, words.ptr, words.len * sizeof(uint64_t));
+    if (!guarded) guard_thread();
+    if (!g->code[1]) g->dispatch(g->guest, 29, 0, 0, g->code, sizeof g->code);
+    running = g;
+    int64_t status = g->dispatch(g->guest, op, a, b, words.ptr, words.len * sizeof(uint64_t));
+    running = NULL;
+    return status;
 #else
     return -1;
 #endif

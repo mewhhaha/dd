@@ -37,6 +37,8 @@ const BODIES_SAVE: i64 = 26;
 // interrupt word of its new lane.
 const PAUSE_LAYOUT: i64 = 27;
 const PAUSE_WAKE: i64 = 28;
+// The first and last address of a module's machine code.
+const CODE_RANGE: i64 = 29;
 
 // Positive events 1..4 use the same IDs as script_host.
 const BRIDGE: i64 = 5;

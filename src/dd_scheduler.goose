@@ -19,6 +19,11 @@ import sqlite.host;
 import platform.tcp;
 
 const SCRIPTW_SLOTS: i64 = 8;
+// Native guests at a time by default, and idle instances kept for a minute.
+const NATIVE_FETCHES: i64 = 16;
+const EXTRA_IDLE_NS: i64 = 1000000000;
+// Queued work that makes a request go to another core.
+const CORE_BACKLOG_NS: i64 = 500000;
 const SCRIPTW_INPUT_LIMIT: i64 = 8 << 20;
 const WRITE_GROUP_BYTES: i64 = 1 << 20;
 const FETCH_FREE: i64 = 0;
@@ -62,6 +67,8 @@ struct FetchJob {
     same_read: bool = false,
     missing: bool = false,
     write_db: i64 = -1,
+    // Time on the core so far.
+    busy_ns: i64 = 0,
     memory_db: i64 = -1,
     reader: i64 = -1,
     predecessor: i64 = -1,
@@ -101,11 +108,18 @@ var g_pending = ConnPool {};
 fn init_fetches() {
     // Native admission
     var limit: u8[>..] = [];
-    if dd_guest_enabled() && env("DD_SCRIPTW_SLOTS", limit) {
-        let n, valid = parse_i64_decimal(limit[..]);
-        if valid && n >= SCRIPTW_SLOTS && n <= SYNC_LANE {
-            fetch_slots = n;
-            script_core_count = max(script_core_count, (n + CORE_LANES - 1) / CORE_LANES);
+    if dd_guest_enabled() {
+        // Enough slots for every request on the executors that light
+        // workers use. An empty slot costs no guest memory.
+        fetch_limit = NATIVE_FETCHES;
+        fetch_slots = NATIVE_FETCHES * max(1, script_core_count / 2);
+        if env("DD_SCRIPTW_SLOTS", limit) {
+            let n, valid = parse_i64_decimal(limit[..]);
+            if valid && n >= SCRIPTW_SLOTS && n <= SYNC_LANE {
+                fetch_slots = n;
+                fetch_limit = n;
+                script_core_count = max(script_core_count, (n + CORE_LANES - 1) / CORE_LANES);
+            }
         }
     }
     g_fetch.fd = tcp::completion_fd();
@@ -181,7 +195,7 @@ fn finish_fetch(slot: i64, job: FetchJob, op: i64, result: const u8[:], logs: co
 }
 
 fn fetch_full() -> bool {
-    return g_fetch.active == fetch_slots || g_fetch.input_bytes >= SCRIPTW_INPUT_LIMIT;
+    return g_fetch.active >= fetch_limit || g_fetch.input_bytes >= SCRIPTW_INPUT_LIMIT;
 }
 
 // Deferred sockets are excluded from poll until their turn. They retain
@@ -193,6 +207,7 @@ fn defer_fetch(cidx: i64) {
 
 fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], errors: const u8[:]) {
     let job = g_fetch.jobs[slot];
+    time_request(job);
     if job.predecessor >= 0 { g_fetch.jobs[job.predecessor].successor = -1; }
     release_successor(slot,-1);
     if job.wake_id > 0 {
@@ -291,20 +306,52 @@ fn submit_fetch_reply(slot: i64, module_key: i64, input: const u8[:], status: i6
     }
 }
 
+// The first request includes the start of an instance, so limit each sample.
+fn time_request(job: FetchJob) {
+    let average = g_rt.workers[job.worker].request_ns;
+    g_rt.workers[job.worker].request_ns = average + (min(job.busy_ns, 2 * CORE_BACKLOG_NS) - average) / 16;
+}
+
+// How much worse each core is for a new request. Zero for a base core
+// without a backlog. Small requests then stay on two cores, where fewer
+// threads have to wake up. Long ones spread over all cores.
+fn core_costs() -> i64[8] {
+    var costs: i64[8] = [0; 8];
+    if g_fetch.active > 0 {
+        for i in fetch_slots {
+            let job = g_fetch.jobs[i];
+            if job.state != FETCH_FREE { costs[i % script_core_count] += g_rt.workers[job.worker].request_ns; }
+        }
+    }
+    let base = if g_srv.script_base > 0 { g_srv.script_base } else { script_core_count };
+    for i in script_core_count {
+        if i >= base { costs[i] = max(costs[i], 1); }
+        else if costs[i] < CORE_BACKLOG_NS { costs[i] = 0; }
+    }
+    return costs;
+}
+
 fn admit_fetch(cidx: i64, worker: i64, head: bool, keep: bool, size: i64) -> i64 {
     // Keep a connection's validated row cache warm when its last lane
     // is still available. Never wait for it or cross a module change.
     expire_idle_fetches();
     let key = g_rt.workers[worker].scriptw_id;
     var slot: i64 = -1;
+    let costs = core_costs();
     if cidx >= 0 && g_srv.script_idle_ms > 0 {
         let last = g_pool.conns[cidx].last_lane;
-        if last >= 0 && script_keys[last] == key && g_fetch.jobs[last].state == FETCH_FREE { slot = last; }
+        if last >= 0 && script_keys[last] == key && g_fetch.jobs[last].state == FETCH_FREE &&
+            costs[last % script_core_count] == 0 { slot = last; }
     }
     let scan = if slot < 0 { fetch_slots } else { 0 };
     for i in scan {
         if g_fetch.jobs[i].state != FETCH_FREE { continue; }
         if slot < 0 { slot = i; continue; }
+        let more = costs[i % script_core_count] - costs[slot % script_core_count];
+        if more != 0 {
+            if more < 0 { slot = i; }
+            continue;
+        }
         if script_keys[i] == key {
             if script_keys[slot] != key || g_fetch.idle_since[i] > g_fetch.idle_since[slot] { slot = i; }
         } else if script_keys[slot] != key && g_fetch.idle_since[i] < g_fetch.idle_since[slot] { slot = i; }
@@ -961,7 +1008,23 @@ fn wake_fetches() {
 fn expire_idle_fetches() {
     if g_srv.script_idle_ms == 0 { return; }
     script_expire_paused();
-    let cutoff = clock_ns() - g_srv.script_idle_ms * 1000000;
+    let now = clock_ns();
+    let cutoff = now - g_srv.script_idle_ms * 1000000;
+    var resident: i64 = 0;
+    for i in fetch_slots { if g_fetch.idle_since[i] != 0 { resident += 1; } }
+    // A burst can leave an instance in every slot. Release the oldest soon.
+    while resident > SCRIPTW_SLOTS {
+        var oldest: i64 = -1;
+        for i in fetch_slots {
+            let idle = g_fetch.idle_since[i];
+            if idle != 0 && (oldest < 0 || idle < g_fetch.idle_since[oldest]) { oldest = i; }
+        }
+        if g_fetch.idle_since[oldest] > now - EXTRA_IDLE_NS { break; }
+        let worker = g_fetch.jobs[oldest].worker;
+        script_evict(oldest, g_rt.workers[worker].active && g_rt.workers[worker].scriptw_id == script_keys[oldest]);
+        g_fetch.idle_since[oldest] = 0;
+        resident -= 1;
+    }
     for i in fetch_slots {
         let idle = g_fetch.idle_since[i];
         if idle == 0 || g_fetch.jobs[i].state != FETCH_FREE { continue; }
@@ -1030,6 +1093,7 @@ fn pump_fetches() {
         }
         let reply, ok = qpoll<ScriptResult>();
         if ok {
+            if reply.op != SCRIPTW_RELEASE_READ { g_fetch.jobs[reply.lane].busy_ns += reply.busy_ns; }
             g_fetch.local_reads += reply.local_reads;
             g_fetch.local_points += reply.local_points;
             let end = reply.first + reply.second;

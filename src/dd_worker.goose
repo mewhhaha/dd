@@ -54,6 +54,8 @@ struct WorkerEntry {
     listener_handle: i64 = -1,
     listener_port: i64 = 0,
     reuse_count: i64 = 0,
+    // A moving average of the time that a request runs on its core.
+    request_ns: i64 = 0,
     spawn_count: i64 = 0,
     inflight_total: i64 = 0,
 }

@@ -64,6 +64,8 @@ struct ScriptResult {
     second: i64,
     local_reads: i64,
     local_points: i64,
+    // How long the lane has run since its last message arrived.
+    busy_ns: i64,
     transfer: StorageToken,
     data: u8[>..],
 }
@@ -144,8 +146,11 @@ fn core_receive(lane: i64) -> ScriptTask {
     return m.task;
 }
 
+// Written and read only by the thread that runs the lane.
+var script_began: i64[SYNC_LANE+1] = [0; SYNC_LANE+1];
+
 fn script_publish(lane: i64, op: i64, local_reads: i64, local_points: i64, transfer: StorageToken, a: const u8[:], b: const u8[:], c: const u8[:]) {
-    var msg = ScriptResult { lane, op, a.len, b.len, local_reads, local_points, transfer, [] };
+    var msg = ScriptResult { lane, op, a.len, b.len, local_reads, local_points, clock_ns()-script_began[lane], transfer, [] };
     msg.data.append(a);
     msg.data.append(b);
     msg.data.append(c);
@@ -725,6 +730,7 @@ fn native_turn(eng: wrt::Engine&, store: wrt::Store&, io: ScriptIO&, task: const
         return;
     }
     executor::acquire();
+    script_began[task.lane] = clock_ns();
     var out: u8[>..] = [];
     var image: u32[>..] = [];
     var previous: i64 = 0;

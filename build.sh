@@ -127,6 +127,7 @@ prepare_wtime() {
   git apply --directory="out/wtime-$rev" src/wtime/store-optimization.patch
   git apply --directory="out/wtime-$rev" src/wtime/baseline-reuse.patch
   git apply --directory="out/wtime-$rev" src/wtime/validation-reuse.patch
+  git apply --directory="out/wtime-$rev" src/wtime/worker-speed.patch
 }
 
 prepare_scriptw() {

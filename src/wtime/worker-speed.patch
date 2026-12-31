@@ -1,0 +1,533 @@
+--- a/src/aot/store_baseline.goose
++++ b/src/aot/store_baseline.goose
+@@ -109,6 +109,8 @@
+     wrt::sha256(wdec::mod_slice(m,b.body_span),key);
+     baseline_facts(key,a,m,plan,fast,(m.imported_funcs as i64)+i);
+     key.push((a.store_finish >= 0) as u8);
++    let f = (m.imported_funcs as i64)+i;
++    key.append([if f < a.light.len { a.light[f] } else { 0 },a.near_refs as u8,a.implicit_guards as u8]);
+     for ip in b.insns_start..b.insns_start+b.insns_len {
+         let ins = m.insns[ip];
+         if !baseline_op(ins.opcode) { return false; }
+--- a/src/aot/store_calls.goose
++++ b/src/aot/store_calls.goose
+@@ -211,10 +211,10 @@
+     x64_bind(a,nested);
+ }
+ 
+-fn store_mem_regs(a: X64Asm&) {
++fn store_mem_regs(a: X64Asm&, tmp: u8 = 10) {
+     x64_mov_rm(a,true,R12,R15,0);
+-    x64_mov_rm(a,true,R10,R15,24);
+-    x64_mov_rm(a,true,R13,R10,8);
++    x64_mov_rm(a,true,tmp,R15,24);
++    x64_mov_rm(a,true,R13,tmp,8);
+ }
+ 
+ fn store_safepoint(a: X64Asm&, pc: i64, frame: u32, start: i64) {
+@@ -471,16 +471,37 @@
+     }
+ }
+ 
++// Find the body of the definition at `def`, see X64Asm.near_refs.
++fn store_near_body(a: X64Asm&, dst: u8, def: u8) {
++    x64_rex(a,true,dst,0,def);
++    a.code.push(0x63); // movsxd
++    x64_modrm_disp(a,dst,def,-4);
++    x64_add_rr(a,true,dst,def);
++}
++
+ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index: i64, trap: i64, shared: i64, stack: i64) {
+     var args: StoreSlot[>..] = [];
+     var rets: StoreSlot[>..] = [];
+     let ab = store_layout(m,ty,false,args);
+     let rb = store_layout(m,ty,true,rets);
+     let chain = ab+rb;
+-    let frame = chain+48;
++    // Callers keep locals in these registers over a call through a table.
++    let keeps = index < 0 && a.near_refs;
++    let frame = chain+48+(if keeps { 32 } else { 0 });
++    let kept: u8[4] = [R8,R9,R10,RSI];
+     let padding = if index >= 0 && a.tail_args > 0 { a.tail_args-store_bytes(args) } else { 0 };
+     let dest = 16+padding+store_bytes(args)-store_bytes(rets);
+     let below = if dest < 0 { -dest } else { 0 };
++    if keeps {
++        // A function of this instance is called like in a direct call.
++        let far = x64_new_label(a);
++        store_alu_mr(a,0x39,RAX,8,R15);
++        x64_jcc(a,CC_NE,far);
++        x64_mov_rm(a,true,RAX,RAX,0);
++        store_near_body(a,R11,RAX);
++        a.code.append("\x41\xff\xe3"); // jmp r11
++        x64_bind(a,far);
++    }
+     store_bridge_guard(a,below+frame+store_bytes(args)+store_bytes(rets),stack);
+     x64_push(a,RBP);
+     x64_mov_rr(a,true,RBP,RSP);
+@@ -491,6 +512,7 @@
+     x64_push(a,R14);
+     x64_sub_ri(a,true,RSP,frame);
+     if index < 0 { x64_mov_mr(a,true,RSP,chain+24,RAX); }
++    if keeps { for r,i in kept { x64_mov_mr(a,true,RSP,chain+48+(8*i) as i32,r); } }
+     // Publish the paused Wasm call site for the host. RBP+8 is the
+     // return slot in the caller. Save its actual segment boundary, since
+     // an imported function may itself call a different native instance.
+@@ -549,6 +571,7 @@
+         x64_cmp_ri(a,false,R11,255);
+         x64_jcc(a,CC_NE,trap);
+         store_mem_regs(a);
++        if keeps { for r,i in kept { x64_mov_rm(a,true,r,RSP,chain+48+(8*i) as i32); } }
+         store_unwind_exception(a);
+         x64_bind(a,normal);
+     } else if !caller_checks { x64_jcc(a,CC_NE,trap); }
+@@ -559,11 +582,12 @@
+     x64_mov_rm(a,true,pc,RBP,8);
+     x64_mov_rm(a,true,R12,RBP,0);
+     store_unpack(a,rets,RBP,dest,true,RSP,ab);
++    if keeps { for r,i in kept { x64_mov_rm(a,true,r,RSP,chain+48+(8*i) as i32); } }
+     x64_mov_rr(a,true,RSP,RBP);
+     x64_add_ri(a,true,RSP,dest);
+     x64_mov_rr(a,true,RBP,R12);
+     x64_push(a,pc);
+-    store_mem_regs(a);
++    if keeps { store_mem_regs(a,RAX); } else { store_mem_regs(a); }
+     if a.exceptions { x64_xor_rr(a,false,R11,R11); }
+     x64_ret(a);
+ }
+@@ -613,8 +637,119 @@
+     x64_push(a,RAX);
+ }
+ 
++// The balance of the running slice, relative to R15. It is a signed number
++// in the Store's record, which sits right before the only instance's context.
++let FUEL_SLOT: i32 = 232-512;
++// The rest of the budget, in an unused word of the context.
++let FUEL_RESERVE: i32 = 232;
++let FUEL_SLICE: u32 = 100000;
++
++// Out of line, so that a debit is two instructions without registers.
++fn store_debit_exits(a: X64Asm&) {
++    for i in a.debit_exits.len/2 {
++        x64_bind(a,a.debit_exits[2*i]);
++        x64_call(a,a.fuel_more);
++        x64_jmp(a,a.debit_exits[2*i+1]);
++    }
++    a.debit_exits.clear();
++}
++
++fn store_alu_mr(a: X64Asm&, op: u8, base: u8, disp: i32, src: u8) {
++    x64_rex(a,true,src,0,base);
++    a.code.push(op);
++    x64_modrm_disp(a,src,base,disp);
++}
++
++// Called when a slice is spent. The interrupt word is read here and not in
++// each function and loop: a slice bounds the work between two reads.
++fn store_fuel_more(a: X64Asm&, done: i64) {
++    let again = x64_new_label(a);
++    let all = x64_new_label(a);
++    let empty = x64_new_label(a);
++    let stop = x64_new_label(a);
++    x64_bind(a,a.fuel_more);
++    x64_push(a,RAX);
++    x64_push(a,R11);
++    x64_bind(a,again);
++    x64_mov_rm(a,true,R11,R15,216);
++    x64_mov_rm(a,false,R11,R11,0);
++    x64_test_rr(a,false,R11,R11);
++    x64_jcc(a,CC_NE,stop);
++    x64_mov_rm(a,true,RAX,R15,FUEL_RESERVE);
++    x64_test_rr(a,true,RAX,RAX);
++    x64_jcc(a,CC_E,empty);
++    x64_mov_ri32(a,R11,FUEL_SLICE);
++    x64_cmp_rr(a,true,RAX,R11);
++    x64_jcc(a,CC_AE,all);
++    x64_mov_rr(a,true,R11,RAX);
++    x64_bind(a,all);
++    store_alu_mr(a,0x29,R15,FUEL_RESERVE,R11);
++    store_alu_mr(a,0x01,R15,FUEL_SLOT,R11);
++    x64_jcc(a,8,again);
++    x64_pop(a,R11);
++    x64_pop(a,RAX);
++    x64_ret(a);
++    x64_bind(a,empty);
++    x64_mov_ri32(a,R11,0x7fff0004);
++    x64_bind(a,stop);
++    x64_alu_mi(a,true,4,R15,FUEL_SLOT,0);
++    x64_jmp(a,done);
++}
++
++// Find functions without loops, traps through the host or calls to other
++// than such functions. They end after a small number of instructions and use
++// little stack, so their callers' checks cover them.
++const LIGHT_SIZE: i64 = 400;
++const LIGHT_STACK: i64 = 2048;
++
++fn store_light(m: const wdec::Module&, out: u8[>..]&) {
++    let total = (m.imported_funcs as i64)+m.functions.len;
++    var size: i64[>..] = [];
++    var stack: i64[>..] = [];
++    out.resize(total,0);
++    size.resize(total,0);
++    stack.resize(total,0);
++    // Bodies with calls wait until every callee is known.
++    for round in 4 {
++        for b,i in m.bodies {
++            let f = (m.imported_funcs as i64)+i;
++            if out[f] != 0 || b.insns_len > LIGHT_SIZE { continue; }
++            var work = b.insns_len;
++            var below: i64 = 0;
++            var ok = true;
++            for ip in b.insns_start..b.insns_start+b.insns_len {
++                let ins = m.insns[ip];
++                let op = ins.opcode;
++                if op == 0x10 {
++                    let g = ins.a as i64;
++                    if out[g] == 0 { ok = false; break; }
++                    work += size[g];
++                    if stack[g] > below { below = stack[g]; }
++                } else if op == 0x03 || (op >= 0x06 && op <= 0x0a) || (op >= 0x11 && op <= 0x15) || op == 0x18 ||
++                    op == 0x19 || op == 0x1f || op == 0x40 || (op > 0xc4 && op != 0xd0 && op != 0xd1 &&
++                    (op < 0xfc00 || op > 0xfc07)) { ok = false; break; }
++            }
++            let ty = m.subtypes[m.functions[i]];
++            let frame = 16*((ty.len1 as i64)+b.locals_len+b.stack_peak)+8*b.maximum_nesting+160;
++            if !ok || work > LIGHT_SIZE || frame+below > LIGHT_STACK { continue; }
++            out[f] = 1;
++            size[f] = work;
++            stack[f] = frame+below;
++        }
++    }
++}
++
+ fn store_debit(a: X64Asm&, cost: u64, trap: i64, exit: i64 = -1) -> i64 {
+     if cost == 0 { return -1; }
++    if a.fuel_more >= 0 {
++        let exhausted = x64_new_label(a);
++        let resume = x64_new_label(a);
++        x64_alu_mi(a,true,5,R15,FUEL_SLOT,cost as i32);
++        x64_jcc(a,8,exhausted);
++        x64_bind(a,resume);
++        a.debit_exits.append([exhausted,resume]);
++        return -1;
++    }
+     let retry = x64_new_label(a);
+     x64_bind(a,retry);
+     let tmp: u8 = if a.refill < 0 { R11 } else { R10 };
+@@ -647,7 +782,7 @@
+ // The host installs a pointer to a 32-bit trap word for every Store.
+ // Generated modules may move between engines with different epoch settings.
+ fn store_poll_interrupt(a: X64Asm&, done: i64) {
+-    if done < 0 { return; }
++    if done < 0 || a.fuel_more >= 0 { return; }
+     x64_mov_rm(a,true,R11,R15,216);
+     x64_mov_rm(a,false,R11,R11,0);
+     x64_test_rr(a,false,R11,R11);
+--- a/src/aot/store_compile.goose
++++ b/src/aot/store_compile.goose
+@@ -252,6 +252,10 @@
+     a.debug_info = profile.debug_info;
+     a.optimize_store = get_opt_level(profile) != OptLevel.None;
+     a.compact_store = get_opt_level(profile) == OptLevel.SpeedAndSize;
++    // The host turns a fault next to memory zero into a trap. It reserves
++    // 8 GiB, more than any 32-bit address plus offset and width can reach.
++    a.implicit_guards = m.imported_memories == 0 && m.memories.len == 1 && !m.memories[0].shared &&
++        m.memories[0].index_type == wtype::IndexType.I32 && !profile.spectre && !profile.debug_info && !session.enabled;
+     a.relax_store = !profile.debug_info && !session.enabled && !placement.layout && !placement.outline;
+     let first_mem_unshared = m.imported_memories == 0 && m.memories.len > 0 && !m.memories[0].shared;
+     if !session.enabled && m.imported_memories + m.memories.len > 0 { a.grow_helper = x64_new_label(a); }
+@@ -311,6 +315,10 @@
+     let init = x64_new_label(a);
+     let done = x64_new_label(a);
+     let fuel_trap = if fuel { x64_new_label(a) } else { -1 };
++    if fuel {
++        a.fuel_more = x64_new_label(a);
++        if a.optimize_store && !profile.debug_info && !session.enabled { store_light(m,a.light); }
++    }
+     var costs: u64[>..] = [];
+     if fuel {
+         costs.resize(m.insns.len,0);
+@@ -319,7 +327,8 @@
+             let start = b.insns_start;
+             let limit = start+b.insns_len-1;
+             let arity = m.subtypes[m.functions[i]].len2;
+-            costs[start] = wrt::block_fuel(eng,0,i,start,limit,true,arity);
++            let f = (m.imported_funcs as i64)+i;
++            if f >= a.light.len || a.light[f] == 0 { costs[start] = wrt::block_fuel(eng,0,i,start,limit,true,arity); }
+             for j in start..limit {
+                 if m.insns[j].opcode == 0x11 && a.fixed_calls.len != 0 {
+                     a.fixed_calls[j] = wrt::fixed_call_target(eng,0,j);
+@@ -399,6 +408,7 @@
+     var separate: bool[>..] = [];
+     separate.resize(plan.func_types.len,profile.debug_info ||
+         a.exceptions || plan.continuations || pool.index.len != 0);
++    a.near_refs = separate.len > 0 && separate[0] && a.collect < 0 && !session.enabled && !a.recording_layout && !profile.debug_info;
+     if m.has_start { separate[m.start_func] = true; }
+     // Fuel lowering may turn a statically resolved table lookup into
+     // a direct call using the operand-stack calling convention.
+@@ -421,7 +431,7 @@
+         && inlines.len == 0;
+     if use_store_fast {
+         if a.exceptions { x64_compute_can_throw(m, false, true, a.can_throw, a.tail_target); }
+-        vs_prepare_fast_abi(a, m, fast_lbls, false, false, [], 3);
++        vs_prepare_fast_abi(a, m, fast_lbls, false, true, [], 4);
+         for fi in 0..fast_lbls.len {
+             if fi < separate.len && !separate[fi] { fast_lbls[fi] = -1; }
+             if based && fast_lbls[fi] >= 0 { fast_lbls[fi] = baseline_slot(fi,1); }
+@@ -447,25 +457,22 @@
+             a.next_map = lo;
+         }
+         let lbl = x64_new_label(a);
++        if a.near_refs {
++            a.fixups.push(X64Fixup { pos: a.code.len, label: labels[m.imported_funcs+(i as u32)], .. });
++            a.code.append([0,0,0,0]);
++        }
+         x64_bind(a,lbl);
+         let region = a.regions.len;
+         let fixes = a.fixups.len;
+         if layout { a.regions.push(X64Region { start: a.code.len, ordinal: i, .. }); }
+         defs[i] = lbl;
+         let idx = m.imported_funcs+(i as u32);
+-        if fuel && wrt::debit_in_caller(eng,0,idx) {
++        if fuel && costs[m.bodies[i].insns_start] != 0 && wrt::debit_in_caller(eng,0,idx) {
+             // Direct calls to this body were already charged in the caller's block.
+             // Exported calls enter via the definition and pay here instead.
+             let start = m.bodies[i].insns_start;
+-            let go = x64_new_label(a);
+-            x64_mov_rm(a,true,R10,R15,144);
+-            x64_mov_rm(a,true,RAX,R10,232);
+-            x64_sub_ri(a,true,RAX,costs[start] as i32);
+-            x64_jcc(a,CC_AE,go);
+-            x64_mov_ri32(a,R11,0x7fff0004);
+-            x64_ret(a);
+-            x64_bind(a,go);
+-            x64_mov_mr(a,true,R10,232,RAX);
++            // The next metered block notices a spent slice.
++            x64_alu_mi(a,true,5,R15,FUEL_SLOT,costs[start] as i32);
+             if m.has_start && m.start_func == idx { start_debit = costs[start]; }
+             costs[start] = 0;
+         }
+@@ -497,6 +504,7 @@
+             }
+             let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,&pgo,plan.vectors,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields,false,-1,false,[],true,&all_cold_stubs,[],fast_lbls);
+             if !wtype::err_is_ok(err) { return false; }
++            store_debit_exits(a);
+             if outline {
+                 if a.outlining && !outline_body(a,outline.functions[pool.index[i]],pool,body,local_labels,
+                                                base.fixes,base.maps,region,error) { return false; }
+@@ -586,6 +594,7 @@
+     x64_bind(a,success);
+     x64_mov_rr(a,true,RSP,RBX);
+     store_restore(a);
++    if fuel { store_fuel_more(a,done); }
+     let bridge = x64_new_label(a);
+     if a.collect >= 0 { store_collect_stub(a,bridge); }
+     if a.cont_op >= 0 { store_suspend_stub(a,a.cont_op,traps.unreachable,false); }
+@@ -605,6 +614,7 @@
+     a.collect = -1; // constant expressions use a separate initializer stack
+     x64_bind(a,init);
+     if !store_init(a,m,labels,traps.bounds,init_done,start_debit,fuel_trap,profile.spectre,traps.table_bounds,traps.bad_call,plan) { return false; }
++    store_debit_exits(a);
+     var flags: u32 = if m.has_start { 8 } else { 0 };
+     if plan.gc { flags = flags|1; }
+     if plan.exceptions { flags = flags|2; }
+--- a/src/aot/store_gc.goose
++++ b/src/aot/store_gc.goose
+@@ -345,7 +345,7 @@
+ // at the target's depth with the target's ID in the instance's type map.
+ // This also handles equivalent declarations in separate recursion groups.
+ fn store_match_type(a: X64Asm&, m: const wdec::Module&, h: wtype::HeapType, slot: u32,
+-    miss: i64, spectre: bool) {
++    miss: i64, spectre: bool, tmp: u8 = 10) {
+     if a.native_gc {
+         let accepted = x64_new_label(a);
+         native_type_check(a,m,h,false,accepted,miss);
+@@ -355,23 +355,23 @@
+     let ty = m.subtypes[h.idx];
+     if !ty.final_ && h.kind != wtype::HeapKind.ExactDefined {
+         let depth = store_type_depth(m.subtypes,h.idx);
+-        x64_mov_rm(a,true,R10,R15,a.gc_state);
+-        x64_mov_rm(a,true,R10,R10,112);
++        x64_mov_rm(a,true,tmp,R15,a.gc_state);
++        x64_mov_rm(a,true,tmp,tmp,112);
+         x64_shift_imm(a,true,4,RDX,6);
+-        x64_add_rr(a,true,R10,RDX);
++        x64_add_rr(a,true,tmp,RDX);
+         if depth < DISPLAY_LEN {
+-            x64_mov_rm(a,false,RDX,R10,(16+depth*4) as i32);
++            x64_mov_rm(a,false,RDX,tmp,(16+depth*4) as i32);
+         } else {
+-            x64_mov_rm(a,false,RCX,R10,8);
++            x64_mov_rm(a,false,RCX,tmp,8);
+             x64_cmp_ri(a,false,RCX,depth as i32);
+             x64_jcc(a,CC_B,miss);
+             if spectre { store_fence(a); }
+-            x64_mov_rm(a,true,R10,R10,56);
+-            x64_mov_rm(a,false,RDX,R10,(depth*4) as i32);
++            x64_mov_rm(a,true,tmp,tmp,56);
++            x64_mov_rm(a,false,RDX,tmp,(depth*4) as i32);
+         }
+     }
+-    x64_mov_rm(a,true,R10,R15,152);
+-    x64_mov_rm(a,false,RCX,R10,(4*slot) as i32);
++    x64_mov_rm(a,true,tmp,R15,152);
++    x64_mov_rm(a,false,RCX,tmp,(4*slot) as i32);
+     x64_cmp_rr(a,false,RDX,RCX);
+     x64_jcc(a,CC_NE,miss);
+ }
+--- a/src/aot/store_tables.goose
++++ b/src/aot/store_tables.goose
+@@ -147,8 +147,8 @@
+     x64_pop(a,RAX);
+     if table.index_type == wtype::IndexType.I32 { x64_mov_rr(a,false,RAX,RAX); }
+     store_table_desc(a,idx,RDX);
+-    x64_mov_rm(a,false,R10,RDX,8);
+-    x64_cmp_rr(a,true,RAX,R10);
++    x64_mov_rm(a,false,RDI,RDX,8);
++    x64_cmp_rr(a,true,RAX,RDI);
+     x64_jcc(a,CC_AE,trap);
+     if spectre { store_fence(a); }
+     x64_mov_rm(a,true,RDX,RDX,0);
+@@ -162,7 +162,7 @@
+     x64_jcc(a,CC_E,trap);
+     if spectre { store_fence(a); }
+     x64_mov_rm(a,false,RDX,RAX,16);
+-    store_match_type(a,m,wtype::HeapType { wtype::HeapKind.Defined,idx },slot,trap,spectre);
++    store_match_type(a,m,wtype::HeapType { wtype::HeapKind.Defined,idx },slot,trap,spectre,RDI);
+     if spectre { store_fence(a); }
+ }
+ 
+--- a/src/aot/x64_asm.goose
++++ b/src/aot/x64_asm.goose
+@@ -287,6 +287,10 @@
+     static_table0: bool = false,
+     static_table0_slots: i32[>..] = [],
+     free_r13_r14: bool = false,
++    fuel_more: i64 = -1, // hands out the next slice of fuel, if not -1
++    debit_exits: i64[>..] = [], // pairs of labels: a debit without enough fuel, and where it goes on
++    light: u8[>..] = [], // Store functions that need no checks at entry, see store_light
++    near_refs: bool = false, // each Store definition is preceded by the distance to its body
+     host_init: i64 = -1, // sets up a --host module's memory
+     mem0_len_slot: i32 = CTX_MEM0_LEN,
+     globals_offset: i32 = CTX_BYTES,
+--- a/src/aot/x64_codegen.goose
++++ b/src/aot/x64_codegen.goose
+@@ -909,31 +909,35 @@
+         sparse_analyze_func(m, body_idx, sparse_set, v_sp_init.block_loop_ips[..], true);
+     }
+     let sparse_bytes: i32 = if sparse_set.max_depth > 0 { sparse_set.max_depth * 32 } else { 0 };
++    let light = store && (m.imported_funcs as i64)+body_idx < a.light.len && a.light[(m.imported_funcs as i64)+body_idx] != 0;
+     if checked {
+-        if store { store_poll_interrupt(a,interrupt_exit); }
++        if store && !light { store_poll_interrupt(a,interrupt_exit); }
+         // Mapped direct calls can reserve space for a wider tail target
+         // before the callee checks its own stack.
+         let margin: i64 = if store { 4096 } else { XL_STACK_MARGIN };
+         let needed = (frame_bytes as i64)+(sparse_bytes as i64)+control_bytes+16*(body.stack_peak as i64)+margin+a.tail_args;
++        // The callers' margins cover the frame of a light function.
++        let covered = light && needed-margin <= LIGHT_STACK;
+         var fast_scalar_n: i64 = 0;
+         if fast_ret_kind != 0 && !store {
+             for pi in 0..fn_ty.len1 {
+                 if m.val_types[fn_ty.start1 + pi].kind != wtype::ValKind.V128 { fast_scalar_n += 1; }
+             }
+         }
+-        if fast_ret_kind != 0 && !store && fast_scalar_n >= 4 {
++        if covered {
++        } else if fast_ret_kind != 0 && !store && fast_scalar_n >= 4 {
+             // Preserve all 4 cdylib register-entry scalar args [RDI, RDX, RCX, RAX] by checking in R11.
+             x64_lea_disp(a,R11,RSP,-(needed as i32));
+             x64_alu_rm(a,true,0x3B,R11,R15,XL_FLOOR);
+         } else if fast_ret_kind != 0 {
+-            x64_lea_disp(a,RAX,RSP,-(needed as i32));
+-            x64_alu_rm(a,true,0x3B,RAX,R15,if store { 40 } else { XL_FLOOR });
++            x64_lea_disp(a,R11,RSP,-(needed as i32));
++            x64_alu_rm(a,true,0x3B,R11,R15,if store { 40 } else { XL_FLOOR });
+         } else {
+             x64_lea_disp(a,RAX,RSP,-(needed as i32));
+             x64_mov_rm(a,true,RDX,R15,if store { 40 } else { XL_FLOOR });
+             x64_cmp_rr(a,true,RAX,RDX);
+         }
+-        x64_jcc(a,CC_B,if store { store_stack_trap } else { library_stack_trap });
++        if !covered { x64_jcc(a,CC_B,if store { store_stack_trap } else { library_stack_trap }); }
+         // Keep the normal stack floor even when all locals fit in volatile
+         // registers. Failed attempts emit only text and shared-trap fixups.
+         if library_stack_trap >= 0 && fast_ret_kind == 2 && optimize && !controls &&
+@@ -1496,7 +1500,7 @@
+     var pins = LoopPins {};
+     var sparse_active: ActiveSparseLoop[>..] = [];
+     var saved_blocks: u8[>..] = [];
+-    let use_saved_map = controls && !store && !a.native_gc && steps.len == 0;
++    let use_saved_map = controls && !a.native_gc && steps.len == 0;
+     if use_saved_map {
+         x64_mark_saved_blocks(m, body, saved_blocks, !body.needs_stack_restore);
+         let v_sb = vs;
+@@ -1674,13 +1678,18 @@
+         var replaced: u32 = 0;
+ 
+         if fuel_trap >= 0 {
+-            if costs[ip] > 0 {
++            if costs[ip] > 0 && a.fuel_more < 0 {
+                 let v_fd = vs;
+                 if v_fd && vs_active {
+                     vs_flush(a, v_fd, offsets, true);
+                     vs_gpcache_clear(v_fd);
+                 }
+             }
++            if costs[ip] > 0 && a.fuel_more >= 0 {
++                // The debit changes no register, only the flags.
++                let v_fd = vs;
++                if v_fd && vs_active && v_fd.stack.len > 0 { vs_flush(a, v_fd, offsets, true); }
++            }
+             let pc = store_debit(a,costs[ip],fuel_trap,interrupt_exit);
+             if pc >= 0 {
+                 let base = (frame_bytes as u32)+(control_bytes as u32)+8*fuel_map.words;
+@@ -2602,6 +2611,19 @@
+             if op == 0x11 || op == 0x13 { store_table_access(a,m,ins.b,false,traps.table_bounds,spectre); }
+             else { x64_pop(a,RAX); }
+             store_check_ref(a,m,ins.a,store_slots[ins.a],traps.bad_call,spectre);
++            if tail && a.near_refs {
++                let far = x64_new_label(a);
++                store_alu_mr(a,0x39,RAX,8,R15);
++                x64_jcc(a,CC_NE,far);
++                x64_mov_rm(a,true,RDX,RAX,0);
++                store_near_body(a,RDI,RDX);
++                let v_near = vs;
++                if v_near && v_near.saved_regs.len > 0 { vs_emit_restore_callee(a, v_near); }
++                let ty = m.subtypes[ins.a];
++                x64_tail_frame(a,x64_value_slots(m,ty.start1,ty.len1),incoming);
++                a.code.append("\xff\xe7"); // jmp rdi
++                x64_bind(a,far);
++            }
+             if tail { store_tail_transfer(a,m,m.subtypes[ins.a],incoming); }
+             if dispatch.len == 0 { dispatch.resize(m.subtypes.len,-1); }
+             if dispatch[ins.a] < 0 { dispatch[ins.a] = x64_new_label(a); }
+@@ -3625,7 +3647,7 @@
+     let callee_saved_calls = ((!a.baseline || use_base_vs) && (!a.exceptions || use_eh_vs) && !host_tail && !pgo_mixed && !recording) || use_store_vs;
+     // Incremental compilation reuses cached bodies across edits without hashing module-wide
+     // import references, so keep indirect calls conservative while a session is active.
+-    let indirect_safe = callee_saved_calls && !store && !vs_cached_has_import_ref(a, m) && a.first_local_label == 0;
++    let indirect_safe = (use_store_vs && a.near_refs) || callee_saved_calls && !store && !vs_cached_has_import_ref(a, m) && a.first_local_label == 0;
+     let controls = (managed && !use_store_vs) || body.needs_stack_restore;
+     // While counting, preserve each original block. In particular do not
+     // replace whole loops or combine branches in the virtual stack.
+--- a/src/aot/x64_vreg.goose
++++ b/src/aot/x64_vreg.goose
+@@ -3268,7 +3268,7 @@
+                 let cty = m.subtypes[ctid];
+                 if !vs_is_fast_sig(m, cty) || vs_fast_scalar_params(m, cty) > 5 { ok = false; break; }
+             } else if op == 0x13 {
+-                if !allow_fast_tail || caller_ns > 5 || ins.b != 0 || m.tables.len == 0 { ok = false; break; }
++                if !allow_fast_tail || !a.native_program || caller_ns > 5 || ins.b != 0 || m.tables.len == 0 { ok = false; break; }
+                 let cty = m.subtypes[ins.a];
+                 if !vs_is_fast_sig(m, cty) || vs_fast_scalar_params(m, cty) > 5 { ok = false; break; }
+             }
+--- a/src/c_api/layout.goose
++++ b/src/c_api/layout.goose
+@@ -13,4 +13,5 @@
+ let WARM_STACKS: u64 = 176;
+ let WARM_STACK_COUNT: u64 = 184;
+ let ENGINE_SIZE: u64 = 192;
+-let RESERVATION: u64 = 4328521728;
++// Compiled code relies on this size, see implicit_guards.
++let RESERVATION: u64 = 8590000128;
