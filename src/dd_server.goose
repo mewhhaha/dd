@@ -31,6 +31,9 @@ root struct ServerState {
     allow_insecure_private_loopback: bool = false,
     max_body_bytes: i64 = 67108864,
     script_threads: i64 = 1,
+    // Executors that take requests of every worker. The others only start
+    // when these have a backlog. Zero means all.
+    script_base: i64 = 0,
     script_timeout_ms: i64 = 0,
     script_idle_ms: i64 = 60000,
     draining: bool = false,
@@ -84,10 +87,12 @@ fn parse_server_args() -> bool {
         }
     } else if threads.len == 0 && dd_guest_enabled() && process::cpus() >= 4 {
         // The second library loads when requests first overlap, so a worker
-        // with one request at a time costs no extra memory. Leave two CPUs
-        // to the event loop and SQLite, and let the OS place every thread.
-        g_srv.script_threads = 2;
-        script_libraries = 2;
+        // with one request at a time costs no extra memory. Two executors
+        // leave CPUs to the event loop and SQLite. The other two only help
+        // workers that compute for long. Let the OS place every thread.
+        g_srv.script_threads = 4;
+        g_srv.script_base = 2;
+        script_libraries = 4;
     }
     script_core_count = g_srv.script_threads;
     var idle: u8[>..] = [];

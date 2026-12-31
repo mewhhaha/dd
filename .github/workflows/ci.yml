@@ -136,6 +136,8 @@ jobs:
         run: python3 tests/e2e.py
       - name: Check isolation after a failed resume
         run: python3 tests/parked.py
+      - name: Check that compiled workers cannot leave their memory, stack or time
+        run: python3 tests/guest.py
       - name: Check pausing idle workers to disk
         run: python3 tests/pause.py
       - name: Check gathered reads, absent keys and prepared shards

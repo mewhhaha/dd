@@ -236,6 +236,8 @@ fn dd_drive(h: u64, slot: u64, f: u64, words: u64, initial: i64) -> i64 {
     return read_fibers(image,persist);
 }
 
+let FUEL_RESERVE: u64 = 744; // CTX+waot::FUEL_RESERVE
+
 fn dd_start(h: u64, f: u64, name: const u8[:], np: u64, a: u64, b: u64, fuel: u64) -> bool {
     let ex = lookup_export(load(h+D_MODULE),name,true);
     if ex == 0 || load(ex+32) != np || load(ex+40) != 1 || load(h+D_RESUME) != 0 { return false; }
@@ -247,7 +249,10 @@ fn dd_start(h: u64, f: u64, name: const u8[:], np: u64, a: u64, b: u64, fuel: u6
     save(f+312,load(ex+24));
     save(f+320,h+D_ARGS);
     save(f+328,h+D_RESULT);
-    save(f+232,fuel);
+    // Compiled code takes the rest in slices, see store_fuel_more.
+    let slice = if fuel < (waot::FUEL_SLICE as u64) { fuel } else { waot::FUEL_SLICE as u64 };
+    save(f+232,slice);
+    save(f+FUEL_RESERVE,fuel-slice);
     return true;
 }
 
@@ -273,10 +278,10 @@ fn dd_call(h: u64, slot: u64, f: u64, op: i64, a: u64, b: u64, data: u64) -> i64
     if load(h+D_RESUME) == 0 && (status < 0 || load(h+D_ROOT) != 0xffffffffffffffff) {
         status = dd_drive(h,slot,f,data,status);
     }
-    let left = load(f+232);
-    if status == 0x7fff0004 || left > 0x7fffffffffffffff { return guest::FUEL; }
+    if status == 0x7fff0004 { return guest::FUEL; }
     if status != 0 { return guest::TRAP; }
-    save(data,left);
+    let slice = load(f+232);
+    save(data,(if slice > 0x7fffffffffffffff { 0 } else { slice })+load(f+FUEL_RESERVE));
     if load(h+D_RESUME) != 0 { return load(h+D_RESUME) as i64; }
     save(data+8,load(h+D_RESULT));
     return 0;
@@ -310,6 +315,12 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
     if op == guest::PARK_OPEN { return shell_open(h) as i64; }
     if op == guest::PARK_CLEAR { return if load(h+D_SHELL) != 0 && shell_clear(h) { 0 } else { -1 }; }
     if op == guest::PAUSE_LAYOUT { return pause_layout(h,data); }
+    if op == guest::CODE_RANGE {
+        let mod = load(h+D_MODULE);
+        save(data,load(mod+CODE)+load(mod+MOD_RX));
+        save(data+8,load(mod+CODE)+load(mod+MOD_END));
+        return 0;
+    }
     if op == guest::PAUSE_WAKE { pause_wake(h,a); return 0; }
     if op == guest::BODIES_LOAD { return dd_bodies_load(data,len); }
     if op == guest::BODIES_SAVE { return dd_bodies_save(data,len); }

@@ -24,7 +24,7 @@ export default { async fetch(request) {
   const mine = kept; kept = request.headers.get('x-keep') ?? kept;
   return Response.json({ id: ID, count: ++count, sum: table[777] + table[19999], mine, started, now: Date.now() })
 } }"""
-# Eight workers stay in memory.
+# Eight workers stay in memory, like after a burst with the default settings.
 COUNT = 14
 # Reading the clock at startup means that there is no parked file to start from.
 CLOCK = """const started = Date.now(); let count = 0, kept = '';
@@ -43,7 +43,7 @@ def port():
 class Server:
     def __init__(self, folder, limit=None, **env):
         self.public, self.private, self.folder = port(), port(), folder
-        self.env = {**os.environ, "DD_PRIVATE_TOKEN": TOKEN, "DD_SCRIPTW_THREADS": "2", **env}
+        self.env = {**os.environ, "DD_PRIVATE_TOKEN": TOKEN, "DD_SCRIPTW_THREADS": "2", "DD_SCRIPTW_SLOTS": "8", **env}
         self.log = open(Path(folder) / "log", "ab")
         self.process = subprocess.Popen(
             [ROOT / "out/dd_server", "--bind-public-addr", f"127.0.0.1:{self.public}",
@@ -253,7 +253,23 @@ def private():
         subprocess.run([temp / "test", temp, "separate"], check=True)
 
 
+def burst():
+    """By default more workers run at a time. Those above eight leave soon."""
+    with TemporaryDirectory() as temp, Server(temp, DD_SCRIPTW_SLOTS="") as server:
+        names = [f"burst{i}" for i in range(COUNT)]
+        for i, name in enumerate(names):
+            server.deploy(name, LAZY.replace("ID", str(i)))
+        with concurrent.futures.ThreadPoolExecutor(COUNT) as pool:
+            assert all(r["count"] == 1 for r in pool.map(server.get, names))
+        assert server.metric("paused_workers") == 0
+        server.wait("paused_workers", lambda n: n == COUNT - 8)
+        time.sleep(1.5)
+        assert server.metric("paused_workers") == COUNT - 8
+        assert all(server.get(name)["count"] == 2 for name in names)
+
+
 def main():
+    burst()
     private()
     state("lazy")
     state("clock")
