@@ -3,8 +3,13 @@
 (function (G) {
   const { toUint8Array, concatBytes } = G.__dd_platform;
   delete G.__dd_platform;
-  const bridge = G.__dd_host;
+  const host = G.__dd_host;
   delete G.__dd_host;
+  // Memory commits can wait for others that start in the same turn. They have
+  // to be on disk before anything else leaves the worker.
+  let settle = () => {};
+  G.__dd_onSettle = callback => { settle = callback; };
+  const bridge = (...args) => { settle(); return host(...args); };
   const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
   const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   const B64_CODES = new Uint8Array(64);
@@ -394,6 +399,7 @@
     const all = reads;
     if (all.length === 0) return;
     reads = [];
+    settle();
     const groups = new Map();
     for (const read of all) {
       const group = groups.get(read.name);
@@ -428,6 +434,7 @@
     },
     put(key, value) {
       kvFlush();
+      settle();
       if (typeof value === "string") return kv.put(key, value[0] === "\0" ? "\0t" + value : value);
       if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
         const tag = value instanceof ArrayBuffer ? "\0a" : "\0b";
@@ -437,6 +444,7 @@
     },
     delete(key) {
       kvFlush();
+      settle();
       return kv.delete(key);
     },
     async list({ prefix = "", limit = 1000, cursor } = {}) {
