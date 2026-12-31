@@ -34,6 +34,12 @@ const FETCH_TIMER: i64 = 4;
 const FETCH_WRITE: i64 = 5;
 const FETCH_ENCODING: i64 = 6;
 const FETCH_OUTBOUND: i64 = 7;
+const FETCH_COMMITS: i64 = 8; // waits for the commits it has handed over
+const FETCH_DONE: i64 = 9; // a finished commit whose result nobody has read
+// Commits that go on while the worker that started them does other work.
+// They follow the slots in the job list, with the same fields, so that every
+// rule about the order and the owners of an entity also holds for them.
+const DETACHED: i64 = 16;
 
 struct FetchJob {
     offered_id: i64 = 0,
@@ -69,6 +75,11 @@ struct FetchJob {
     write_db: i64 = -1,
     // Time on the core so far.
     busy_ns: i64 = 0,
+    // The slot that detached this commit, or -1 when it has gone away. On a
+    // slot, ticket counts its commits and commits those still running.
+    parent: i64 = -1,
+    ticket: i64 = 0,
+    commits: i64 = 0,
     memory_db: i64 = -1,
     reader: i64 = -1,
     predecessor: i64 = -1,
@@ -105,6 +116,13 @@ root struct FetchQueue {
 var g_fetch = FetchQueue {};
 var g_pending = ConnPool {};
 
+// Jobs that can own or wait for an entity.
+var detached_count: i64 = 0;
+fn job_span() -> i64 { return if detached_count > 0 { fetch_slots + DETACHED } else { fetch_slots }; }
+
+// Request bytes of a slot, for isolated workers.
+fn scratch_slot(slot: i64) -> i64 { return fetch_slots + DETACHED + slot; }
+
 fn init_fetches() {
     // Native admission
     var limit: u8[>..] = [];
@@ -128,7 +146,7 @@ fn init_fetches() {
     // one ordinary message. A new read requires a reply from this loop.
     qlimit<ScriptResult>(2 * fetch_slots);
     memo_init();
-    for _ in fetch_slots {
+    for _ in fetch_slots + DETACHED {
         g_fetch.jobs.push(FetchJob {});
         let _slot = pool_alloc_slot(g_pending, 256);
     }
@@ -189,7 +207,7 @@ fn finish_fetch(slot: i64, job: FetchJob, op: i64, result: const u8[:], logs: co
         return;
     }
     if op == 5 && job.can_memoize && status == 200 && !job.encoding.required {
-        memo_save(job, pool_slot_slice(g_pending, fetch_slots + slot), headers[..], response[..]);
+        memo_save(job, pool_slot_slice(g_pending, scratch_slot(slot)), headers[..], response[..]);
     }
     pool_send_response(g_pool, job.conn, response[..]);
 }
@@ -210,6 +228,7 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
     time_request(job);
     if job.predecessor >= 0 { g_fetch.jobs[job.predecessor].successor = -1; }
     release_successor(slot,-1);
+    leave_commits(slot);
     if job.wake_id > 0 {
         let w = g_rt.workers[job.worker];
         let name = g_rt.str_buf[w.name_off..w.name_off+w.name_len];
@@ -224,7 +243,7 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
         if !job.keep { g_pool.conns[job.conn].close_after_write = true; }
         pool_send_response(g_pool, job.conn, response[..]);
     } else if job.replay_write {
-        let saved = pool_slot_slice(g_pending, fetch_slots + slot);
+        let saved = pool_slot_slice(g_pending, scratch_slot(slot));
         pool_send_response(g_pool, job.conn, saved[job.request_bytes..]);
     } else {
         finish_fetch(slot, job, op, result, logs, errors);
@@ -239,7 +258,7 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
     g_fetch.idle_since[slot] = if script_keys[slot] > 0 { clock_ns() } else { 0 };
     g_fetch.active -= 1;
     g_fetch.input_bytes -= job.request_bytes;
-    let scratch = fetch_slots + slot;
+    let scratch = scratch_slot(slot);
     pool_slot_consume(g_pending, scratch, g_pending.slots[scratch].len);
     if job.wake_id > 0 { return; }
     let conn = g_pool.conns[job.conn];
@@ -248,6 +267,89 @@ fn complete_fetch(slot: i64, op: i64, result: const u8[:], logs: const u8[:], er
     g_pool.conns[job.conn].fetch_pending = false;
     if conn.active && !conn.close_after_write && g_pool.slots[conn.in_slot].len > 0 {
         defer_fetch(job.conn);
+    }
+}
+
+// Move a slot's entity and its commit to a job of their own. Return false if
+// the slot has to commit itself: it does not own the entity for certain, or
+// there is no place.
+fn detach_commit(slot: i64, a: const u8[:], b: const u8[:], c: const u8[:]) -> bool {
+    let job = g_fetch.jobs[slot];
+    if job.expected < 0 || job.read_only || job.discarded || job.predecessor >= 0 || g_storage.memory_mode { return false; }
+    let held = pool_slot_slice(g_pending, slot);
+    if held[..job.binding_len] != a || held[job.binding_len..] != b { return false; }
+    var at = fetch_slots;
+    while at < g_fetch.jobs.len && g_fetch.jobs[at].state != FETCH_FREE { at += 1; }
+    if at == g_fetch.jobs.len { return false; }
+    g_fetch.sequence += 1;
+    g_fetch.jobs[at] = FetchJob { worker: job.worker, state: FETCH_WAIT, external_version: -1,
+        shard: job.shard, op: 4, order: g_fetch.sequence, parent: slot, ticket: job.ticket,
+        memory_db: job.memory_db, expected: job.expected, binding_len: job.binding_len, key_end: job.key_end };
+    pool_slot_append(g_pending, at, a);
+    pool_slot_append(g_pending, at, b);
+    pool_slot_append(g_pending, at, "c");
+    pool_slot_append(g_pending, at, c[1..]);
+    pool_slot_consume(g_pending, slot, g_pending.slots[slot].len);
+    detached_count += 1;
+    g_fetch.jobs[slot].memory_db = -1;
+    g_fetch.jobs[slot].expected = -1;
+    g_fetch.jobs[slot].op = 0;
+    g_fetch.jobs[slot].can_memoize = false;
+    g_fetch.jobs[slot].ticket += 1;
+    g_fetch.jobs[slot].commits += 1;
+    var reply: u8[>..] = [];
+    format_int(reply, job.ticket);
+    submit_fetch(slot, 0, reply[..], 0);
+    return true;
+}
+
+fn free_commit(at: i64) {
+    pool_slot_consume(g_pending, at, g_pending.slots[at].len);
+    g_fetch.jobs[at] = FetchJob {};
+    detached_count -= 1;
+}
+
+fn finish_commit(at: i64, ok: bool, reply: const u8[:]) {
+    end_memory(at);
+    let slot = g_fetch.jobs[at].parent;
+    if slot < 0 { free_commit(at); return; }
+    pool_slot_consume(g_pending, at, g_pending.slots[at].len);
+    if ok { pool_slot_append(g_pending, at, reply); }
+    g_fetch.jobs[at].expected = -1;
+    g_fetch.jobs[at].op = 0;
+    g_fetch.jobs[at].state = FETCH_DONE;
+    g_fetch.jobs[slot].commits -= 1;
+    if g_fetch.jobs[slot].state == FETCH_COMMITS { answer_commits(slot); }
+}
+
+// Reply with the results of all detached commits once they have finished:
+// [ticket, result] for each, where a failed one has 0 as its result.
+fn answer_commits(slot: i64) {
+    if g_fetch.jobs[slot].commits > 0 { g_fetch.jobs[slot].state = FETCH_COMMITS; return; }
+    var reply: u8[>..] = [];
+    reply.push('[');
+    for at in fetch_slots..g_fetch.jobs.len {
+        let done = g_fetch.jobs[at];
+        if done.state != FETCH_DONE || done.parent != slot { continue; }
+        if reply.len > 1 { reply.push(','); }
+        reply.push('[');
+        format_int(reply, done.ticket);
+        reply.push(',');
+        if g_pending.slots[at].len > 0 { reply.append(pool_slot_slice(g_pending, at)); } else { reply.push('0'); }
+        reply.push(']');
+        free_commit(at);
+    }
+    reply.push(']');
+    submit_fetch(slot, 0, reply[..], 0);
+}
+
+// A request that ends early leaves its commits running. SQLite may already
+// have them, and other requests can wait for their entities.
+fn leave_commits(slot: i64) {
+    if g_fetch.jobs[slot].ticket == 0 { return; }
+    for at in fetch_slots..g_fetch.jobs.len {
+        if g_fetch.jobs[at].state == FETCH_FREE || g_fetch.jobs[at].parent != slot { continue; }
+        if g_fetch.jobs[at].state == FETCH_DONE { free_commit(at); } else { g_fetch.jobs[at].parent = -1; }
     }
 }
 
@@ -427,8 +529,8 @@ fn queue_fetch(cidx: i64, worker: i64, url: const u8[:], req: const HttpRequest&
         let raw = pool_slot_slice(g_pool, g_pool.conns[cidx].in_slot);
         g_fetch.jobs[slot].can_memoize = true;
         g_fetch.jobs[slot].raw_size = req.consumed;
-        pool_slot_append(g_pending, fetch_slots + slot, raw[..req.consumed]);
-        pool_slot_append(g_pending, fetch_slots + slot, input[..]);
+        pool_slot_append(g_pending, scratch_slot(slot), raw[..req.consumed]);
+        pool_slot_append(g_pending, scratch_slot(slot), input[..]);
     }
     let w = g_rt.workers[worker];
     submit_fetch(slot, w.scriptw_id, input[..], 0);
@@ -498,6 +600,16 @@ fn send_stream_wire(slot: i64, wire: const u8[:]) {
 }
 
 fn handle_bridge(slot: i64, op: i64, transfer: StorageToken, a: const u8[:], b: const u8[:], c: const u8[:]) {
+    if op == 4 && c.len > 0 && c[0] == 'w' { answer_commits(slot); return; }
+    if op != 4 || c.len == 0 || c[0] != 'd' { run_operation(slot, op, transfer, a, b, c); return; }
+    if detach_commit(slot, a, b, c) { return; }
+    var commit: u8[>..] = [];
+    commit.append(c);
+    commit[0] = 'c';
+    run_operation(slot, op, transfer, a, b, commit[..]);
+}
+
+fn run_operation(slot: i64, op: i64, transfer: StorageToken, a: const u8[:], b: const u8[:], c: const u8[:]) {
     // No continuation or side effect may escape a failed dependency.
     let pending = g_fetch.jobs[slot];
     if pending.discarded || (pending.predecessor >= 0 && op != 4) {
@@ -625,9 +737,9 @@ fn handle_bridge(slot: i64, op: i64, transfer: StorageToken, a: const u8[:], b: 
     if job.can_memoize && op != 1 {
         if g_pending.slots[slot].len > MEMO_INPUT { job.can_memoize = false; }
         else {
-            pool_slot_append(g_pending, fetch_slots + slot, a);
-            pool_slot_append(g_pending, fetch_slots + slot, b);
-            if op == 2 { pool_slot_append(g_pending, fetch_slots + slot, c); }
+            pool_slot_append(g_pending, scratch_slot(slot), a);
+            pool_slot_append(g_pending, scratch_slot(slot), b);
+            if op == 2 { pool_slot_append(g_pending, scratch_slot(slot), c); }
         }
     }
     g_fetch.jobs[slot] = job;
@@ -640,7 +752,7 @@ fn memory_blocked(slot: i64, job: FetchJob) -> bool {
     if job.predecessor >= 0 && !pending_commit(slot) { return true; }
     if job.op != 4 || job.expected >= 0 { return false; }
     if job.memory_db >= 0 && sql_memory_pinned(job.memory_db) != 0 { return true; }
-    for i in fetch_slots {
+    for i in job_span() {
         let other = g_fetch.jobs[i];
         if (other.expected >= 0 || (other.op == 4 && other.state == FETCH_IO)) && other.worker == job.worker && other.shard == job.shard &&
            other.binding_len == job.binding_len && other.key_end == job.key_end &&
@@ -655,7 +767,7 @@ fn memory_blocked(slot: i64, job: FetchJob) -> bool {
 // kind can share a batch, so a read never crosses a pending mutation.
 fn next_waiter(shard: i64) -> i64 {
     var first: i64 = -1;
-    for i in fetch_slots {
+    for i in job_span() {
         let job = g_fetch.jobs[i];
         if job.state == FETCH_WAIT && job.shard == shard &&
             (first < 0 || job.order < g_fetch.jobs[first].order) && !memory_blocked(i,job) { first = i; }
@@ -693,7 +805,7 @@ fn start_batch(shard: i64) -> bool {
                 let part = g_fetch.jobs[i];
                 let owner = g_rt.workers[part.worker];
                 let size = 24 + owner.name_len + g_pending.slots[i].len;
-                if request.group_count > 0 && request.batch.len + size > WRITE_GROUP_BYTES { break; }
+                if request.group_count > 0 && (request.batch.len + size > WRITE_GROUP_BYTES || request.group_count == SYNC_LANE) { break; }
                 var revision = part.expected;
                 if part.predecessor >= 0 {
                     let parent = g_fetch.jobs[part.predecessor];
@@ -835,6 +947,7 @@ fn finish_memory(slot: i64, ok: bool, data: const u8[:], expected: i64) {
         }
         if g_rt.ws_out.len > 0 { pool_flush_ws_actions(g_pool); }
     }
+    if slot >= fetch_slots { finish_commit(slot, ok, reply[..]); return; }
     let size = g_pending.slots[slot].len;
     if version < 0 { pool_slot_consume(g_pending, slot, size); }
     else { g_pending.slots[slot].len = g_fetch.jobs[slot].key_end; }
@@ -844,9 +957,9 @@ fn finish_memory(slot: i64, ok: bool, data: const u8[:], expected: i64) {
 
 fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
     g_fetch.busy[shard] = false;
-    var slots: i64[128] = [0; 128];
+    var slots: i64[SYNC_LANE+DETACHED] = [0; SYNC_LANE+DETACHED];
     var count: i64 = 0;
-    for i in fetch_slots {
+    for i in job_span() {
         let job = g_fetch.jobs[i];
         if job.state == FETCH_IO && job.reader < 0 && job.shard == shard {
             slots[job.position] = i;
@@ -910,7 +1023,7 @@ fn finish_batch(shard: i64, ok: bool, data: const u8[:], memory: MemoryResult) {
                 let w = g_rt.workers[job.worker];
                 g_fetch.jobs[slot].replay_write = false;
                 g_fetch.jobs[slot].deliver_failure = true;
-                let input = pool_slot_slice(g_pending, fetch_slots + slot);
+                let input = pool_slot_slice(g_pending, scratch_slot(slot));
                 submit_fetch(slot, w.scriptw_id, input[..job.request_bytes], 0);
             }
         }
@@ -958,7 +1071,7 @@ fn fetch_wait_ms(maximum: i64) -> i64 {
             delay = executor::wait_ms(job.wake, executor::wait_ms(job.deadline, delay));
         }
         if job.state == FETCH_TIMER || job.state == FETCH_WRITE { delay = executor::wait_ms(job.wake, delay); }
-        if job.state == FETCH_TIMER || job.state == FETCH_WRITE || job.state == FETCH_WAIT ||
+        if job.state == FETCH_TIMER || job.state == FETCH_WRITE || job.state == FETCH_WAIT || job.state == FETCH_COMMITS ||
             (job.state == FETCH_RUNNING && !job.interrupted) {
             delay = executor::wait_ms(job.deadline, delay);
         }
@@ -993,6 +1106,7 @@ fn wake_fetches() {
             dd_guest_interrupt(slot,1);
             g_fetch.jobs[slot].interrupted = true;
         }
+        if job.state == FETCH_COMMITS && executor::expired(job.deadline) { submit_fetch(slot, 0, "", -3); continue; }
         if job.state != FETCH_WAIT { continue; }
         if job.discarded { discard_snapshot(slot); continue; }
         if !executor::expired(job.deadline) { continue; }
@@ -1067,7 +1181,7 @@ fn finish_storage_batches() {
 }
 
 fn batch_in_progress() -> bool {
-    if g_fetch.active > 0 {
+    if g_fetch.active + detached_count > 0 {
         for job in g_fetch.jobs { if job.reader >= 0 { return true; } }
         for busy in g_fetch.busy { if busy { return true; } }
     }
@@ -1078,7 +1192,7 @@ fn pump_fetches() {
     pump_encodings();
     expire_idle_fetches();
     var a: u8[>..] = [];
-    while g_fetch.active > 0 {
+    while g_fetch.active + detached_count > 0 {
         if transfer_count > 0 {
             let result, ready = qpoll<TransferResult>();
             if ready {
@@ -1104,12 +1218,12 @@ fn pump_fetches() {
         }
         if poll_batch(a) { continue; }
         wake_fetches();
-        if g_fetch.active > 1 { pipeline_updates(); }
+        if g_fetch.active + detached_count > 1 { pipeline_updates(); }
         var retry = false;
         // A shard with no eligible waiter cannot become runnable until
         // another completion arrives. Scan it once per pass.
         var checked: bool[32] = [false; 32];
-        for i in fetch_slots {
+        for i in job_span() {
             let job = g_fetch.jobs[i];
             if job.state != FETCH_WAIT { continue; }
             if g_fetch.busy[job.shard] {
@@ -1144,9 +1258,9 @@ fn watch_fetch_writes(poll: tcp::PollSet&) {
 
 fn drain_fetches() {
     var poll = tcp::PollSet {};
-    while g_fetch.active > 0 {
+    while g_fetch.active + detached_count > 0 {
         pump_fetches();
-        if g_fetch.active == 0 { break; }
+        if g_fetch.active + detached_count == 0 { break; }
         tcp::reset(poll);
         tcp::watch(poll, g_fetch.fd, false);
         watch_fetch_writes(poll);
@@ -1193,7 +1307,7 @@ fn pipeline_updates() {
         if args.len - parent.key_end > MEMO_OUTPUT { continue; }
         var slot: i64 = -1;
         for job, j in g_fetch.jobs {
-            if job.state != FETCH_WAIT || job.expected >= 0 || job.op != 4 ||
+            if job.state != FETCH_WAIT || job.expected >= 0 || job.op != 4 || j == parent.parent ||
                 job.worker != parent.worker || job.shard != parent.shard ||
                 job.binding_len != parent.binding_len || job.key_end != parent.key_end ||
                 (slot >= 0 && job.order >= g_fetch.jobs[slot].order) { continue; }

@@ -3,7 +3,58 @@
 (function () {
   const { encodeStructured: encode, decodeStructured: decode, encodeBytes, decodeBytes } = globalThis.__dd_values;
   delete globalThis.__dd_values;
+  const onSettle = globalThis.__dd_onSettle;
+  delete globalThis.__dd_onSettle;
   let active = false;
+
+  // Each call to the host suspends the worker. A finished transaction
+  // therefore stays here until the current turn of JavaScript ends. If another
+  // one starts before that, as with Promise.all, the host commits the first
+  // one in the meantime. Every promise still settles after its own commit.
+  let held = null;
+  let running = [];
+  function finish(commit, committed) {
+    if (committed === 0) commit.reject(new Error("Memory operation failed"));
+    else if (committed.conflict) commit.reject(conflict());
+    else commit.resolve(commit.result);
+  }
+  function commitHeld(kind) {
+    const commit = held;
+    held = null;
+    let reply;
+    try { reply = JSON.parse(commit.binding.call(commit.entity, kind + commit.payload)); }
+    catch (error) { commit.reject(error); return; }
+    if (typeof reply !== "number") return finish(commit, reply);
+    commit.ticket = reply;
+    running.push(commit);
+  }
+  function settle() {
+    if (held) commitHeld("c");
+    if (running.length === 0) return;
+    const commits = running;
+    running = [];
+    const results = new Map();
+    let failure;
+    try { for (const [ticket, result] of JSON.parse(commits[0].binding.call(commits[0].entity, "w"))) results.set(ticket, result); }
+    catch (error) { failure = error; }
+    for (const commit of commits) {
+      if (failure) commit.reject(failure);
+      else finish(commit, results.get(commit.ticket) ?? 0);
+    }
+  }
+  onSettle(settle);
+  const hold = commit => new Promise((resolve, reject) => {
+    commit.resolve = resolve;
+    commit.reject = reject;
+    held = commit;
+    Promise.resolve().then(settle);
+  });
+  function conflict() {
+    const error = new Error("Memory changed before commit");
+    error.name = "MemoryConflictError";
+    return error;
+  }
+
   function makeID(value) {
     const name = String(value);
     return { name, toString() { return name; }, valueOf() { return name; } };
@@ -39,6 +90,7 @@
           // Acquire the entity on first access. A get or delete can ask
           // for its key in the same round trip that opens the snapshot.
           const open = query => {
+            if (held) commitHeld("d");
             snapshot = JSON.parse(binding.call(entity, query));
             if (snapshot.replay !== undefined) return;
             release = write || snapshot.partial;
@@ -58,6 +110,7 @@
             if (!alive) throw new Error("Memory transaction handle has expired");
             const k = String(key);
             if (!snapshot && !write) {
+              if (held) commitHeld("d");
               const raw = binding.call(entity, "p" + k);
               release = true;
               snapshot = { partial: true };
@@ -164,12 +217,9 @@
             }
             const payload = JSON.stringify({ ops, actions, outbox, idem_key: idem, idem_result: idem ? encode(result) : "" });
             release = false;
+            if (!idem && !actions.length && !outbox.length) return hold({ binding, entity, payload, result });
             const committed = JSON.parse(binding.call(entity, "c" + payload));
-            if (committed.conflict) {
-              const error = new Error("Memory changed before commit");
-              error.name = "MemoryConflictError";
-              throw error;
-            }
+            if (committed.conflict) throw conflict();
             if (committed.replay !== undefined) return decode(committed.replay);
           }
           return result;

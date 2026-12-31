@@ -941,7 +941,7 @@ fn store_front(req: const HttpRequest&, front_ns: const u8[:], full_url: const u
 // No pending control mutation spans event-loop turns. Guest work does:
 // response completion can precede waitUntil, service and timer callbacks.
 fn runtime_idle() -> bool {
-    return g_fetch.active == 0 && g_encoding.pending == 0 && wakes.len == 0 && g_rt.ws_out.len == 0;
+    return g_fetch.active + detached_count == 0 && g_encoding.pending == 0 && wakes.len == 0 && g_rt.ws_out.len == 0;
 }
 
 fn pump_drain() {

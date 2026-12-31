@@ -301,6 +301,8 @@ fn scriptw_run<Service>(lane: i64, module_key: i64, worker: i64, request: const 
             put_bytes_u32(id, arg[..]);
             id.append(key[..]);
             if expected < 0 { read_only = value.len > 0 && (value[0] == 'r' || value[0] == 'p'); }
+            // Nothing runs next to this driver, so a commit cannot go on alone.
+            if value.len > 0 && value[0] == 'd' { value[0] = 'c'; }
             if value.len > 0 && !(read_only && value[0] == 'c') &&
                 (expected < 0 || id[..] == lease[..]) && memory_step(g_storage,
                 g_rt.str_buf[w.name_off..w.name_off + w.name_len], arg[..], key[..], value[..], expected, reply) {

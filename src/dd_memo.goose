@@ -242,8 +242,8 @@ fn memo_serve(cidx: i64, repeated: bool&) -> bool {
         let start = e.size + e.guest_len;
         let end = start + e.command_len;
         pool_slot_append(g_pending, slot, bytes[start..end]);
-        pool_slot_append(g_pending, fetch_slots + slot, bytes[e.size..start]);
-        pool_slot_append(g_pending, fetch_slots + slot, bytes[end..]);
+        pool_slot_append(g_pending, scratch_slot(slot), bytes[e.size..start]);
+        pool_slot_append(g_pending, scratch_slot(slot), bytes[end..]);
         g_fetch.sequence += 1;
         var job = g_fetch.jobs[slot];
         job.state = FETCH_WAIT;
