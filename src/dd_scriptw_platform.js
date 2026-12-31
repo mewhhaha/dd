@@ -385,9 +385,40 @@
     return type === "json" || (type === "auto" && encoding === "json") ? JSON.parse(text) : text;
   }
 
+  // Every storage call suspends the whole guest. Reads that a worker starts
+  // together, as with Promise.all, therefore share one call once there are
+  // enough of them. Fewer go one by one, through the lane's row cache.
+  const KV_GATHER = 4;
+  let reads = [];
+  function kvFlush() {
+    const all = reads;
+    if (all.length === 0) return;
+    reads = [];
+    const groups = new Map();
+    for (const read of all) {
+      const group = groups.get(read.name);
+      if (group) group.push(read);
+      else groups.set(read.name, [read]);
+    }
+    for (const [name, group] of groups) {
+      let rows = null;
+      if (group.length >= KV_GATHER && group.every(read => !read.key.includes("\n"))) {
+        const raw = bridge(18, name, group.map(read => read.key).join("\n"), "");
+        if (raw) rows = JSON.parse(raw);
+      }
+      for (let i = 0; i < group.length; i++) {
+        const { kv, key, resolve, reject } = group[i];
+        try { resolve(rows && rows[i] !== 1 ? rows[i] : kv.get(key)); } catch (error) { reject(error); }
+      }
+    }
+  }
+  const kvRead = (kv, name, key) => new Promise((resolve, reject) => {
+    if (reads.push({ kv, name, key: `${key}`, resolve, reject }) === 1) Promise.resolve().then(kvFlush);
+  });
+
   G.__dd_kv = (kv, name) => ({
     async get(key, options) {
-      const raw = await kv.get(key);
+      const raw = await kvRead(kv, name, key);
       if (raw === null) return null;
       if (raw[0] !== "\0" && !options) return raw;
       const type = typeof options === "string" ? options : options?.type;
@@ -396,6 +427,7 @@
       return decodeKV(raw.slice(2), enc[raw[1]], type);
     },
     put(key, value) {
+      kvFlush();
       if (typeof value === "string") return kv.put(key, value[0] === "\0" ? "\0t" + value : value);
       if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
         const tag = value instanceof ArrayBuffer ? "\0a" : "\0b";
@@ -403,8 +435,12 @@
       }
       return kv.put(key, "\0j" + JSON.stringify(value));
     },
-    delete: key => kv.delete(key),
+    delete(key) {
+      kvFlush();
+      return kv.delete(key);
+    },
     async list({ prefix = "", limit = 1000, cursor } = {}) {
+      kvFlush();
       const rows = bridge(17, name, JSON.stringify({ prefix, limit, cursor }), "");
       if (!rows) throw new Error("KV list failed");
       return JSON.parse(rows).map(({ key, val_b64, enc }) => {

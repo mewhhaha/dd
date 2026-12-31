@@ -1,6 +1,6 @@
 # Worker HTTP benchmark
 
-[December 30, 2026 comparison with workerd](#scriptw-aot) · Data and commands for the six [README graphs](../../README.md#benchmarks). Other experiments below use the builds and hosts named in each section.
+[December 31, 2026 comparison with workerd](#scriptw-aot) · [Many small sites](#many-small-sites) · Data and commands for the six [README graphs](../../README.md#benchmarks). Other experiments below use the builds and hosts named in each section.
 
 ## ScriptW and Wtime update at `3ecd899`
 
@@ -57,11 +57,11 @@ Choose slowdown limits before collecting data. For the three primary comparisons
 
 ## Scriptw AOT
 
-The [six README graphs](../../README.md#benchmarks) use the [edge results](aot-edge-results.json) and [framework results](aot-framework-results.json) collected on **December 30, 2026**. Each file contains every round and the medians used by the chart generator. The [December 17 results](https://github.com/mewhhaha/dd/tree/f10dd7e1b5b65a8aa1be9791e5284a596d352ad3/benchmarks/worker-http#scriptw-aot) came from another host and different builds. Compare the two servers within this run. Changes across dates cannot be attributed to one dependency.
+The [six README graphs](../../README.md#benchmarks) use the [edge results](aot-edge-results.json) and [framework results](aot-framework-results.json) collected on **December 31, 2026**. Each file contains every round and the medians used by the chart generator. The [December 30 results](https://github.com/mewhhaha/dd/tree/8b9d3d293d0153a2b46352b99497252209c76805/benchmarks/worker-http#scriptw-aot) came from another host. Compare the two servers within one run, not across dates.
 
-- **dd** was the default Linux x86-64 release build at [`8add3d32`](https://github.com/mewhhaha/dd/commit/8add3d32095143a62bc31882b9fec648e4d2be59). It embeds [Scriptw `dfddbfcc`](https://github.com/mewhhaha/scriptw/commit/dfddbfcc58c10e201e445650ca40900f33a8b2b5) and [wtime `47afe324`](https://github.com/mewhhaha/wtime/commit/47afe32494665893ec676c0fc2d19ba48904875c) with the patches in this repository. The build used goosew v2026.6-35, wtime-aot v0.18.59 for bootstrapping and Clang 19.1.7.
+- **dd** was the default Linux x86-64 release build of the sources at [`bc429952`](https://github.com/mewhhaha/dd/commit/bc429952e6b2b9cdc25faef7f6e85107043f334f), with goosew v2026.6-35, wtime-aot v0.18.59 for bootstrapping and Clang 18.1.3. The timed binary took Scriptw from the pull request commit whose sources equal the pinned [`24cb820e`](https://github.com/mewhhaha/scriptw/commit/24cb820e9389d08f86dbcc66017abbc025092959).
 - **workerd** was the [2026-12-27 release](https://www.npmjs.com/package/workerd/v/1.20261227.1) with V8 16.1.169.4. The runner invoked the Linux executable directly to exclude npm launcher overhead and sample the server process.
-- **Host and bundles.** A shared AMD EPYC 9V74 VM ran Debian 13, Linux 6.18.64 and Python 3.12.14. Both servers and the client used CPUs 0–3 with a four-CPU quota. Temporary directories were on the same overlay filesystem. Both engines received the same application bundles and private modules, with the workerd adapters for [storage](workerd-store.js) and [RSC](workerd-context.js). The bundles used Hono 5.0.2, Solid 2.0.5, React Router 8.5.4 and React 19.3.1.
+- **Host and bundles.** A cloud VM with four Intel Xeon CPUs at 2.10 GHz ran Ubuntu 24.04, Linux 6.18.44 and Python 3.13.18. Both servers and the client shared the four CPUs. Both engines received the same application bundles and private modules, with the workerd adapters for [storage](workerd-store.js) and [RSC](workerd-context.js).
 
 ### Reading the graphs
 
@@ -75,25 +75,27 @@ The bars show each server’s median. To see how often the difference held withi
 
 | Workload | Warm latency | Cold start | Memory |
 | --- | ---: | ---: | ---: |
-| URL routing | 17 | 19 | 17 |
-| JSON filter | 18 | 19 | 17 |
-| Hot KV read | 19 | 19 | 19 |
-| Durable counter | 14 | 16 | 20 |
-| Hono cart | 8 | 7 | 20 |
-| Solid 2.0 SSR | 2 | 9 | 20 |
-| React Router | 0 | 11 | 20 |
-| RSC document | 0 | 17 | 20 |
-| RSC Flight payload | 0 | 14 | 20 |
+| URL routing | 11 | 20 | 20 |
+| JSON filter | 16 | 20 | 20 |
+| Hot KV read | 20 | 20 | 20 |
+| Durable counter | 9 | 20 | 20 |
+| Hono cart | 20 | 20 | 20 |
+| Solid 2.0 SSR | 18 | 20 | 20 |
+| React Router | 0 | 20 | 20 |
+| RSC document | 0 | 20 | 20 |
+| RSC Flight payload | 0 | 20 | 20 |
 
-The JSON filter illustrates how much memory use can vary between launches. On dd its median was 18.2 MiB. Three of the 20 samples exceeded 100 MiB, with a high of 130.0 MiB. Across the nine workloads, dd used less memory in 173 of 180 pairs.
+The timed requests include response status, body and media type checks where applicable. After stopping the timer, the runner checked each storefront counter and saved the first response’s session cookie for reuse.
 
-The timed requests include response status, body and media type checks where applicable. After stopping the timer, the runner checked each storefront counter and saved the first response’s session cookie for reuse. A separate check replayed all 71 requests on each engine for every workload. All 355 edge response pairs were byte-identical. All 284 framework pairs matched after accounting for generated session IDs, timer values and Flight chunk boundaries. All nine dd deployments restored a cached worker artifact with zero worker recompilations. The React Router and RSC documents contained the same 376-byte scroll restoration code on both servers. Running it with a saved position restored the expected offset.
+### Requests per second
 
-### Reproduce the December 30 comparison
+The pause before each request in the runner above lets the CPUs go idle, and waking them takes most of a small request’s time. [throughput.py](throughput.py) keeps 16 connections busy with `wrk` instead. Its [results](throughput-results.json) hold three rounds of four seconds after a two second warmup, with the server order alternating.
+
+### Reproduce the comparison
 
 To regenerate the graphs from the checked-in JSON alone, run `python3 benchmarks/worker-http/plot_readme.py` from the repository root.
 
-To repeat the measurements on Linux x86-64, check out [`67fd08c4`](https://github.com/mewhhaha/dd/commit/67fd08c4b245a1956edcd4a6e994b5b04298e50c). It adds the [process-tree memory fix](https://github.com/mewhhaha/dd/pull/126) to the same server sources as `8add3d32`. Install the [native build dependencies](../../README.md#quickstart), `taskset` from util-linux, Node 24.22.3, pnpm 12.8.1 and Bun 1.5.0. Start at the repository root and choose four available CPUs for `CPUS`. The final two commands replace the recorded results and graphs with your own.
+To repeat the measurements on Linux x86-64, install the [native build dependencies](../../README.md#quickstart), `taskset` from util-linux, `wrk`, Node 24.22.3, pnpm 12.8.1 and Bun 1.5.0. Start at the repository root and choose four available CPUs for `CPUS`. The final two commands replace the recorded results and graphs with your own.
 
 ```sh
 set -eu
@@ -120,13 +122,46 @@ taskset -c "$CPUS" python3 -B benchmarks/worker-http/edge.py --workerd "$WORKERD
   --rounds 20 --requests 60 --hono-worker out/bench/store.js > out/bench/aot-edge-results.json
 taskset -c "$CPUS" python3 -B benchmarks/worker-http/edge.py --workerd "$WORKERD" \
   --rounds 20 --requests 60 --frameworks > out/bench/aot-framework-results.json
+taskset -c "$CPUS" python3 -B benchmarks/worker-http/throughput.py --workerd "$WORKERD" \
+  --hono-worker out/bench/store.js > benchmarks/worker-http/throughput-results.json
+taskset -c "$CPUS" python3 -B benchmarks/worker-http/apps.py --workerd "$WORKERD" > benchmarks/worker-http/apps-results.json
 cp out/bench/aot-edge-results.json out/bench/aot-framework-results.json benchmarks/worker-http/
 python3 benchmarks/worker-http/plot_readme.py
 ```
 
+### Many small sites
+
+[apps.py](apps.py) runs 32 tenants on one server: 24 [shops](apps/shop.js) and 8 [social sites](apps/social.js). Each has its own source and its own stored data. A fixed random sequence of 20,000 requests picks popular tenants more often (Zipf) and mixes twelve operations. The answers are checked, and at the end one order must raise the order count by one and the items sold by three.
+
+Each server keeps eight tenants loaded. dd uses its default idle slots. On workerd a [host worker](apps/workerd-host.js) loads tenants with Worker Loader, stores their data in Durable Object facets and stops the least recently used one. About every second request on one connection starts a worker on both. With 16 connections, dd started one for 89 of 100 requests and workerd for 46.
+
+The [results](apps-results.json) are medians of three rounds. Things to know when reading them:
+
+- The host worker and the facets add about 0.4 ms to every request on workerd. Workers named in its configuration file don’t pay this, but they can’t be stopped and started.
+- The host worker allocates an unused buffer every 16 starts. Otherwise V8 never collects the stopped workers and workerd runs out of memory within seconds.
+- dd used 134 MiB at the end and workerd 368 MiB. The workerd number depends on when V8 collects: with a collection forced every 16 starts it was 148 MiB.
+- dd syncs every commit to disk before the worker continues. During a publish, which writes one post, one counter and eight timelines, workerd synced once.
+
+Median time of each operation on a tenant that stays loaded, in ms:
+
+| Operation | dd | workerd |
+| --- | ---: | ---: |
+| Home | 0.38 | 0.58 |
+| Product | 0.23 | 0.58 |
+| Search | 0.41 | 0.61 |
+| View cart | 0.14 | 0.48 |
+| Add to cart | 0.59 | 0.86 |
+| Checkout | 1.43 | 1.04 |
+| Feed | 0.80 | 0.62 |
+| Profile | 0.41 | 0.57 |
+| Read post | 0.26 | 0.50 |
+| Like | 0.56 | 0.91 |
+| Comment | 0.47 | 0.90 |
+| Publish | 4.97 | 1.10 |
+
 ### Where cold start time goes
 
-The [README comparison](../../README.md#benchmarks) times a process restart through the first complete response. That includes two distinct costs. First dd loads and validates the deployed worker before opening the public port. Then the first request gets its own worker instance and may have to create storage. The cart and product pages also [populate a catalog](../../examples/vite-react-router/app/storefront.ts) on first use.
+The [README comparison](../../README.md#benchmarks) times a process restart through the first complete response. That includes two distinct costs. First dd loads and validates the deployed worker before opening the public port. Then the first request gets its own worker instance and may have to create storage. Since December 31, dd prepares empty storage files in the background, which removed most of the difference described below. The cart and product pages also [populate a catalog](../../examples/vite-react-router/app/storefront.ts) on first use.
 
 An earlier experiment on a shared Ryzen 7 7800X3D separated those costs for the [edge workers](restart-edge-results.json) and [framework workers](restart-framework-results.json) at [`f9244f0`](https://github.com/mewhhaha/dd/commit/f9244f0cea4ffbefbd780d5bfe2c92ac7ebe1e91). Each round deployed once, started a process for one checked response (**First**), then restarted it with the same storage and session for a second checked response (**Reopen**). Both processes started cold. All 54 measured dd launches restored one compiled artifact and recorded zero compilations. The KV and counter workers already had seed data before both starts.
 

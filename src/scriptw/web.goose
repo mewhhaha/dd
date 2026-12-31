@@ -511,6 +511,12 @@ fn emit_web_bytes(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
             w_local_get(b, 8); w_local_set(b, 9);
             w_block(b, WT_VOID); w_loop(b, WT_VOID);
                 w_local_get(b, 9); w_i32_eqz(b); w_br_if(b, 1);
+                // Pass complete ASCII words without a call per byte.
+                w_local_get(b, 9); w_i32_const(b, 8); w_i32_ge_u(b);
+                w_if(b, WT_VOID);
+                    w_local_get(b, 7); w_i64_load(b, 0); w_i64_const(b, -9187201950435737472); w_i64_and(b); w_i64_eqz(b);
+                    w_if(b, WT_VOID); big_step(b, 7, 8); big_step(b, 9, -8); w_br(b, 2); w_end(b);
+                w_end(b);
                 w_local_get(b, 7); w_local_get(b, 9); w_call(b, step); w_local_tee(b, 10);
                 w_i32_const(b, 0); w_i32_lt_s(b);
                 w_if(b, WT_VOID); w_i64_const(b, JS_NULL); w_return(b); w_end(b);
@@ -565,7 +571,7 @@ fn emit_web_methods(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm
     // scheduler's internal messages and the storage ABI out of its range.
     w_bi_case(b, WEB_HOST);
         w_bi_arg(b, 0); w_call(b, rt.fn_to_num); w_i32_trunc_sat_f64_u(b); w_local_set(b, 7);
-        w_local_get(b, 7); w_i32_const(b, 9); w_i32_sub(b); w_i32_const(b, 8); w_i32_gt_u(b);
+        w_local_get(b, 7); w_i32_const(b, 9); w_i32_sub(b); w_i32_const(b, 9); w_i32_gt_u(b);
         w_if(b, WT_VOID); w_unreachable(b); w_end(b);
         for i in 3 {
             w_bi_arg(b, i+1); w_call(b, rt.fn_to_str); w_local_set(b, 12+i);

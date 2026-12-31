@@ -1,0 +1,332 @@
+{
+  "connections": 16,
+  "seconds": 4,
+  "medians": {
+    "dd scriptw /products/42": {
+      "requests_per_s": 109652.2,
+      "cpu_us": 26.0
+    },
+    "workerd scriptw /products/42": {
+      "requests_per_s": 28791.8,
+      "cpu_us": 35.2
+    },
+    "dd scriptw /json": {
+      "requests_per_s": 100896.0,
+      "cpu_us": 26.1
+    },
+    "workerd scriptw /json": {
+      "requests_per_s": 25382.5,
+      "cpu_us": 40.1
+    },
+    "dd scriptw /read": {
+      "requests_per_s": 94499.1,
+      "cpu_us": 29.1
+    },
+    "workerd scriptw /read": {
+      "requests_per_s": 6323.8,
+      "cpu_us": 161.4
+    },
+    "dd scriptw /increment": {
+      "requests_per_s": 15595.8,
+      "cpu_us": 131.1
+    },
+    "workerd scriptw /increment": {
+      "requests_per_s": 3085.2,
+      "cpu_us": 267.4
+    },
+    "dd scriptw /api/cart": {
+      "requests_per_s": 4081.6,
+      "cpu_us": 494.2
+    },
+    "workerd scriptw /api/cart": {
+      "requests_per_s": 1700.8,
+      "cpu_us": 521.2
+    },
+    "dd solid /projects/runtime": {
+      "requests_per_s": 2619.2,
+      "cpu_us": 576.9
+    },
+    "workerd solid /projects/runtime": {
+      "requests_per_s": 1668.9,
+      "cpu_us": 550.2
+    },
+    "dd react-router /projects/runtime": {
+      "requests_per_s": 380.0,
+      "cpu_us": 5111.2
+    },
+    "workerd react-router /projects/runtime": {
+      "requests_per_s": 588.3,
+      "cpu_us": 1741.8
+    },
+    "dd react-router-rsc /projects/runtime": {
+      "requests_per_s": 170.1,
+      "cpu_us": 11483.5
+    },
+    "workerd react-router-rsc /projects/runtime": {
+      "requests_per_s": 269.3,
+      "cpu_us": 4086.6
+    },
+    "dd react-router-rsc /projects/runtime.rsc": {
+      "requests_per_s": 614.8,
+      "cpu_us": 3142.3
+    },
+    "workerd react-router-rsc /projects/runtime.rsc": {
+      "requests_per_s": 735.6,
+      "cpu_us": 1380.7
+    }
+  },
+  "rounds": {
+    "dd scriptw /products/42": [
+      {
+        "requests_per_s": 106613.52,
+        "cpu_us": 26.59424509680563
+      },
+      {
+        "requests_per_s": 109774.27,
+        "cpu_us": 25.986945085849612
+      },
+      {
+        "requests_per_s": 109652.21,
+        "cpu_us": 26.021528384901128
+      }
+    ],
+    "workerd scriptw /products/42": [
+      {
+        "requests_per_s": 28791.85,
+        "cpu_us": 35.222663344590195
+      },
+      {
+        "requests_per_s": 28791.65,
+        "cpu_us": 35.21784116107502
+      },
+      {
+        "requests_per_s": 29594.32,
+        "cpu_us": 34.243145243141456
+      }
+    ],
+    "dd scriptw /json": [
+      {
+        "requests_per_s": 100895.98,
+        "cpu_us": 26.146085517138857
+      },
+      {
+        "requests_per_s": 100658.92,
+        "cpu_us": 26.29002822298267
+      },
+      {
+        "requests_per_s": 105856.8,
+        "cpu_us": 25.0702839266953
+      }
+    ],
+    "workerd scriptw /json": [
+      {
+        "requests_per_s": 21819.53,
+        "cpu_us": 46.575032060095914
+      },
+      {
+        "requests_per_s": 25382.53,
+        "cpu_us": 40.13864306373656
+      },
+      {
+        "requests_per_s": 25432.46,
+        "cpu_us": 40.04821847327194
+      }
+    ],
+    "dd scriptw /read": [
+      {
+        "requests_per_s": 89883.92,
+        "cpu_us": 30.778107923592245
+      },
+      {
+        "requests_per_s": 94499.12,
+        "cpu_us": 29.13800247251329
+      },
+      {
+        "requests_per_s": 96121.49,
+        "cpu_us": 28.5837898175802
+      }
+    ],
+    "workerd scriptw /read": [
+      {
+        "requests_per_s": 6551.21,
+        "cpu_us": 156.5434656572976
+      },
+      {
+        "requests_per_s": 6323.77,
+        "cpu_us": 161.35194930056113
+      },
+      {
+        "requests_per_s": 6214.45,
+        "cpu_us": 164.644726307748
+      }
+    ],
+    "dd scriptw /increment": [
+      {
+        "requests_per_s": 16459.31,
+        "cpu_us": 124.77824950726871
+      },
+      {
+        "requests_per_s": 14426.5,
+        "cpu_us": 137.47358452097174
+      },
+      {
+        "requests_per_s": 15595.79,
+        "cpu_us": 131.08187953004537
+      }
+    ],
+    "workerd scriptw /increment": [
+      {
+        "requests_per_s": 3399.66,
+        "cpu_us": 252.2894112547752
+      },
+      {
+        "requests_per_s": 2749.37,
+        "cpu_us": 287.7322528599964
+      },
+      {
+        "requests_per_s": 3085.22,
+        "cpu_us": 267.42852634560904
+      }
+    ],
+    "dd scriptw /api/cart": [
+      {
+        "requests_per_s": 4113.86,
+        "cpu_us": 485.83000297709464
+      },
+      {
+        "requests_per_s": 4081.55,
+        "cpu_us": 494.17156644213105
+      },
+      {
+        "requests_per_s": 4058.99,
+        "cpu_us": 498.8144792981191
+      }
+    ],
+    "workerd scriptw /api/cart": [
+      {
+        "requests_per_s": 1747.49,
+        "cpu_us": 511.0762265494137
+      },
+      {
+        "requests_per_s": 1536.1,
+        "cpu_us": 559.6425355457948
+      },
+      {
+        "requests_per_s": 1700.78,
+        "cpu_us": 521.224566676226
+      }
+    ],
+    "dd solid /projects/runtime": [
+      {
+        "requests_per_s": 2619.2,
+        "cpu_us": 575.4780241274079
+      },
+      {
+        "requests_per_s": 3015.81,
+        "cpu_us": 604.530834258722
+      },
+      {
+        "requests_per_s": 2615.03,
+        "cpu_us": 576.8787358562691
+      }
+    ],
+    "workerd solid /projects/runtime": [
+      {
+        "requests_per_s": 1668.89,
+        "cpu_us": 545.2911927512356
+      },
+      {
+        "requests_per_s": 1599.43,
+        "cpu_us": 552.2128871875
+      },
+      {
+        "requests_per_s": 1677.98,
+        "cpu_us": 550.2030202561812
+      }
+    ],
+    "dd react-router /projects/runtime": [
+      {
+        "requests_per_s": 400.69,
+        "cpu_us": 4832.609908977556
+      },
+      {
+        "requests_per_s": 380.0,
+        "cpu_us": 5111.160758212877
+      },
+      {
+        "requests_per_s": 376.08,
+        "cpu_us": 5153.48504246848
+      }
+    ],
+    "workerd react-router /projects/runtime": [
+      {
+        "requests_per_s": 578.81,
+        "cpu_us": 1783.3817605694564
+      },
+      {
+        "requests_per_s": 612.24,
+        "cpu_us": 1741.7799269387756
+      },
+      {
+        "requests_per_s": 588.31,
+        "cpu_us": 1725.4074677419355
+      }
+    ],
+    "dd react-router-rsc /projects/runtime": [
+      {
+        "requests_per_s": 170.07,
+        "cpu_us": 11483.547653450807
+      },
+      {
+        "requests_per_s": 169.56,
+        "cpu_us": 11536.162316642121
+      },
+      {
+        "requests_per_s": 173.89,
+        "cpu_us": 11181.927511494254
+      }
+    ],
+    "workerd react-router-rsc /projects/runtime": [
+      {
+        "requests_per_s": 261.83,
+        "cpu_us": 4164.997119274809
+      },
+      {
+        "requests_per_s": 269.26,
+        "cpu_us": 4086.6090936920223
+      },
+      {
+        "requests_per_s": 288.56,
+        "cpu_us": 3800.261395670995
+      }
+    ],
+    "dd react-router-rsc /projects/runtime.rsc": [
+      {
+        "requests_per_s": 573.69,
+        "cpu_us": 3365.1890200348435
+      },
+      {
+        "requests_per_s": 614.78,
+        "cpu_us": 3142.3373619008935
+      },
+      {
+        "requests_per_s": 624.65,
+        "cpu_us": 3093.1535404
+      }
+    ],
+    "workerd react-router-rsc /projects/runtime.rsc": [
+      {
+        "requests_per_s": 744.17,
+        "cpu_us": 1380.7411768456375
+      },
+      {
+        "requests_per_s": 719.76,
+        "cpu_us": 1396.3670756944443
+      },
+      {
+        "requests_per_s": 735.65,
+        "cpu_us": 1351.4726687033265
+      }
+    ]
+  }
+}

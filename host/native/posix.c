@@ -5,6 +5,14 @@
 #include <sched.h>
 #endif
 
+int64_t posix_cpus(void) {
+#ifdef __linux__
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof allowed, &allowed) == 0) return CPU_COUNT(&allowed);
+#endif
+    return 1;
+}
+
 // Respect the CPUs available to the process, including container cpusets.
 int64_t posix_pin_cpu(int64_t index) {
 #ifdef __linux__
@@ -27,11 +35,27 @@ int64_t posix_pin_cpu(int64_t index) {
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+uint8_t posix_rename_new(Bytes from, Bytes to) {
+    char old[PATH_MAX], name[PATH_MAX];
+    if (from.len >= sizeof old || to.len >= sizeof name ||
+        memchr(from.ptr, 0, from.len) || memchr(to.ptr, 0, to.len)) return 0;
+    memcpy(old, from.ptr, from.len);
+    old[from.len] = 0;
+    memcpy(name, to.ptr, to.len);
+    name[to.len] = 0;
+#ifdef __linux__
+    if (!renameat2(AT_FDCWD, old, AT_FDCWD, name, RENAME_NOREPLACE)) return 1;
+    if (errno != EINVAL && errno != ENOSYS) return 0;
+#endif
+    return !link(old, name) && !unlink(old);
+}
 
 // Compare resolved paths so a config-relative file may use ./ and ../
 // within the project, even when the project directory is a symlink.
@@ -181,7 +205,7 @@ int64_t dd_completion_fd(void) {
         if (pipe(events) || configure(events[0]) < 0 || configure(events[1]) < 0) abort();
     }
     char data[256];
-    while (read(events[0], data, sizeof data) > 0) {}
+    while (read(events[0], data, sizeof data) == sizeof data) {}
     return events[0];
 }
 

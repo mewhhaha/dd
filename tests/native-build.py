@@ -136,7 +136,8 @@ def main():
         for line in deps.splitlines():
             if "NEEDED" in line or platform.system() == "Darwin":
                 print(line)
-        assert "libcurl" in deps and "libsqlite3" not in deps and "libcrypto" not in deps
+        # The first transfer loads libcurl, so commands that make none start faster.
+        assert "libcurl" not in deps and "libsqlite3" not in deps and "libcrypto" not in deps
 
 
 if __name__ == "__main__":

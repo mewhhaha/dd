@@ -138,3 +138,6 @@ fn idle_checkpoints(channel: i64) {
         if ddsql::owner(entry.db) < 0 { cached_shards[i] = CachedShard {}; }
     }
 }
+
+// The SQL owner keeps its own handles. Nothing here can read through one.
+fn reader_handle(id: i64) -> i64 { return -1; }

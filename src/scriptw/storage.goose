@@ -11,6 +11,7 @@ struct StorageToken {
     observer: i64 = -1,
     version: i64 = -1,  // SQLite data_version sampled before the lookup
     expected: i64 = -1, // entity revision for read-only Memory snapshots
+    missing: bool = false, // The KV key had no value at this version.
 }
 
 struct StorageRow {
@@ -54,16 +55,18 @@ fn read_local_row(row: const StorageRow&, query: const u8[:], binding_len: i64,
     return true;
 }
 
-// Keep a small working set under the original 16 KiB KV budget.
+// Keep a small working set, including keys that were found to be absent.
 // One slot alone misses on every alternating read. Clear the arena as a
 // unit when full, so invalidating a deployment never retains an old index.
+const KV_ROWS: i64 = 32;
+const KV_ROW_BYTES: i64 = 32768;
 struct KvEntry {
     token: StorageToken = StorageToken {},
     start: i64 = 0, split: i64 = 0, end: i64 = 0,
     binding_len: i64 = 0,
 }
 struct KvRows {
-    entries: KvEntry[8] = [KvEntry {}; 8],
+    entries: KvEntry[32] = [KvEntry {}; 32],
     count: i64 = 0,
     bytes: u8[>..] = [],
 }
@@ -72,7 +75,7 @@ fn remember_kv(rows: KvRows&, token: StorageToken, query: const u8[:],
     binding_len: i64, value: const u8[:]) {
     let size = query.len + value.len;
     if (token.observer < 0 && token.cache_id == 0) || size > 16384 { return; }
-    if rows.count == 8 || rows.bytes.len + size > 16384 {
+    if rows.count == KV_ROWS || rows.bytes.len + size > KV_ROW_BYTES {
         rows.count = 0;
         rows.bytes.clear();
     }
@@ -92,11 +95,12 @@ fn find_kv(rows: const KvRows&, query: const u8[:], binding_len: i64) -> i64 {
     return -1;
 }
 
-fn read_local_kv(rows: const KvRows&, query: const u8[:], binding_len: i64, reply: u8[>..]&) -> bool {
+fn read_local_kv(rows: const KvRows&, query: const u8[:], binding_len: i64, reply: u8[>..]&, missing: bool&) -> bool {
     let index = find_kv(rows,query,binding_len);
     if index < 0 { return false; }
     let row = rows.entries[index];
     if row.token.observer < 0 || sql_version(row.token.observer) != row.token.version { return false; }
+    missing = row.token.missing;
     reply.append(rows.bytes[row.split..row.end]);
     return true;
 }

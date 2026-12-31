@@ -14,8 +14,12 @@ import dd_common;
 import dd_crypto;
 import sqlite.host;
 import runtime.notify;
+import platform.process;
 
 const STATE_SHARDS: i64 = 32;
+// SQLite runs in this process, so the event loop may read an idle shard
+// itself and prepare new shard files ahead of use.
+const LOCAL_STORAGE: bool = true;
 
 // --- Parameterized SQL encoding ---
 root struct SqlParams {
@@ -277,11 +281,77 @@ fn shard_file(st: const DdStorage&, idx: i64, path: u8[>..]&) {
     }
 }
 
+fn spare_file(shard: const u8[:], path: u8[>..]&) {
+    path.append(shard);
+    path.append(".new");
+}
+
+// Creating a shard costs several disk syncs, and a first request can need
+// many shards. Lay out one empty shard and copy it for every shard that a
+// new data directory still lacks. The first use of a shard renames its copy.
+struct ShardSpares { dir: u8[>..] }
+
+thread_fn prepare_shards() {
+    let job = qget<ShardSpares>();
+    var st = DdStorage {};
+    st.data_dir.append(job.dir);
+    var missing: i64[>..] = [];
+    var path: u8[>..] = [];
+    var spare: u8[>..] = [];
+    for i in STATE_SHARDS {
+        path.clear();
+        spare.clear();
+        shard_file(st, i, path);
+        spare_file(path[..], spare);
+        if !file_exists(path[..]) && !file_exists(spare[..]) { missing.push(i); }
+    }
+    if missing.len == 0 { return; }
+    var layout: u8[>..] = [];
+    layout.append(job.dir);
+    if job.dir.len > 0 { layout.push('/'); }
+    layout.append("state/layout.tmp");
+    let _ = delete_file(layout[..]);
+    for suffix in ["-wal", "-shm", "-journal"] { let _ = delete_file("{layout[..]}{suffix}"); }
+    let db = dd_db_open(layout[..]);
+    if db < 0 { return; }
+    // Closing the only connection moves the log into the file.
+    let ready = init_state_shard_schema(db);
+    dd_db_close(db);
+    var image: u8[>..] = [];
+    if ready && !file_exists("{layout[..]}-wal") && read_file(layout[..], image) && image.len > 0 {
+        for i in missing {
+            path.clear();
+            spare.clear();
+            shard_file(st, i, path);
+            spare_file(path[..], spare);
+            if !write_file_atomic(spare[..], image[..]) { break; }
+        }
+    }
+    let _ = delete_file(layout[..]);
+}
+
+var spare_thread: i64 = -1;
+
+fn start_shard_spares(st: const DdStorage&) {
+    if !LOCAL_STORAGE || st.memory_mode || spare_thread >= 0 { return; }
+    var job = ShardSpares { dir: [] };
+    job.dir.append(st.data_dir[..]);
+    spare_thread = thread_spawn(prepare_shards);
+    assert(qput(job));
+}
+
 fn ensure_state_shard(st: DdStorage&, idx: i64) -> i64 {
     if idx < 0 || idx >= STATE_SHARDS { return -1; }
     if st.shard_dbs[idx] >= 0 { return st.shard_dbs[idx]; }
     var path: u8[>..] = [];
     shard_file(st,idx,path);
+    if LOCAL_STORAGE && !st.memory_mode {
+        // Never replaces a shard. The first commit syncs the directory when
+        // it creates the log, so the new name is durable before any reply.
+        var spare: u8[>..] = [];
+        spare_file(path[..], spare);
+        let _ = process::rename_new(spare[..], path[..]);
+    }
     let db = dd_db_open(path[..]);
     if db < 0 { return -1; }
     if !init_state_shard_schema(db) {
@@ -838,6 +908,59 @@ fn state_kv_list_json(st: DdStorage&, worker: const u8[:], binding: const u8[:],
         append_kv_value_fields(out, val[..], enc[..]);
         out.push('}');
         count += 1;
+    }
+    out.push(']');
+    return true;
+}
+
+// Ordinary text stays on the direct byte path. Only non-text values and
+// strings beginning with NUL need a type prefix on the guest interface.
+fn kv_reply(val: const u8[:], enc: const u8[:], out: u8[>..]&) {
+    if enc == "bytes" || enc == "arrayBuffer" {
+        out.push(0); out.push(if enc == "bytes" { 'b' } else { 'a' });
+        base64::encode(out, val);
+        return;
+    }
+    if enc == "json" { out.push(0); out.push('j'); }
+    else if val.len > 0 && val[0] == 0 { out.push(0); out.push('t'); }
+    out.append(val);
+}
+
+// Several point reads of one binding, with the keys separated by line feeds.
+// The reply is a JSON array: the wire value, null for an absent key, or 1
+// for a key the caller must read by itself. Shards with a batch in progress
+// are read through their read-only handles.
+fn state_kv_get_many(st: DdStorage&, busy: const bool[:], worker: const u8[:], binding: const u8[:], keys: const u8[:], out: u8[>..]&) -> bool {
+    var p = SqlParams {};
+    var res = SqlResult {};
+    var wire: u8[>..] = [];
+    out.push('[');
+    var pos: i64 = 0;
+    while pos <= keys.len {
+        let start = pos;
+        while pos < keys.len && keys[pos] != '\n' { pos += 1; }
+        let key = keys[start..pos];
+        pos += 1;
+        if start > 0 { out.push(','); }
+        let shard = state_shard_index(worker, binding, key);
+        var db = ensure_state_shard(st, shard);
+        var reader: i64 = -1;
+        if db >= 0 && busy[shard] {
+            if !st.memory_mode { reader = borrow_reader(st, shard); }
+            db = if reader >= 0 { reader_handle(reader) } else { -1 };
+        }
+        kv_params(p, worker, binding, key);
+        let ok = db >= 0 && sql_query(db, "SELECT value, encoding FROM worker_kv WHERE worker = ? AND binding = ? AND key = ? AND deleted = 0", p, res) &&
+            res.col_count == 2;
+        if reader >= 0 { release_reader(reader); }
+        if ok && res.row_count == 0 { out.append("null"); continue; }
+        if ok && res.row_count == 1 {
+            wire.clear();
+            kv_reply(sql_cell_bytes(res, 0, 0), sql_cell_bytes(res, 0, 1), wire);
+            json::format_string(out, wire[..]);
+            continue;
+        }
+        out.push('1');
     }
     out.push(']');
     return true;
@@ -1492,6 +1615,28 @@ fn apply_memory_group(job: const SqlJob&, result: MemoryResult&, rows: u8[>..]&)
     return true;
 }
 
+// Borrow this shard exclusively for one operation. Only the event loop
+// publishes its new floor after the commit.
+fn run_memory(job: const SqlJob&, memory: MemoryResult&, rows: u8[>..]&) -> bool {
+    var st = DdStorage { verify_point: true, .. };
+    st.shard_dbs[job.token] = job.db;
+    st.shard_versions[job.token] = job.floor;
+    memory.expected = job.expected;
+    let data = job.batch[job.name_len..];
+    let ok = memory_step(st, job.batch[..job.name_len], data[..job.binding_len],
+        data[job.binding_len..job.key_end], data[job.key_end..], memory.expected, rows);
+    memory.floor = st.shard_versions[job.token];
+    memory.committed = st.committed_commands;
+    memory.revisions[0] = st.verified_revision;
+    return ok;
+}
+
+// Lists read any number of rows, so they keep a SQL thread.
+fn memory_lookup(request: const u8[:]) -> bool {
+    return request.len > 0 && (request[0] == 'p' || request[0] == 'u' || request[0] == 'g' ||
+        request[0] == 'v' || request[0] == 'r' || request[0] == 'b');
+}
+
 // A shard remains busy until its completion is consumed by the event loop.
 // All operations in a write job are acknowledged together after COMMIT.
 thread_fn sql_worker() {
@@ -1506,18 +1651,7 @@ thread_fn sql_worker() {
         var ok = false;
         var memory = MemoryResult {};
         if job.memory {
-            // Borrow this shard exclusively for one operation. Only the
-            // event loop publishes its new floor after the commit.
-            var st = DdStorage { verify_point: true, .. };
-            st.shard_dbs[job.token] = job.db;
-            st.shard_versions[job.token] = job.floor;
-            memory.expected = job.expected;
-            let data = job.batch[job.name_len..];
-            ok = memory_step(st, job.batch[..job.name_len], data[..job.binding_len],
-                data[job.binding_len..job.key_end], data[job.key_end..], memory.expected, rows);
-            memory.floor = st.shard_versions[job.token];
-            memory.committed = st.committed_commands;
-            memory.revisions[0] = st.verified_revision;
+            ok = run_memory(job, memory, rows);
         } else if !job.write || dd_db_exec(job.db, "BEGIN IMMEDIATE", "") >= 0 {
             if job.group_count > 1 { ok = apply_memory_group(job,memory,rows); }
             else { ok = db_batch(job.db, job.write, job.batch[..], rows); }
@@ -1582,6 +1716,8 @@ fn borrow_reader(st: const DdStorage&, shard: i64) -> i64 {
     return -1;
 }
 
+fn reader_handle(id: i64) -> i64 { return reader_dbs[id]; }
+
 fn release_reader(id: i64) {
     reader_busy[id] = false;
     reader_count -= 1;
@@ -1624,6 +1760,7 @@ fn dd_db_poll(out: u8[>..]&, memory: MemoryResult&) -> i64 {
 }
 
 fn db_drain_workers() {
+    if spare_thread >= 0 { thread_wait(spare_thread); spare_thread = -1; }
     for _ in db_threads { assert(qput(SqlJob { db: 0, token: 0, write: false, batch: [], .. })); }
     for tid in db_threads { thread_wait(tid); }
     db_threads.clear();

@@ -77,7 +77,7 @@
 +                let g = cg_const_lit(wm, rt, op.a);
                  w_local_tee(b, T0);
                  w_global_get(b, rt.g_intrinsic_dirty); w_i32_eqz(b);
-@@ -9040,12 +9043,77 @@
+@@ -9049,12 +9052,77 @@
  
  fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool, can_block: bool, embedded: bool, chunk_dir: const u8[:]) {
 +    var base = if m.source_start > 0 { PROGRAM_DATA } else { 0 };
@@ -156,21 +156,21 @@
 +    rt.other_end = program_base;
      rt.empty_constructors = ir.empty_constructors;
  
-@@ -9121,4 +9189,6 @@
+@@ -9130,4 +9198,6 @@
      }
  
 +    rt.g_dd_context = wm_add_global_i64(wm, true, JS_UNDEF);
 +    dd_imports(wm, rt);
      // 3. Register JS exception tag.
      rt.tag_js_exn = wm_add_tag(wm, rt.ty_exn_tag);
-@@ -9189,5 +9259,5 @@
+@@ -9198,5 +9268,5 @@
      rt.g_intrinsic_dirty = wm_add_global_i32(wm, true, 1);
      if ir.has_silent_try { rt.g_catch_silent = wm_add_global_i32(wm, true, 0); }
 -    if ir.has_sb { rt.g_sb_busy = wm_add_global_i32(wm, true, 0); }
 +    if program_base > 0 || ir.has_sb { rt.g_sb_busy = wm_add_global_i32(wm, true, 0); }
      rt.g_realm_inited = wm_add_global_i32(wm, true, 0);
      rt.g_gc_requested = wm_add_global_i32(wm, true, 0);
-@@ -9326,5 +9396,6 @@
+@@ -9336,5 +9406,6 @@
      rt.g_try_exn = wm_add_global_i64(wm, true, JS_UNDEF);
      for _ in ir.const_lit_count {
 -        rt.const_lit_globals.push(wm_add_global_i64(wm, true, 0));
@@ -178,7 +178,7 @@
 +        rt.const_lit_globals.push(if program_base > 0 { -1 } else { wm_add_global_i64(wm, true, 0) });
      }
      rt.can_block = can_block;
-@@ -9458,6 +9529,5 @@
+@@ -9468,6 +9539,5 @@
          rt.shape_state = rt_align8(rt.data_end);
          rt.shape_arena = rt.shape_state + SHAPE_STATE_BYTES;
 -        rt.shape_roots = rt.shape_arena + SHAPE_ARENA_BYTES + 8;
@@ -186,21 +186,21 @@
 +        rt.data_end = rt.shape_arena + SHAPE_ARENA_BYTES;
          rt.fn_new_shaped = wm_reserve_func(wm, ty_i32_i32_i64);
          rt.fn_shape_append = wm_reserve_func(wm, wm_add_type(wm, p_i32_i64_i64_i32[..3], p_i32[..]));
-@@ -9472,5 +9542,5 @@
+@@ -9482,5 +9552,5 @@
      rt.fn_prop_bucket = wm_reserve_func(wm, rt.ty_i32_i64_i32);
      rt.fn_prop_find_own = wm_reserve_func(wm, rt.ty_i32_i64_i32);
 -    if (ir.needs & NEED_PRIVATE_DEF) != 0 { rt.fn_define_private = wm_reserve_func(wm, rt.ty_i64_i64_i64_i32_i64); }
 +    if program_base > 0 || (ir.needs & NEED_PRIVATE_DEF) != 0 { rt.fn_define_private = wm_reserve_func(wm, rt.ty_i64_i64_i64_i32_i64); }
      rt.fn_prop_append = wm_reserve_func(wm, rt.ty_i32_i64_i64_i32_i64);
      rt.fn_prop_def_raw = wm_reserve_func(wm, rt.ty_i32_i64_i64_i32_i64);
-@@ -9570,5 +9640,5 @@
+@@ -9580,5 +9650,5 @@
          rt.data_end = rt.null_proto_obj + 32;
      }
 -    if ir.has_sb {
 +    if program_base > 0 || ir.has_sb {
          rt.str_scratch = rt_align8(rt.data_end);
          rt.data_end = rt.str_scratch + STR_SCRATCH_BYTES;
-@@ -9763,4 +9833,11 @@
+@@ -9775,4 +9845,11 @@
      widths.resize(CAPTURE_LIMIT + 1, 0);
      var calls: i64[5] = [0, 0, 0, 0, 0];
 +    var order: i64[>..] = [];
@@ -212,7 +212,7 @@
 +    var shared_widths: i64[>..] = [];
      for op in ir.ops {
          if rt.g_script_scope < 0 && op.code == IR_GLOBAL_GET {
-@@ -9847,27 +9924,25 @@
+@@ -9859,27 +9936,25 @@
          }
      }
 +    if split {
@@ -255,7 +255,7 @@
 +    cg_global_readers(wm, rt, m, ty_void_i64, split);
      if rt.fn_checked_push >= 0 || rt.fn_batch_append >= 0 {
          rt.g_push_offset = wm_add_global_i32(wm, true, 0);
-@@ -9877,28 +9952,59 @@
+@@ -9889,28 +9964,59 @@
      for argc in 5 {
          var adapter: i64 = -1;
 -        if calls[argc] >= 3 || (argc <= 2 && calls[argc] >= 1) || (argc == 1 && (ir.projections.len > 0 || rt.fn_encode_buffer >= 0)) { adapter = cg_call_adapter(wm, rt, m, argc, 0); }
@@ -288,19 +288,18 @@
 +        for fid in order[..prelude] { cg_reserve_js(wm, rt, ir, fid, direct[fid], ty_fast[..]); }
 +        if ir.empty_constructors > 0 {
 +            for i in 4 { cg_reserve_js(wm, rt, ir, ir.empty_constructors + i, false, ty_fast[..]); }
-         }
++        }
 +        // Function.toString needs the full source table and its storage mode
 +        // when we emit the runtime. Only defer the program's Wasm indices.
 +        for fid in order[prelude..] {
 +            if rt.js_table_slots[fid] < 0 { rt.js_table_slots[fid] = wm_add_table_func(wm, -1); }
-+        }
+         }
 +    } else {
 +        for fid in ir.funcs.len { cg_reserve_js(wm, rt, ir, fid, direct[fid], ty_fast[..]); }
      }
 -    if rt.fn_new_shaped >= 0 { cg_shape_roots(wm, rt, ir); }
  
      var chunk_sources: WasmDataSeg[>..] = [];
--    cg_function_sources(wm, rt, m, ir, chunk_sources);
 +    cg_swap_data(rt);
 +    if rt.fn_new_shaped >= 0 {
 +        // One root per table slot, counted from the top level's.
@@ -328,11 +327,11 @@
 +        if program_base > 0 { rt.ic_bytes = (rt.ic_bytes + 32767) & (-32768); }
 +        rt.data_end = rt.ic_base + rt.ic_bytes;
 +    }
-+    cg_function_sources(wm, rt, m, ir, chunk_sources);
+     cg_function_sources(wm, rt, m, ir, chunk_sources);
 +    cg_swap_data(rt);
  
      // Generic entries can share frame bookkeeping. Keep the prologue
-@@ -9926,5 +10032,11 @@
+@@ -9938,5 +10044,11 @@
      emit_rt_to_num(wm, rt, m);
      // Materialize program string atoms before emitting the pre-seeded short string pool.
 -    for atom in ir.str_atoms { let _ = rt_static_str_atom(wm, rt, m, atom); }
@@ -345,7 +344,7 @@
 +    }
      emit_rt_str_alloc(wm, rt, m);
      emit_rt_num_to_str(wm, rt, m);
-@@ -10169,34 +10281,30 @@
+@@ -10185,34 +10297,30 @@
      if rt.fn_encode_buffer >= 0 { emit_encode_buffer(wm, rt, m); }
  
 -    cg_record_shapes(wm, rt, m, ir);
@@ -401,7 +400,7 @@
 +    }
      // 9. Emit `_start` last (after all static string data segments are placed!).
      if embedded { emit_embedded(wm, rt, m, ir, ty_void_i64); }
-@@ -10208,14 +10316,17 @@
+@@ -10224,14 +10332,17 @@
      if loader >= 0 { load_error = TAG_STR | rt_static_str(wm, rt, m, "Module chunk was not loaded"); }
      cg_emit_start(wm, rt, m, ir, embedded);
 +    dd_exports(wm, rt, m, ir, ty_i32_i32_i64, ty_i32_i64);
@@ -458,13 +457,13 @@
      aliases: i64[>..] = [],
 --- a/ir.goose
 +++ b/ir.goose
-@@ -603,4 +603,5 @@
+@@ -604,4 +604,5 @@
      // Ordered list of static string atoms referenced in the IR (mapped to Wasm data offsets).
      str_atoms: i64[>..] = [],
 +    prelude_strs: i64 = 0, // leading str_atoms used by the host prelude
      atom_to_str_idx: i64[>..] = [],
  }
-@@ -614,4 +615,22 @@
+@@ -615,4 +616,22 @@
  }
  
 +// Function IDs in emission order, with the host prelude's functions first.
@@ -602,7 +601,7 @@
          if m.has_error {
 --- a/opt.goose
 +++ b/opt.goose
-@@ -32357,7 +32357,4 @@
+@@ -32498,7 +32498,4 @@
      // Always reserve index 0 for empty string if any strings are used.
      let _ = ir_intern_str_atom(ir, m, ATOM_EMPTY);
 -    for v in ir.const_table_vals {
@@ -610,7 +609,7 @@
 -    }
  
      var origins: i64[>..] = [];
-@@ -32368,5 +32365,9 @@
+@@ -32509,5 +32506,9 @@
      var records = false;
      ir.gc_root_count = 0;
 -    for f in ir.funcs {
@@ -621,7 +620,7 @@
 +        let f = ir.funcs[fid];
          var has_loop = false;
          if f.name_atom >= 0 { let _ = ir_intern_str_atom(ir, m, f.name_atom); }
-@@ -32410,4 +32411,7 @@
+@@ -32551,4 +32552,7 @@
          }
      }
 +    for v in ir.const_table_vals {
@@ -775,7 +774,7 @@
      if rt.extended_globals {
 --- a/rt_extra.goose
 +++ b/rt_extra.goose
-@@ -3270,8 +3270,9 @@
+@@ -3261,8 +3261,9 @@
                  w_if(b, WT_VOID);
                      w_global_get(b, rt.g_microtasks); w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
 -                    w_i32_const(b, 3); w_call(b, rt.fn_new_arr);
@@ -786,7 +785,7 @@
 +                    w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
                      w_call(b, rt.fn_arr_push); w_drop(b);
                      w_local_get(b, 0); w_return(b);
-@@ -3328,8 +3329,9 @@
+@@ -3319,8 +3320,9 @@
          w_else(b); w_local_get(b, 4); w_i32_load(b, 28); w_end(b);
          w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
 -        w_i32_const(b, 5); w_call(b, rt.fn_new_arr);
@@ -797,14 +796,14 @@
 +        w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
          w_call(b, rt.fn_arr_push); w_drop(b);
          w_local_get(b, 5);
-@@ -3343,4 +3345,6 @@
+@@ -3334,4 +3336,6 @@
          w_global_get(b, rt.g_microtasks); w_local_tee(b, 0); w_i32_eqz(b);
          w_if(b, WT_VOID); w_return(b); w_end(b);
 +        // Preserve the caller's context across a re-entrant drain.
 +        w_global_get(b, rt.g_dd_context); w_local_set(b, 17);
          w_block(b, WT_VOID);
          w_loop(b, WT_VOID);
-@@ -3384,6 +3388,11 @@
+@@ -3375,6 +3379,11 @@
              w_local_get(b, 2); w_i32_load(b, 32); w_i64_load(b, 0); w_local_set(b, 11);
              w_local_get(b, 2); w_i32_load(b, 32); w_i64_load(b, 8); w_local_set(b, 12);
 -            // Internal await reaction [promise, async generator].
@@ -818,14 +817,14 @@
 +            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 3); w_i32_eq(b);
              w_if(b, WT_VOID);
                  w_global_get(b, rt.g_arg_sp); w_local_tee(b, 6); w_local_get(b, 11); w_i64_store(b, 0);
-@@ -3396,5 +3405,5 @@
+@@ -3387,5 +3396,5 @@
              // Thenable job [target, receiver, then]. The record holds
              // both arguments needed to create fresh resolving functions.
 -            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 3); w_i32_eq(b);
 +            w_local_get(b, 2); w_i32_load(b, 24); w_i32_const(b, 4); w_i32_eq(b);
              w_if(b, WT_VOID);
                  w_i32_const(b, BI_PROMISE_THENABLE); w_local_get(b, 11);
-@@ -3451,9 +3460,10 @@
+@@ -3442,9 +3451,10 @@
                                  w_else(b); w_local_get(b, 7); w_i32_load(b, 28); w_end(b);
                                  w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
 -                                w_i32_const(b, 5); w_call(b, rt.fn_new_arr);
@@ -837,7 +836,7 @@
 +                                w_global_get(b, rt.g_dd_context); w_call(b, rt.fn_arr_push);
                                  w_call(b, rt.fn_arr_push); w_drop(b);
                                  w_br(b, 4);
-@@ -3472,5 +3482,6 @@
+@@ -3463,5 +3473,6 @@
          w_local_get(b, 0); w_i32_const(b, 0); w_i32_store(b, 20);
          w_local_get(b, 0); w_i32_const(b, 0); w_i32_store(b, 24);
 -        wm_set_func_body(wm, rt.fn_promise_drain, 11, 6, 0, b[..]);
@@ -864,7 +863,7 @@
 +    fn_worker_fetch: i64 = -1,
      tag_js_exn: i64 = -1,
  
-@@ -1675,4 +1682,9 @@
+@@ -1679,4 +1686,9 @@
      print_lit_len: i64[>..] = [],
      data_end: i64 = MEM_DATA_START,
 +    // Program data goes above the runtime's, so that one worker's literals
@@ -917,21 +916,21 @@
 +    if rt.program_base == 0 { seed_short_strings(wm, rt, m); }
  
      // params: 0=src, 1=len; locals i32: 2=entry/ptr, 3=slot_off/dst, 4=tmp1, 5=tmp2; local i64: 6=word
-@@ -3519,5 +3525,5 @@
+@@ -3527,5 +3533,5 @@
          w_local_get(b, 5); w_i64_load(b, 8); w_return(b);
      w_end(b);
 -    w_local_get(b, 0); w_local_get(b, 1); w_call(b, rt.fn_prop_get);
 +    w_local_get(b, 0); w_local_get(b, 1); w_return_call(b, rt.fn_prop_get);
      wm_set_func_body(wm, rt.fn_cached_get, 3, 0, 0, b[..]);
  
-@@ -3745,5 +3751,5 @@
+@@ -3753,5 +3759,5 @@
  fn emit_rt_prop_get(wm: WasmModule&, rt: RtPlan&, m: Model&) {
      var b: u8[>..] = [];
 -    w_local_get(b, 0); w_local_get(b, 1); w_local_get(b, 0); w_call(b, rt.fn_get_receiver);
 +    w_local_get(b, 0); w_local_get(b, 1); w_local_get(b, 0); w_return_call(b, rt.fn_get_receiver);
      wm_set_func_body(wm, rt.fn_prop_get, 0, 0, 0, b[..]);
      b.clear();
-@@ -3751,4 +3757,18 @@
+@@ -3759,4 +3765,18 @@
      // locals i32: 3=cur_ptr, 4=entry, 5=idx, 6=tmp, 7=kind, 8=elem_ptr
      // locals i64: 9=norm_key, 10=getter. Local f64: 11=tmp_f
 +    // Length on primitive strings and real arrays needs no key conversion
@@ -950,7 +949,7 @@
 +    w_end(b);
      w_get_byte_element(b);
      w_private_access(b, wm, rt, m, false);
-@@ -5268,4 +5288,31 @@
+@@ -5285,4 +5305,31 @@
      w_if(b, WT_VOID);
          if rt.fn_call_builtin >= 0 {
 +            // Forward an existing argument window directly. The target still
@@ -982,7 +981,7 @@
 +            w_end(b);
              // Fast paths only after builtin identity, proxy and realm dispatch.
              // No arguments need coercion here. Byte offsets are UTF-16 indices
-@@ -5431,5 +5478,5 @@
+@@ -5448,5 +5495,5 @@
              w_if(b, WT_VOID); w_local_get(b, 5); w_i64_load(b, 40); w_local_set(b, 1); w_end(b);
              w_local_get(b, 6); w_local_get(b, 1); w_local_get(b, 2); w_local_get(b, 3); w_local_get(b, 4);
 -            w_call(b, rt.fn_call_builtin); w_return(b);

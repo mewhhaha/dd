@@ -108,6 +108,7 @@ fn memo_row(slot: i64, job: FetchJob&, binding: const u8[:], key: const u8[:]) -
     if reuse { submit_kv_read(slot, "", row.generation, true); }
     else if row.missing {
         g_fetch.jobs[slot].can_memoize = false;
+        g_fetch.jobs[slot].missing = true;
         submit_fetch(slot, 0, "", -2);
     }
     else { submit_kv_read(slot, bytes[row.key_end..], row.generation, false); }
