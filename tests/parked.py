@@ -19,12 +19,33 @@ def park(path, source):
     path.chmod(0o600)
 
 
+def functions(count):
+    names = [f"f{i}" for i in range(count)]
+    return "".join(f"function {name}() {{ return 1 }}\n" for name in names) + \
+        f"globalThis.all = [{','.join(names)}]; export default {{ fetch() {{ return new Response('ok') }} }}"
+
+
+def stack_top(temp, count):
+    """Return the size of the frame and which mapping its stack top moves with."""
+    park(temp / "frame", functions(count))
+    image = (temp / "frame").read_bytes()
+    word = lambda at: struct.unpack_from("<Q", image, at)[0]
+    cells = [word(word(184) + 8 * i) for i in range(word(128))]
+    kind, = [cell & 3 for cell in cells if cell >> 2 == 288]
+    return word(96), kind
+
+
 def main():
     guest, = ROOT.glob("out/wtime-*/dd-guest.so")
     with TemporaryDirectory() as temp:
         temp = Path(temp)
         text = "".join(chr(97 + i * i % 26) for i in range(1 << 20))
         park(temp / "large", f"const text = {text!r}; export default {{ fetch() {{ return new Response(text) }} }}")
+        # A frame that fills its last page can end where linear memory begins.
+        size, _ = stack_top(temp, 0)
+        step = stack_top(temp, 1)[0] - size
+        count = next(n for n in range(4096) if (size + n * step) % 4096 == 0)
+        assert stack_top(temp, count) == (size + count * step, 3), "stack top moves with linear memory"
         park(temp / "small", "export default { fetch() { return new Response('ok') } }")
         subprocess.run([*shlex.split(os.environ.get("CC", "clang")), "-O1", "-w", "-pthread",
                         f'-DDD_GUEST="{guest}"', ROOT / "tests/parked.c", "-lcrypto", "-ldl", "-o", temp / "test"],

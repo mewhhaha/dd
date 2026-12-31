@@ -74,7 +74,10 @@ fn park_bases(h: u64) -> ParkBases {
         memory: load(slot+MEMORY), frame: f, frame_end: load(f+288)+16 };
 }
 
-// Classify every word that differs between two independent instances.
+// Classify every word that differs between two independent instances. Linear
+// memory can be mapped right behind the frame. When the frame also ends on a
+// page boundary, the top of its stack and the base of the memory are the same
+// address in both instances, and only the cell tells which one is meant.
 fn park_diff(x: u64, y: u64, size: u64, a: ParkBases, b: ParkBases, relocs: u64[>..]&) -> bool {
     if (size&7) != 0 || size > 67108864 { return false; }
     var at: u64 = 0;
@@ -83,9 +86,17 @@ fn park_diff(x: u64, y: u64, size: u64, a: ParkBases, b: ParkBases, relocs: u64[
         let v = load(y+at);
         if u != v {
             var kind: u64 = 0;
+            let memory = u == a.memory && v == b.memory;
+            let frame = u >= a.frame && u < a.frame_end && u-a.frame == v-b.frame;
             if u >= a.code && u < a.code_end && u-a.code == v-b.code { kind = RELOC_CODE; }
-            else if u == a.memory && v == b.memory { kind = RELOC_MEMORY; }
-            else if u >= a.frame && u < a.frame_end && u-a.frame == v-b.frame { kind = RELOC_FRAME; }
+            else if memory && frame {
+                if x != a.frame { return false; }
+                if at == 288 { kind = RELOC_FRAME; }
+                else if at == 352 || at == 512 { kind = RELOC_MEMORY; }
+                else { return false; }
+            }
+            else if memory { kind = RELOC_MEMORY; }
+            else if frame { kind = RELOC_FRAME; }
             else { return false; }
             relocs.push((at << 2) | kind);
         }
