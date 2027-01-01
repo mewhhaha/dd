@@ -11,6 +11,7 @@ import validate.reuse;
 
 // Only the disposable compiler process uses these bodies. It compiles one
 // module, so the session never serves two workers.
+var registers = false;
 var bodies = waot::StoreSession {};
 var bodies_checked = wval::BodyReuse {};
 
@@ -37,7 +38,8 @@ fn dd_module(eng: u64, ptr: u64, n: u64) -> u64 {
     var raw: u8[>..] = [];
     let e = read_slice(ptr,n,"wasm_bytes",raw);
     if e != 0 { wtime_error_delete(e); return 0; }
-    let cfg = profile(eng);
+    var cfg = profile(eng);
+    cfg.registers = registers;
     var elf: u8[>..] = [];
     var msg: u8[>..] = [];
     if waot::baseline_compile(bodies,bodies_checked,raw,cfg,elf,msg) != waot::CompileOutcome.Compiled { return 0; }

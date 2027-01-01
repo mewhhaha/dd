@@ -128,6 +128,20 @@ prepare_wtime() {
   git apply --directory="out/wtime-$rev" src/wtime/baseline-reuse.patch
   git apply --directory="out/wtime-$rev" src/wtime/validation-reuse.patch
   git apply --directory="out/wtime-$rev" src/wtime/worker-speed.patch
+  # The standalone server keeps the Store compiler, which goose-linux checks.
+  rm -rf "$WTIME_SRC/store"
+  mkdir "$WTIME_SRC/store"
+  cp -R "$WTIME_SRC/src" "$WTIME_SRC/scripts" "$WTIME_SRC/store/"
+  # Workers are compiled by the passes of wtime's onepass experiment, which
+  # the release above doesn't have in this form yet.
+  local passes=f8b0d2ce424c9cb152472233e4be19c802bc4920
+  archive="$ROOT/toolchain/wtime-$passes.tar.gz"
+  fetch_verified "https://codeload.github.com/mewhhaha/wtime/tar.gz/$passes" "$archive" \
+    55cd99d7a40c6f27f35d1b0abc4ed23d27ff30e23490f2cfd7196abc1aed5882
+  mkdir -p "$WTIME_SRC/src/onepass"
+  tar -xzf "$archive" -C "$WTIME_SRC/src/onepass" --strip-components=3 \
+    "wtime-$passes/experiments/onepass/"{alloc,asm,build,emit,fold,ir,lanes,range,refine,scan}.goose
+  git apply --directory="out/wtime-$rev" src/wtime/registers.patch
 }
 
 prepare_scriptw() {
@@ -212,11 +226,11 @@ for target in "${TARGETS[@]}"; do
       if [[ -z "$SCRIPTW_SRC" ]]; then prepare_scriptw; fi
       python3 scripts/prepare-codecs.py "$SCRIPTW_SRC"
       PATH="$(dirname "$GOOSEW_BIN"):$PATH" python3 -B tests/goose_server.py \
-        "$GOOSEW_BIN" "$SCRIPTW_SRC-codecs" "$WTIME_SRC" "$(resolve_wtime_aot)" "$target"
+        "$GOOSEW_BIN" "$SCRIPTW_SRC-codecs" "$WTIME_SRC/store" "$(resolve_wtime_aot)" "$target"
       ;;
     test-goose-worker)
       if [[ -z "$SCRIPTW_SRC" ]]; then prepare_scriptw; fi
-      python3 -B tests/goose_host.py "$GOOSEW_BIN" "$SCRIPTW_SRC" "$WTIME_SRC" "$(resolve_wtime_aot)"
+      python3 -B tests/goose_host.py "$GOOSEW_BIN" "$SCRIPTW_SRC" "$WTIME_SRC/store" "$(resolve_wtime_aot)"
       ;;
     test-goose-host)
       if [[ -z "$SCRIPTW_SRC" ]]; then prepare_scriptw; fi

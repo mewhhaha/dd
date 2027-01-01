@@ -1,6 +1,7 @@
 // The private Goose wtime linker emits an ELF shared object. Keep it inside
 // the executable so a release has no runtime toolchain or library path.
 #include "guest.h"
+#include "cpu.h"
 
 // Stable, aligned interrupt words for the native scheduler slots. Only
 // the event loop writes these. Compiled code reads them once per slice of fuel.
@@ -27,6 +28,7 @@ static void *(*host_error)(const char *);
 // by any lane. Serialize retain/release independently of guest execution.
 static pthread_mutex_t lifetime = PTHREAD_MUTEX_INITIALIZER;
 
+enum { REGISTERS = 30 };
 static Dispatch load_guest(void) {
     int fd = memfd_create("dd-wtime", MFD_CLOEXEC);
     if (fd < 0) return NULL;
@@ -45,7 +47,10 @@ static Dispatch load_guest(void) {
         Dispatch dispatch = dlsym(lib, "dd_dispatch");
         // dlopen caches path names. Keep the descriptor open so another
         // executor cannot reuse this /proc path for a different mapping.
-        if (dispatch && host_error) return dispatch;
+        if (dispatch && host_error) {
+            dispatch(0, REGISTERS, dd_cpu_v3(), 0, NULL, 0);
+            return dispatch;
+        }
         dlclose(lib);
     }
 done:

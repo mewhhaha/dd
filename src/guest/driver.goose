@@ -322,6 +322,7 @@ export fn dd_dispatch(h: u64, op: i64, a: u64, b: u64, data: u64, len: u64) -> i
         return 0;
     }
     if op == guest::PAUSE_WAKE { pause_wake(h,a); return 0; }
+    if op == guest::REGISTERS { registers = a != 0; return 0; }
     if op == guest::BODIES_LOAD { return dd_bodies_load(data,len); }
     if op == guest::BODIES_SAVE { return dd_bodies_save(data,len); }
     if op == guest::CLOSE { dd_close(h); return 0; }
