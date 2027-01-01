@@ -902,9 +902,12 @@ fn append_kv_value_fields(out: u8[>..]&, value: const u8[:], encoding: const u8[
     json::format_string(out, encoding);
 }
 
-fn kv_list_read(list: ListRows&, db: i64, shard: i64, seek: bool, worker: const u8[:], binding: const u8[:], prefix: const u8[:], from: const u8[:], rows: i64) -> bool {
+// The standalone provider takes only the statements it knows. There is none
+// for keys with their values, so it reads each value by its key.
+fn kv_list_read(st: DdStorage&, list: ListRows&, db: i64, shard: i64, seek: bool, worker: const u8[:], binding: const u8[:], prefix: const u8[:], from: const u8[:], rows: i64) -> bool {
     var query: u8[>..] = [];
-    query.append("SELECT key,value,encoding FROM worker_kv WHERE worker=?1 AND binding=?2 AND deleted=0 AND key");
+    query.append(if LOCAL_STORAGE { "SELECT key,value,encoding" } else { "SELECT key" });
+    query.append(" FROM worker_kv WHERE worker=?1 AND binding=?2 AND deleted=0 AND key");
     query.append(if seek { ">?3" } else { ">=?3" });
     if prefix.len > 0 { query.append(" AND key<(?5||x'ff')"); }
     query.append(" ORDER BY key LIMIT ?4");
@@ -916,14 +919,25 @@ fn kv_list_read(list: ListRows&, db: i64, shard: i64, seek: bool, worker: const 
     sqlp_i64(p, rows);
     if prefix.len > 0 { sqlp_text(p, prefix); }
     if !sql_query(db, query[..], p, res) { return false; }
+    var val: u8[>..] = [];
+    var enc: u8[>..] = [];
     list.next[shard] = list.rows.len;
     for r in res.row_count {
         var row = ListRow { key: list.bytes.len };
         list.bytes.append(sql_cell_bytes(res, r, 0));
         row.val = list.bytes.len;
-        list.bytes.append(sql_cell_bytes(res, r, 1));
-        row.enc = list.bytes.len;
-        list.bytes.append(sql_cell_bytes(res, r, 2));
+        if LOCAL_STORAGE {
+            list.bytes.append(sql_cell_bytes(res, r, 1));
+            row.enc = list.bytes.len;
+            list.bytes.append(sql_cell_bytes(res, r, 2));
+        } else {
+            val.clear();
+            enc.clear();
+            if state_kv_get(st, worker, binding, sql_cell_bytes(res, r, 0), val, enc) <= 0 { return false; }
+            list.bytes.append(val[..]);
+            row.enc = list.bytes.len;
+            list.bytes.append(enc[..]);
+        }
         row.end = list.bytes.len;
         list.rows.push(row);
     }
@@ -958,7 +972,7 @@ fn state_kv_list_json(st: DdStorage&, worker: const u8[:], binding: const u8[:],
         }
         let db = ensure_state_shard(st, s);
         if db < 0 { return false; }
-        if !kv_list_read(list, db, s, seek, worker, binding, prefix, if seek { cursor } else { prefix }, share) { return false; }
+        if !kv_list_read(st, list, db, s, seek, worker, binding, prefix, if seek { cursor } else { prefix }, share) { return false; }
     }
     var last: u8[>..] = [];
     out.push('[');
@@ -969,7 +983,7 @@ fn state_kv_list_json(st: DdStorage&, worker: const u8[:], binding: const u8[:],
                 if !list.more[s] { continue; }
                 last.clear();
                 last.append(list_key(list, list.ends[s] - 1));
-                if !kv_list_read(list, ensure_state_shard(st, s), s, true, worker, binding, prefix, last[..], share) { return false; }
+                if !kv_list_read(st, list, ensure_state_shard(st, s), s, true, worker, binding, prefix, last[..], share) { return false; }
                 if list.next[s] == list.ends[s] { continue; }
             }
             if best < 0 || cmp_bytes(list_key(list, list.next[s]), list_key(list, list.next[best])) < 0 { best = s; }

@@ -128,6 +128,95 @@ text { font-family: Arial, Helvetica, sans-serif; font-weight: 700; fill: #14213
     path.write_text("\n".join(svg) + "\n")
 
 
+def load_rows():
+    """Each operation with its rates per level, workerd's from the quicker of its two arrangements."""
+    data, rows = medians("load"), []
+    for operation, dd in data["dd"].items():
+        levels = {"dd": [(int(n), level["requests_per_s"]) for n, level in dd.items()]}
+        others = [[(int(n), level["requests_per_s"]) for n, level in data[key][operation].items()]
+                  for key in data if key != "dd" and operation in data[key]]
+        if others:
+            levels["workerd"] = max(others, key=lambda points: max(rate for _, rate in points))
+        rows.append((operation, levels))
+    return rows
+
+
+def ticks(peak, count):
+    unit = 10 ** math.floor(math.log10(peak / count))
+    return next(n * unit for n in (1, 2, 2.5, 5, 10) if n * unit * count >= peak)
+
+
+def load_svg(width, height, title, description):
+    svg = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
+        'role="img" aria-labelledby="title description">',
+        f'<title id="title">{escape(title)}</title>',
+        f'<desc id="description">{escape(" ".join(description))}</desc>',
+        '<rect width="100%" height="100%" rx="14" fill="#F7F9FD"/>',
+        '<g font-family="Arial, Helvetica, sans-serif" fill="#14233D">',
+    ]
+
+    def text(x, y, label, size=14, weight=400, anchor="start"):
+        svg.append(f'<text x="{x:g}" y="{y:g}" text-anchor="{anchor}" font-size="{size}" '
+                   f'font-weight="{weight}">{escape(str(label))}</text>')
+
+    text(24, 37, title, 22, 700)
+    for x, (runtime, color) in zip((width - 234, width - 132), COLORS.items()):
+        svg.append(f'<rect x="{x}" y="22" width="16" height="16" rx="4" fill="{color}"/>')
+        text(x + 24, 36, runtime, 17, 700)
+    return svg, text
+
+
+def load_peaks(path, rows):
+    left, width, line = 250, 520, 46
+    height = 90 + len(rows) * line
+    step = ticks(max(rate for _, levels in rows for points in levels.values() for _, rate in points), 5)
+    best = [(operation, {key: max(rate for _, rate in points) for key, points in levels.items()}) for operation, levels in rows]
+    svg, text = load_svg(880, height, "Most requests per second", ["Higher is better."] + [
+        f"{operation} \u2014 " + ", ".join(f"{key} {rate:,}" for key, rate in rates.items()) + "." for operation, rates in best])
+    for i in range(6):
+        x = left + i * width / 5
+        text(x, 68, f"{i * step:,.0f}", anchor="middle")
+        svg.append(f'<path d="M{x:g} 76V{height - 14}" stroke="#D8E1EF"/>')
+    for i, (operation, rates) in enumerate(best):
+        y = 84 + i * line
+        text(24, y + (22 if len(rates) > 1 else 13), operation, 15, 600)
+        for key, rate in rates.items():
+            length = max(width * rate / (5 * step), 4)
+            svg.append(f'<path d="M{left} {y}h{length - 4:.1f}q4 0 4 4v8q0 4 -4 4H{left}z" fill="{COLORS[key]}"/>')
+            text(left + length + 8, y + 13, f"{rate:,}", 14, 700)
+            y += 18
+    svg.append("</g></svg>")
+    path.write_text("\n".join(svg) + "\n")
+
+
+def load_curves(path, rows):
+    columns, cell, tall = 3, 284, 178
+    height = 66 + -(-len(rows) // columns) * tall
+    svg, text = load_svg(880, height, "Requests per second as connections are added",
+                         ["Each panel has its own scale. Connections run from 1 to 1,024."])
+    for i, (operation, levels) in enumerate(rows):
+        left, top = 24 + i % columns * cell + 44, 66 + i // columns * tall + 30
+        wide, high = cell - 72, 96
+        step = ticks(max(rate for points in levels.values() for _, rate in points), 2)
+        text(left - 44, top - 12, operation, 14, 700)
+        for j in range(3):
+            y = top + high - j * high / 2
+            value = j * step
+            text(left - 6, y + 4, f"{value / 1000:g}k" if value >= 1000 else f"{value:g}", 12, anchor="end")
+            svg.append(f'<path d="M{left} {y:g}h{wide}" stroke="#D8E1EF"/>')
+        for key, points in levels.items():
+            spots = [(left + 6 + math.log2(n) / 10 * (wide - 12), top + high - rate / (2 * step) * high) for n, rate in points]
+            svg.append(f'<path d="M{"L".join(f"{x:.1f} {y:.1f}" for x, y in spots)}" fill="none" '
+                       f'stroke="{COLORS[key]}" stroke-width="2" stroke-linejoin="round"/>')
+            svg.extend(f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="{COLORS[key]}" stroke="#F7F9FD" stroke-width="2"/>'
+                       for x, y in spots)
+        for (n, _), (x, _) in zip(points, spots):
+            text(x, top + high + 18, f"{n:,}", 12, anchor="middle")
+    svg.append("</g></svg>")
+    path.write_text("\n".join(svg) + "\n")
+
+
 def main():
     edge = medians("aot-edge")
     frameworks = medians("aot-framework")
@@ -223,6 +312,9 @@ def main():
     for group, heading, rows in [("edge", "Edge", workloads), ("framework", "Frameworks", pages)]:
         paired_chart(output / f"{group}-cold.svg", heading, "Cold start (ms)", rows, "restart_ms")
         paired_chart(output / f"{group}-memory.svg", heading, "Server memory (MiB)", rows, "pss_mib")
+    rows = load_rows()
+    load_peaks(output / "load-peak.svg", rows)
+    load_curves(output / "load-curves.svg", rows)
     paired_chart(output / "edge-warm.svg", "Edge", "Warm latency (µs)", workloads, "warm_p50_us", decimals=0)
     paired_chart(output / "framework-warm.svg", "Frameworks", "Warm latency (ms)", pages,
                  "warm_p50_us", divisor=1000, decimals=2)

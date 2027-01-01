@@ -130,6 +130,53 @@ cp out/bench/aot-edge-results.json out/bench/aot-framework-results.json benchmar
 python3 benchmarks/worker-http/plot_readme.py
 ```
 
+### Load test per kind of storage
+
+[load.py](load.py) repeats one operation from 1, 8, 64, 256 and 1,024 connections. Each connection sends its next request when the last one is answered, so the rate stops rising where the server can’t do more. [load.js](load.js) is the worker, with one route per operation and values of about 1 KB. The [results](load-results.json) hold three rounds of two seconds per level after a one second warmup, with the server order alternating. They come from dd `d27c40a` and workerd 2026-12-27 on a cloud VM with four CPUs.
+
+![Most requests per second for each storage operation, dd vs workerd. The table below has every number.](charts/load-peak.svg)
+
+![Requests per second from 1 to 1,024 connections for each storage operation, dd vs workerd.](charts/load-curves.svg)
+
+Requests per second at 1 / 8 / 64 / 256 / 1,024 connections, and p99 latency at the level with the highest rate:
+
+| Operation | dd | p99 | workerd | p99 | workerd’s arrangement |
+| --- | --- | ---: | --- | ---: | --- |
+| No storage | 13,893 / 73,651 / 111,017 / 103,745 / 98,876 | 1.2 ms | 13,326 / 25,320 / 29,398 / 24,825 / 19,071 | 15.3 ms | one object |
+| KV read, one key | 12,336 / 70,040 / 90,445 / 95,860 / 87,919 | 4.8 ms | 6,012 / 8,490 / 10,724 / 10,558 / 8,367 | 42.7 ms | an object each |
+| KV read, 10,000 keys | 8,429 / 33,649 / 44,341 / 41,529 / 37,607 | 3.0 ms | 5,496 / 8,179 / 9,918 / 9,385 / 7,846 | 44.7 ms | an object each |
+| KV list, 100 keys | 1,409 / 2,981 / 3,023 / 2,792 / 2,477 | 29.8 ms | 1,979 / 2,732 / 3,440 / 3,113 / 2,534 | 28.3 ms | one object |
+| Memory read, one object | 12,017 / 27,391 / 25,955 / 25,603 / 24,086 | 0.6 ms | 6,303 / 8,772 / 10,900 / 10,043 / 8,000 | 48.5 ms | one object |
+| Memory read, 1,000 objects | 8,952 / 36,039 / 43,447 / 41,608 / 38,013 | 3.1 ms | 5,789 / 8,427 / 10,297 / 9,745 / 7,814 | 49.5 ms | one object |
+| Cache read, 1,000 entries | 6,197 / 29,383 / 31,403 / 31,386 / 31,695 | 40.2 ms | – | – | – |
+| KV write, one key | 4,671 / 27,219 / 47,194 / 43,455 / 41,020 | 2.6 ms | 4,224 / 6,715 / 8,894 / 8,533 / 6,185 | 50.5 ms | one object |
+| KV write, 10,000 keys | 4,048 / 18,482 / 23,444 / 23,000 / 20,944 | 5.1 ms | 2,954 / 5,991 / 7,613 / 7,965 / 6,184 | 676.8 ms | one object |
+| KV, 9 reads to 1 write | 6,818 / 29,057 / 36,987 / 37,205 / 34,267 | 13.9 ms | 5,240 / 7,579 / 9,324 / 8,763 / 7,476 | 48.6 ms | an object each |
+| Memory update, one object | 3,055 / 15,739 / 18,932 / 18,149 / 17,996 | 4.9 ms | 3,069 / 3,769 / 5,049 / 4,766 / 4,358 | 66.1 ms | one object |
+| Memory update, 1,000 objects | 2,653 / 14,054 / 17,986 / 17,406 / 17,376 | 6.7 ms | 2,495 / 3,840 / 5,215 / 4,804 / 3,985 | 53.0 ms | one object |
+| Memory update, 10 items | 1,107 / 4,736 / 5,119 / 4,713 / 4,296 | 24.1 ms | 1,993 / 2,791 / 3,618 / 3,334 / 3,017 | 52.1 ms | one object |
+| Cache write, 1,000 entries | 3,366 / 9,366 / 10,759 / 10,990 / 10,668 | 27.9 ms | – | – | – |
+
+No request failed. Before and after each operation the runner checks 100 answers, and every acknowledged Memory update had to be in the stored counters.
+
+What to know when reading this:
+
+- **workerd’s storage is a stand-in.** It has no KV store or Memory of its own, so [load-workerd.js](load-workerd.js) builds both on Durable Objects with SQLite. “One object” runs the whole worker inside one Durable Object, which saves calls between objects. “An object each” gives KV one object and every Memory object its own. The charts and tables use the arrangement with the higher peak. Cloudflare’s hosted KV is a different system, and this says nothing about it.
+- **workerd’s Cache API** needs a separate cache service, so the two cache operations only show dd.
+- **Both sync KV and Memory writes to disk before they answer.**
+- **dd uses several cores.** It runs JavaScript on three here and storage on others, workerd runs a worker on one thread. A machine with fewer cores narrows the gap.
+- **The client shares the CPUs.** It used up to 0.75 of the four, most on the quickest operations, so those could go higher with a separate client.
+- **Many keys are slower than one** because dd answers a repeated read of an unchanged key from memory. The 10,000 keys together are too large for that cache.
+
+dd is slower at listing keys: a list asks all 32 shards on the server’s one event loop. The change in `d27c40a`, which reads keys and values together and sends text without base64, raised its peak from about 690 to 3,000 lists per second. Updates of ten items are close because such a request makes ten reads and ten writes in JavaScript and waits for one commit.
+
+```sh
+python3 -B benchmarks/worker-http/load.py --workerd "$WORKERD" > benchmarks/worker-http/load-results.json
+python3 benchmarks/worker-http/plot_readme.py
+```
+
+For a quick look at one operation, add for example `--operations "KV list, 100 keys" --connections 16 --rounds 1`.
+
 ### Realistic sites
 
 [sites.py](sites.py) runs one app per server and keeps it loaded. The apps are ordinary workers that store their data in KV and Memory:
