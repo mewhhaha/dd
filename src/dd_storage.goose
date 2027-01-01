@@ -834,9 +834,24 @@ fn state_kv_delete(st: DdStorage&, worker: const u8[:], binding: const u8[:], ke
     return kv_group_finish(st, group);
 }
 
-struct KeySpan {
-    off: i64 = 0,
-    len: i64 = 0,
+struct ListRow {
+    key: i64 = 0,
+    val: i64 = 0,
+    enc: i64 = 0,
+    end: i64 = 0,
+}
+
+// Rows read from the shards, and each shard's place in its own.
+root struct ListRows {
+    bytes: u8[>..] = [],
+    rows: ListRow[>..] = [],
+    next: i64[32] = [0; 32],
+    ends: i64[32] = [0; 32],
+    more: bool[32] = [false; 32],
+}
+
+fn list_key(list: const ListRows&, row: i64) -> const u8[:] {
+    return list.bytes[list.rows[row].key..list.rows[row].val];
 }
 
 fn cmp_bytes(a: const u8[:], b: const u8[:]) -> i64 {
@@ -850,11 +865,71 @@ fn cmp_bytes(a: const u8[:], b: const u8[:]) -> i64 {
     return 0;
 }
 
+// Whether JSON escapes none of these eight bytes: every byte is at least
+// 0x20 and neither a quote nor a backslash. No sum leaves its byte.
+fn json_plain_word(word: u64) -> bool {
+    let low: u64 = 0x7f7f7f7f7f7f7f7f;
+    let quote = word ^ 0x2222222222222222;
+    let slash = word ^ 0x5c5c5c5c5c5c5c5c;
+    let text = (word & low) + 0x6060606060606060 | word;
+    return text & ((quote & low) + low | quote) & ((slash & low) + low | slash) & ~low == ~low;
+}
+
+// The same bytes as json::format_string, quicker for long values.
+fn append_json_text(out: u8[>..]&, s: const u8[:]) {
+    out.push('"');
+    var at: i64 = 0;
+    while at < s.len {
+        let start = at;
+        while at + 8 <= s.len && json_plain_word(get_i64_le(s, at) as! u64) { at += 8; }
+        out.append(s[start..at]);
+        let end = min(at + 8, s.len);
+        json::format_escaped(out, s[at..end]);
+        at = end;
+    }
+    out.push('"');
+}
+
+// Text goes as a JSON string. Base64 is only for values that are bytes.
 fn append_kv_value_fields(out: u8[>..]&, value: const u8[:], encoding: const u8[:]) {
-    out.append("\"val_b64\":\"");
-    base64::encode(out, value);
-    out.append("\",\"enc\":");
+    out.append("\"val\":");
+    if encoding == "bytes" || encoding == "arrayBuffer" {
+        out.push('"');
+        base64::encode(out, value);
+        out.push('"');
+    } else { append_json_text(out, value); }
+    out.append(",\"enc\":");
     json::format_string(out, encoding);
+}
+
+fn kv_list_read(list: ListRows&, db: i64, shard: i64, seek: bool, worker: const u8[:], binding: const u8[:], prefix: const u8[:], from: const u8[:], rows: i64) -> bool {
+    var query: u8[>..] = [];
+    query.append("SELECT key,value,encoding FROM worker_kv WHERE worker=?1 AND binding=?2 AND deleted=0 AND key");
+    query.append(if seek { ">?3" } else { ">=?3" });
+    if prefix.len > 0 { query.append(" AND key<(?5||x'ff')"); }
+    query.append(" ORDER BY key LIMIT ?4");
+    var p = SqlParams {};
+    var res = SqlResult {};
+    sqlp_text(p, worker);
+    sqlp_text(p, binding);
+    sqlp_text(p, from);
+    sqlp_i64(p, rows);
+    if prefix.len > 0 { sqlp_text(p, prefix); }
+    if !sql_query(db, query[..], p, res) { return false; }
+    list.next[shard] = list.rows.len;
+    for r in res.row_count {
+        var row = ListRow { key: list.bytes.len };
+        list.bytes.append(sql_cell_bytes(res, r, 0));
+        row.val = list.bytes.len;
+        list.bytes.append(sql_cell_bytes(res, r, 1));
+        row.enc = list.bytes.len;
+        list.bytes.append(sql_cell_bytes(res, r, 2));
+        row.end = list.bytes.len;
+        list.rows.push(row);
+    }
+    list.ends[shard] = list.rows.len;
+    list.more[shard] = res.row_count == rows;
+    return true;
 }
 
 fn state_kv_list_json(st: DdStorage&, worker: const u8[:], binding: const u8[:], prefix: const u8[:], limit: i64, has_cursor: bool, cursor: const u8[:], out: u8[>..]&) -> bool {
@@ -864,17 +939,10 @@ fn state_kv_list_json(st: DdStorage&, worker: const u8[:], binding: const u8[:],
     // byte, including after U+10FFFF. An empty prefix has no upper bound.
     let seek = has_cursor && cmp_bytes(cursor, prefix) >= 0;
     if seek && !ascii_starts_with(cursor, prefix) { out.append("[]"); return true; }
-    var query: u8[>..] = [];
-    query.append("SELECT key FROM worker_kv WHERE worker=?1 AND binding=?2 AND deleted=0 AND key");
-    query.append(if seek { ">?3" } else { ">=?3" });
-    if prefix.len > 0 { query.append(" AND key<(?5||x'ff')"); }
-    query.append(" ORDER BY key LIMIT ?4");
-    var next_key: i64[STATE_SHARDS] = [0; STATE_SHARDS];
-    var ends: i64[STATE_SHARDS] = [0; STATE_SHARDS];
-    var kbuf: u8[>..] = [];
-    var keys: KeySpan[>..] = [];
-    var p = SqlParams {};
-    var res = SqlResult {};
+    // Keys spread evenly over the shards, so each one is asked for about
+    // twice its share. A shard that runs out is asked again.
+    let share = min(lim, lim * 2 / STATE_SHARDS + 4);
+    var list = ListRows {};
     for s in STATE_SHARDS {
         // Avoid creating empty shard files on disk during list if shard doesn't exist yet.
         if !st.memory_mode && st.shard_dbs[s] < 0 {
@@ -890,54 +958,31 @@ fn state_kv_list_json(st: DdStorage&, worker: const u8[:], binding: const u8[:],
         }
         let db = ensure_state_shard(st, s);
         if db < 0 { return false; }
-        sqlp_reset(p);
-        sqlp_text(p, worker);
-        sqlp_text(p, binding);
-        sqlp_text(p, if seek { cursor } else { prefix });
-        sqlp_i64(p, lim);
-        if prefix.len > 0 { sqlp_text(p, prefix); }
-        if !sql_query(db, query[..], p, res) { return false; }
-        next_key[s] = keys.len;
-        for r in res.row_count {
-            let k = sql_cell_bytes(res, r, 0);
-            let off = kbuf.len;
-            kbuf.append(k);
-            keys.push(KeySpan { off: off, len: k.len });
-        }
-        ends[s] = keys.len;
+        if !kv_list_read(list, db, s, seek, worker, binding, prefix, if seek { cursor } else { prefix }, share) { return false; }
     }
-    // Merge the ordered shard results, fetching values only for the requested page.
-    var val: u8[>..] = [];
-    var enc: u8[>..] = [];
-    var count: i64 = 0;
+    var last: u8[>..] = [];
     out.push('[');
-    while count < lim {
+    for count in lim {
         var best: i64 = -1;
-        var first = KeySpan {};
         for s in STATE_SHARDS {
-            if next_key[s] >= ends[s] { continue; }
-            let span = keys[next_key[s]];
-            let candidate = kbuf[span.off..span.off + span.len];
-            if best < 0 || cmp_bytes(candidate, kbuf[first.off..first.off + first.len]) < 0 {
-                best = s;
-                first = span;
+            if list.next[s] == list.ends[s] {
+                if !list.more[s] { continue; }
+                last.clear();
+                last.append(list_key(list, list.ends[s] - 1));
+                if !kv_list_read(list, ensure_state_shard(st, s), s, true, worker, binding, prefix, last[..], share) { return false; }
+                if list.next[s] == list.ends[s] { continue; }
             }
+            if best < 0 || cmp_bytes(list_key(list, list.next[s]), list_key(list, list.next[best])) < 0 { best = s; }
         }
         if best < 0 { break; }
-        next_key[best] += 1;
-        let key = kbuf[first.off..first.off + first.len];
-        val.clear();
-        enc.clear();
-        let rc = state_kv_get(st, worker, binding, key, val, enc);
-        if rc < 0 { return false; }
-        if rc == 0 { continue; }
+        let row = list.rows[list.next[best]];
+        list.next[best] += 1;
         if count > 0 { out.push(','); }
         out.append("{\"key\":");
-        json::format_string(out, key);
+        json::format_string(out, list.bytes[row.key..row.val]);
         out.push(',');
-        append_kv_value_fields(out, val[..], enc[..]);
+        append_kv_value_fields(out, list.bytes[row.val..row.enc], list.bytes[row.enc..row.end]);
         out.push('}');
-        count += 1;
     }
     out.push(']');
     return true;
@@ -1046,7 +1091,7 @@ fn state_kv_get_many(st: DdStorage&, busy: const bool[:], worker: const u8[:], b
         else {
             wire.clear();
             kv_reply(sql_cell_bytes(res, 0, 0), sql_cell_bytes(res, 0, 1), wire);
-            json::format_string(out, wire[..]);
+            append_json_text(out, wire[..]);
         }
         // A read beside a running batch may see the rows from before it.
         if idle { kv_cache_save(hash, shard, epoch, worker, binding, key, out[reply..]); }

@@ -24,6 +24,7 @@ import hashlib
 import hmac
 import http.client
 import http.server
+import itertools
 import json
 import os
 import signal
@@ -1480,6 +1481,22 @@ export default {async fetch(r, env) {
       rows[3].key, rows[3].value instanceof ArrayBuffer, Array.from(new Uint8Array(rows[3].value)),
       await kv.list({prefix: "missing:"})]);
   }
+  if (r.url.endsWith("/merge")) {
+    const kv = env.KV, want = await r.json(), failed = [];
+    await Promise.all(want.map(row => kv.put(row.key, row.value)));
+    for (const limit of [3, 32, 100, 1000]) {
+      const rows = [];
+      for (let cursor; rows.length < want.length; cursor = rows.at(-1).key) {
+        const page = await kv.list({prefix: "m:", limit, cursor});
+        rows.push(...page);
+        if (page.length < limit) break;
+      }
+      if (JSON.stringify(rows) !== JSON.stringify(want)) failed.push(["list", limit, rows]);
+    }
+    const values = await Promise.all(want.map(row => kv.get(row.key)));
+    want.forEach((row, i) => { if (JSON.stringify(values[i]) !== JSON.stringify(row.value)) failed.push(["get", row, values[i]]); });
+    return Response.json(failed);
+  }
   if (r.url.endsWith("/keys")) {
     const obj = {label: "hello"};
     Object.defineProperty(obj, "__proto__", {value: {n: 7}, enumerable: true});
@@ -1547,6 +1564,22 @@ export default {async fetch(r, env) {
         [{"key": "r:a", "value": "123"}, {"key": "r:b", "value": {"n": 1}}],
         4, "r:c", True, [8, 0], "r:d", True, [9, 255], []
     ], (st, body)
+
+    # A list merges 32 shards and reads a few rows of each at a time. Put the
+    # first 40 keys in one shard, so that it has to be read again, and place
+    # every character that JSON escapes at every offset of an 8-byte word.
+    def shard_of(key):
+        parts = (b"storage-values", b"KV", key.encode())
+        return hashlib.sha256(b"".join(len(part).to_bytes(8, "big") + part for part in parts)).digest()[0] & 31
+
+    together = itertools.islice((key for i in itertools.count() if shard_of(key := f"m:a{i:05}") == 7), 40)
+    special = [chr(c) for c in [*range(32), 0x22, 0x5c, 0x21, 0x23, 0x5b, 0x5d, 0x7f, 0xa2, 0x20ac, 0xfeff, 0x1f600]]
+    values = ["x" * (i % 17) + special[i % len(special)] + "y" * (i % 11) for i in range(260)]
+    keys = [*together, *(f"m:b{i:05}" for i in range(260))]
+    rows = [{"key": key, "value": value if i % 5 else {"n": [value, i]}}
+            for i, (key, value) in enumerate(zip(keys, values[:40] + values))]
+    st, _, body = http_req(public, "POST", "/merge", headers, json.dumps(rows).encode())
+    assert st == 200 and json.loads(body) == [], (st, body[:2000])
 
     # Hold a read snapshot while the server writes a new WAL frame to the same shard.
     def checkpoint():

@@ -382,7 +382,7 @@
 
   function decodeKV(text, encoding, type = "auto") {
     const binary = encoding === "bytes" || encoding === "arrayBuffer";
-    if (type === "auto" && encoding === "text") return text;
+    if (type === "auto" && !binary) return encoding === "json" ? JSON.parse(text) : text;
     const bytes = binary ? base64ToBytes(text) : new TextEncoder().encode(text);
     if (type === "arrayBuffer" || (type === "auto" && encoding === "arrayBuffer")) return bytes.buffer;
     if (type === "auto" && binary) return bytes;
@@ -452,10 +452,7 @@
       kvFlush();
       const rows = bridge(17, name, JSON.stringify({ prefix, limit, cursor }), "");
       if (!rows) throw new Error("KV list failed");
-      return JSON.parse(rows).map(({ key, val_b64, enc }) => {
-        const text = enc === "bytes" || enc === "arrayBuffer" ? val_b64 : new TextDecoder().decode(base64ToBytes(val_b64));
-        return { key, value: decodeKV(text, enc) };
-      });
+      return JSON.parse(rows).map(({ key, val, enc }) => ({ key, value: decodeKV(val, enc) }));
     },
   });
 
