@@ -54,9 +54,9 @@ curl -X POST -H 'Host: counter.example.com' 'http://127.0.0.1:8080/inc?user=ada'
 
 ## Benchmarks
 
-On **December 31, 2026**, we compared [dd `0ab834f3`](https://github.com/mewhhaha/dd/commit/0ab834f33fe5b4e5b48ad6e63320a4517ee805df) with [Cloudflare’s workerd](https://github.com/cloudflare/workerd) 2026-12-27. Both servers ran the same worker bundles and shared four CPUs with the client on a cloud VM.
+On **January 1, 2027**, we compared [dd `6e6f6f10`](https://github.com/mewhhaha/dd/commit/6e6f6f10fb8ad16279cb380a3b8f7d8359bb7c00) with [Cloudflare’s workerd](https://github.com/cloudflare/workerd) 2026-12-27. Both servers ran the same worker bundles and shared four CPUs with the client on a cloud VM.
 
-**Under load dd answers 2.1 to 3.3 times more requests on five realistic sites, and 7.3 times more when 32 sites start and stop on one server.** It also starts 2.3 to 4.3 times faster on nine small workloads and uses 2.2 to 3.4 times less memory there. Three React pages don’t reach twice workerd’s speed: dd answers 1.4 to 1.7 times more requests on them.
+**Under load dd answers 2.5 to 3.4 times more requests on five realistic sites, and 7.5 times more when 32 sites start and stop on one server.** It also starts 2.2 to 4.3 times faster on nine small workloads and uses 2.5 to 4.3 times less memory there. Three React pages don’t reach twice workerd’s speed: dd answers 1.3 to 1.6 times more requests on them.
 
 ### Realistic sites
 
@@ -64,13 +64,13 @@ Each site is one worker with its own stored data, and its mixture of requests fo
 
 | Site | Requests | dd | workerd | |
 | --- | --- | ---: | ---: | ---: |
-| Shop | browse, search, fill a cart, check out | 15,663 | 4,723 | 3.3x |
-| Blog | read Markdown articles, RSS, comment, edit | 15,841 | 5,446 | 2.9x |
-| Chat | read channels, send, react, search | 8,917 | 3,580 | 2.5x |
-| Social | read feeds and profiles, like, comment, publish | 10,692 | 4,606 | 2.3x |
-| Analytics | record page views, dashboard, CSV export | 4,408 | 2,094 | 2.1x |
+| Shop | browse, search, fill a cart, check out | 18,685 | 5,434 | 3.4x |
+| Blog | read Markdown articles, RSS, comment, edit | 16,727 | 6,007 | 2.8x |
+| Chat | read channels, send, react, search | 9,927 | 3,880 | 2.6x |
+| Social | read feeds and profiles, like, comment, publish | 12,261 | 4,969 | 2.5x |
+| Analytics | record page views, dashboard, CSV export | 5,523 | 2,249 | 2.5x |
 
-dd gets there by running JavaScript on several cores, while workerd runs a worker on one. dd needs about as much CPU per request on the shop and 1.2 to 1.7 times more on the others. With one request at a time it is faster on the shop, level on the social site and 1.2 to 1.3 times slower on the other three. It also holds 200 to 390 MiB after this load, workerd about 160 MiB. [All numbers](benchmarks/worker-http/README.md#realistic-sites).
+dd gets there by running JavaScript on several cores, while workerd runs a worker on one. dd needs about as much CPU per request on the shop and 1.2 to 1.5 times more on the others. With one request at a time it is faster on the shop, level on the social site and analytics, 1.2 times slower on the chat and 1.4 times on the blog. After this load it holds 86 to 118 MiB on four of the sites and 217 MiB on analytics, workerd about 160 MiB on each. [All numbers](benchmarks/worker-http/README.md#realistic-sites).
 
 ### Many small sites
 
@@ -78,12 +78,12 @@ One host serves 24 shops and 8 social sites. Popular sites get most requests, an
 
 | | dd | workerd | |
 | --- | ---: | ---: | ---: |
-| Requests per second, 16 connections | 3,804 | 518 | 7.3x |
-| Median latency, one connection | 0.44 ms | 0.77 ms | 1.7x |
-| p95 latency, one connection | 1.48 ms | 6.78 ms | 4.6x |
-| CPU per request | 0.51 ms | 2.25 ms | 4.5x |
+| Requests per second, 16 connections | 3,943 | 527 | 7.5x |
+| Median latency, one connection | 0.45 ms | 0.76 ms | 1.7x |
+| p95 latency, one connection | 1.35 ms | 6.73 ms | 5.0x |
+| CPU per request | 0.49 ms | 2.22 ms | 4.5x |
 
-On a site that is already loaded, workerd is faster at two of the twelve operations: publishing a post (1.0 ms against 2.0 ms) and checking out (1.0 ms against 1.1 ms). Publishing writes ten objects, and dd syncs each write to disk before the worker continues. [How this load works](benchmarks/worker-http/README.md#many-small-sites).
+On a site that is already loaded, workerd is faster at two of the twelve operations: publishing a post (0.9 ms against 2.0 ms) and checking out (1.0 ms against 1.1 ms). Publishing writes ten objects, and dd syncs each write to disk before the worker continues. [How this load works](benchmarks/worker-http/README.md#many-small-sites).
 
 ### Requests per second
 
@@ -91,15 +91,15 @@ Sixteen connections without a pause. Median of three rounds.
 
 | Workload | dd | workerd | |
 | --- | ---: | ---: | ---: |
-| URL routing | 113,917 | 31,149 | 3.7x |
-| JSON filter | 115,968 | 25,277 | 4.6x |
-| Hot KV read | 100,798 | 7,158 | 14.1x |
-| Durable counter | 20,434 | 3,482 | 5.9x |
-| Hono cart | 6,306 | 1,860 | 3.4x |
-| Solid 2.0 SSR | 5,195 | 1,818 | 2.9x |
-| React Router | 877 | 618 | 1.4x |
-| RSC document | 394 | 290 | 1.4x |
-| RSC Flight payload | 1,236 | 746 | 1.7x |
+| URL routing | 111,915 | 29,840 | 3.8x |
+| JSON filter | 117,656 | 24,987 | 4.7x |
+| Hot KV read | 105,131 | 7,344 | 14.3x |
+| Durable counter | 21,354 | 3,600 | 5.9x |
+| Hono cart | 6,596 | 1,926 | 3.4x |
+| Solid 2.0 SSR | 5,184 | 1,791 | 2.9x |
+| React Router | 922 | 651 | 1.4x |
+| RSC document | 423 | 315 | 1.3x |
+| RSC Flight payload | 1,236 | 764 | 1.6x |
 
 ### Start, latency and memory
 
@@ -107,17 +107,17 @@ Each bar shows the median of **20 paired rounds**. Lower is better. Cold start r
 
 Warm latency is the median of 60 requests per round on one connection, with a 3 ms pause before each. Waking an idle CPU takes most of the time on the small workloads, so both servers look alike there.
 
-![Cold start in milliseconds, dd vs workerd. URL routing 6.2 vs 26.2. JSON filter 6.2 vs 26.3. Hot KV read 6.8 vs 26.3. Durable counter 8.0 vs 27.1. Hono cart 14.7 vs 37.5.](benchmarks/worker-http/charts/edge-cold.svg)
+![Cold start in milliseconds, dd vs workerd. URL routing 6.3 vs 26.6. JSON filter 6.1 vs 26.3. Hot KV read 6.8 vs 26.3. Durable counter 8.0 vs 27.2. Hono cart 15.2 vs 37.4.](benchmarks/worker-http/charts/edge-cold.svg)
 
-![Warm latency in microseconds, dd vs workerd. URL routing 336 vs 360. JSON filter 331 vs 360. Hot KV read 353 vs 600. Durable counter 882 vs 984. Hono cart 1,437 vs 3,192.](benchmarks/worker-http/charts/edge-warm.svg)
+![Warm latency in microseconds, dd vs workerd. URL routing 313 vs 351. JSON filter 320 vs 359. Hot KV read 340 vs 595. Durable counter 882 vs 955. Hono cart 1,406 vs 3,174.](benchmarks/worker-http/charts/edge-warm.svg)
 
-![Server memory in MiB, dd vs workerd. URL routing 17.5 vs 55.0. JSON filter 17.8 vs 59.5. Hot KV read 17.9 vs 60.6. Durable counter 18.8 vs 60.7. Hono cart 24.4 vs 67.3.](benchmarks/worker-http/charts/edge-memory.svg)
+![Server memory in MiB, dd vs workerd. URL routing 13.8 vs 55.2. JSON filter 14.1 vs 59.7. Hot KV read 14.2 vs 60.9. Durable counter 15.2 vs 61.0. Hono cart 20.7 vs 67.5.](benchmarks/worker-http/charts/edge-memory.svg)
 
-![Cold start in milliseconds, dd vs workerd. Solid 2.0 SSR 18.8 vs 42.9. React Router 22.7 vs 60.4. RSC document 28.0 vs 79.1. RSC Flight payload 20.6 vs 57.7.](benchmarks/worker-http/charts/framework-cold.svg)
+![Cold start in milliseconds, dd vs workerd. Solid 2.0 SSR 18.2 vs 40.1. React Router 23.4 vs 61.6. RSC document 27.9 vs 76.8. RSC Flight payload 21.2 vs 58.3.](benchmarks/worker-http/charts/framework-cold.svg)
 
-![Warm latency in milliseconds, dd vs workerd. Solid 2.0 SSR 2.43 vs 3.27. React Router 5.03 vs 4.41. RSC document 8.19 vs 6.07. RSC Flight payload 4.30 vs 4.07.](benchmarks/worker-http/charts/framework-warm.svg)
+![Warm latency in milliseconds, dd vs workerd. Solid 2.0 SSR 2.50 vs 3.29. React Router 5.28 vs 4.46. RSC document 8.67 vs 6.18. RSC Flight payload 4.48 vs 4.14.](benchmarks/worker-http/charts/framework-warm.svg)
 
-![Server memory in MiB, dd vs workerd. Solid 2.0 SSR 27.2 vs 69.9. React Router 38.3 vs 87.3. RSC document 42.8 vs 111.3. RSC Flight payload 39.2 vs 84.5.](benchmarks/worker-http/charts/framework-memory.svg)
+![Server memory in MiB, dd vs workerd. Solid 2.0 SSR 23.3 vs 69.9. React Router 34.3 vs 87.5. RSC document 40.6 vs 111.6. RSC Flight payload 34.2 vs 84.7.](benchmarks/worker-http/charts/framework-memory.svg)
 
 These local HTTP measurements exclude TLS, internet latency and browser rendering. See the [benchmark report](benchmarks/worker-http/README.md#scriptw-aot) for the raw rounds and reproduction commands.
 

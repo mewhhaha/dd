@@ -1,6 +1,6 @@
 # Worker HTTP benchmark
 
-[December 31, 2026 comparison with workerd](#scriptw-aot) · [Realistic sites](#realistic-sites) · [Many small sites](#many-small-sites) · Data and commands for the six [README graphs](../../README.md#benchmarks). Other experiments below use the builds and hosts named in each section.
+[January 1, 2027 comparison with workerd](#scriptw-aot) · [Realistic sites](#realistic-sites) · [Many small sites](#many-small-sites) · Data and commands for the six [README graphs](../../README.md#benchmarks). Other experiments below use the builds and hosts named in each section.
 
 ## ScriptW and Wtime update at `3ecd899`
 
@@ -57,9 +57,9 @@ Choose slowdown limits before collecting data. For the three primary comparisons
 
 ## Scriptw AOT
 
-The [six README graphs](../../README.md#benchmarks) use the [edge results](aot-edge-results.json) and [framework results](aot-framework-results.json) collected on **December 31, 2026**. Each file contains every round and the medians used by the chart generator. The [December 30 results](https://github.com/mewhhaha/dd/tree/8b9d3d293d0153a2b46352b99497252209c76805/benchmarks/worker-http#scriptw-aot) came from another host. Compare the two servers within one run, not across dates.
+The [six README graphs](../../README.md#benchmarks) use the [edge results](aot-edge-results.json) and [framework results](aot-framework-results.json) collected on **January 1, 2027**. Each file contains every round and the medians used by the chart generator. The [December 30 results](https://github.com/mewhhaha/dd/tree/8b9d3d293d0153a2b46352b99497252209c76805/benchmarks/worker-http#scriptw-aot) came from another host. Compare the two servers within one run, not across dates.
 
-- **dd** was the default Linux x86-64 release build of the sources at [`0ab834f3`](https://github.com/mewhhaha/dd/commit/0ab834f33fe5b4e5b48ad6e63320a4517ee805df), with goosew v2026.6-35, wtime-aot v0.18.59 for bootstrapping and Clang 18.1.3. The timed binary used Scriptw [`94bef273`](https://github.com/mewhhaha/scriptw/commit/94bef273e7facdb89e03b1632619656e9c5bfd48), built from its pull request, which has the same sources.
+- **dd** was the default Linux x86-64 release build of the sources at [`6e6f6f10`](https://github.com/mewhhaha/dd/commit/6e6f6f10fb8ad16279cb380a3b8f7d8359bb7c00), with goosew v2026.6-37, wtime-aot v0.18.59 for bootstrapping and Clang 18.1.3. The timed binary used Scriptw [`1534f8da`](https://github.com/mewhhaha/scriptw/commit/1534f8dac40b39ecaec35d1b9f6ae1ef04089cae).
 - **workerd** was the [2026-12-27 release](https://www.npmjs.com/package/workerd/v/1.20261227.1) with V8 16.1.169.4. The runner invoked the Linux executable directly to exclude npm launcher overhead and sample the server process.
 - **Host and bundles.** A cloud VM with four Intel Xeon CPUs at 2.10 GHz ran Ubuntu 24.04, Linux 6.18.44 and Python 3.13.18. Both servers and the client shared the four CPUs. Both engines received the same application bundles and private modules, with the workerd adapters for [storage](workerd-store.js) and [RSC](workerd-context.js).
 
@@ -75,15 +75,15 @@ The bars show each server’s median. To see how often the difference held withi
 
 | Workload | Warm latency | Cold start | Memory |
 | --- | ---: | ---: | ---: |
-| URL routing | 14 | 20 | 20 |
+| URL routing | 17 | 20 | 20 |
 | JSON filter | 17 | 20 | 20 |
 | Hot KV read | 20 | 20 | 20 |
-| Durable counter | 19 | 20 | 20 |
+| Durable counter | 18 | 20 | 20 |
 | Hono cart | 20 | 20 | 20 |
 | Solid 2.0 SSR | 20 | 20 | 20 |
 | React Router | 0 | 20 | 20 |
 | RSC document | 0 | 20 | 20 |
-| RSC Flight payload | 1 | 20 | 20 |
+| RSC Flight payload | 0 | 20 | 20 |
 
 The timed requests include response status, body and media type checks where applicable. After stopping the timer, the runner checked each storefront counter and saved the first response’s session cookie for reuse.
 
@@ -146,11 +146,11 @@ The [results](sites-results.json) are medians of three rounds. CPU and times are
 
 | Site | Requests/s dd | workerd | CPU dd | workerd | p99 under load dd | workerd | Median dd | workerd | p95 dd | workerd | Memory dd | workerd |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Shop | 15,663 | 4,723 | 0.20 | 0.20 | 5.5 | 16.9 | 0.21 | 0.32 | 0.76 | 0.67 | 223 | 160 |
-| Social | 10,692 | 4,606 | 0.30 | 0.21 | 8.8 | 9.6 | 0.34 | 0.35 | 1.78 | 0.70 | 206 | 160 |
-| Chat | 8,917 | 3,580 | 0.37 | 0.26 | 4.9 | 9.0 | 0.51 | 0.42 | 1.02 | 0.80 | 210 | 161 |
-| Blog | 15,841 | 5,446 | 0.22 | 0.18 | 3.3 | 8.5 | 0.42 | 0.34 | 0.98 | 0.67 | 200 | 158 |
-| Analytics | 4,408 | 2,094 | 0.72 | 0.43 | 10.4 | 12.4 | 0.82 | 0.65 | 1.29 | 0.89 | 393 | 162 |
+| Shop | 18,685 | 5,434 | 0.17 | 0.18 | 3.9 | 7.4 | 0.19 | 0.30 | 0.62 | 0.60 | 118 | 161 |
+| Social | 12,261 | 4,969 | 0.26 | 0.19 | 7.4 | 9.4 | 0.32 | 0.32 | 1.05 | 0.65 | 117 | 160 |
+| Chat | 9,927 | 3,880 | 0.33 | 0.24 | 3.9 | 7.9 | 0.46 | 0.40 | 0.84 | 0.71 | 100 | 160 |
+| Blog | 16,727 | 6,007 | 0.19 | 0.16 | 2.7 | 8.9 | 0.45 | 0.32 | 0.80 | 0.60 | 86 | 157 |
+| Analytics | 5,523 | 2,249 | 0.59 | 0.40 | 7.6 | 11.7 | 0.66 | 0.64 | 1.01 | 0.81 | 217 | 161 |
 
 What holds dd back with one request at a time: each request passes between threads, and every commit is synced to disk before the worker continues, where workerd holds back only the response. The JavaScript itself also runs slower than in V8’s compiled code, which shows most on the analytics events.
 
@@ -159,33 +159,33 @@ What holds dd back with one request at a time: each request passes between threa
 
 | Site | Operation | dd | workerd |
 | --- | --- | ---: | ---: |
-| Shop | home | 0.18 | 0.26 |
-| Shop | product | 0.16 | 0.26 |
-| Shop | search | 0.23 | 0.28 |
-| Shop | view cart | 0.12 | 0.17 |
-| Shop | add to cart | 0.41 | 0.52 |
-| Shop | checkout | 0.94 | 0.64 |
-| Social | feed | 0.29 | 0.31 |
-| Social | profile | 0.24 | 0.29 |
-| Social | read post | 0.20 | 0.20 |
-| Social | like | 0.49 | 0.48 |
-| Social | comment | 0.45 | 0.48 |
-| Social | publish | 1.91 | 0.50 |
-| Chat | channel | 0.44 | 0.37 |
-| Chat | channels | 0.22 | 0.22 |
-| Chat | send | 0.75 | 0.54 |
-| Chat | react | 0.65 | 0.52 |
-| Chat | mark seen | 0.56 | 0.48 |
-| Chat | search messages | 0.35 | 0.37 |
-| Blog | article | 0.48 | 0.32 |
-| Blog | index | 0.11 | 0.24 |
-| Blog | rss | 0.12 | 0.21 |
-| Blog | comment on article | 0.42 | 0.51 |
-| Blog | preview | 0.12 | 0.20 |
-| Blog | edit | 1.06 | 0.61 |
-| Analytics | events | 0.82 | 0.69 |
-| Analytics | dashboard | 0.38 | 0.37 |
-| Analytics | export | 0.37 | 0.35 |
+| Shop | home | 0.18 | 0.25 |
+| Shop | product | 0.16 | 0.24 |
+| Shop | search | 0.20 | 0.29 |
+| Shop | view cart | 0.12 | 0.16 |
+| Shop | add to cart | 0.40 | 0.45 |
+| Shop | checkout | 0.81 | 0.56 |
+| Social | feed | 0.28 | 0.29 |
+| Social | profile | 0.22 | 0.28 |
+| Social | read post | 0.18 | 0.20 |
+| Social | like | 0.40 | 0.47 |
+| Social | comment | 0.36 | 0.43 |
+| Social | publish | 1.82 | 0.44 |
+| Chat | channel | 0.43 | 0.35 |
+| Chat | channels | 0.20 | 0.19 |
+| Chat | send | 0.63 | 0.51 |
+| Chat | react | 0.69 | 0.50 |
+| Chat | mark seen | 0.51 | 0.46 |
+| Chat | search messages | 0.34 | 0.34 |
+| Blog | article | 0.49 | 0.31 |
+| Blog | index | 0.11 | 0.23 |
+| Blog | rss | 0.12 | 0.18 |
+| Blog | comment on article | 0.40 | 0.48 |
+| Blog | preview | 0.10 | 0.18 |
+| Blog | edit | 0.94 | 0.53 |
+| Analytics | events | 0.66 | 0.66 |
+| Analytics | dashboard | 0.32 | 0.36 |
+| Analytics | export | 0.33 | 0.35 |
 
 </details>
 
@@ -199,25 +199,25 @@ The [results](apps-results.json) are medians of three rounds. Things to know whe
 
 - The host worker and the facets add about 0.4 ms to every request on workerd. Workers named in its configuration file don’t pay this, but they can’t be stopped and started.
 - The host worker allocates an unused buffer every 16 starts. Otherwise V8 never collects the stopped workers and workerd runs out of memory within seconds.
-- dd used 138 MiB at the end and workerd 364 MiB. The workerd number depends on when V8 collects its stopped workers, so it is not a fair comparison of memory.
+- dd used 128 MiB at the end and workerd 365 MiB. The workerd number depends on when V8 collects its stopped workers, so it is not a fair comparison of memory.
 - dd syncs every commit to disk before the worker continues. During a publish, which writes one post, one counter and eight timelines, workerd synced once.
 
 Median time of each operation on a tenant that stays loaded, in ms:
 
 | Operation | dd | workerd |
 | --- | ---: | ---: |
-| Home | 0.20 | 0.58 |
-| Product | 0.16 | 0.56 |
-| Search | 0.24 | 0.57 |
+| Home | 0.20 | 0.54 |
+| Product | 0.17 | 0.53 |
+| Search | 0.23 | 0.56 |
 | View cart | 0.12 | 0.47 |
-| Add to cart | 0.52 | 0.86 |
-| Checkout | 1.10 | 0.99 |
-| Feed | 0.32 | 0.62 |
+| Add to cart | 0.53 | 0.86 |
+| Checkout | 1.08 | 1.00 |
+| Feed | 0.34 | 0.60 |
 | Profile | 0.26 | 0.56 |
-| Read post | 0.19 | 0.48 |
-| Like | 0.46 | 0.81 |
-| Comment | 0.45 | 0.81 |
-| Publish | 1.96 | 0.95 |
+| Read post | 0.20 | 0.49 |
+| Like | 0.43 | 0.82 |
+| Comment | 0.45 | 0.84 |
+| Publish | 2.03 | 0.94 |
 
 ### Where cold start time goes
 

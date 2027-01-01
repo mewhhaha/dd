@@ -3,329 +3,329 @@
   "seconds": 4,
   "medians": {
     "dd scriptw /products/42": {
-      "requests_per_s": 113916.7,
-      "cpu_us": 20.3
+      "requests_per_s": 111915.3,
+      "cpu_us": 20.2
     },
     "workerd scriptw /products/42": {
-      "requests_per_s": 31149.0,
-      "cpu_us": 32.5
+      "requests_per_s": 29839.9,
+      "cpu_us": 33.9
     },
     "dd scriptw /json": {
-      "requests_per_s": 115967.5,
-      "cpu_us": 21.7
+      "requests_per_s": 117655.7,
+      "cpu_us": 20.4
     },
     "workerd scriptw /json": {
-      "requests_per_s": 25277.0,
-      "cpu_us": 40.2
+      "requests_per_s": 24986.7,
+      "cpu_us": 40.6
     },
     "dd scriptw /read": {
-      "requests_per_s": 100797.8,
-      "cpu_us": 24.9
+      "requests_per_s": 105131.2,
+      "cpu_us": 24.3
     },
     "workerd scriptw /read": {
-      "requests_per_s": 7157.7,
-      "cpu_us": 142.8
+      "requests_per_s": 7344.5,
+      "cpu_us": 138.7
     },
     "dd scriptw /increment": {
-      "requests_per_s": 20434.2,
-      "cpu_us": 105.7
+      "requests_per_s": 21354.3,
+      "cpu_us": 101.9
     },
     "workerd scriptw /increment": {
-      "requests_per_s": 3482.1,
-      "cpu_us": 247.2
+      "requests_per_s": 3600.5,
+      "cpu_us": 243.3
     },
     "dd scriptw /api/cart": {
-      "requests_per_s": 6305.6,
-      "cpu_us": 362.7
+      "requests_per_s": 6595.5,
+      "cpu_us": 355.7
     },
     "workerd scriptw /api/cart": {
-      "requests_per_s": 1859.8,
-      "cpu_us": 479.5
+      "requests_per_s": 1926.4,
+      "cpu_us": 470.9
     },
     "dd solid /projects/runtime": {
-      "requests_per_s": 5195.2,
-      "cpu_us": 442.0
+      "requests_per_s": 5183.5,
+      "cpu_us": 458.1
     },
     "workerd solid /projects/runtime": {
-      "requests_per_s": 1818.2,
-      "cpu_us": 508.5
+      "requests_per_s": 1791.0,
+      "cpu_us": 534.9
     },
     "dd react-router /projects/runtime": {
-      "requests_per_s": 876.7,
-      "cpu_us": 3285.9
+      "requests_per_s": 921.7,
+      "cpu_us": 2972.9
     },
     "workerd react-router /projects/runtime": {
-      "requests_per_s": 617.7,
-      "cpu_us": 1664.4
+      "requests_per_s": 651.2,
+      "cpu_us": 1584.0
     },
     "dd react-router-rsc /projects/runtime": {
-      "requests_per_s": 393.5,
-      "cpu_us": 7475.8
+      "requests_per_s": 422.7,
+      "cpu_us": 6964.4
     },
     "workerd react-router-rsc /projects/runtime": {
-      "requests_per_s": 289.9,
-      "cpu_us": 3763.7
+      "requests_per_s": 315.1,
+      "cpu_us": 3515.3
     },
     "dd react-router-rsc /projects/runtime.rsc": {
-      "requests_per_s": 1236.1,
-      "cpu_us": 2139.7
+      "requests_per_s": 1236.3,
+      "cpu_us": 2150.3
     },
     "workerd react-router-rsc /projects/runtime.rsc": {
-      "requests_per_s": 746.5,
-      "cpu_us": 1336.1
+      "requests_per_s": 764.2,
+      "cpu_us": 1327.2
     }
   },
   "rounds": {
     "dd scriptw /products/42": [
       {
-        "requests_per_s": 116531.4,
-        "cpu_us": 19.983230428549003
+        "requests_per_s": 111212.47,
+        "cpu_us": 20.50716850093212
       },
       {
-        "requests_per_s": 113022.68,
-        "cpu_us": 20.593934762029047
+        "requests_per_s": 111915.27,
+        "cpu_us": 20.1627870837335
       },
       {
-        "requests_per_s": 113916.66,
-        "cpu_us": 20.310189957668683
+        "requests_per_s": 113472.49,
+        "cpu_us": 19.992933237757068
       }
     ],
     "workerd scriptw /products/42": [
       {
-        "requests_per_s": 31197.47,
-        "cpu_us": 32.45002360633669
+        "requests_per_s": 29295.93,
+        "cpu_us": 34.58474146816641
       },
       {
-        "requests_per_s": 30376.68,
-        "cpu_us": 33.35743230409665
+        "requests_per_s": 29839.92,
+        "cpu_us": 33.88922470846458
       },
       {
-        "requests_per_s": 31148.96,
-        "cpu_us": 32.532850497059364
+        "requests_per_s": 31345.27,
+        "cpu_us": 32.2618060889456
       }
     ],
     "dd scriptw /json": [
       {
-        "requests_per_s": 114467.04,
-        "cpu_us": 21.8536030285295
+        "requests_per_s": 115780.63,
+        "cpu_us": 20.600983033780768
       },
       {
-        "requests_per_s": 117780.94,
-        "cpu_us": 21.40966032179909
+        "requests_per_s": 122561.96,
+        "cpu_us": 19.72537358649892
       },
       {
-        "requests_per_s": 115967.46,
-        "cpu_us": 21.717731137115024
+        "requests_per_s": 117655.67,
+        "cpu_us": 20.399609536306876
       }
     ],
     "workerd scriptw /json": [
       {
-        "requests_per_s": 25816.61,
-        "cpu_us": 39.29087075440503
+        "requests_per_s": 23457.16,
+        "cpu_us": 43.24366444648109
       },
       {
-        "requests_per_s": 23958.93,
-        "cpu_us": 42.35804847612191
+        "requests_per_s": 28010.68,
+        "cpu_us": 36.27401292198915
       },
       {
-        "requests_per_s": 25277.04,
-        "cpu_us": 40.20577735430336
+        "requests_per_s": 24986.66,
+        "cpu_us": 40.599027136247386
       }
     ],
     "dd scriptw /read": [
       {
-        "requests_per_s": 107367.59,
-        "cpu_us": 23.993894913304757
+        "requests_per_s": 105131.22,
+        "cpu_us": 24.262079299669
       },
       {
-        "requests_per_s": 100025.45,
-        "cpu_us": 25.27812628490454
+        "requests_per_s": 101995.6,
+        "cpu_us": 24.550453812859363
       },
       {
-        "requests_per_s": 100797.84,
-        "cpu_us": 24.932837199961288
+        "requests_per_s": 108664.61,
+        "cpu_us": 23.31087055512287
       }
     ],
     "workerd scriptw /read": [
       {
-        "requests_per_s": 7231.03,
-        "cpu_us": 140.27095130464835
+        "requests_per_s": 7063.21,
+        "cpu_us": 144.1064028028453
       },
       {
-        "requests_per_s": 7105.81,
-        "cpu_us": 144.11686995673432
+        "requests_per_s": 7344.52,
+        "cpu_us": 138.7357321744455
       },
       {
-        "requests_per_s": 7157.67,
-        "cpu_us": 142.75433814706292
+        "requests_per_s": 7402.53,
+        "cpu_us": 137.20866664415706
       }
     ],
     "dd scriptw /increment": [
       {
-        "requests_per_s": 20659.04,
-        "cpu_us": 102.8687494222276
+        "requests_per_s": 21623.6,
+        "cpu_us": 101.72780516057432
       },
       {
-        "requests_per_s": 20226.91,
-        "cpu_us": 107.34823424870851
+        "requests_per_s": 20466.83,
+        "cpu_us": 104.06439874156875
       },
       {
-        "requests_per_s": 20434.23,
-        "cpu_us": 105.65198719469686
+        "requests_per_s": 21354.27,
+        "cpu_us": 101.91192589644233
       }
     ],
     "workerd scriptw /increment": [
       {
-        "requests_per_s": 3656.66,
-        "cpu_us": 239.76268265682657
+        "requests_per_s": 3600.48,
+        "cpu_us": 243.30957391726818
       },
       {
-        "requests_per_s": 3482.09,
-        "cpu_us": 247.2625975329891
+        "requests_per_s": 3193.1,
+        "cpu_us": 257.3743379741885
       },
       {
-        "requests_per_s": 3420.5,
-        "cpu_us": 247.23381414415059
+        "requests_per_s": 3822.7,
+        "cpu_us": 228.9330335794081
       }
     ],
     "dd scriptw /api/cart": [
       {
-        "requests_per_s": 6312.57,
-        "cpu_us": 362.6384435030485
+        "requests_per_s": 6571.38,
+        "cpu_us": 359.86134074459
       },
       {
-        "requests_per_s": 6305.63,
-        "cpu_us": 362.677284598128
+        "requests_per_s": 6595.51,
+        "cpu_us": 355.65909072081064
       },
       {
-        "requests_per_s": 6249.35,
-        "cpu_us": 365.62697353836546
+        "requests_per_s": 7225.45,
+        "cpu_us": 325.64643974673913
       }
     ],
     "workerd scriptw /api/cart": [
       {
-        "requests_per_s": 1800.28,
-        "cpu_us": 497.7498801721744
+        "requests_per_s": 1800.98,
+        "cpu_us": 503.17172088299026
       },
       {
-        "requests_per_s": 1882.31,
-        "cpu_us": 479.5105334974731
+        "requests_per_s": 2018.18,
+        "cpu_us": 451.3597683923706
       },
       {
-        "requests_per_s": 1859.83,
-        "cpu_us": 471.646136
+        "requests_per_s": 1926.39,
+        "cpu_us": 470.86052491565016
       }
     ],
     "dd solid /projects/runtime": [
       {
-        "requests_per_s": 5188.44,
-        "cpu_us": 441.9884978559383
+        "requests_per_s": 4095.17,
+        "cpu_us": 530.762438530094
       },
       {
-        "requests_per_s": 5195.22,
-        "cpu_us": 446.8139015289932
+        "requests_per_s": 5183.47,
+        "cpu_us": 458.124154973721
       },
       {
-        "requests_per_s": 5313.03,
-        "cpu_us": 430.1956401486639
+        "requests_per_s": 5796.77,
+        "cpu_us": 402.13372938844117
       }
     ],
     "workerd solid /projects/runtime": [
       {
-        "requests_per_s": 1709.96,
-        "cpu_us": 526.1655959655021
+        "requests_per_s": 1790.98,
+        "cpu_us": 534.9283281228193
       },
       {
-        "requests_per_s": 1877.85,
-        "cpu_us": 506.54926535913756
+        "requests_per_s": 1730.79,
+        "cpu_us": 536.1938514656144
       },
       {
-        "requests_per_s": 1818.17,
-        "cpu_us": 508.5300653010723
+        "requests_per_s": 2025.53,
+        "cpu_us": 473.68465510597304
       }
     ],
     "dd react-router /projects/runtime": [
       {
-        "requests_per_s": 844.78,
-        "cpu_us": 3346.6007079515225
+        "requests_per_s": 921.74,
+        "cpu_us": 2972.8518432754877
       },
       {
-        "requests_per_s": 876.69,
-        "cpu_us": 3285.8514212576515
+        "requests_per_s": 911.28,
+        "cpu_us": 2987.388634635974
       },
       {
-        "requests_per_s": 911.06,
-        "cpu_us": 3133.4520984910837
+        "requests_per_s": 1000.29,
+        "cpu_us": 2748.654676242818
       }
     ],
     "workerd react-router /projects/runtime": [
       {
-        "requests_per_s": 602.87,
-        "cpu_us": 1686.6847351844176
+        "requests_per_s": 651.2,
+        "cpu_us": 1584.0438312236288
       },
       {
-        "requests_per_s": 617.72,
-        "cpu_us": 1664.4379292071199
+        "requests_per_s": 632.75,
+        "cpu_us": 1698.0861737070668
       },
       {
-        "requests_per_s": 655.29,
-        "cpu_us": 1607.607359880908
+        "requests_per_s": 696.84,
+        "cpu_us": 1511.3504426111908
       }
     ],
     "dd react-router-rsc /projects/runtime": [
       {
-        "requests_per_s": 391.19,
-        "cpu_us": 7496.243028054862
+        "requests_per_s": 413.15,
+        "cpu_us": 7000.136761789601
       },
       {
-        "requests_per_s": 393.48,
-        "cpu_us": 7475.796680837563
+        "requests_per_s": 422.72,
+        "cpu_us": 6964.386921441229
       },
       {
-        "requests_per_s": 400.64,
-        "cpu_us": 7192.882648159701
+        "requests_per_s": 470.69,
+        "cpu_us": 6215.592253580902
       }
     ],
     "workerd react-router-rsc /projects/runtime": [
       {
-        "requests_per_s": 289.94,
-        "cpu_us": 3763.7188629310344
+        "requests_per_s": 292.83,
+        "cpu_us": 3716.2663199658705
       },
       {
-        "requests_per_s": 274.29,
-        "cpu_us": 3890.842693357598
+        "requests_per_s": 315.1,
+        "cpu_us": 3515.2709413629163
       },
       {
-        "requests_per_s": 304.67,
-        "cpu_us": 3588.8749269893356
+        "requests_per_s": 324.3,
+        "cpu_us": 3370.535621247113
       }
     ],
     "dd react-router-rsc /projects/runtime.rsc": [
       {
-        "requests_per_s": 1236.11,
-        "cpu_us": 2139.73535966862
+        "requests_per_s": 1213.01,
+        "cpu_us": 2173.9755409633594
       },
       {
-        "requests_per_s": 1233.86,
-        "cpu_us": 2156.3357431804407
+        "requests_per_s": 1236.35,
+        "cpu_us": 2150.267363893376
       },
       {
-        "requests_per_s": 1239.38,
-        "cpu_us": 2135.523041322314
+        "requests_per_s": 1352.67,
+        "cpu_us": 1928.6874566100444
       }
     ],
     "workerd react-router-rsc /projects/runtime.rsc": [
       {
-        "requests_per_s": 753.52,
-        "cpu_us": 1333.2829562334218
+        "requests_per_s": 764.17,
+        "cpu_us": 1347.2344173202614
       },
       {
-        "requests_per_s": 726.08,
-        "cpu_us": 1382.925808261618
+        "requests_per_s": 749.02,
+        "cpu_us": 1327.2133059726393
       },
       {
-        "requests_per_s": 746.51,
-        "cpu_us": 1336.0693609902978
+        "requests_per_s": 808.95,
+        "cpu_us": 1242.0110163580248
       }
     ]
   }
