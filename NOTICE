@@ -4,7 +4,7 @@ Copyright (c) mewhhaha
 This repository includes adapted components from the following projects:
 
 - Scriptw compiler and JavaScript runtime (assembled by scripts/prepare-scriptw.py)
-  https://github.com/mewhhaha/scriptw/commit/2e4b0bbf0611016ab3128756211c6314ef7c5553
+  https://github.com/mewhhaha/scriptw/commit/7b9de0ad17bd8fa79c3b12fe1f6d06e6b197ce27
   MIT license in src/scriptw/LICENSE
   Additional notices in src/scriptw/THIRD-PARTY-NOTICES.md
 
