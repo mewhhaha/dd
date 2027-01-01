@@ -72,13 +72,27 @@ const config :Workerd.Config = (
       modules = [(name = "load-workerd.js", esModule = embed "load-workerd.js"), (name = "load.js", esModule = embed "load.js")],
       durableObjectNamespaces = [(className = "Site", uniqueKey = "site", enableSql = true),
         (className = "Store", uniqueKey = "store", enableSql = true)],
-      durableObjectStorage = (localDisk = "state"),
+      durableObjectStorage = (localDisk = "state"), cacheApiOutbound = "cache",
       bindings = [(name = "SITE", durableObjectNamespace = (className = "Site")),
-        (name = "STORE", durableObjectNamespace = (className = "Store")),
-        (name = "ARRANGEMENT", text = "%s")])),
-    (name = "state", disk = (path = "state", writable = true))],
+        (name = "STORE", durableObjectNamespace = (className = "Store")), %s
+        (name = "ARRANGEMENT", text = "%s")])), %s
+    (name = "cache", cache = (path = "cache")),
+    (name = "state", disk = (path = "state", writable = true))], %s
   sockets = [(name = "http", http = (), service = "main")]);
 """
+# workerd's KV binding sends HTTP requests to a service that stores the values.
+# This is the one Miniflare, and with it `wrangler dev`, configures.
+MINIFLARE = ('(name = "KV", kvNamespace = "kv"),', """
+    (name = "kv", worker = (compatibilityDate = "2023-07-24",
+      modules = [(name = "object-entry.worker.js", esModule = embed "object-entry.worker.js")],
+      bindings = [(name = "MINIFLARE_NAMESPACE", text = "kv"),
+        (name = "MINIFLARE_OBJECT", durableObjectNamespace = (className = "KVNamespaceObject", serviceName = "kv-store"))])),
+    (name = "kv-store", worker = (compatibilityDate = "2023-07-24", compatibilityFlags = ["nodejs_compat", "experimental"],
+      modules = [(name = "namespace.worker.js", esModule = embed "namespace.worker.js")],
+      durableObjectNamespaces = [(className = "KVNamespaceObject", uniqueKey = "miniflare-KVNamespaceObject")],
+      durableObjectStorage = (localDisk = "state"),
+      bindings = [(name = "MINIFLARE_BLOBS", service = "state")])),""", """
+  extensions = [(modules = [(name = "miniflare:shared", esModule = embed "index.worker.js")])],""")
 
 
 class DdLoad(Dd):
@@ -99,13 +113,17 @@ class WorkerdLoad:
     def prepare(self):
         for file in ["load.js", "load-workerd.js"]:
             shutil.copy(HERE / file, self.work)
-        (self.work / "config.capnp").write_text(CONFIG % self.arrangement)
+        (self.work / "config.capnp").write_text(self.config())
         (self.work / "state").mkdir()
+        (self.work / "cache").mkdir()
         self.start()
+
+    def config(self):
+        return CONFIG % ("", self.arrangement, "", "")
 
     def start(self):
         self.port = free_port()
-        self.process, _ = launch([self.args.workerd, "serve", "config.capnp", f"--socket-addr=http=127.0.0.1:{self.port}"],
+        self.process, _ = launch([self.args.workerd, "serve", "--experimental", "config.capnp", f"--socket-addr=http=127.0.0.1:{self.port}"],
                                  self.port, self.work)
 
 
@@ -113,7 +131,18 @@ class WorkerdObjects(WorkerdLoad):
     arrangement = "an object each"
 
 
-ENGINES = {"dd": DdLoad, "workerd, one object": WorkerdLoad, "workerd, an object each": WorkerdObjects}
+class WorkerdBinding(WorkerdLoad):
+    arrangement = "KV binding"
+
+    def config(self):
+        for file in ["kv/namespace.worker.js", "shared/object-entry.worker.js", "shared/index.worker.js"]:
+            shutil.copy(Path(self.args.miniflare) / "dist/src/workers" / file, self.work)
+        binding, services, extensions = MINIFLARE
+        return CONFIG % (binding, self.arrangement, services, extensions)
+
+
+ENGINES = {"dd": DdLoad, "workerd, one object": WorkerdLoad, "workerd, an object each": WorkerdObjects,
+           "workerd, KV binding": WorkerdBinding}
 
 
 def milliseconds(text):
@@ -152,10 +181,9 @@ def run(kind, names, args):
             client = Client(engine.port)
             for i in range(0, KEYS, 100):
                 exchange(client, get(f"/kv/seed/{i}"), b"ok")
-            for i in range(OBJECTS):
+            for i in range(OBJECTS if kind is not WorkerdBinding else 0):
                 exchange(client, get(f"/memory/seed/{i}"), b"ok")
-                if kind is DdLoad:
-                    exchange(client, get(f"/cache/put/{i}"), b"ok")
+                exchange(client, get(f"/cache/put/{i}"), b"ok")
             for operation in names:
                 rng = random.Random(1)
                 requests = [OPERATIONS[operation](rng) for _ in range(20000)]
@@ -193,6 +221,7 @@ def main():
     parser.add_argument("--server", default=str(ROOT / "out/dd_server"))
     parser.add_argument("--cli", default=str(ROOT / "out/dd"))
     parser.add_argument("--workerd", help="native workerd executable")
+    parser.add_argument("--miniflare", help="installed miniflare package, whose KV store is measured behind workerd's KV binding")
     parser.add_argument("--dir", help="directory for the servers' data")
     parser.add_argument("--engines", nargs="+", choices=ENGINES, default=list(ENGINES), metavar="NAME")
     parser.add_argument("--operations", nargs="+", choices=OPERATIONS, default=list(OPERATIONS), metavar="NAME")
@@ -200,13 +229,13 @@ def main():
     parser.add_argument("--seconds", type=int, default=2)
     parser.add_argument("--rounds", type=int, default=3)
     args = parser.parse_args()
-    for key in ["server", "cli", "workerd"]:
+    for key in ["server", "cli", "workerd", "miniflare"]:
         if getattr(args, key):
             setattr(args, key, str(Path(getattr(args, key)).resolve()))
-    names = [key for key in args.engines if key == "dd" or args.workerd]
+    names = [key for key in args.engines if key == "dd" or args.workerd and (key != "workerd, KV binding" or args.miniflare)]
     rounds = []
     for i in range(args.rounds):
-        rounds.append({key: run(ENGINES[key], [o for o in args.operations if key == "dd" or not o.startswith("Cache")], args)
+        rounds.append({key: run(ENGINES[key], [o for o in args.operations if key != "workerd, KV binding" or o.startswith("KV")], args)
                        for key in (names if i % 2 == 0 else names[::-1])})
     middle = lambda values: ({key: middle([v[key] for v in values]) for key in values[0]}
                              if isinstance(values[0], dict) else round(statistics.median(values), 3))

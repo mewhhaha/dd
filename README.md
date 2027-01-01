@@ -97,16 +97,16 @@ One worker has a route for each operation. The load rises from 1 to 1,024 connec
 | KV list, 100 keys | 3,023 | 3,440 | 0.9x |
 | Memory read, one object | 27,391 | 10,900 | 2.5x |
 | Memory read, 1,000 objects | 43,447 | 10,297 | 4.2x |
-| Cache read, 1,000 entries | 31,695 | – | |
+| Cache read, 1,000 entries | 31,695 | 14,687 | 2.2x |
 | KV write, one key | 47,194 | 8,894 | 5.3x |
 | KV write, 10,000 keys | 23,444 | 7,965 | 2.9x |
 | KV, 9 reads to 1 write | 37,205 | 9,324 | 4.0x |
 | Memory update, one object | 18,932 | 5,049 | 3.7x |
 | Memory update, 1,000 objects | 17,986 | 5,215 | 3.4x |
 | Memory update, 10 items | 5,119 | 3,618 | 1.4x |
-| Cache write, 1,000 entries | 10,990 | – | |
+| Cache write, 1,000 entries | 10,990 | 5,308 | 2.1x |
 
-workerd has no KV store or Memory of its own, so both run there on Durable Objects with SQLite, in whichever of two arrangements was faster. Its Cache API needs a separate service, so dd’s cache has no comparison. dd is slower at listing keys, and with a single connection also at updates that change ten items (1,107 against 1,993). The load generator shares the four CPUs with the server, which costs dd the most on the quickest operations. [Every level and how it works](benchmarks/worker-http/README.md#load-test-per-kind-of-storage).
+On workerd, Memory is a Durable Object with its own storage and the cache is its experimental disk cache. workerd has a KV binding but no store behind it, so KV ran both with the store that `wrangler dev` uses and directly on a Durable Object, which was faster and is the number here. dd is slower at listing keys, and with a single connection also at updates that change ten items (1,107 against 1,993) and at cache reads (6,197 against 9,347). The load generator shares the four CPUs with the server, which costs dd the most on the quickest operations. [Every level and how it works](benchmarks/worker-http/README.md#load-test-per-kind-of-storage).
 
 ### Requests per second
 

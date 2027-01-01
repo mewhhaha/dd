@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="880" height="734" viewBox="0 0 880 734" role="img" aria-labelledby="title description">
 <title id="title">Most requests per second</title>
-<desc id="description">Higher is better. no storage — dd 111,017, workerd 29,398. KV read, one key — dd 95,860, workerd 10,724. KV read, 10,000 keys — dd 44,341, workerd 9,918. KV list, 100 keys — dd 3,023, workerd 3,440. Memory read, one object — dd 27,391, workerd 10,900. Memory read, 1,000 objects — dd 43,447, workerd 10,297. Cache read, 1,000 entries — dd 31,695. KV write, one key — dd 47,194, workerd 8,894. KV write, 10,000 keys — dd 23,444, workerd 7,965. KV, 9 reads to 1 write — dd 37,205, workerd 9,324. Memory update, one object — dd 18,932, workerd 5,049. Memory update, 1,000 objects — dd 17,986, workerd 5,215. Memory update, 10 items — dd 5,119, workerd 3,618. Cache write, 1,000 entries — dd 10,990.</desc>
+<desc id="description">Higher is better. no storage — dd 111,017, workerd 29,398. KV read, one key — dd 95,860, workerd 10,724. KV read, 10,000 keys — dd 44,341, workerd 9,918. KV list, 100 keys — dd 3,023, workerd 3,440. Memory read, one object — dd 27,391, workerd 10,900. Memory read, 1,000 objects — dd 43,447, workerd 10,297. Cache read, 1,000 entries — dd 31,695, workerd 14,687. KV write, one key — dd 47,194, workerd 8,894. KV write, 10,000 keys — dd 23,444, workerd 7,965. KV, 9 reads to 1 write — dd 37,205, workerd 9,324. Memory update, one object — dd 18,932, workerd 5,049. Memory update, 1,000 objects — dd 17,986, workerd 5,215. Memory update, 10 items — dd 5,119, workerd 3,618. Cache write, 1,000 entries — dd 10,990, workerd 5,308.</desc>
 <rect width="100%" height="100%" rx="14" fill="#F7F9FD"/>
 <g font-family="Arial, Helvetica, sans-serif" fill="#14233D">
 <text x="24" y="37" text-anchor="start" font-size="22" font-weight="700">Most requests per second</text>
@@ -50,9 +50,11 @@
 <text x="438.74" y="327" text-anchor="start" font-size="14" font-weight="700">43,447</text>
 <path d="M250 332h38.8q4 0 4 4v8q0 4 -4 4H250z" fill="#FF663D"/>
 <text x="300.836" y="345" text-anchor="start" font-size="14" font-weight="700">10,297</text>
-<text x="24" y="373" text-anchor="start" font-size="15" font-weight="600">Cache read, 1,000 entries</text>
+<text x="24" y="382" text-anchor="start" font-size="15" font-weight="600">Cache read, 1,000 entries</text>
 <path d="M250 360h127.9q4 0 4 4v8q0 4 -4 4H250z" fill="#176BFF"/>
 <text x="389.851" y="373" text-anchor="start" font-size="14" font-weight="700">31,695</text>
+<path d="M250 378h57.1q4 0 4 4v8q0 4 -4 4H250z" fill="#FF663D"/>
+<text x="319.098" y="391" text-anchor="start" font-size="14" font-weight="700">14,687</text>
 <text x="24" y="428" text-anchor="start" font-size="15" font-weight="600">KV write, one key</text>
 <path d="M250 406h192.3q4 0 4 4v8q0 4 -4 4H250z" fill="#176BFF"/>
 <text x="454.327" y="419" text-anchor="start" font-size="14" font-weight="700">47,194</text>
@@ -83,7 +85,9 @@
 <text x="279.295" y="649" text-anchor="start" font-size="14" font-weight="700">5,119</text>
 <path d="M250 654h11.1q4 0 4 4v8q0 4 -4 4H250z" fill="#FF663D"/>
 <text x="273.051" y="667" text-anchor="start" font-size="14" font-weight="700">3,618</text>
-<text x="24" y="695" text-anchor="start" font-size="15" font-weight="600">Cache write, 1,000 entries</text>
+<text x="24" y="704" text-anchor="start" font-size="15" font-weight="600">Cache write, 1,000 entries</text>
 <path d="M250 682h41.7q4 0 4 4v8q0 4 -4 4H250z" fill="#176BFF"/>
 <text x="303.718" y="695" text-anchor="start" font-size="14" font-weight="700">10,990</text>
+<path d="M250 700h18.1q4 0 4 4v8q0 4 -4 4H250z" fill="#FF663D"/>
+<text x="280.081" y="713" text-anchor="start" font-size="14" font-weight="700">5,308</text>
 </g></svg>
