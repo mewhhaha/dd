@@ -2,6 +2,7 @@
 // out of the threaded server. Only the two anonymous files carry worker data.
 #define _GNU_SOURCE
 #include "bytes.h"
+#include "cpu.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -25,7 +26,10 @@ extern char **environ;
 #endif
 
 void dd_artifact_id(Bytes out) {
-    if (out.len == 64) memcpy(out.ptr, DD_ARTIFACT_ID, 64);
+    if (out.len != 64) return;
+    memcpy(out.ptr, DD_ARTIFACT_ID, 64);
+    // Files of a processor with AVX2 are of no use to one without it.
+    if (!dd_cpu_v3()) out.ptr[63] = '-';
 }
 
 // Serialized images contain executable code. Require an operator-owned

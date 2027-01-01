@@ -19,7 +19,7 @@ fn compile(raw: const u8[:], bodies: const u8[:], reuse: bool, elf: u8[>..]&) ->
     let _ok = waot::baseline_unpack(session,checked,bodies);
     if !reuse { checked.previous.clear(); }
     // Same profile as dd_engine in src/guest/driver.goose.
-    let profile = waot::StoreProfile { fuel: true, epoch: true, .. };
+    let profile = waot::StoreProfile { fuel: true, epoch: true, registers: true, .. };
     var msg: u8[>..] = [];
     if waot::baseline_compile(session,checked,raw,profile,elf,msg) != waot::CompileOutcome.Compiled || !session.seeded {
         print("compile failed: ",msg[..]);

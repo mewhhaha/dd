@@ -39,6 +39,8 @@ const PAUSE_LAYOUT: i64 = 27;
 const PAUSE_WAKE: i64 = 28;
 // The first and last address of a module's machine code.
 const CODE_RANGE: i64 = 29;
+// Whether new machine code can use AVX2 and BMI.
+const REGISTERS: i64 = 30;
 
 // Positive events 1..4 use the same IDs as script_host.
 const BRIDGE: i64 = 5;

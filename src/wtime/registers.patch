@@ -1,0 +1,2095 @@
+diff -ruN a/src/aot/serialized.goose b/src/aot/serialized.goose
+--- a/src/aot/serialized.goose	2027-01-01 01:22:13.000000000 +0000
++++ b/src/aot/serialized.goose	2027-01-01 11:20:44.272597166 +0000
+@@ -79,6 +79,8 @@
+     level: OptLevel = OptLevel.Speed,
+     debug_info: bool = false,
+     version: ModuleVersion = ModuleVersion {},
++    // See store_fast.goose. Only for processors with AVX2 and BMI.
++    registers: bool = false,
+ }
+ 
+ fn normalize_level(level: OptLevel) -> OptLevel {
+diff -ruN a/src/aot/store_baseline.goose b/src/aot/store_baseline.goose
+--- a/src/aot/store_baseline.goose	2027-01-01 11:20:43.925343571 +0000
++++ b/src/aot/store_baseline.goose	2027-01-01 11:20:44.272569312 +0000
+@@ -11,6 +11,7 @@
+ import aot.store_layout;
+ import validate.reuse;
+ import aot.store_encode;
++import aot.store_fast;
+ import aot.store_incremental;
+ import aot.x64_asm;
+ import aot.x64_heap;
+@@ -26,8 +27,10 @@
+ // the same compiler build.
+ let BASELINE_MAGIC: const u8[:] = "WTIMEBL1";
+ let BASELINE_DISPATCH: i64 = 64;
+-let BASELINE_FUNCS: i64 = 64+4096;
+-let BASELINE_SLOTS: i64 = 3; // body, register entry and result packer
++let BASELINE_FAR: i64 = 64+4096;
++let BASELINE_TAGS: i64 = 64+8192;
++let BASELINE_FUNCS: i64 = BASELINE_TAGS+256;
++let BASELINE_SLOTS: i64 = 4; // body, register entry, result packer and the entry of store_fast.goose
+ let BASELINE_KEY: i64 = 32;
+ 
+ fn baseline_slot(func: i64, slot: i64) -> i64 {
+@@ -103,12 +106,12 @@
+ }
+ 
+ fn baseline_key(a: const X64Asm&, m: const wdec::Module&, plan: const StorePlan&, fast: const i64[:],
+-                i: i64, costs: const u64[:], out: u8[>..]&) -> bool {
++                i: i64, costs: const u64[:], registers: bool, out: u8[>..]&) -> bool {
+     let b = m.bodies[i];
+     var key: u8[>..] = [];
+     wrt::sha256(wdec::mod_slice(m,b.body_span),key);
+     baseline_facts(key,a,m,plan,fast,(m.imported_funcs as i64)+i);
+-    key.push((a.store_finish >= 0) as u8);
++    key.append([(a.store_finish >= 0) as u8,registers as u8]);
+     let f = (m.imported_funcs as i64)+i;
+     key.append([if f < a.light.len { a.light[f] } else { 0 },a.near_refs as u8,a.implicit_guards as u8]);
+     for ip in b.insns_start..b.insns_start+b.insns_len {
+@@ -132,6 +135,12 @@
+         } else if ins.opcode == 0x23 || ins.opcode == 0x24 {
+             let g,_ = wdec::mod_global_type(m,ins.a);
+             key.push(store_value_type(g.value)<<1|(g.mutable as u8));
++            if registers && !g.mutable {
++                // The passes put the values of constants into the code.
++                let value,constant = fast_constant(m,m.globals[ins.a]);
++                key.push(constant as u8);
++                binary::write_u64le(key,value);
++            }
+         }
+     }
+     wrt::sha256(key,out);
+@@ -140,7 +149,7 @@
+ 
+ // Give shared labels fixed numbers before any body refers to them.
+ fn baseline_labels(a: X64Asm&, m: const wdec::Module&, dispatch: i64[>..]&, labels: i64[>..]&) -> bool {
+-    if a.labels.len > BASELINE_DISPATCH || m.subtypes.len > BASELINE_FUNCS-BASELINE_DISPATCH { return false; }
++    if wdec::mod_total_tags(m) > BASELINE_FUNCS-BASELINE_TAGS || a.labels.len > BASELINE_DISPATCH || m.subtypes.len > BASELINE_FAR-BASELINE_DISPATCH { return false; }
+     let count = wdec::mod_total_funcs(m);
+     a.share_constants = true;
+     a.labels.resize(baseline_slot(count,0),-1);
+@@ -253,6 +262,7 @@
+     add(relocs,a.labels[baseline_slot(func,0)]-code,0,7);
+     count += 1;
+     if fast >= 0 { add(relocs,a.labels[fast]-code,1,7); count += 1; }
++    if a.labels[baseline_slot(func,3)] >= 0 { add(relocs,a.labels[baseline_slot(func,3)]-code,3,7); count += 1; }
+     for fx in a.fixups[fixes..] {
+         let pos = fx.pos-code;
+         // Entries of this very function are also local, but they keep their
+diff -ruN a/src/aot/store_compile.goose b/src/aot/store_compile.goose
+--- a/src/aot/store_compile.goose	2027-01-01 11:20:43.925559274 +0000
++++ b/src/aot/store_compile.goose	2027-01-01 11:20:44.272484067 +0000
+@@ -20,6 +20,7 @@
+ import aot.library;
+ import aot.pgo;
+ import aot.store_calls;
++import aot.store_fast;
+ import aot.store_gc;
+ import aot.store_cont;
+ import aot.store_tables;
+@@ -349,6 +350,15 @@
+     var hosts: i64[>..] = [];
+     var exports: i64[>..] = [];
+     var dispatch: i64[>..] = [];
++    var fast = FastModule {};
++    // The tests leave room for it, and what does not fit stays with the Store compiler.
++    if profile.registers && fuel && a.fuel_more >= 0 && a.optimize_store && a.implicit_guards && !plan.gc && !plan.mapped && !plan.threads && !outline && !layout &&
++        inlines.len == 0 && plan.exceptions && order.len == 0 {
++        fast_begin(fast,a,m,plan,traps,stack);
++    }
++    // Always made, so that labels have the same numbers in every module.
++    for i in 3 { fast.stubs[i] = x64_new_label(a); }
++    fast.fuel = a.fuel_more;
+     var based = session.seeded && !session.enabled && fuel && !profile.debug_info && !profile.spectre &&
+         !plan.gc && !plan.mapped && a.rodata.len == 0 && order.len == 0 && inlines.len == 0 &&
+         !outline && !layout && a.fixed_calls.len == 0;
+@@ -364,6 +374,17 @@
+         }
+     }
+     a.exceptions = plan.exceptions;
++    if fast.on {
++        let count = plan.func_types.len;
++        for i in fast.entry.len { fast.entry[i] = if !based { x64_new_label(a) } else if i < count { baseline_slot(i,3) } else if i-count < wdec::mod_total_tags(m) { BASELINE_TAGS+i-count } else { x64_new_label(a) }; }
++        fast.far.resize(m.subtypes.len,-1);
++        if dispatch.len == 0 { dispatch.resize(m.subtypes.len,-1); }
++        for ins in m.insns {
++            if ins.opcode != 0x11 && ins.opcode != 0x13 || fast.far[ins.a] >= 0 || !fast.good[ins.a] { continue; }
++            fast.far[ins.a] = if based { BASELINE_FAR+ins.a } else { x64_new_label(a) };
++            if dispatch[ins.a] < 0 { dispatch[ins.a] = x64_new_label(a); }
++        }
++    }
+     if plan.mapped {
+         a.collect = x64_new_label(a);
+         a.collect_nested = x64_new_label(a);
+@@ -432,6 +453,7 @@
+     if use_store_fast {
+         if a.exceptions { x64_compute_can_throw(m, false, true, a.can_throw, a.tail_target); }
+         vs_prepare_fast_abi(a, m, fast_lbls, false, true, [], 4);
++        if fast.on { fast_exclude(fast,m,fast_lbls); }
+         for fi in 0..fast_lbls.len {
+             if fi < separate.len && !separate[fi] { fast_lbls[fi] = -1; }
+             if based && fast_lbls[fi] >= 0 { fast_lbls[fi] = baseline_slot(fi,1); }
+@@ -457,6 +479,10 @@
+             a.next_map = lo;
+         }
+         let lbl = x64_new_label(a);
++        if fast.on {
++            a.fixups.push(X64Fixup { pos: a.code.len, label: fast.entry[m.imported_funcs+(i as u32)], .. });
++            a.code.append([0,0,0,0]);
++        }
+         if a.near_refs {
+             a.fixups.push(X64Fixup { pos: a.code.len, label: labels[m.imported_funcs+(i as u32)], .. });
+             a.code.append([0,0,0,0]);
+@@ -483,9 +509,11 @@
+             a.store_finish = if session.enabled { finish_base+i } else if based { baseline_slot(idx as i64,2) } else { x64_new_label(a) };
+         }
+         store_definition(a,m,m.subtypes[id],labels[idx],done,stack);
++        // Saved code keeps its padding, so it has to start at the same place of a line.
++        if fast.on && fast.chosen[i] { while (a.code.len&15) != 0 { a.code.push(0xcc); } }
+         let body = a.code.len;
+         var key: u8[>..] = [];
+-        let keyed = based && baseline_key(a,m,plan,fast_lbls,i,costs,key);
++        let keyed = based && baseline_key(a,m,plan,fast_lbls,i,costs,fast.on && fast.chosen[i],key);
+         if keyed && baseline_reuse(session,a,all_cold_stubs,i,idx as i64,key) {
+             session.reused += 1;
+             if session.saving { baseline_save(session,a,idx as i64,fast_lbls[idx],key,body,fixes,external); }
+@@ -496,6 +524,13 @@
+                 return false;
+             }
+             let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
++            if fast.on && fast.chosen[i] {
++                x64_bind(a,labels[idx]);
++                fast_from_stack(fast,a,m,m.subtypes[id],idx as i64,plan.exceptions);
++                fast_compile(fast,a,m,i,costs);
++                if based && session.saving { if keyed { baseline_save(session,a,idx as i64,fast_lbls[idx],key,body,base.fixes,external); } else { baseline_skip(session); } }
++                continue;
++            }
+             let local_labels = a.labels.len;
+             if pool.index.len != 0 && pool.index[i] >= 0 {
+                 a.leaf_instructions.clear();
+@@ -534,6 +569,7 @@
+     }
+     emit_outline_pool(a,pool);
+     if based && session.saving { baseline_finish(session,a,m.subtypes.len,m.functions.len); }
++    fast_finish(fast,a,m,plan,labels,dispatch,segments,traps,alloc_fail);
+     let fm_s64 = m.memories.len > 0 && m.memories[0].index_type == wtype::IndexType.I64;
+     if all_cold_stubs.memcpy_used {
+         vs_emit_fast_memcpy_helper(a, all_cold_stubs.memcpy_lbl, traps.bounds, fm_s64);
+diff -ruN a/src/aot/store_fast.goose b/src/aot/store_fast.goose
+--- a/src/aot/store_fast.goose	1970-01-01 00:00:00.000000000 +0000
++++ b/src/aot/store_fast.goose	2027-01-01 11:20:44.274113492 +0000
+@@ -0,0 +1,446 @@
++namespace waot;
++
++// Compiles functions with registers for their values, by the passes in
++// src/onepass. Such a function has an entry of its own, next to the one for
++// operands on the stack. Functions that the passes don't support stay with the
++// Store compiler, and adapters lead from the one kind to the other.
++import std;
++import binary;
++import decode.module;
++import types.types;
++import aot.x64_asm;
++import aot.store_layout;
++import aot.store_encode;
++import aot.store_calls;
++import aot.store_segments;
++import onepass.asm;
++import onepass.state;
++import onepass.scan;
++import onepass.emit;
++import onepass.blocks;
++
++// Where the register entries of other functions look for each value: in this
++// register, or in this word above the return address.
++struct FastSlot { reg: u8 = 0, word: i32 = -1, fp: bool = false, wide: bool = true, off: i32 = 0 }
++
++root struct FastModule {
++    on: bool = false,
++    chosen: bool[>..] = [], // for each defined function
++    entry: i64[>..] = [],   // the label of each function's register entry, then one for each tag
++    far: i64[>..] = [],     // for each type, how to call a function of another instance
++    good: bool[>..] = [],   // the types of functions that the passes can call
++    stubs: i64[3] = [-1; 3],
++    traps: i64[7] = [-1; 7],
++    fuel: i64 = -1,
++}
++
++fn fast_kind(k: wtype::ValKind) -> u8 {
++    if k == wtype::ValKind.I32 { return 1; }
++    if k == wtype::ValKind.I64 { return 2; }
++    if k == wtype::ValKind.F32 { return 3; }
++    if k == wtype::ValKind.F64 { return 4; }
++    return if k == wtype::ValKind.V128 { 5 } else { 0 };
++}
++
++// The places of a list of values, and how many bytes they take as operands.
++// The last operand is on top, and a vector has its lower half there.
++fn fast_slots(m: const wdec::Module&, start: i64, n: i64, slots: FastSlot[>..]&) -> i32, i32 {
++    var total: i32 = 0;
++    for i in n { total += if m.val_types[start+i].kind == wtype::ValKind.V128 { 16 } else { 8 }; }
++    var at = total; var ints: i64 = 0; var floats: u8 = 0; var words: i32 = 0;
++    for i in n {
++        let k = m.val_types[start+i].kind;
++        let parts: i32 = if k == wtype::ValKind.V128 { 2 } else { 1 };
++        at -= 8*parts;
++        for j in parts {
++            var s = FastSlot { fp: k == wtype::ValKind.F32 || k == wtype::ValKind.F64,
++                wide: k != wtype::ValKind.F32 && k != wtype::ValKind.I32, off: at+8*j, .. };
++            if s.fp && floats < 8 { s.reg = floats; floats += 1; }
++            else if !s.fp && ints < 7 { s.reg = op1::ARG_REGS[ints]; ints += 1; }
++            else { s.word = words; words += 1; }
++            slots.push(s);
++        }
++    }
++    return total, words;
++}
++
++// Every value of a type, if its results fit into registers.
++fn fast_type(m: const wdec::Module&, ty: wtype::SubTypeRec) -> bool {
++    if ty.comp_kind != wtype::CompositeKind.Func { return false; }
++    for i in ty.len1 { if fast_kind(m.val_types[ty.start1+i].kind) == 0 { return false; } }
++    for i in ty.len2 { if fast_kind(m.val_types[ty.start2+i].kind) == 0 { return false; } }
++    return fast_fits(m,ty.start2,ty.len2);
++}
++fn fast_fits(m: const wdec::Module&, start: i64, n: i64) -> bool {
++    var ints: i64 = 0; var floats: i64 = 0;
++    for i in n {
++        let k = m.val_types[start+i].kind;
++        if k == wtype::ValKind.F32 || k == wtype::ValKind.F64 { floats += 1; } else { ints += if k == wtype::ValKind.V128 { 2 } else { 1 }; }
++    }
++    return ints <= 7 && floats <= 8;
++}
++
++fn fast_body(f: const FastModule&, m: const wdec::Module&, i: i64) -> bool {
++    let b = m.bodies[i];
++    if !f.good[m.functions[i]] || b.locals_len > 20000 { return false; }
++    for t in m.local_types[b.locals_start..b.locals_start+b.locals_len] { if fast_kind(t.kind) == 0 { return false; } }
++    for ip in b.insns_start..b.insns_start+b.insns_len {
++        let ins = m.insns[ip];
++        let op = ins.opcode;
++        if (op >= 0x2 && op <= 0x4) || op == 0x1f {
++            if ins.imm_kind == wdec::IMM_BLOCK_TYPE || (op == 0x1f && ins.aux == 1) { return false; }
++            let t = ins.u64_val as! i64;
++            if t < 0 && t != -64 && t < -5 { return false; }
++            if t >= 0 {
++                if !f.good[t] { return false; }
++                if op == 3 { let y = m.subtypes[t]; for k in y.len1 { if m.val_types[y.start1+k].kind == wtype::ValKind.V128 { return false; } } }
++            }
++            if op == 0x1f { for c in m.catches[wdec::pool_start(ins)..wdec::pool_start(ins)+wdec::pool_len(ins)] { if (c.kind&1) != 0 || (c.has_tag && !fast_tag(f,m,c.tag)) { return false; } } }
++        }
++        else if op == 0x08 { if !fast_tag(f,m,ins.a) { return false; } }
++        else if op == 0x10 || op == 0x12 {
++            let t,_ = wdec::mod_func_type_idx(m,ins.a);
++            if !f.good[t] { return false; }
++            if op == 0x12 && !fast_fits(m,m.subtypes[t].start1,m.subtypes[t].len1) { return false; }
++            // The decoder can split a last call of the host in two.
++            if op == 0x10 && ins.a < m.imported_funcs && m.split_host_tail && f.entry.len == wdec::mod_total_funcs(m) && m.insns[ip+1].opcode == 0x0f { return false; }
++        }
++        else if op == 0x11 || op == 0x13 {
++            let t = m.subtypes[ins.a];
++            if !f.good[ins.a] || !t.final_ || t.has_super || ins.b != 0 || !fast_table(m) { return false; }
++            if op == 0x13 && !fast_fits(m,t.start1,t.len1) { return false; }
++        }
++        else if op == 0x23 || op == 0x24 {
++            let g,_ = wdec::mod_global_type(m,ins.a);
++            if fast_kind(g.value.kind) == 0 { return false; }
++        }
++        else if op == 0x1c { if fast_kind(m.val_types[wdec::pool_start(ins)].kind) == 0 { return false; } }
++        else if !(op <= 1 || op == 5 || op == 0x0b || (op >= 0x0c && op <= 0x0f) || op == 0x1a || op == 0x1b || (op >= 0x20 && op <= 0x22) ||
++            (op >= 0x28 && op <= 0xc4) || (op >= 0xfc00 && op <= 0xfc07) || (op == 0xfc08 && ins.b == 0) || op == 0xfc0a || op == 0xfc0b ||
++            (op >= 0xfd00 && op <= 0xfdff && op1::KINDS[op-0xfd00] != '.')) { return false; }
++    }
++    return true;
++}
++fn fast_tag(f: const FastModule&, m: const wdec::Module&, k: u32) -> bool {
++    let tag,_ = wdec::mod_tag_type(m,k);
++    let ty = m.subtypes[tag.function];
++    for i in ty.len1 { if m.val_types[ty.start1+i].kind == wtype::ValKind.V128 { return false; } }
++    return f.good[tag.function] && fast_fits(m,ty.start1,ty.len1);
++}
++fn fast_table(m: const wdec::Module&) -> bool {
++    return m.imported_tables == 0 && m.tables.len > 0 && m.tables[0].ty.index_type == wtype::IndexType.I32 &&
++        m.tables[0].ty.element.heap.kind == wtype::HeapKind.Func;
++}
++
++fn fast_tails(m: const wdec::Module&, i: i64) -> bool {
++    let b = m.bodies[i];
++    for ins in m.insns[b.insns_start..b.insns_start+b.insns_len] { if ins.opcode == 0x12 || ins.opcode == 0x13 || ins.opcode == 0x15 { return true; } }
++    return false;
++}
++
++// Chooses the functions and fills in the tables of the passes.
++fn fast_begin(f: FastModule&, a: X64Asm&, m: const wdec::Module&, plan: const StorePlan&, traps: X64Traps, stack: i64) {
++    let count = wdec::mod_total_funcs(m) as i64;
++    f.on = false;
++    if m.imported_globals != 0 || m.imported_memories != 0 { return; }
++    for ty in m.subtypes { f.good.push(fast_type(m,ty)); }
++    for i in count+wdec::mod_total_tags(m)+m.data.len { f.entry.push(-1); }
++    for i in m.bodies.len {
++        let ok = fast_body(f,m,i);
++        f.chosen.push(ok);
++        if ok { f.on = true; }
++    }
++    // A chain of last calls must not grow the stack, but each adapter on its way
++    // does. Without last calls on one of the two sides, every chain is short.
++    var mixed = false;
++    for ok,i in f.chosen { if !ok && fast_tails(m,i) { mixed = true; } }
++    if mixed {
++        f.on = false;
++        for i in f.chosen.len { if f.chosen[i] { if fast_tails(m,i) { f.chosen[i] = false; } else { f.on = true; } } }
++    }
++    if !f.on { return; }
++    f.traps = [traps.unreachable,traps.table_bounds,traps.bad_call,traps.divide,traps.overflow,traps.invalid_conversion,stack];
++    op1::src.clear(); op1::src.append(m.bytes); op1::src.resize(m.bytes.len+64,0);
++    op1::types.clear(); op1::tys.clear(); op1::funcs.clear(); op1::bodies.clear(); op1::globals.clear(); op1::global_at.clear();
++    op1::tags.clear(); op1::tag_offsets.clear(); op1::type_ids.clear();
++    for t in 1..7 { op1::tys.push(t as! u8); } // for blocks with a single result
++    for ty,i in m.subtypes {
++        var t = op1::FType { params: op1::tys.len, np: 0, results: 0, nr: 0 };
++        if f.good[i] {
++            t.np = ty.len1;
++            for k in ty.len1 { op1::tys.push(fast_kind(m.val_types[ty.start1+k].kind)); }
++            t.results = op1::tys.len; t.nr = ty.len2;
++            for k in ty.len2 { op1::tys.push(fast_kind(m.val_types[ty.start2+k].kind)); }
++        }
++        op1::types.push(t);
++        op1::type_ids.push(plan.slots[i]);
++    }
++    for t in plan.func_types { op1::funcs.push(t); }
++    op1::nfuncs = count; op1::nimports = m.imported_funcs;
++    for k in wdec::mod_total_tags(m) {
++        let tag,_ = wdec::mod_tag_type(m,k);
++        op1::funcs.push(tag.function);
++        op1::tags.push(op1::Tag { ty: tag.function, offsets: op1::tag_offsets.len });
++        let _ = store_payload(m,m.subtypes[tag.function],op1::tag_offsets);
++    }
++    // Filling memory from a data segment is a call with three numbers.
++    op1::types.push(op1::FType { params: op1::tys.len, np: 3, results: 0, nr: 0 });
++    for i in 3 { op1::tys.push(op1::I32 as! u8); }
++    for d in m.data { op1::funcs.push((op1::types.len-1) as! u32); }
++    for b in m.bodies { op1::bodies.push(op1::Body { start: b.body_span.start as i64, end: b.body_span.end as i64 }); }
++    for g,i in m.globals {
++        op1::global_at.push(op1::globals.len as! u32);
++        let k = fast_kind(g.ty.value.kind);
++        let value,constant = fast_constant(m,g);
++        let mutable = g.ty.mutable || !constant;
++        if k == 5 {
++            let at = plan.vectors[i] as i32;
++            op1::globals.push(op1::Global { ty: 2, mutable: true, value: 0, wide: true, place: at });
++            op1::globals.push(op1::Global { ty: 2, mutable: true, value: 0, place: at+8, .. });
++        } else { op1::globals.push(op1::Global { ty: if k == 0 { 2 } else { k }, mutable: mutable, value: value as! i64, place: (256+8*i) as i32, .. }); }
++    }
++    op1::can_throw = plan.exceptions;
++    op1::init_sigs();
++}
++// The Store compiler has a convention of its own for calls with registers. A
++// function of that kind can only end with a call of another one.
++fn fast_exclude(f: const FastModule&, m: const wdec::Module&, labels: i64[>..]&) {
++    for ok,i in f.chosen { if ok { labels[m.imported_funcs+(i as u32)] = -1; } }
++    var again = true;
++    while again {
++        again = false;
++        for b,i in m.bodies {
++            let k = m.imported_funcs+(i as u32);
++            if labels[k] < 0 { continue; }
++            for ins in m.insns[b.insns_start..b.insns_start+b.insns_len] {
++                if ins.opcode == 0x13 || (ins.opcode == 0x12 && labels[ins.a] < 0) { labels[k] = -1; again = true; break; }
++            }
++        }
++    }
++}
++fn fast_constant(m: const wdec::Module&, g: wdec::GlobalDefRec) -> u64, bool {
++    let op = m.insns[g.init.start].opcode;
++    if g.init.len != 2 || op < 0x41 || op > 0x44 { return 0,false; }
++    return eval_simple_const_u64(m,g.init),true;
++}
++
++// Compiles one body behind what the assembler already has.
++fn fast_compile(f: FastModule&, a: X64Asm&, m: const wdec::Module&, i: i64, costs: const u64[:]) {
++    let b = m.bodies[i];
++    let func = (m.imported_funcs as i64)+i;
++    op1::cost_at.clear(); op1::cost_of.clear();
++    op1::first_ip = b.insns_start;
++    for ip in b.insns_start..b.insns_start+b.insns_len {
++        if costs[ip] != 0 { op1::cost_at.push(ip); op1::cost_of.push(costs[ip] as! i64); }
++    }
++    op1::light = func < a.light.len && a.light[func] != 0;
++    op1::compile_function(func);
++    while (a.code.len&15) != 0 { a.code.push(0xcc); }
++    x64_bind(a,f.entry[func]);
++    let base = a.code.len;
++    a.code.append(op1::out[..op1::at]);
++    for k in op1::rel.len/2 {
++        a.fixups.push(X64Fixup { pos: base+op1::rel[2*k], label: fast_target(f,op1::rel[2*k+1]), .. });
++    }
++}
++fn fast_target(f: const FastModule&, t: i64) -> i64 {
++    if t < op1::RT { return f.entry[t]; }
++    if t >= op1::TO_FAR { return f.far[t-op1::TO_FAR]; }
++    let k = t-op1::RT;
++    return if k < 3 { f.stubs[k] } else if k == 3 { f.fuel } else { f.traps[k-4] };
++}
++
++fn fast_frame(a: X64Asm&, words: i32) {
++    x64_push(a,RBP);
++    x64_mov_rr(a,true,RBP,RSP);
++    if words > 0 { x64_sub_ri(a,true,RSP,8*words); }
++}
++// A call with operands on the stack of a function with a register entry. The
++// Store compiler keeps values in the registers that are saved here.
++fn fast_from_stack(f: const FastModule&, a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, func: i64, exceptions: bool) {
++    var args: FastSlot[>..] = []; var rets: FastSlot[>..] = [];
++    let ab,words = fast_slots(m,ty.start1,ty.len1,args);
++    let rb,_ = fast_slots(m,ty.start2,ty.len2,rets);
++    let kept: u8[4] = [R8,R9,R10,RSI];
++    let more: i32 = if rb > ab { rb-ab } else { 0 };
++    fast_frame(a,words+18+(more/8));
++    let saved = -128-more;
++    for r,k in kept { x64_mov_mr(a,true,RBP,saved+(96+8*k) as i32,r); }
++    for k in 6 { x64_vector_move(a,true,(8+k) as u8,RBP,saved+(16*k) as i32); }
++    for s in args {
++        if s.word < 0 { continue; }
++        x64_mov_rm(a,s.wide,RAX,RBP,16+s.off);
++        x64_mov_mr(a,true,RSP,8*s.word,RAX);
++    }
++    for s in args {
++        if s.word >= 0 { continue; }
++        if s.fp { x64_mov_rm(a,s.wide,RAX,RBP,16+s.off); x64_movq_xmm_gpr(a,s.reg,RAX); }
++        else { x64_mov_rm(a,s.wide,s.reg,RBP,16+s.off); }
++    }
++    x64_call(a,f.entry[func]);
++    let thrown = x64_new_label(a);
++    if exceptions { x64_jcc(a,CC_B,thrown); }
++    x64_mov_rm(a,true,RAX,RBP,8);
++    x64_mov_rm(a,true,RCX,RBP,0);
++    x64_mov_mr(a,true,RSP,8*words,RAX);
++    x64_mov_mr(a,true,RSP,8*words+8,RCX);
++    let dest = 16+ab-rb;
++    for s in rets {
++        if s.fp { x64_movq_gpr_xmm(a,RAX,s.reg); if !s.wide { x64_mov_rr(a,false,RAX,RAX); } x64_mov_mr(a,true,RBP,dest+s.off,RAX); }
++        else { x64_mov_mr(a,true,RBP,dest+s.off,s.reg); }
++    }
++    for r,k in kept { x64_mov_rm(a,true,r,RBP,saved+(96+8*k) as i32); }
++    for k in 6 { x64_vector_move(a,false,(8+k) as u8,RBP,saved+(16*k) as i32); }
++    x64_mov_rm(a,true,RAX,R15,24);
++    x64_mov_rm(a,true,R13,RAX,8);
++    x64_mov_rm(a,true,RAX,RSP,8*words);
++    x64_mov_rm(a,true,RCX,RSP,8*words+8);
++    x64_lea_disp(a,RSP,RBP,dest);
++    x64_mov_rr(a,true,RBP,RCX);
++    x64_xor_rr(a,false,R11,R11);
++    x64_push(a,RAX);
++    x64_ret(a);
++    if !exceptions { return; }
++    x64_bind(a,thrown);
++    for r,k in kept { x64_mov_rm(a,true,r,RBP,saved+(96+8*k) as i32); }
++    for k in 6 { x64_vector_move(a,false,(8+k) as u8,RBP,saved+(16*k) as i32); }
++    x64_mov_rm(a,true,RAX,R15,24);
++    x64_mov_rm(a,true,R13,RAX,8);
++    store_unwind_exception(a);
++}
++// The other way around: a call with values in registers, as the operands of the
++// function at a label. Calls through a table have the function reference below
++// the return address.
++fn fast_to_stack(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, target: i64, indirect: bool, exceptions: bool) {
++    var args: FastSlot[>..] = []; var rets: FastSlot[>..] = [];
++    let ab,_ = fast_slots(m,ty.start1,ty.len1,args);
++    let _1,_2 = fast_slots(m,ty.start2,ty.len2,rets);
++    if indirect { x64_mov_rm(a,true,RAX,RSP,-8); }
++    x64_push(a,RBP);
++    x64_mov_rr(a,true,RBP,RSP);
++    x64_push(a,R13);
++    x64_push(a,R14);
++    if ab > 0 { x64_sub_ri(a,true,RSP,ab); }
++    for s in args {
++        if s.word >= 0 { x64_mov_rm(a,true,RCX,RBP,16+8*s.word); x64_mov_mr(a,true,RSP,s.off,RCX); }
++        else if s.fp { x64_movq_gpr_xmm(a,RCX,s.reg); if !s.wide { x64_mov_rr(a,false,RCX,RCX); } x64_mov_mr(a,true,RSP,s.off,RCX); }
++        else { x64_mov_mr(a,true,RSP,s.off,s.reg); }
++    }
++    x64_lea_disp(a,R14,R15,256);
++    x64_mov_rm(a,true,RCX,R15,24);
++    x64_mov_rm(a,true,R13,RCX,8);
++    x64_call(a,target);
++    let thrown = x64_new_label(a);
++    if exceptions { x64_test_rr(a,false,R11,R11); x64_jcc(a,CC_NE,thrown); }
++    for s in rets {
++        if s.fp { x64_mov_rm(a,s.wide,RAX,RSP,s.off); x64_movq_xmm_gpr(a,s.reg,RAX); }
++    }
++    for s in rets { if !s.fp { x64_mov_rm(a,s.wide,s.reg,RSP,s.off); } }
++    fast_leave(a);
++    a.code.append("\xf8\xc3"); // clc; ret
++    if !exceptions { return; }
++    x64_bind(a,thrown);
++    fast_leave(a);
++    a.code.append("\xf9\xc3"); // stc; ret
++}
++fn fast_leave(a: X64Asm&) {
++    x64_mov_rm(a,true,R14,RBP,-16);
++    x64_mov_rm(a,true,R13,RBP,-8);
++    x64_mov_rr(a,true,RSP,RBP);
++    x64_pop(a,RBP);
++}
++// Makes the record of an exception and announces it. The caller goes on to
++// whoever catches it.
++fn fast_throw(a: X64Asm&, m: const wdec::Module&, k: u32, alloc_fail: i64) {
++    let tag,_ = wdec::mod_tag_type(m,k);
++    let ty = m.subtypes[tag.function];
++    var args: FastSlot[>..] = [];
++    let ab,_ = fast_slots(m,ty.start1,ty.len1,args);
++    var offsets: i32[>..] = [];
++    let size = store_payload(m,ty,offsets);
++    x64_push(a,RBP);
++    x64_mov_rr(a,true,RBP,RSP);
++    x64_sub_ri(a,true,RSP,ab+16);
++    for s,i in args {
++        if s.fp { x64_movq_gpr_xmm(a,RAX,s.reg); x64_mov_mr(a,true,RSP,s.off,RAX); } else { x64_mov_mr(a,true,RSP,s.off,s.reg); }
++    }
++    x64_mov_mr(a,true,RBP,-8,RSP);
++    a.code.append("\x48\x83\xe4\xf0"); // and rsp,-16
++    x64_mov_rm(a,true,RDI,R15,144);
++    x64_mov_rm(a,true,RSI,R15,176);
++    x64_mov_rm(a,false,RSI,RSI,(4*k) as i32);
++    x64_mov_ri32(a,RDX,size as u32);
++    x64_mov_rm(a,true,RAX,RDI,168);
++    a.code.append("\xff\xd0"); // call rax
++    x64_test_rr(a,true,RAX,RAX);
++    x64_jcc(a,CC_E,alloc_fail);
++    x64_mov_rm(a,true,RSP,RBP,-8);
++    for s,i in args {
++        x64_mov_rm(a,true,RCX,RSP,s.off);
++        x64_mov_mr(a,s.wide,RAX,offsets[i],RCX);
++    }
++    x64_mov_rm(a,true,RDX,R15,144);
++    x64_mov_mr(a,true,RDX,128,RAX);
++    x64_mov_rr(a,true,RSP,RBP);
++    x64_pop(a,RBP);
++    x64_ret(a);
++}
++fn fast_init(a: X64Asm&, m: const wdec::Module&, data: u32, segments: const i64[:], bounds: i64) {
++    x64_push(a,RBP);
++    x64_mov_rr(a,true,RBP,RSP);
++    x64_push(a,R13);
++    x64_push(a,R14);
++    x64_mov_rm(a,true,RCX,R15,24);
++    x64_mov_rm(a,true,R13,RCX,8);
++    for r in [RDI,RSI,RDX] { x64_push(a,r); }
++    store_memory_init(a,m,data,segments,false,bounds,false);
++    fast_leave(a);
++    x64_ret(a);
++}
++// Pages in RAX, and only that changes.
++fn fast_grow(a: X64Asm&) {
++    let regs: u8[8] = [RDI,RSI,RDX,R8,R9,R10,R11,R13];
++    for r in regs { x64_push(a,r); }
++    x64_sub_ri(a,true,RSP,128);
++    for k in 8 { x64_vector_move(a,true,k as u8,RSP,(16*k) as i32); }
++    x64_mov_rr(a,false,RDX,RAX);
++    a.grow_used = true;
++    x64_call(a,a.grow_helper);
++    x64_mov_rr(a,false,RAX,RAX);
++    for k in 8 { x64_vector_move(a,false,k as u8,RSP,(16*k) as i32); }
++    x64_add_ri(a,true,RSP,128);
++    for k in 8 { x64_pop(a,regs[7-k]); }
++    x64_ret(a);
++}
++
++// What the functions need besides themselves. Runs when all of them exist.
++fn fast_finish(f: FastModule&, a: X64Asm&, m: const wdec::Module&, plan: const StorePlan&, labels: const i64[:], dispatch: i64[>..]&, segments: const i64[:], traps: X64Traps, alloc_fail: i64) {
++    if !f.on { return; }
++    var used: bool[>..] = [];
++    used.resize(a.labels.len,false);
++    for x in a.fixups { if x.kind == 0 && x.label >= 0 && x.label < used.len { used[x.label] = true; } }
++    for l,i in f.entry {
++        if !used[l] || a.labels[l] >= 0 { continue; }
++        while (a.code.len&15) != 0 { a.code.push(0xcc); }
++        x64_bind(a,l);
++        let n = plan.func_types.len;
++        if i < n { fast_to_stack(a,m,m.subtypes[plan.func_types[i]],labels[i],false,plan.exceptions); }
++        else if i < n+wdec::mod_total_tags(m) { fast_throw(a,m,(i-n) as u32,alloc_fail); }
++        else { fast_init(a,m,(i-n-wdec::mod_total_tags(m)) as u32,segments,traps.bounds); }
++    }
++    for l,i in f.far {
++        if l < 0 || !used[l] { continue; }
++        x64_bind(a,l);
++        fast_to_stack(a,m,m.subtypes[i],dispatch[i],true,plan.exceptions);
++    }
++    if used[f.stubs[0]] { x64_bind(a,f.stubs[0]); fast_grow(a); }
++    for k in 2 {
++        if !used[f.stubs[1+k]] { continue; }
++        if k == 0 { op1::copy_stub(); } else { op1::fill_stub(); }
++        while (a.code.len&15) != 0 { a.code.push(0xcc); }
++        x64_bind(a,f.stubs[1+k]);
++        let base = a.code.len;
++        a.code.append(op1::out[..op1::at]);
++        for j in op1::rel.len/2 { a.fixups.push(X64Fixup { pos: base+op1::rel[2*j], label: traps.bounds, .. }); }
++    }
++}
+diff -ruN a/src/onepass/alloc.goose b/src/onepass/alloc.goose
+--- a/src/onepass/alloc.goose	2027-01-01 09:52:21.000000000 +0000
++++ b/src/onepass/alloc.goose	2027-01-01 11:20:44.270697361 +0000
+@@ -1,10 +1,12 @@
++namespace op1;
++
+ // Gives every value one place for its whole life: a register or a stack slot.
+ // A walk backwards finds lifetimes, unused values and the operands that go into
+ // the instruction of their user. A walk forwards hands out the registers.
+ import std;
+-import asm;
+-import wasm;
+-import ir;
++import onepass.asm;
++import onepass.state;
++import onepass.ir;
+ 
+ const NOWHERE: i32 = -1;
+ const FOLDED: i32 = -2; // computed by the instruction that uses it
+@@ -17,7 +19,7 @@
+ const N_ARGS: i64 = 7;
+ let ARG_REGS: u8[7] = [7, 6, 2, 8, 9, 10, 11];
+ let INT_ORDER: u8[12] = [7, 6, 2, 8, 9, 10, 11, 3, 5, 12, 13, 14];
+-const CALLEE_SAVED: i64 = 0x7028; // rbx rbp r12 r13 r14
++const CALLEE_SAVED: i64 = 0x6020; // rbp r13 r14. RBX, R12 and R15 are taken
+ 
+ struct Reload { at: u32, reg: u32, value: u32 }
+ // A value that lives in a slot, for a part of a block also in a register.
+@@ -49,7 +51,7 @@
+ var held: i64 = 0; // registers that hold something, or did before the last call
+ var out_words: i64 = 0;
+ 
+-inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || op == INIT || op == WIDE || op == TGET || op == TSET || (op >= LOAD16 && op <= STORE16) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
++inline fn is_effect(op: i64) -> bool { return (op >= GSET && op <= CALLI && op != MEMSIZE) || op == FILL || op == COPY || op == INIT || op == WIDE || op == FUEL || op == XSTORE || (op >= LOAD16 && op <= STORE16) || is_div(op) || (op >= 0xa8 && op <= 0xb1 && op != 0xac && op != 0xad); }
+ inline fn is_div(op: i64) -> bool { return (op >= 0x6d && op <= 0x70) || (op >= 0x7f && op <= 0x82); }
+ 
+ const WIDES: i64 = 1 << 20; // counts in div_sum of what changes the float registers instead of RDX
+@@ -476,7 +478,6 @@
+     var weakest: i64 = -1; var least = value;
+     for i in if (allowed & 0xffff) != 0 { 12 } else { 14 } {
+         let r: i64 = if (allowed & 0xffff) != 0 { INT_ORDER[i] } else { i + 16 };
+-        if r == ctx { continue; }
+         if (((allowed & ~lent) >> r) & 1) == 0 || (reading && read_at[r] == pos) { continue; }
+         if free_at(r, pos) { return r; }
+         let w = if open[r] != 0 { now_weight / (busy[r] - pos + 4) } else { worth(holder[r], pos) };
+@@ -490,7 +491,7 @@
+     return (if n >= WIDES { 0x3fff0000 } else { 0 }) | (if n % WIDES != 0 { 4 } else { 0 });
+ }
+ fn registers(float: bool, from: i64, to: i64) -> i64 {
+-    var allowed: i64 = if float { 0x3fff0000 } else { 0x7fec };
++    var allowed: i64 = if float { 0x3fff0000 } else { 0x6fe4 };
+     let end = max(to - 1, from);
+     allowed &= ~changed(from, end);
+     if call_sum[end] != call_sum[from] { allowed &= CALLEE_SAVED; }
+@@ -554,7 +555,7 @@
+     if again(v, pos) { home[v] = AGAIN; return; }
+     slot_of(v);
+     if calls > 0 && weight[v] > (calls as f32) * 1.5 + 2.0 {
+-        let allowed: i64 = (if is_float(v) { 0x3fff0000 } else { 0xfcc }) & ~changed(pos, max(last[v] as i64 - 1, pos));
++        let allowed: i64 = (if is_float(v) { 0x3fff0000 } else { 0xfc4 }) & ~changed(pos, max(last[v] as i64 - 1, pos));
+         for r in 32 { if (((allowed & ~lent) >> r) & 1) != 0 && free_at(r, pos) { give(v, r); return; } }
+     }
+     home[v] = (saved[v] + SLOT - 1) as! i32;
+diff -ruN a/src/onepass/asm.goose b/src/onepass/asm.goose
+--- a/src/onepass/asm.goose	2027-01-01 09:52:21.000000000 +0000
++++ b/src/onepass/asm.goose	2027-01-01 11:20:44.270823274 +0000
+@@ -1,3 +1,5 @@
++namespace op1;
++
+ // x86-64-v3 encoder. Instructions go straight into the output window of the
+ // function's chunk, up to eight bytes at a time.
+ import std;
+@@ -6,15 +8,15 @@
+ const RSP: i64 = 4; const RBP: i64 = 5; const RSI: i64 = 6; const RDI: i64 = 7;
+ const R8: i64 = 8; const R9: i64 = 9; const R10: i64 = 10; const R11: i64 = 11;
+ const R12: i64 = 12; const R13: i64 = 13; const R14: i64 = 14; const R15: i64 = 15;
+-var ctx: i64 = R15; // where the globals are: R14 if they can be apart from the memory
++const ctx: i64 = R15; // the instance: globals, fuel and the limits of the stack
++const MEM: i64 = R12; // the start of the memory. RBX belongs to the trap handler
+ const NOREG: i64 = -1;
+ 
+-// Shared with the worker processes, so finished code needs no copy.
+-const OUT_CAP: i64 = 268435456;
+-var out: u8[OUT_CAP] = [0; OUT_CAP];
++var out: u8[>..] = []; // the code of one function
+ var at: i64 = 0;
+ 
+ fn e(v: u64, n: i64) {
++    if at + 8 > out.len { out.resize(max(out.len * 2, 65536), 0); }
+     let b = out[at..at + 8];
+     var q: u64[1] = [v];
+     copy_from(b, bytes_of(q));
+@@ -133,4 +135,3 @@
+ }
+ fn push_r(r: i64) { head(0, 0x50 | (r & 7), 0, 0, r); }
+ fn pop_r(r: i64) { head(0, 0x58 | (r & 7), 0, 0, r); }
+-fn syscall() { e(0x050f, 2); }
+diff -ruN a/src/onepass/blocks.goose b/src/onepass/blocks.goose
+--- a/src/onepass/blocks.goose	1970-01-01 00:00:00.000000000 +0000
++++ b/src/onepass/blocks.goose	2027-01-01 11:20:44.270859765 +0000
+@@ -0,0 +1,119 @@
++namespace op1;
++
++// Copies and fills blocks of memory of any size.
++import std;
++import onepass.asm;
++import onepass.alloc;
++import onepass.emit;
++
++fn back(c: i64, to: i64) {
++    if at + 2 - to > 128 { fail("a short jump is too long"); }
++    e((if c < 0 { 0xeb } else { 0x70 | c }) as! u64, 1); e(((to - at - 1) as! u64) & 255, 1);
++}
++fn ld(r: i64, base: i64, disp: i64) { m_at(base, disp); rm(1, 0x8b, r); }
++fn ymm(load: bool, r: i64) { vrm(1, 6, 0, if load { 0x6f } else { 0x7f }, r, 0); } // ymm, any address
++fn xmm(load: bool, r: i64) { vrm(1, 2, 0, if load { 0x6f } else { 0x7f }, r, 0); } // xmm
++
++// The RCX bytes at the address in r are in memory. Makes r a real address.
++fn in_memory(r: i64) {
++    ld(RAX, ctx, MEMORY); ld(RAX, RAX, 8);
++    alu(5, RAX, r); leave_if(B, TO_STACK);
++    alu(7, RAX, RCX); leave_if(B, TO_STACK);
++    alu(0, r, MEM);
++}
++fn block_end() { pop_r(RDX); pop_r(RSI); pop_r(RDI); e(0x77f8c5, 3); e(0xc3, 1); }
++fn size_below(n: i64) -> i64 { alu_ri(1, 7, RCX, n); return short(B); }
++// Jumps of any length.
++fn far(cc: i64) -> i64 { e((0x800f | (cc << 8)) as! u64, 2); e(0, 4); return at; }
++fn land_far(from: i64) { patch32(from - 4, at - from); }
++// n bytes at the address made by m_at or m_idx.
++fn part(n: i64, r: i64, write: bool) {
++    if n == 32 { ymm(!write, r); } else if n == 16 { xmm(!write, r); }
++    else if n == 8 { if write { vrm(1, 1, 0, 0xd6, r, 0); } else { vrm(1, 2, 0, 0x7e, r, 0); } }
++    else if n == 4 { vrm(1, 1, 0, if write { 0x7e } else { 0x6e }, r, 0); }
++    else if write { vrm(3, 1, 0, if n == 2 { 0x15 } else { 0x14 }, r, 0); e(0, 1); }
++    else { vrm(if n == 2 { 1 } else { 3 }, 1, 0, if n == 2 { 0xc4 } else { 0x20 }, r, r); e(0, 1); }
++}
++// Blocks of n to 2n bytes by two parts that may overlap.
++fn two_parts(n: i64, copy: bool) {
++    if copy { m_at(RAX, 0); part(n, 14, false); m_idx(RAX, RCX, 0, 0 - n); part(n, 15, false); }
++    ld(RAX, RSP, -8);
++    // The start last: what reads the first fields next then finds them in one write.
++    m_idx(RAX, RCX, 0, 0 - n); part(n, if copy { 15 } else { 14 }, true); m_at(RAX, 0); part(n, 14, true);
++    if n == 32 { e(0x77f8c5, 3); }
++    e(0xc3, 1);
++}
++// The source or byte is in RAX, the size in RCX and the destination just below
++// the return address. No register but those changes. Up to 64 bytes, an address
++// that is outside of the memory faults by itself.
++fn block_stub(copy: bool) {
++    if !copy { rr(0, 0x1b6, RAX, RAX); vrr(1, 1, 0, 0x6e, 14, 0, RAX); vrr(2, 5, 0, 0x78, 14, 0, 14); }
++    alu_ri(1, 7, RCX, 16);
++    let more = far(A);
++    for n in [8, 4, 2] { let less = size_below(n); two_parts(n, copy); land(less); }
++    rr(1, 0x85, RCX, RCX);
++    let none = far(Z);
++    two_parts(1, copy);
++    land_far(more);
++    alu_ri(1, 7, RCX, 64);
++    let large = far(A);
++    let less = size_below(32);
++    two_parts(32, copy);
++    land(less);
++    two_parts(16, copy);
++    land_far(large); land_far(none);
++    m_at(RSP, -8); part(8, 15, false);
++    push_r(RDI); push_r(RSI); push_r(RDX);
++    vrr(1, 1, 1, 0x7e, 15, 0, RDI);
++    mov_rr(1, RSI, RAX);
++    alu(5, RDI, MEM); in_memory(RDI);
++    if copy { alu(5, RSI, MEM); in_memory(RSI); }
++    rr(1, 0x85, RCX, RCX);
++    let some = short(NZ);
++    block_end();
++    land(some);
++}
++fn copy_stub() {
++    stub_begin();
++    block_stub(true);
++    mov_rr(1, RAX, RDI); alu(5, RAX, RSI); alu(7, RAX, RCX);
++    let backward = short(B);
++    alu_ri(1, 7, RCX, 2048);
++    let huge = short(AE);
++    // The last 32 bytes are read before anything is written.
++    m_idx(RSI, RCX, 0, -32); ymm(true, 14);
++    m_idx(RDI, RCX, 0, -32); rm(1, 0x8d, RDX);
++    var again = at;
++    m_at(RSI, 0); ymm(true, 15); m_at(RDI, 0); ymm(false, 15);
++    alu_ri(1, 0, RSI, 32); alu_ri(1, 0, RDI, 32); alu_ri(1, 5, RCX, 32); alu_ri(1, 7, RCX, 32);
++    back(A, again);
++    m_at(RDX, 0); ymm(false, 14);
++    block_end();
++    land(huge); e(0xa4f3, 2); block_end();
++    land(backward);
++    m_at(RSI, 0); ymm(true, 14);
++    again = at;
++    m_idx(RSI, RCX, 0, -32); ymm(true, 15); m_idx(RDI, RCX, 0, -32); ymm(false, 15);
++    alu_ri(1, 5, RCX, 32); alu_ri(1, 7, RCX, 32);
++    back(A, again);
++    m_at(RDI, 0); ymm(false, 14);
++    block_end();
++}
++fn fill_stub() {
++    stub_begin();
++    block_stub(false);
++    mov_rr(1, RAX, RSI);
++    mov_ri(RDX, 0x0101010101010101); rr(1, 0xaf | E0F, RAX, RDX);
++    alu_ri(1, 7, RCX, 1024);
++    let huge = short(AE);
++    vrr(1, 1, 1, 0x6e, 15, 0, RAX); vrr(2, 5, 0, 0x59, 15, 0, 15);
++    m_idx(RDI, RCX, 0, -32); ymm(false, 15);
++    let again = at;
++    m_at(RDI, 0); ymm(false, 15);
++    alu_ri(1, 0, RDI, 32); alu_ri(1, 5, RCX, 32); alu_ri(1, 7, RCX, 32);
++    back(A, again);
++    block_end();
++    land(huge);
++    e(0xaaf3, 2); block_end();
++}
++fn stub_begin() { at = 0; rel.clear(); fresh_at = -1; zero_at = -1; cmp_at = -1; }
+diff -ruN a/src/onepass/build.goose b/src/onepass/build.goose
+--- a/src/onepass/build.goose	2027-01-01 09:52:21.000000000 +0000
++++ b/src/onepass/build.goose	2027-01-01 11:20:44.270880082 +0000
+@@ -1,11 +1,13 @@
++namespace op1;
++
+ // Wasm bytes to values, in one pass over the body, after the scan.
+ import std;
+-import wasm;
+-import scan;
+-import ir;
+-import range;
+-import fold;
+-import lanes;
++import onepass.state;
++import onepass.scan;
++import onepass.ir;
++import onepass.range;
++import onepass.fold;
++import onepass.lanes;
+ 
+ struct Frame {
+     kind: u8, height: u32, bb: u32, edges: u32 = 0, tail: u32 = 0, count: u32 = 0,
+@@ -350,84 +352,29 @@
+     }
+ }
+ 
+-fn safe(v: i64) -> bool {
+-    if ins[v].bits <= safe_bits { return true; }
+-    let lo, hi = span(v, 3);
+-    return lo >= 0 && hi < (1 << safe_bits);
+-}
+-fn check_address(v: i64) {
+-    if safe(v) { return; }
+-    let _ = effect(CHECK, 0, 0, v, 0, 0, 0);
+-    note(v, cur, 0, limit);
+-    if ins[v].op == 0x7c && is_const(ins[v].b) {
+-        let c = ins[ins[v].b].imm;
+-        if c > 0 - FAR / 2 && c < FAR / 2 { note(ins[v].a, cur, 0 - c, limit - c); }
+-    }
+-}
+-fn was_checked(v: i64) -> bool {
+-    var f: i64 = fact_of[v];
+-    while f != 0 { if facts[f].lo == 0 && facts[f].hi == limit { return true; } f = facts[f].next; }
+-    return false;
+-}
+-// Which memory the instruction here uses: 0 the guest's own, others the host's.
+-var which: i64 = 0;
+-fn memarg() -> i64 { which = if u() >= 64 { u() } else { 0 }; return u64_leb(); }
+-// Where a memory of the host is, counted from the guest's, and its length. Both
+-// stay the same while the guest runs.
+-fn view(k: i64, i: i64) -> i64 { return gvn_find(GGET, I64, if i == 0 { 64 } else { 33 }, 0, 0, 0, cell(views[k - 1].cell + i)); }
+-fn unsigned(v: i64) -> i64 { return if ins[v].ty == I32 { convert(0xad, v) } else { v }; }
+-fn view_address(value: i64, offset: i64, bytes: i64) -> Place {
+-    let v = unsigned(value);
+-    let _ = effect(CHECK, 0, 0, arith(3, true, v, num(offset + bytes)), view(which, 1), 0, 0);
+-    let far = offset >= 0x7fffff00;
+-    let base = arith(3, true, v, view(which, 0));
+-    let at = if far { arith(3, true, base, num(offset)) } else { base };
+-    return Place { base: at, index: 0, imm: if far { 0 } else { offset }, key: at, offset: if far { 0 } else { offset } };
+-}
+-// The real place of n bytes of a memory, for a copy between memories.
+-fn view_part(k: i64, value: i64, n: i64) -> i64 {
+-    let v = unsigned(value);
+-    let end = if k > 0 { view(k, 1) } else { arith(13, true, unsigned(memory_size()), num(mem_shift)) };
+-    if k == 0 && mem64 { let _ = effect(CHECK, 0, 0, v, end, 0, 0); }
+-    let _ = effect(CHECK, 0, 0, arith(3, true, v, n), end, 0, 0);
+-    return if k > 0 { arith(3, true, v, view(k, 0)) } else { v };
+-}
++fn memarg() -> i64 { skip_leb(); return u64_leb(); }
++// In bytes.
+ fn memory_size() -> i64 {
+     var x: i64 = dval[latest[nvars - 1]];
+-    if x == 0 { x = effect(MEMSIZE, if mem64 { I64 } else { I32 }, 64 - mem_shift, 0, 0, 0, 0); set_var(nvars - 1, x); }
++    if x == 0 { x = effect(MEMSIZE, I32, 17, 0, 0, 0, 0); set_var(nvars - 1, x); }
+     return x;
+ }
+ // The memory operand base + index * 2^scale + offset. A base of 0 is the start
+ // of the memory, others are HOST values if there is an index.
+ struct Place { base: i64, index: i64, imm: i64, key: i64, offset: i64 }
+ // Sums are for the instruction to make, but not where they could wrap around.
+-// Makes sure that the address is one that faults if it is outside of the memory.
++// An i32 is always zero-extended in its register, and all 8 GiB that it can
++// reach with an offset are reserved, so no address needs a test.
+ fn address(value: i64, offset: i64, bytes: i64) -> Place {
+-    if which > 0 { return view_address(value, offset, bytes); }
++    let _ = bytes;
+     var v = value; var off = offset;
+-    while ins[v].op == 0x7c && is_const(ins[v].b) {
+-        let c = ins[ins[v].b].imm;
+-        if c < 0 || off + c >= 0x7fffff00 || !safe(ins[v].a) { break; }
+-        off += c;
+-        v = ins[v].a;
+-    }
+-    check_address(v);
+-    if off < 0 || off >= 0x7fffff00 {
+-        if off < 0 || off > (1 << 42) { fail("offset is too large at", p); }
+-        v = arith(3, true, v, iconst(I64, off));
++    if off >= 0x7fffff00 {
++        v = arith(3, true, if ins[v].ty == I32 { convert(0xad, v) } else { v }, iconst(I64, off));
+         off = 0;
+     }
+     if is_const(v) { return Place { base: v, index: 0, imm: off, key: v, offset: off }; }
+-    let whole = v; let more = off;
+-    // The address is right, so its parts can be anything.
+-    if ins[v].op == 0x7c && is_const(ins[v].b) && fits32(off + ins[ins[v].b].imm) {
+-        off += ins[ins[v].b].imm;
+-        v = ins[v].a;
+-    }
+     var base = v; var index: i64 = 0; var scale: i64 = 0;
+     let x .= ins[v];
+-    // What was compared is in a register.
+-    if was_checked(whole) { return Place { base: whole, index: 0, imm: more, key: v, offset: off }; }
+     if x.op == 0x7c && !is_const(x.b) {
+         // The part from outside of the loop is the base.
+         let head: i64 = loops[cur_loop].header;
+@@ -589,7 +536,7 @@
+     for i in n { if tys[from + i] == V128 { k += 1; } }
+     return k;
+ }
+-fn get_cell(k: i64, ty: i64) -> i64 { return effect(GGET, ty, if ty == I32 { 32 } else { 64 }, 0, 0, 0, cell(k)); }
++fn from_store(a: i64, at: i64, ty: i64) -> i64 { return effect(XLOAD, ty, if ty == I32 { 32 } else { 64 }, a, 0, 0, at); }
+ fn global_get(g: i64) -> i64 {
+     var x: i64 = dval[latest[nlocals + g]];
+     if x == 0 {
+@@ -612,26 +559,29 @@
+     alive = false;
+ }
+ fn throw(k: i64) {
+-    let x = types[tags[k].ty];
+-    for i in x.np { let _ = effect(GSET, 0, 0, st[st.len - x.np + i], 0, 0, cell(tags[k].cell + i)); }
+-    let _ = effect(GSET, 0, 0, iconst(I32, k), 0, 0, cell(0));
++    let _ = call_of(nfuncs + k, tags[k].ty);
++    cache_mask = 0;
+     raise();
+ }
+ // Behind the code of a try_table: finds which of its labels an exception goes to.
++const STORE_STATE: i64 = 144; const ACTIVE: i64 = 128; const TAG_IDS: i64 = 176;
+ fn catches(at: i64) {
+     let was = p;
+     p = at;
++    var state: i64 = 0; var record: i64 = 0; var id: i64 = 0; var ids: i64 = 0;
+     for _ in u() {
+         let all = byte() != 0;
+         let k = if all { 0 } else { u() };
+         let label = u() + 1;
+         if !alive { break; }
+-        if !all && tags.len > 1 {
+-            let c = compare(1, false, get_cell(0, I32), iconst(I32, k));
++        if state == 0 { state = from_store(0, STORE_STATE, I64); record = from_store(state, ACTIVE, I64); }
++        if !all {
++            if id == 0 { id = from_store(record, 0, I32); ids = from_store(0, TAG_IDS, I64); }
++            let c = compare(1, false, id, from_store(ids, k * 4, I32));
+             let from = cur;
+             let b = new_block(from);
+             let taken = edge_to(from, b);
+-            carry(k); branch(label);
++            caught(state, record, k); branch(label);
+             let next = new_block(from);
+             let go = edge_to(from, next);
+             cur = from;
+@@ -639,15 +589,17 @@
+             cur = next; alive = true;
+             continue;
+         }
+-        if !all { carry(k); }
++        caught(state, record, -1);
+         branch(label);
+     }
+     if alive { raise(); }
+     p = was;
+ }
+-fn carry(k: i64) {
+-    let x = types[tags[k].ty];
+-    for i in x.np { push(get_cell(tags[k].cell + i, tys[x.params + i])); }
++fn caught(state: i64, record: i64, k: i64) {
++    let _ = effect(XSTORE, 0, 0, state, num(0), 0, ACTIVE);
++    if k < 0 { return; }
++    let t = tags[k]; let x = types[t.ty];
++    for i in x.np { push(from_store(record, tag_offsets[t.offsets + i], tys[x.params + i])); }
+ }
+ // A call that is the last thing its function does. The function called takes
+ // its place, if all arguments fit into registers.
+@@ -655,9 +607,7 @@
+     let t = types[ty];
+     var ints: i64 = 0; var floats: i64 = 0;
+     for i in t.np { let x = tys[t.params + i]; if type_float(x) { floats += 1; } else { ints += if x == V128 { 2 } else { 1 }; } }
+-    if ints > 7 || floats > 8 || (func >= 0 && func < imports.len) {
+-        call(func, ty, false); ret(); return;
+-    }
++    if ints > 7 || floats > 8 { call(func, ty, false); ret(); return; }
+     let id = call_of(func, ty);
+     ins[id].ty = 0; ins[id].bits = TAIL as! u8;
+     end_block(RET, 0, 0, 0);
+@@ -700,7 +650,7 @@
+     cache_mask = 0;
+     for g, i in globals { if g.mutable && dval[latest[nlocals + i]] != 0 { set_var(nlocals + i, 0); } }
+     if dval[latest[nvars - 1]] != 0 { set_var(nvars - 1, 0); }
+-    if caught && tries.len > 0 && !(func >= 0 && func < imports.len) {
++    if caught && tries.len > 0 && throws() {
+         let c = effect(THREW, I32, 1, 0, 0, 0, 0);
+         let from = cur;
+         let thrown = thrown_edge();
+@@ -940,14 +890,18 @@
+     join(fi);
+     pop_frame();
+ }
++// Where the function pays for the instructions ahead, and how much.
++var cost_at: i64[>..] = []; var cost_of: i64[>..] = [];
++var first_ip: i64 = 0; var ip: i64 = 0; var next_cost: i64 = 0;
+ fn skip_dead() {
+     var depth: i64 = 0;
+     while true {
++        ip += 1;
+         let op = byte();
+         if op == 0x02 || op == 0x04 || op == 0x1f { depth += 1; }
+         else if op == 0x03 { depth += 1; loop_no += 1; }
+-        else if op == 0x0b { if depth == 0 { p -= 1; return; } depth -= 1; }
+-        else if op == 0x05 && depth == 0 { p -= 1; return; }
++        else if op == 0x0b { if depth == 0 { p -= 1; ip -= 1; return; } depth -= 1; }
++        else if op == 0x05 && depth == 0 { p -= 1; ip -= 1; return; }
+         skip_immediate(op);
+     }
+ }
+@@ -962,7 +916,7 @@
+ }
+ fn add_local(ty: i64) {
+     local_var.push(var_ty.len as! u32); local_ty.push(ty as! u8);
+-    if ty == V128 { var_ty.push(I64 as! u8); var_ty.push(I64 as! u8); } else { var_ty.push((if ty == REF { I64 } else { ty }) as! u8); }
++    if ty == V128 { var_ty.push(I64 as! u8); var_ty.push(I64 as! u8); } else { var_ty.push(ty as! u8); }
+ }
+ fn half(v: i64, k: i64) -> i64 {
+     if ins[v].op != LOAD16 { return half_of(v, k); }
+@@ -1056,31 +1010,20 @@
+         push(gvn_find(0xe0 + op, if op < 4 { I32 } else { I64 }, if op < 4 { 32 } else { 64 }, a, 0, 0, 0));
+         return;
+     }
+-    if op == 9 { let _ = effect(GSET, 0, 0, iconst(I32, 0), 0, 0, cell(segment_cell + u())); return; }
+-    if op == 8 || op == 10 || op == 11 {
+-        let segment = if op == 8 { u() } else { 0 };
+-        let to = u(); let from = if op == 10 { u() } else { 0 };
++    if op == 10 || op == 11 {
++        skip_leb(); if op == 10 { skip_leb(); }
+         let n = pop(); let s = pop(); let d = pop();
+-        if to + from > 0 {
+-            let all = unsigned(n);
+-            let source = if op == 10 { view_part(from, s, all) } else { s };
+-            let _ = effect(if op == 10 { COPY } else { FILL }, 0, 0, view_part(to, d, all), source, all, 1);
+-            cache_mask = 0;
+-            return;
+-        }
+-        check_address(d);
+-        if op == 10 { check_address(s); }
+-        check_address(n);
+-        let _ = effect(if op == 8 { INIT } else if op == 10 { COPY } else { FILL }, 0, 0, d, s, n, segment);
++        let _ = effect(if op == 10 { COPY } else { FILL }, 0, 0, d, s, n, 0);
+         cache_mask = 0;
+         return;
+     }
++    if op == 8 { let data = u(); skip_leb(); call(nfuncs + tags.len + data, types.len - 1, false); return; }
+     fail("unsupported instruction 0xfc", op);
+ }
+ 
+ fn build(func: i64) {
+     let t = types[funcs[func]];
+-    let b = bodies[func - imports.len];
++    let b = bodies[func - nimports];
+     p = b.start;
+     ins.clear(); twos.clear(); twos.push(0); twos.push(0); uses.clear(); blocks.clear(); edges.clear(); loops.clear(); phi_ops.clear(); args.clear(); doms.clear();
+     fact_block.clear(); fact_true.clear(); fact_of.clear(); facts.clear(); facts.push(Fact { bb: 0, next: 0, lo: 0, hi: 0 });
+@@ -1093,11 +1036,10 @@
+     edges.push(Edge { from: 0, time: 0, args: 0, mask: 0, seq: 0 });
+     loops.push(Loop { header: 0, pre: 0, parent: 0, depth: 0 });
+     pends.push(Pend { phi: 0, variable: 0, start: 0, next: 0 });
+-    for i in t.np { add_local(strict[t.params + i]); }
++    for i in t.np { add_local(tys[t.params + i]); }
+     let np = var_ty.len;
+     for _ in u() {
+         let n = u(); let ty = val_type(byte());
+-        if local_ty.len + n > 50000 { fail("too many locals at", p); }
+         for _ in n { add_local(ty); }
+     }
+     nlocals = var_ty.len;
+@@ -1127,8 +1069,14 @@
+     alive = true;
+     frame_ids = 1;
+     frames.push(Frame { kind: 0, height: 0, bb: 0, results: t.results as! u32, nr: t.nr as! u32, time: 0, touched: 0, id: 1, mask: 0, seq: 0, alive: true });
++    ip = first_ip; next_cost = 0;
+     while frames.len > 0 {
+         if !alive { skip_dead(); }
++        while next_cost < cost_at.len && cost_at[next_cost] <= ip {
++            if cost_at[next_cost] == ip { let _ = effect(FUEL, 0, 0, 0, 0, 0, cost_of[next_cost]); }
++            next_cost += 1;
++        }
++        ip += 1;
+         let op = byte();
+         if op == 0x20 { local_get(u()); }
+         else if op == 0x21 { local_set(u(), pop()); }
+@@ -1185,26 +1133,10 @@
+             let g: i64 = global_at[u()]; let x = pop();
+             if globals[g].wide { global_set(g, half(x, 0)); global_set(g + 1, half(x, 1)); } else { global_set(g, x); }
+         }
+-        else if op == 0x25 || op == 0x26 {
+-            let t = lists[u()];
+-            let v = if op == 0x26 { pop() } else { 0 }; let i = pop();
+-            var x: i64 = 0;
+-            if is_const(i) && ins[i].imm < t.size {
+-                if op == 0x25 { x = get_cell(t.cell + ins[i].imm, I64); }
+-                else { let _ = effect(GSET, 0, 0, v, 0, 0, cell(t.cell + ins[i].imm)); }
+-            }
+-            else { x = effect(if op == 0x25 { TGET } else { TSET }, I64, 64, i, v, 0, cell(t.cell) | (t.size << 32)); }
+-            if op == 0x25 { push(x); }
+-        }
+-        else if op == 0xd0 { skip_leb(); push(iconst(I64, 0)); }
+-        else if op == 0xd1 { push(compare(0, true, pop(), 0)); }
+-        else if op == 0x3f {
+-            let k = u();
+-            push(if k > 0 { convert(0xa7, arith(15, true, view(k, 1), num(16))) } else { memory_size() });
+-        }
++        else if op == 0x3f { skip_leb(); push(memory_size()); }
+         else if op == 0x40 {
+             skip_leb();
+-            push(effect(MEMGROW, if mem64 { I64 } else { I32 }, if mem64 { 64 } else { 32 }, pop(), 0, 0, 0));
++            push(effect(MEMGROW, I32, 32, pop(), 0, 0, 0));
+             set_var(nvars - 1, 0);
+         }
+         else if op == 0x00 { end_block(TRAP, 0, 0, 0); blocks[cur].cold = true; alive = false; }
+diff -ruN a/src/onepass/emit.goose b/src/onepass/emit.goose
+--- a/src/onepass/emit.goose	2027-01-01 09:52:21.000000000 +0000
++++ b/src/onepass/emit.goose	2027-01-01 11:20:44.270940037 +0000
+@@ -1,44 +1,43 @@
++namespace op1;
++
+ // Values with places to machine code. RAX, RCX, XMM14 and XMM15 are free for
+ // single instructions, R15 is the address of the memory and also its limit.
+ import std;
+-import asm;
+-import wasm;
+-import ir;
+-import alloc;
+-import refine;
+-import build;
+-import vector;
++import onepass.asm;
++import onepass.state;
++import onepass.ir;
++import onepass.alloc;
++import onepass.refine;
++import onepass.build;
++
+ 
+ const XTMP: i64 = 31; const XTMP2: i64 = 30;
+-const BASE: i64 = FULL; // of the program's memory
+-const HOST_BASE: i64 = 1 << 45; // of the runtime's own memory
+-const USER_BASE: i64 = HOST_BASE + (1 << 42); // of a host module's memory
+-const MEMORY_SIZE: i64 = -8; // in pages, below the memory
+-const SHARING: i64 = -16; // not 0 once processes share parts of the memory
+-const BOUND: i64 = -16; // the same in a library: the limit of the memory
+-const HOST_SP: i64 = -40; const FLOOR: i64 = -48; const GROWS: i64 = -56; const ARGS: i64 = -112; // see library.goose
+-var first_global: i64 = -24; // the next below it
+-const RT: i64 = 0x40000000; // functions of the runtime instead of the module
+-const RT_GROW: i64 = 0; const RT_COPY: i64 = 1; const RT_FILL: i64 = 2; const RT_TABLE: i64 = 3; const RT_INIT: i64 = 4;
+-const RT_SEGMENT: i64 = RT + 64; // places of the data segments
+-const RT_COPY_RAW: i64 = 5; const RT_FILL_RAW: i64 = 6; // of places that are known to be right
++// What calls and jumps lead to, besides functions.
++const RT: i64 = 0x40000000;
++const RT_GROW: i64 = RT; const RT_COPY: i64 = RT + 1; const RT_FILL: i64 = RT + 2; const RT_FUEL: i64 = RT + 3;
++const TO_UNREACHABLE: i64 = RT + 4; const TO_TABLE: i64 = RT + 5; const TO_BAD_CALL: i64 = RT + 6; const TO_DIVIDE: i64 = RT + 7;
++const TO_OVERFLOW: i64 = RT + 8; const TO_INVALID: i64 = RT + 9; const TO_STACK: i64 = RT + 10;
++const TO_FAR: i64 = RT + 0x10000; // calls of functions of other instances, one for each type
++// Places in the context of an instance.
++const FLOOR: i64 = 40; const MEMORY: i64 = 24; const TABLES: i64 = 200; const TYPE_IDS: i64 = 152;
++const BALANCE: i64 = 232 - 512;
++const MARGIN: i64 = 4096; // what a function leaves for the functions that don't test the stack
++var light = false; // whether the tests of the callers cover this function
+ 
+ // Conditions
+ const B: i64 = 2; const AE: i64 = 3; const Z: i64 = 4; const NZ: i64 = 5; const BE: i64 = 6; const A: i64 = 7;
+ const PAR: i64 = 10; const L: i64 = 12; const GE: i64 = 13; const LE: i64 = 14; const G: i64 = 15;
+ 
+-const REL_CAP: i64 = 67108864;
+-var rel: u32[REL_CAP] = [0; REL_CAP]; // position and function, shared with the workers
+-var rel_at: i64 = 0;
++var rel: u32[>..] = []; // position and target
++struct Side { from: u32, back: u32, ty: i32 } // code at the end of the function
++var sides: Side[>..] = []; // ty is -1 where the balance is spent, else the type of a call to another instance
+ struct Jump { pos: u32, bb: u32 }
+ var jumps: Jump[>..] = [];
+ var ends: u32[>..] = []; // jumps to the end of a branch
+ var block_at: u32[>..] = [];
+ var tables: Jump[>..] = []; // jump tables: where the address is needed, and the bb
+ var order: u32[>..] = [];
+-var oob: u32[>..] = [];
+ var thrown: u32[>..] = []; // jumps behind calls, for exceptions that this function doesn't catch
+-var segment_at: i64[>..] = []; // the addresses of the data segments for memory.init
+ var frame: i64 = 0; var pushes: i64 = 0;
+ var position: i64 = 0;
+ var next_copy: i64 = 1;
+@@ -53,8 +52,12 @@
+ fn call_to(target: i64) { jump_to(0xe8, target); }
+ fn jump_to(op: i64, target: i64) {
+     e(op as! u64, 1);
+-    rel[rel_at] = at as! u32; rel[rel_at + 1] = target as! u32;
+-    rel_at += 2;
++    rel.push(at as! u32); rel.push(target as! u32);
++    e(0, 4);
++}
++fn leave_if(c: i64, target: i64) {
++    e((0x800f | (c << 8)) as! u64, 2);
++    rel.push(at as! u32); rel.push(target as! u32);
+     e(0, 4);
+ }
+ fn jcc(c: i64, b: i64) { e((0x800f | (c << 8)) as! u64, 2); jumps.push(Jump { pos: at as! u32, bb: b as! u32 }); e(0, 4); }
+@@ -131,26 +134,24 @@
+     if saved[v] != 0 && h < 32 { store_loc(SLOT + saved[v] - 1, h); }
+ }
+ 
+-var checked_at: i64 = 0; var checked: i64 = 0; // what the check before this instruction left in RAX
+ fn guest(address: i64, offset: i64, scratch: i64) {
+     if is_const(address) {
+         let v = ins[address].imm + offset;
+-        if fits32(v) { m_at(R15, v); } else { mov_ri(scratch, v); m_idx(R15, scratch, 0, 0); }
++        if fits32(v) { m_at(MEM, v); } else { mov_ri(scratch, v); m_idx(MEM, scratch, 0, 0); }
+         return;
+     }
+-    if checked_at == at && checked == address { m_idx(R15, RAX, 0, offset); return; }
+     if where(address) == AGAIN {
+         let more = ins[ins[address].b].imm + offset;
+-        if fits32(more) { m_idx(R15, reg_of(ins[address].a, scratch), 0, more); return; }
++        if fits32(more) { m_idx(MEM, reg_of(ins[address].a, scratch), 0, more); return; }
+     }
+-    m_idx(R15, reg_of(address, scratch), 0, offset);
++    m_idx(MEM, reg_of(address, scratch), 0, offset);
+ }
+ // The memory operand of a load or store.
+ fn operand(v: i64, scratch: i64) {
+     let x .= ins[v];
+     let offset = sext32(x.imm); let scale = x.imm >> 40;
+     if x.c == 0 { guest(x.a, offset, scratch); return; }
+-    if x.a == 0 { m_idx(R15, reg_of(x.c, scratch), scale, offset); return; }
++    if x.a == 0 { m_idx(MEM, reg_of(x.c, scratch), scale, offset); return; }
+     let i = reg_of(x.c, scratch);
+     if is_reg(x.a) { m_idx(where(x.a), i, scale, offset); return; }
+     if i != scratch { let b = reg_of(x.a, scratch); m_idx(b, i, scale, offset); return; }
+@@ -469,6 +470,7 @@
+     }
+     return q + 1, l;
+ }
++fn wide64(w: i64) -> bool { return w == 1; }
+ fn emit_divide(v: i64, k: i64, w: i64) {
+     let a: i64 = ins[v].a; let b: i64 = ins[v].b;
+     let rest = k >= 8;
+@@ -505,8 +507,16 @@
+         return;
+     }
+     let y = if is_reg(b) && where(b) != RDX { where(b) as i64 } else { into(RCX, b); RCX };
++    if !is_const(b) || ins[b].imm == 0 { rr(w, 0x85, y, y); leave_if(Z, TO_DIVIDE); }
+     into(RAX, a);
+     var over: i64 = 0;
++    if k == 6 && !(is_const(b) && (if wide64(w) { ins[b].imm } else { sext32(ins[b].imm) }) != -1) {
++        rr(w, 0x83, 7, y); e(255, 1);
++        let go = short(NZ);
++        // Only the least number has no opposite.
++        mov_rr(w, RDX, RAX); rr(w, 0xf7, 3, RDX); leave_if(0, TO_OVERFLOW);
++        land(go);
++    }
+     if k == 8 {
+         rr(w, 0x83, 7, y); e(255, 1);
+         let go = short(NZ);
+@@ -692,10 +702,9 @@
+     else if n == 2 { rm(0, 0x89 | P66, r); }
+     else { rm(if n == 8 { 1 } else { 0 }, 0x89, r); }
+ }
+-fn lea_at(r: i64) -> i64 { head(1, 0x8d, r, 0, 0); e((((r & 7) << 3) | 5) as! u64, 1); e(0, 4); return at; }
+ fn emit_block_move(v: i64, op: i64) {
+     let d: i64 = ins[v].a; let s: i64 = ins[v].b; let n: i64 = ins[v].c;
+-    if op != INIT && is_const(n) && ins[n].imm > 0 && ins[n].imm <= 64 && (op == COPY || is_const(s)) {
++    if is_const(n) && ins[n].imm > 0 && ins[n].imm <= 64 && (op == COPY || is_const(s)) {
+         let size = ins[n].imm;
+         // Two registers that may overlap cover every size. All is read before
+         // anything is written.
+@@ -714,6 +723,7 @@
+             // The start last: what reads the first fields next then finds them in one write.
+             if second >= 0 { block_part(d, second, part, if op == COPY { XTMP2 } else { XTMP }, true); }
+             block_part(d, 0, part, XTMP, true);
++            if part == 32 { e(0x77f8c5, 3); } // vzeroupper, for code without AVX
+             return;
+         }
+         if op == FILL {
+@@ -722,26 +732,12 @@
+         }
+         if size == 1 { guest(s, 0, RCX); rm(0, 0x1b6, RAX); guest(d, 0, RCX); rm(0, 0x88 | BYTE, RAX); return; }
+     }
+-    into(RAX, d); alu(0, RAX, R15);
+-    m_at(RSP, -16); rm(1, 0x89, RAX);
+-    into(RAX, s);
+-    if op == COPY { alu(0, RAX, R15); }
++    into(RAX, d); alu(0, RAX, MEM); m_at(RSP, -16); rm(1, 0x89, RAX);
++    into(RAX, s); if op == COPY { alu(0, RAX, MEM); }
+     into(RCX, n);
+-    if op == INIT {
+-        // The end of the source has to be in the segment.
+-        alu(0, RAX, RCX);
+-        m_at(ctx, first_global - cell(segment_cell + ins[v].imm) * 8); rm(1, 0x3b, RAX);
+-        e(0x870f, 2); oob.push(at as! u32); e(0, 4);
+-        alu(5, RAX, RCX);
+-        // From here to the segment.
+-        let _ = lea_at(RCX);
+-        rel[rel_at] = (at - 4) as! u32; rel[rel_at + 1] = (RT_SEGMENT + ins[v].imm) as! u32; rel_at += 2;
+-        alu(0, RAX, RCX);
+-        into(RCX, n);
+-    }
+-    let raw = op != INIT && ins[v].imm != 0;
+-    call_to(RT + (if op == COPY { if raw { RT_COPY_RAW } else { RT_COPY } } else if op == INIT { RT_INIT } else { if raw { RT_FILL_RAW } else { RT_FILL } }));
++    call_to(if op == COPY { RT_COPY } else { RT_FILL });
+ }
++fn alu(k: i64, d: i64, s: i64) { rr(1, (k << 3) | 3, d, s); }
+ fn vrm2_broadcast() { // vbroadcastsd ymm15
+     vex(2, 5, 0, 0x19, XTMP - 16, 0, 0, 0);
+     modrm(XTMP - 16);
+@@ -755,170 +751,6 @@
+     else { vrm(1, 2, 0, if write { 0x11 } else { 0x10 }, x, 0); }
+ }
+ 
+-// 32 bytes of each array at a time. RAX counts up to RCX.
+-var fails: u32[>..] = [];
+-// Compares with the limit of the memory.
+-fn at_limit(r: i64) { if library { m_at(ctx, BOUND); rm(1, 0x3b, r); } else { rr(1, 0x3b, r, R15); } }
+-fn fail_if(c: i64) { e((0x800f | (c << 8)) as! u64, 2); fails.push(at as! u32); e(0, 4); }
+-// CRC-32 of blocks of 64 bytes by folding with carryless products, if the
+-// table is the one of Ethernet and gzip. RAX is the counter and RCX its end.
+-fn emit_crc(v: i64, w: Wide, base: const i64[8]&, crc_at: i64) {
+-    let bytes = steps[w.steps]; let table = steps[w.steps + 1];
+-    let from = base[bytes.from];
+-    vrr(1, 1, 1, 0x6e, 13, 0, RCX);
+-    // The table takes 1024 bytes of the constants.
+-    mb = 0; mx = NOREG; md = 0; mpool = pool.len;
+-    rm(1, 0x8d, RCX);
+-    for i in 256 {
+-        var c: u64 = i as! u64;
+-        for _ in 8 { c = if (c & 1) != 0 { (c >> 1) ^ 0xedb88320 } else { c >> 1 }; }
+-        if (i & 1) == 0 { pool.push(c); } else { pool[pool.len - 1] |= c << 32; }
+-    }
+-    rr(0, 0x31, RAX, RAX);
+-    vrr(1, 1, 0, 0xef, 0, 0, 0);
+-    let next = at;
+-    m_idx(base[table.from], RAX, 0, table.offset); vrm(1, 6, 0, 0x6f, 1, 0);
+-    m_idx(RCX, RAX, 0, 0); vrm(1, 5, 0, 0xef, 1, 1);
+-    vrr(1, 5, 0, 0xeb, 0, 0, 1);
+-    alu_ri(1, 0, RAX, 32); alu_ri(1, 7, RAX, 1024);
+-    e(0x820f, 2); e32(next - at - 4);
+-    vrr(2, 5, 0, 0x17, 0, 0, 0); fail_if(NZ);
+-    into(RAX, args[ins[v].b]);
+-    into(RCX, args[crc_at]); vrr(1, 1, 0, 0x6e, 5, 0, RCX);
+-    vrr(1, 1, 1, 0x7e, 13, 0, RCX);
+-    for i in 4 { m_idx(from, RAX, 0, bytes.offset as i64 + i * 16); vrm(1, 2, 0, 0x6f, 1 + i, 0); }
+-    vrr(1, 1, 0, 0xef, 1, 1, 5);
+-    let start = short(-1);
+-    let top = at;
+-    pair_const(0, 0x154442bd4, 0x1c6e41596);
+-    for i in 4 {
+-        fold(1 + i, 0);
+-        m_idx(from, RAX, 0, bytes.offset as i64 + i * 16); vrm(1, 1, 0, 0xef, 1 + i, 1 + i);
+-    }
+-    land(start);
+-    alu_ri(1, 0, RAX, 64);
+-    rr(1, 0x3b, RAX, RCX);
+-    e(0x820f, 2); e32(top - at - 4);
+-    pair_const(0, 0x1751997d0, 0x0ccaa009e);
+-    for i in 3 { fold(1, 0); vrr(1, 1, 0, 0xef, 1, 1, 2 + i); }
+-    // 128 bits to 64 to 32.
+-    pair_const(3, 0xffffffff, 0xffffffff);
+-    product(2, 1, 0, 0x10);
+-    vrr(1, 1, 0, 0x73, 3, 1, 1); e(8, 1);
+-    vrr(1, 1, 0, 0xef, 1, 1, 2);
+-    pair_const(0, 0x163cd6124, 0);
+-    vrr(1, 1, 0, 0x73, 3, 2, 1); e(4, 1);
+-    vrr(1, 1, 0, 0xdb, 1, 1, 3);
+-    product(1, 1, 0, 0);
+-    vrr(1, 1, 0, 0xef, 1, 1, 2);
+-    pair_const(0, 0x1db710641, 0x1f7011641);
+-    vrr(1, 1, 0, 0xdb, 2, 1, 3);
+-    product(2, 2, 0, 0x10);
+-    vrr(1, 1, 0, 0xdb, 2, 2, 3);
+-    product(2, 2, 0, 0);
+-    vrr(1, 1, 0, 0xef, 1, 1, 2);
+-    vrr(3, 1, 0, 0x16, 1, 0, RCX); e(1, 1);
+-}
+-fn pair_const(r: i64, low: i64, high: i64) {
+-    mb = 0; mx = NOREG; md = 0; mpool = pool.len;
+-    pool.push(low as! u64); pool.push(high as! u64);
+-    vrm(1, 2, 0, 0x6f, r, 0);
+-}
+-fn product(d: i64, a: i64, b: i64, parts: i64) { vrr(3, 1, 0, 0x44, d, a, b); e(parts as! u64, 1); }
+-fn fold(x: i64, by: i64) { product(5, x, by, 0); product(x, x, by, 0x11); vrr(1, 1, 0, 0xef, x, x, 5); }
+-fn emit_wide(v: i64) {
+-    let w = wides[ins[v].imm];
+-    let size: i64 = w.size;
+-    let first: i64 = args[ins[v].b];
+-    let limit_at: i64 = ins[v].b as i64 + 1; let base_at = limit_at + w.limits; let check_at = base_at + w.bases; let splat_at = check_at + w.checks;
+-    let per = if w.crc { 64 } else { 32 / size };
+-    fails.clear();
+-    // Bases that are in slots take registers for the time.
+-    var base: i64[8] = [R15; 8];
+-    var taken: i64 = (1 << RAX) | (1 << RCX) | (1 << RSP) | (1 << R15);
+-    for k in ins[v].c { let h = where(args[ins[v].b as i64 + k]); if h >= 0 && h < 16 { taken |= 1 << h; } }
+-    var borrowed: i64 = 0; var n: i64 = 0;
+-    for k in w.bases {
+-        let h = where(args[base_at + k]);
+-        base[k + 1] = h;
+-        let raw = ((w.raws >> (k + 1)) & 1) != 0;
+-        if h < 32 && !raw { continue; }
+-        var r: i64 = 2;
+-        while ((taken >> r) & 1) != 0 { r += 1; }
+-        taken |= 1 << r; borrowed |= 1 << r;
+-        n += 1;
+-        m_at(RSP, n * -8); rm(1, 0x89, r);
+-        into(r, args[base_at + k]);
+-        if raw { rr(1, 0x03, r, R15); }
+-        base[k + 1] = r;
+-    }
+-    for k in w.limits {
+-        let y: i64 = args[limit_at + k];
+-        if k == 0 { into(RCX, y); if !is_const(y) { at_limit(RCX); fail_if(A); } continue; }
+-        let r = reg_of(y, RAX);
+-        if !is_const(y) { at_limit(r); fail_if(A); }
+-        rr(1, 0x3b, RCX, r); rr(1, 0x47 | E0F, RCX, r);
+-    }
+-    // The end is a whole number of steps behind the start.
+-    if is_const(first) && ins[first].imm == 0 { alu_ri(1, 4, RCX, 0 - per); fail_if(Z); }
+-    else {
+-        into(RAX, first);
+-        rr(1, 0x2b, RCX, RAX); fail_if(B);
+-        alu_ri(1, 4, RCX, 0 - per); fail_if(Z);
+-        rr(1, 0x03, RCX, RAX);
+-    }
+-    for k in w.checks {
+-        let y: i64 = args[check_at + k]; let more: i64 = checks_of[w.args as i64 + k];
+-        if more == 0 && is_reg(y) { at_limit(where(y)); }
+-        else { into(RAX, y); if more != 0 { alu_ri(1, 0, RAX, more); } at_limit(RAX); }
+-        fail_if(A);
+-    }
+-    for k in w.pairs {
+-        let q = pairs[w.apart as i64 + k];
+-        mov_rr(1, RAX, base[q.store]); rr(1, 0x2b, RAX, base[q.other]);
+-        // Not 1 to 31 bytes behind, or that far away on either side.
+-        let more = q.distance as i64 + (if q.both { 31 } else { -1 });
+-        if more != 0 { alu_ri(1, 0, RAX, more); }
+-        alu_ri(1, 7, RAX, if q.both { 62 } else { 30 }); fail_if(BE);
+-    }
+-    for k in if w.crc { 0 } else { w.splats as i64 } {
+-        let r = 15 - k;
+-        let x = reg_of(args[splat_at + k], RAX);
+-        vrr(1, 1, 1, 0x6e, r, 0, x);
+-        let code: i64[4] = [0x78, 0x79, 0x58, 0x59];
+-        vrr(2, 5, 0, code[ctz(size as! u64)], r, 0, r);
+-    }
+-    into(RAX, first);
+-    if w.crc { emit_crc(v, w, base, splat_at); }
+-    else {
+-    let top = at;
+-    for k in w.count {
+-        let s = steps[w.steps as i64 + k]; let op: i64 = s.op;
+-        if op == V_NONE { continue; }
+-        let x: i64 = s.x; let y: i64 = s.y;
+-        if s.from >= 0 { m_idx(base[s.from], RAX, ctz(size as! u64), s.offset); }
+-        if op == V_LOAD { vrm(1, 6, 0, 0x6f, s.d, 0); }
+-        else if op == V_STORE { vrm(1, 6, 0, 0x7f, x, 0); }
+-        else if shifts(op) { vrr(1, 5, 0, 0x70 + ctz(size as! u64), if op == V_SHL { 6 } else if op == V_SHR { 2 } else { 4 }, s.d, x); e(y as! u64, 1); }
+-        else if s.from >= 0 { vrm(1, 5, 0, op, s.d, x); }
+-        else { vrr(1, 5, 0, op, s.d, x, y); }
+-    }
+-    alu_ri(1, 0, RAX, per);
+-    rr(1, 0x3b, RAX, RCX);
+-    e(0x820f, 2); e32(top - at - 4);
+-    }
+-    if fails.len > 0 {
+-        let over = short(-1);
+-        for x in fails { patch32(x, at - x - 4); }
+-        into(RAX, first);
+-        if w.crc { into(RCX, args[splat_at]); }
+-        land(over);
+-    }
+-    n = 0;
+-    for r in 16 { if ((borrowed >> r) & 1) != 0 { n += 1; m_at(RSP, n * -8); rm(1, 0x8b, r); } }
+-    done(v, RAX);
+-}
+-
+ fn type_float(t: i64) -> bool { return t == F32 || t == F64; }
+ fn emit_call(v: i64) {
+     let x .= ins[v];
+@@ -926,8 +758,17 @@
+     if index == CALLI {
+         // RAX = the function's address, after its type is checked.
+         into(RAX, x.a);
+-        mov_ri(RCX, canon[x.imm]);
+-        call_to(RT + RT_TABLE);
++        m_at(ctx, TABLES); rm(1, 0x8b, RCX); m_at(RCX, 0); rm(1, 0x8b, RCX);
++        m_at(RCX, 8); rm(0, 0x3b, RAX); leave_if(AE, TO_TABLE);
++        m_at(RCX, 0); rm(1, 0x8b, RCX); m_idx(RCX, RAX, 3, 0); rm(1, 0x8b, RAX);
++        rr(1, 0x85, RAX, RAX); leave_if(Z, TO_BAD_CALL);
++        m_at(ctx, TYPE_IDS); rm(1, 0x8b, RCX); m_at(RCX, type_ids[x.imm] as i64 * 4); rm(0, 0x8b, RCX);
++        m_at(RAX, 16); rm(0, 0x3b, RCX); leave_if(NZ, TO_BAD_CALL);
++        m_at(RAX, 8); rm(1, 0x3b, ctx); e(0x850f, 2); e(0, 4);
++        let from = at;
++        // In front of every definition is the way to its body, see near_refs.
++        m_at(RAX, 0); rm(1, 0x8b, RAX); m_at(RAX, -8); rm(1, 0x63, RCX); m_idx(RAX, RCX, 0, -4); rm(1, 0x8d, RAX);
++        sides.push(Side { from: from as! u32, back: at as! u32, ty: x.imm as! i32 });
+         // Setting up the arguments may use RAX.
+         m_at(RSP, -8); rm(1, 0x89, RAX);
+     }
+@@ -940,11 +781,14 @@
+     if x.bits == TAIL {
+         let up = frame + pushes * 8;
+         leave();
+-        if index == CALLI { m_at(RSP, -8 - up); rm(0, 0xff, 4); } else { jump_to(0xe9, x.imm); }
++        if index == CALLI {
++            m_at(RSP, -8 - up); rm(1, 0x8b, RAX); m_at(RSP, -16 - up); rm(1, 0x8b, RCX);
++            m_at(RSP, -8); rm(1, 0x89, RCX); rr(0, 0xff, 4, RAX);
++        } else { jump_to(0xe9, x.imm); }
+         return;
+     }
+     if index == CALLI { m_at(RSP, -8); rm(0, 0xff, 2); } else { call_to(x.imm); }
+-    if throws() && (index == CALLI || x.imm >= imports.len) {
++    if throws() && (index == CALLI || x.imm < nfuncs) {
+         var q: i64 = x.next;
+         while q != 0 && ins[q].op == RESULT { q = ins[q].next; }
+         // A try_table around it has a branch of its own.
+@@ -985,7 +829,7 @@
+ // The byte behind the trap tells the handler which.
+ fn no_number(x: i64, double: bool) {
+     vrr(1, if double { 1 } else { 0 }, 0, 0x2e, x - 16, 0, x - 16);
+-    let none = short(PAR); e(0x0ecc, 2); land(none); e(0xcc, 1);
++    leave_if(PAR, TO_INVALID); jump_to(0xe9, TO_OVERFLOW);
+ }
+ fn number_unless(c: i64, x: i64, double: bool) { let ok = short(c); no_number(x, double); land(ok); }
+ fn fcode(double: bool) -> i64 { return if double { 3 } else { 2 }; }
+@@ -1215,6 +1059,22 @@
+     if last >= 0 { e(last as! u64, 1); }
+     done(v, d);
+ }
++fn emit_fuel(v: i64) {
++    m_at(ctx, BALANCE); alu_mi(1, 5, ins[v].imm);
++    e(0x880f, 2); e(0, 4);
++    sides.push(Side { from: at as! u32, back: at as! u32, ty: -1 });
++}
++fn emit_sides() {
++    for s in sides {
++        patch32(s.from as i64 - 4, at - s.from);
++        if s.ty < 0 { call_to(RT_FUEL); }
++        else {
++            m_at(RSP, -16); rm(1, 0x89, RAX);
++            head(1, 0x8d, RAX, 0, 0); jump_to(5, TO_FAR + s.ty);
++        }
++        e(0xe9, 1); e32(s.back as i64 - at - 4);
++    }
++}
+ fn emit_value(v: i64) {
+     let op: i64 = ins[v].op;
+     now = start[v];
+@@ -1225,44 +1085,38 @@
+     else if op >= 0x36 && op <= STORE16 { emit_store(v, op); }
+     else if op >= 0x67 && op <= 0x8a { emit_int(v, op); }
+     else if is_compare(op) { emit_compare(v); }
+-    else if op == HOST { let d = target(v); let x = reg_of(ins[v].a, RAX); m_idx(R15, x, 0, 0); rm(1, 0x8d, d); done(v, d); }
+-    else if op == CHECK {
+-        let r = reg_of(ins[v].a, RAX);
+-        if ins[v].b != 0 { rr(1, 0x3b, r, reg_of(ins[v].b, RCX)); } else { at_limit(r); }
+-        e(0x870f, 2); oob.push(at as! u32); e(0, 4);
+-        if r == RAX { checked_at = at; checked = ins[v].a; }
++    else if op == HOST { let d = target(v); let x = reg_of(ins[v].a, RAX); m_idx(MEM, x, 0, 0); rm(1, 0x8d, d); done(v, d); }
++    else if op == FUEL { emit_fuel(v); }
++    else if op == XLOAD {
++        let x: i64 = ins[v].a; let d = target(v);
++        let b = if x == 0 { ctx } else { reg_of(x, RCX) };
++        m_at(b, ins[v].imm);
++        if d >= 16 { vrm(1, if ins[v].ty == F32 { 2 } else { 3 }, 0, 0x10, d - 16, 0); } else { rm(if ins[v].ty == I32 { 0 } else { 1 }, 0x8b, d); }
++        done(v, d);
+     }
+-    else if op == CALL || op == CALLI { emit_call(v); }
+-    else if op == TGET || op == TSET {
+-        let x = reg_of(ins[v].a, RCX);
+-        alu_ri(0, 7, x, ins[v].imm >> 32);
+-        let ok = short(B); e(0x06cc, 2); land(ok);
+-        mov_rr(0, RAX, x); rr(1, 0xf7, 3, RAX);
+-        let r = if op == TGET { target(v) } else { reg_of(ins[v].b, RCX) };
+-        m_idx(ctx, RAX, 3, first_global - (ins[v].imm & 0xffffffff) * 8);
+-        rm(1, if op == TGET { 0x8b } else { 0x89 }, r);
+-        if op == TGET { done(v, r); }
++    else if op == XSTORE {
++        let r = reg_of(ins[v].b, RAX); let b = reg_of(ins[v].a, RCX);
++        m_at(b, ins[v].imm); rm(1, 0x89, r);
+     }
++    else if op == CALL || op == CALLI { emit_call(v); }
+     else if op == GGET {
+-        let d = target(v);
+-        m_at(ctx, first_global - ins[v].imm * 8);
+-        if d >= 16 { vrm(1, 3, 0, 0x10, d - 16, 0); } else { rm(1, 0x8b, d); }
++        let d = target(v); let g .= globals[ins[v].imm];
++        m_at(ctx, g.place);
++        if d >= 16 { vrm(1, if g.ty == F32 { 2 } else { 3 }, 0, 0x10, d - 16, 0); } else { rm(if g.ty == I32 { 0 } else { 1 }, 0x8b, d); }
+         done(v, d);
+     }
+     else if op == GSET {
+-        let x: i64 = ins[v].a;
+-        let to = first_global - ins[v].imm * 8;
++        let x: i64 = ins[v].a; let to: i64 = globals[ins[v].imm].place;
+         if is_const(x) && fits32(ins[x].imm) { m_at(ctx, to); rm(1, 0xc7, 0); e32(ins[x].imm); return; }
+         let r = reg_of(x, if is_float(x) { XTMP } else { RAX });
+         m_at(ctx, to);
+         if r >= 16 { vrm(1, 3, 0, 0x11, r - 16, 0); } else { rm(1, 0x89, r); }
+     }
+-    else if op == MEMSIZE { let d = target(v); m_at(ctx, MEMORY_SIZE); rm(1, 0x8b, d); done(v, d); }
+-    else if op == MEMGROW { into(RAX, ins[v].a); call_to(RT + RT_GROW); done(v, RAX); }
++    else if op == MEMSIZE { let d = target(v); m_at(ctx, MEMORY); rm(1, 0x8b, RCX); m_at(RCX, 8); rm(1, 0x8b, d); rr(1, 0xc1, 5, d); e(16, 1); done(v, d); }
++    else if op == MEMGROW { into(RAX, ins[v].a); call_to(RT_GROW); done(v, RAX); }
+     else if op == SELECT { emit_select(v); }
+-    else if op == COPY || op == FILL || op == INIT { emit_block_move(v, op); }
++    else if op == COPY || op == FILL { emit_block_move(v, op); }
+     else if op == LANES { emit_lanes(v); }
+-    else if op == WIDE { emit_wide(v); }
+     else if op == LOW { let d = target(v); let s = reg_of(ins[v].b, RCX); let x = reg_of(ins[v].a, RAX); vrr(2, 0, if ins[v].ty == I64 { 1 } else { 0 }, 0xf5, d, s, x); done(v, d); }
+     else if op == BSWAP {
+         let d = target(v); let w: i64 = if ins[v].ty == I64 { 1 } else { 0 };
+@@ -1298,7 +1152,7 @@
+ fn unwind() { leave(); e(0xc3f9, 2); }
+ fn leave() {
+     if frame > 0 { alu_ri(1, 0, RSP, frame); }
+-    for r in [14, 13, 12, 5, 3] { if ((used_regs >> r) & 1) != 0 { pop_r(r); } }
++    for r in [14, 13, 5] { if ((used_regs >> r) & 1) != 0 { pop_r(r); } }
+ }
+ // A block that only returns. Jumps to it return themselves where they can.
+ fn is_ret(b: i64) -> bool { return blocks[b].term == RET && block_len[b] == 0 && blocks[b].preds > 1; }
+@@ -1371,7 +1225,7 @@
+         if ins[x.last].bits != TAIL || ins[x.last].op != CALL && ins[x.last].op != CALLI { ret(b, -1); }
+     }
+     else if x.term == UNWIND { unwind(); }
+-    else { e(0x0b0f, 2); }
++    else { jump_to(0xe9, TO_UNREACHABLE); }
+ }
+ 
+ // The order of the code: the paths that run most often fall from block to block.
+@@ -1475,7 +1329,7 @@
+     for k in block_len[b] {
+         let v: i64 = seq[block_seq[b] as i64 + k];
+         let op: i64 = ins[v].op;
+-        if op == PARAM || op == CONST || home[v] == FOLDED { continue; }
++        if op == PARAM || op == CONST || op == FUEL || home[v] == FOLDED { continue; }
+         if !((op >= 0x28 && op <= 0x3e) || (op >= 0x45 && op <= 0xc4 && !is_div(op)) || op == SELECT || op == GGET || op == GSET || op == BSWAP || op == LOW) { return false; }
+         if ins[v].ty == 0 || uses[v] == 0 { continue; }
+         let h: i64 = home[v];
+@@ -1511,19 +1365,12 @@
+ }
+ fn prologue(from: i64) {
+     early = false; pushes = 0;
+-    for r in [3, 5, 12, 13, 14] { if ((used_regs >> r) & 1) != 0 { push_r(r); pushes += 1; } }
++    for r in [5, 13, 14] { if ((used_regs >> r) & 1) != 0 { push_r(r); pushes += 1; } }
+     frame = (out_words + all_slots()) * 8;
+-    // A library runs on a stack of its own, which has no guard. A signal or a
+-    // small function without calls fits into what is left of it.
+-    if library && (frame > 4096 || out_words > 0 || call_sum[call_sum.len - 1] > 0) {
+-        var r = RSP;
+-        if frame > 4096 { m_at(RSP, 0 - frame); rm(1, 0x8d, RAX); r = RAX; }
+-        m_at(ctx, FLOOR); rm(1, 0x3b, r);
+-        let ok = short(A); e(0x16cc, 2); land(ok);
+-    }
+-    else if frame > 4096 {
+-        // Touch every page, so that a deep stack can't jump over the guard.
+-        for i in frame / 4096 { m_at(RSP, 0 - (i + 1) * 4096); rm(0, 0x38 | BYTE, RAX); }
++    // Every test leaves room for functions without one.
++    if frame + pushes * 8 > 2048 || (!light && (frame > 512 || out_words > 0 || call_sum[call_sum.len - 1] > 0)) {
++        m_at(RSP, 0 - frame - MARGIN); rm(1, 0x8d, RAX);
++        m_at(ctx, FLOOR); rm(1, 0x3b, RAX); leave_if(B, TO_STACK);
+     }
+     if frame > 0 { alu_ri(1, 5, RSP, frame); }
+     for loc, i in param_loc {
+@@ -1544,7 +1391,7 @@
+     return block_at[to];
+ }
+ fn emit_function() {
+-    jumps.clear(); tables.clear(); oob.clear(); thrown.clear(); pool.clear(); pool_uses.clear(); moves.clear();
++    jumps.clear(); tables.clear(); sides.clear(); rel.clear(); thrown.clear(); at = 0; fresh_at = -1; zero_at = -1; cmp_at = -1; pool.clear(); pool_uses.clear(); moves.clear();
+     block_at.clear(); block_at.resize(blocks.len, 0); through.clear(); through.resize(blocks.len, 0);
+     next_reload = 0;
+     returned.clear(); returned.resize(blocks.len, 0);
+@@ -1558,7 +1405,7 @@
+         early = bare[b] != 0;
+         if early { frame = 0; pushes = 0; } else { frame = (out_words + all_slots()) * 8; pushes = popcount((used_regs & CALLEE_SAVED) as! u64) as i64; }
+         block_at[b] = at as! u32; fresh_at = -1; zero_at = -1;
+-        if blocks[b].preds != 1 { cmp_at = -1; checked_at = -1; }
++        if blocks[b].preds != 1 { cmp_at = -1; }
+         let first: i64 = block_seq[b];
+         // Blocks move, and the list of reloads is in the order of the code.
+         if reloads.len > 0 { find_reload(block_pos[b]); }
+@@ -1571,10 +1418,7 @@
+         // Nothing but a jump: others can go where it leads.
+         if jumps.len > 0 && at == block_at[b] as i64 + 5 && jumps[jumps.len - 1].pos == block_at[b] + 1 { through[b] = jumps[jumps.len - 1].bb; }
+     }
+-    if oob.len > 0 {
+-        for x in oob { patch32(x, at - x - 4); }
+-        e(0xf4, 1);
+-    }
++    emit_sides();
+     if thrown.len > 0 {
+         for x in thrown { patch32(x, at - x - 4); }
+         early = false; frame = (out_words + all_slots()) * 8;
+@@ -1618,7 +1462,6 @@
+ 
+ fn compile_function(f: i64) {
+     build(f);
+-    widen_loops();
+     count_along();
+     order_sums();
+     join_choices();
+diff -ruN a/src/onepass/fold.goose b/src/onepass/fold.goose
+--- a/src/onepass/fold.goose	2027-01-01 09:52:21.000000000 +0000
++++ b/src/onepass/fold.goose	2027-01-01 11:20:44.270982825 +0000
+@@ -1,8 +1,10 @@
++namespace op1;
++
+ // Makes values: folds what is known, and gives every operation one form.
+ import std;
+-import wasm;
+-import ir;
+-import range;
++import onepass.state;
++import onepass.ir;
++import onepass.range;
+ 
+ // Integer operations of two constants. The kinds are numbered like the i32
+ // opcodes from 0x67 on.
+diff -ruN a/src/onepass/ir.goose b/src/onepass/ir.goose
+--- a/src/onepass/ir.goose	2027-01-01 09:52:21.000000000 +0000
++++ b/src/onepass/ir.goose	2027-01-01 11:20:44.271005498 +0000
+@@ -1,7 +1,9 @@
++namespace op1;
++
+ // The values of one function. Every value is folded, looked up and placed when
+ // it is made, so there are no later optimization passes.
+ import std;
+-import wasm;
++import onepass.state;
+ 
+ // Numeric operations, loads and stores keep their Wasm opcode.
+ const PARAM: i64 = 1; const PHI: i64 = 2; const GGET: i64 = 3; const GSET: i64 = 4;
+@@ -16,6 +18,8 @@
+ const INIT: i64 = 21; // COPY from data segment number imm
+ const LANES: i64 = 22; // an instruction for vectors. imm is its code, see lanes.goose
+ const TGET: i64 = 25; const TSET: i64 = 26; // cell imm + a, if a is below the number in the upper half of imm
++const FUEL: i64 = 28; // takes imm from the balance
++const XLOAD: i64 = 29; const XSTORE: i64 = 30; // memory of the Store: at a + imm, where a of 0 is the instance
+ const TAIL: i64 = 1; // in the bits of a call that ends its function
+ const LOAD16: i64 = 0x27; const STORE16: i64 = 0x3f; // of a v128
+ const SELECT: i64 = 0x1b; const CONST: i64 = 0x41;
+diff -ruN a/src/onepass/lanes.goose b/src/onepass/lanes.goose
+--- a/src/onepass/lanes.goose	2027-01-01 09:52:21.000000000 +0000
++++ b/src/onepass/lanes.goose	2027-01-01 11:20:44.271025908 +0000
+@@ -1,12 +1,14 @@
++namespace op1;
++
+ // Vector instructions. In most functions that have them, a v128 is one value
+ // in a float register, and nearly every instruction is one AVX instruction.
+ // Compilers also copy pairs of numbers as vectors. Functions that do no more
+ // than that have two i64 values instead.
+ import std;
+-import wasm;
+-import scan;
+-import ir;
+-import fold;
++import onepass.state;
++import onepass.scan;
++import onepass.ir;
++import onepass.fold;
+ 
+ // Codes for instructions 35 to 250: opcode, prefix, map, and 1 more than the
+ // byte that follows. 0 if it takes more than one.
+diff -ruN a/src/onepass/range.goose b/src/onepass/range.goose
+--- a/src/onepass/range.goose	2027-01-01 09:52:21.000000000 +0000
++++ b/src/onepass/range.goose	2027-01-01 11:20:44.271046036 +0000
+@@ -1,8 +1,10 @@
++namespace op1;
++
+ // What is known about the size of whole numbers: from how they are made, how
+ // loops count, and the branches that lead to a place.
+ import std;
+-import wasm;
+-import ir;
++import onepass.state;
++import onepass.ir;
+ 
+ const FAR: i64 = 1 << 61; // at and beyond this nothing is known
+ struct Fact { bb: u32, next: u32, lo: i64, hi: i64 }
+diff -ruN a/src/onepass/refine.goose b/src/onepass/refine.goose
+--- a/src/onepass/refine.goose	2027-01-01 09:52:21.000000000 +0000
++++ b/src/onepass/refine.goose	2027-01-01 11:20:44.271063857 +0000
+@@ -1,9 +1,11 @@
++namespace op1;
++
+ // Orders long sums. a + b + c + d is added in the order of the source, so if a
+ // is the last to be known, everything waits for it and for three additions
+ // more. In loops where a depends on the round before, as in hash functions,
+ // that decides how fast they are. Here what is known first is added first.
+ import std;
+-import ir;
++import onepass.ir;
+ 
+ const EARLY: i64 = -64; // when values from before a loop are known, in cycles from its start
+ var ready: i32[>..] = [];
+diff -ruN a/src/onepass/scan.goose b/src/onepass/scan.goose
+--- a/src/onepass/scan.goose	2027-01-01 09:52:21.000000000 +0000
++++ b/src/onepass/scan.goose	2027-01-01 11:20:44.271098201 +0000
+@@ -1,8 +1,10 @@
++namespace op1;
++
+ // The first pass over a body. It checks that the code is valid, so that the
+ // passes after it can rely on that, and finds what each loop changes, so that
+ // values can move out of loops at once.
+ import std;
+-import wasm;
++import onepass.state;
+ 
+ struct Touch { variable: u32, before: u32, was: u32 = 0, sets: u8 = 0 }
+ const UP: i64 = 1; const DOWN: i64 = 2; const ANYHOW: i64 = 4; // how a loop sets a variable
+@@ -39,7 +41,7 @@
+ }
+ 
+ // Jumps over what follows an instruction in code that was checked.
+-fn skip_memarg() { if u() >= 64 { skip_leb(); } skip_leb(); }
++fn skip_memarg() { skip_leb(); skip_leb(); }
+ fn skip_immediate(op: i64) {
+     if op >= 0x45 && op <= 0xc4 { return; }
+     if op >= 0x28 && op <= 0x3e { skip_memarg(); }
+@@ -82,30 +84,12 @@
+     return t;
+ }
+ inline fn give(t: i64) { on.push(t as! u8); }
+-fn take_all(from: i64, n: i64) { for i in n { take(strict[from + n - 1 - i]); } }
+-fn give_all(from: i64, n: i64) { for i in n { on.push(strict[from + i]); } }
++fn take_all(from: i64, n: i64) { for i in n { take(tys[from + n - 1 - i]); } }
++fn give_all(from: i64, n: i64) { for i in n { on.push(tys[from + i]); } }
+ fn unreachable() { on.resize(floor, 0); loose = true; }
+-fn address() -> i64 { if !has_memory { bad("there is no memory at"); } return if mem64 { I64 } else { I32 }; }
++fn address() -> i64 { return I32; }
+ // The immediates of a load or store. Gives the type of the address.
+-fn memarg(most: i64, writes: bool) -> i64 {
+-    var align = u();
+-    var k: i64 = 0;
+-    if align >= 64 { align -= 64; k = u(); }
+-    if align > most { bad("an alignment is too large at"); }
+-    let a = memory_type(k, writes);
+-    if a == I64 { let _ = u64_leb(); } else { let _ = u(); }
+-    return a;
+-}
+-fn memory_type(k: i64, writes: bool) -> i64 {
+-    let a = address();
+-    if k == 0 { return a; }
+-    if k > views.len { bad("there is no such memory at"); }
+-    if writes && views[k - 1].role == READS { bad("this memory of the host is only for reading, at"); }
+-    return I32;
+-}
+-fn zero() { if byte() != 0 { bad("only one memory and one table are supported at"); } }
+-fn has_functions() -> bool { return lists.len > 0 && lists[0].cell < 0; }
+-
++fn memarg(most: i64, writes: bool) -> i64 { let _ = most; let _ = writes; skip_leb(); skip_leb(); return I32; }
+ fn open_label(op: i64) {
+     var x = Label { op: op as! u8, loose: loose, floor: 0, params: 0, np: 0, results: 0, nr: 0 };
+     let t = sleb(33);
+@@ -125,7 +109,7 @@
+     let x = labels[labels.len - 1];
+     take_all(x.results, x.nr);
+     if on.len != floor { bad("a block leaves too many values at"); }
+-    if x.op == 0x04 && strict[x.params..x.params + x.np] != strict[x.results..x.results + x.nr] { bad("an if without an else changes its values at"); }
++    if x.op == 0x04 && tys[x.params..x.params + x.np] != tys[x.results..x.results + x.nr] { bad("an if without an else changes its values at"); }
+     labels.pop_n(1);
+     floor = x.floor; loose = x.loose;
+     give_all(x.results, x.nr);
+@@ -149,7 +133,7 @@
+         for i in k {
+             let at = on.len - 1 - i;
+             if at < floor { if !loose { bad("a value is missing at"); } break; }
+-            if on[at] != 0 && on[at] != strict[from + k - 1 - i] { bad("a value has the wrong type at"); }
++            if on[at] != 0 && on[at] != tys[from + k - 1 - i] { bad("a value has the wrong type at"); }
+         }
+     }
+     unreachable();
+@@ -159,20 +143,14 @@
+     take_all(t.params, t.np);
+     if !last { give_all(t.results, t.nr); return; }
+     let r = labels[0];
+-    if strict[t.results..t.results + t.nr] != strict[r.results..r.results + r.nr] { bad("a last call gives the wrong results at"); }
++    if tys[t.results..t.results + t.nr] != tys[r.results..r.results + r.nr] { bad("a last call gives the wrong results at"); }
+     unreachable();
+ }
+ fn check_misc() {
+     let op = u();
+     if op <= 7 { take(if (op & 2) == 0 { F32 } else { F64 }); give(if op < 4 { I32 } else { I64 }); return; }
+-    if op == 8 || op == 9 {
+-        if !needs_count || u() >= passive.len { bad("there is no such data segment at"); }
+-        if op == 9 { return; }
+-    }
+-    else if op != 10 && op != 11 { fail("unsupported instruction 0xfc", op); }
+-    let a = if op == 8 { zero(); address() } else { memory_type(u(), true) };
+-    let b = if op == 10 { memory_type(u(), false) } else { I32 };
+-    take(if op == 8 || (op == 10 && a != b) { I32 } else { a }); take(b); take(a);
++    skip_leb(); if op == 10 { skip_leb(); }
++    take(I32); take(I32); take(I32);
+ }
+ // What each vector instruction takes: l an address, s an address and a vector,
+ // p a number for all lanes, x a lane or what it is loaded or stored with, k and
+@@ -217,7 +195,7 @@
+         take(V128); give(if kind == 't' { I32 } else { V128 });
+     }
+ }
+-fn tag() -> FType { let t = u(); if t >= tags.len { bad("there is no such tag at"); } return types[tags[t].ty]; }
++fn tag() -> FType { return types[tags[u()].ty]; }
+ fn local(x: i64) -> i64 { if x >= local_ty.len { bad("there is no such local at"); } return local_ty[x]; }
+ 
+ fn touch(v: i64, how: i64) {
+@@ -319,15 +297,13 @@
+         else if op == 0x11 {
+             let ty = u();
+             if ty >= types.len { bad("there is no such type at"); }
+-            if !has_functions() { bad("there is no table at"); }
+-            zero();
++            skip_leb();
+             take(I32); check_call(ty, false); flag(3);
+         }
+         else if op == 0x13 {
+             let ty = u();
+             if ty >= types.len { bad("there is no such type at"); }
+-            if !has_functions() { bad("there is no table at"); }
+-            zero();
++            skip_leb();
+             take(I32); check_call(ty, true); flag(3);
+         }
+         else if op == 0x08 {
+@@ -342,7 +318,7 @@
+                 if kind != 0 && kind != 2 { fail("unsupported catch at", p); }
+                 let t = if kind == 0 { tag() } else { FType { params: 0, np: 0, results: 0, nr: 0 } };
+                 let r, n = label_types(u() + 1);
+-                if strict[t.params..t.params + t.np] != strict[r..r + n] { bad("a label takes other values than an exception carries at"); }
++                if tys[t.params..t.params + t.np] != tys[r..r + n] { bad("a label takes other values than an exception carries at"); }
+             }
+         }
+         else if op == 0x0f { let r = labels[0]; take_all(r.results, r.nr); unreachable(); }
+@@ -357,29 +333,18 @@
+             take(I32); take(ty); take(ty); give(ty);
+         }
+         else if op == 0x23 || op == 0x24 {
+-            let k = u();
+-            if k >= global_at.len { bad("there is no such global at"); }
+-            let g: i64 = global_at[k];
+-            if op == 0x23 { give(global_type(g)); }
++            let g: i64 = global_at[u()];
++            let ty = if globals[g].wide { V128 } else { globals[g].ty };
++            if op == 0x23 { give(ty); }
+             else {
+-                if !globals[g].mutable { bad("a constant global is set at"); }
+-                take(global_type(g));
++                take(ty);
+                 if scans.len > 0 { touch(nlocals + g, ANYHOW); if globals[g].wide { touch(nlocals + g + 1, ANYHOW); } }
+             }
+         }
+         else if op == 0x43 { p += 4; give(F32); }
+         else if op == 0x44 { p += 8; give(F64); }
+-        else if op == 0x3f { give(memory_type(u(), false)); }
+-        else if op == 0x25 || op == 0x26 {
+-            let k = u();
+-            if k >= lists.len || lists[k].cell < 0 { fail("unsupported table instruction at", p); }
+-            if op == 0x26 { take(REF); }
+-            take(I32); flag(1);
+-            if op == 0x25 { give(REF); }
+-        }
+-        else if op == 0xd0 { if byte() != 0x6f { fail("unsupported reference at", p); } give(REF); }
+-        else if op == 0xd1 { take(REF); give(I32); }
+-        else if op == 0x40 { let a = address(); zero(); take(a); give(a); if scans.len > 0 { touch(nvars - 1, ANYHOW); } }
++        else if op == 0x3f { skip_leb(); give(I32); }
++        else if op == 0x40 { skip_leb(); take(I32); give(I32); if scans.len > 0 { touch(nvars - 1, ANYHOW); } }
+         else if op == 0xfc { check_misc(); flag(1); }
+         else if op == 0xfd { check_vector(); flag(1); }
+         else { p -= 1; fail("unsupported instruction", op); }
+diff -ruN a/src/onepass/state.goose b/src/onepass/state.goose
+--- a/src/onepass/state.goose	1970-01-01 00:00:00.000000000 +0000
++++ b/src/onepass/state.goose	2027-01-01 11:20:44.271125235 +0000
+@@ -0,0 +1,60 @@
++namespace op1;
++
++// The parts of the module that the function passes read. store_fast.goose in
++// the Store compiler fills them in from the decoded module.
++import std;
++import onepass.asm;
++
++const I32: i64 = 1; const I64: i64 = 2; const F32: i64 = 3; const F64: i64 = 4; const V128: i64 = 5; const REF: i64 = 6;
++
++struct FType { params: i64, np: i64, results: i64, nr: i64 }
++struct Global { ty: i64, mutable: bool, value: i64, wide: bool = false, place: i32 = 0 }
++struct Body { start: i64, end: i64 }
++// What an exception carries: where each value is in its record.
++struct Tag { ty: i64, offsets: i64 }
++
++var src: u8[>..] = [];
++var p: i64 = 0; // the read position
++var types: FType[>..] = [];
++var tys: u8[>..] = [];
++var funcs: u32[>..] = []; // the type of each function, imports first, then one for each tag, which throws it
++var nfuncs: i64 = 0;
++var nimports: i64 = 0;
++var bodies: Body[>..] = [];
++var globals: Global[>..] = []; // two for a v128, and wide for the first of them
++var global_at: u32[>..] = [];
++var tags: Tag[>..] = [];
++var tag_offsets: i32[>..] = [];
++var type_ids: u32[>..] = []; // the place of each type in the list of type numbers
++var can_throw: bool = false;
++
++// The prescan only lets through what the passes support.
++fn fail(a: const u8[:], n: i64 = -1) { let _ = a; let _ = n; assert(false); }
++
++inline fn byte() -> i64 { let b = src[p]; p += 1; return b; }
++fn leb_more(first: i64, signed: bool) -> i64 {
++    var v = first & 127;
++    var s: i64 = 7;
++    while true {
++        let b = byte();
++        v |= (b & 127) << s;
++        s += 7;
++        if b < 128 { if signed && s < 64 && (b & 64) != 0 { v |= (-1) << s; } break; }
++    }
++    return v;
++}
++inline fn u() -> i64 { let b = byte(); return if b < 128 { b } else { leb_more(b, false) }; }
++inline fn u64_leb() -> i64 { let b = byte(); return if b < 128 { b } else { leb_more(b, false) }; }
++inline fn sleb(bits: i64) -> i64 { let b = byte(); return if b < 128 { (b << 57) >> 57 } else { leb_more(b, true) }; }
++inline fn skip_leb() { while byte() >= 128 {} }
++fn fixed(n: i64) -> i64 {
++    var v: i64 = 0;
++    for i in n { v |= byte() << (i * 8); }
++    return v;
++}
++fn val_type(b: i64) -> i64 {
++    if b >= 0x7b && b <= 0x7f { return 0x80 - b; }
++    fail("unsupported value type", b);
++    return 0;
++}
++fn throws() -> bool { return can_throw; }
