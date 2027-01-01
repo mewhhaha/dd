@@ -1,5 +1,5 @@
 diff --git a/codegen.goose b/codegen.goose
-index a18cfdb..0e4ae35 100644
+index e4f55dd..e2cb28c 100644
 --- a/codegen.goose
 +++ b/codegen.goose
 @@ -2,6 +2,7 @@
@@ -10,7 +10,7 @@ index a18cfdb..0e4ae35 100644
  import ast;
  import generator;
  import binary;
-@@ -1951,7 +1952,9 @@ fn w_json_parse_flat_arr(b: u8[>..]&, rt: const RtPlan&, m: const Model&, ir: co
+@@ -2185,7 +2186,9 @@ fn w_json_parse_flat_arr(b: u8[>..]&, rt: const RtPlan&, m: const Model&, ir: co
  // Intern ordered literal keys once per module. The first two words and
  // the key vector match the ordinary JSON key snapshot. The second word
  // points at prequoted key tokens when all names are safe for that path.
@@ -21,7 +21,7 @@ index a18cfdb..0e4ae35 100644
      if ir.record_keys.len == 0 { return; }
      rt.record_shapes.resize(ir.record_keys.len, 0);
      rt.field_shapes.resize(m.atoms.len, 0);
-@@ -1960,7 +1963,8 @@ fn cg_record_shapes(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&
+@@ -2194,7 +2197,8 @@ fn cg_record_shapes(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&
      while size < ir.record_keys.len * 2 { size *= 2; }
      var buckets: i64[>..] = [];
      buckets.resize(size, -1);
@@ -31,7 +31,7 @@ index a18cfdb..0e4ae35 100644
          let op = ir.ops[pos];
          if (op.code != IR_NEW_OBJ && op.code != IR_RECORD_PAIR && op.code != IR_RECORD_CHILD && op.code != IR_PROJECT_OBJ) || op.c == 0 { continue; }
          var hash = op.c;
-@@ -1976,8 +1980,8 @@ fn cg_record_shapes(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&
+@@ -2210,8 +2214,8 @@ fn cg_record_shapes(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&
              if same { rt.record_shapes[op.b] = rt.record_shapes[prev.b]; break; }
              hash = (hash + 1) & (size - 1);
          }
@@ -41,7 +41,7 @@ index a18cfdb..0e4ae35 100644
          // Long, escaped and possible array-index keys use the generic
          // serializer. A nonzero token pointer also certifies that a
          // lookup for toJSON must start at the prototype.
-@@ -2028,7 +2032,7 @@ fn cg_record_shapes(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&
+@@ -2262,7 +2266,7 @@ fn cg_record_shapes(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&
                  if rt.field_offsets[atom] != RECORD_VALUE_OFFSET + i * 8 { rt.field_offsets[atom] = 0; }
              }
          }
@@ -50,7 +50,7 @@ index a18cfdb..0e4ae35 100644
  }
  
  // Collect the names that one function gives to objects.
-@@ -2045,10 +2049,6 @@ fn cg_field_names(ir: const IrModule&, f: IrFunc, names: i64[>..]&) {
+@@ -2279,10 +2283,6 @@ fn cg_field_names(ir: const IrModule&, f: IrFunc, names: i64[>..]&) {
  
  // Start every constructor with room for the names it assigns.
  fn cg_shape_roots(wm: WasmModule&, rt: RtPlan&, ir: const IrModule&) {
@@ -61,7 +61,7 @@ index a18cfdb..0e4ae35 100644
      var links: i64[>..] = [];
      links.resize(ir.funcs.len, -1);
      for i in ir.class_links.len { links[ir.class_links[i].ctor] = i; }
-@@ -2073,7 +2073,9 @@ fn cg_shape_roots(wm: WasmModule&, rt: RtPlan&, ir: const IrModule&) {
+@@ -2307,7 +2307,9 @@ fn cg_shape_roots(wm: WasmModule&, rt: RtPlan&, ir: const IrModule&) {
          }
          if !uses_this || names.len == 0 { continue; }
          var hint: u8[1] = [names.len as! u8];
@@ -72,7 +72,7 @@ index a18cfdb..0e4ae35 100644
      }
  }
  
-@@ -5021,7 +5023,8 @@ fn cg_emit_func_body(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule
+@@ -5274,7 +5276,8 @@ fn cg_emit_func_body(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule
      if checkpoint {
          if rt.gc_roots == 0 {
              rt.gc_roots = rt_align8(rt.data_end);
@@ -82,7 +82,7 @@ index a18cfdb..0e4ae35 100644
          }
          // Retain every allocation that could be held by a suspended
          // caller, including values on its opaque Wasm operand stack.
-@@ -8698,7 +8701,7 @@ fn cg_emit_func_body(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule
+@@ -9085,7 +9088,7 @@ fn cg_emit_func_body(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule
          } else if c == IR_CONST_LIT {
              ir_block_try.push(try_catch_stack.len); arms.push(false);
              if rt.g_intrinsic_dirty >= 0 && op.a < rt.const_lit_globals.len {
@@ -91,7 +91,7 @@ index a18cfdb..0e4ae35 100644
                  w_global_get(b, rt.g_intrinsic_dirty); w_i32_eqz(b);
                  w_global_get(b, g); w_i64_const(b, 0); w_i64_ne(b); w_i32_and(b);
                  w_if(b, WT_I64);
-@@ -8710,7 +8713,7 @@ fn cg_emit_func_body(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule
+@@ -9097,7 +9100,7 @@ fn cg_emit_func_body(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule
          } else if c == IR_CONST_LIT_END {
              if ir_block_try.len > 0 { ir_block_try.pop(); arms.pop(); }
              if rt.g_intrinsic_dirty >= 0 && op.a < rt.const_lit_globals.len {
@@ -100,7 +100,7 @@ index a18cfdb..0e4ae35 100644
                  w_local_tee(b, T0);
                  w_global_get(b, rt.g_intrinsic_dirty); w_i32_eqz(b);
                  w_if(b, WT_VOID);
-@@ -9997,14 +10000,79 @@ fn cg_effect_symbols(rt: const RtPlan&, ir: const IrModule&) {
+@@ -10380,14 +10383,93 @@ fn cg_effect_symbols(rt: const RtPlan&, ir: const IrModule&) {
  }
  
  fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool, can_block: bool, embedded: bool, chunk_dir: const u8[:]) {
@@ -144,17 +144,31 @@ index a18cfdb..0e4ae35 100644
 +    return rt.const_lit_globals[index];
 +}
 +
-+fn cg_reserve_js(wm: WasmModule&, rt: RtPlan&, ir: const IrModule&, fid: i64, direct: bool, types: const i64[:]) {
++// The functions of a chunk keep an entry for argument vectors, because
++// the stub that loads the chunk stands in for it.
++fn cg_chunked(ir: const IrModule&, fid: i64) -> bool {
++    for chunk in ir.chunks { if fid >= chunk.first && fid <= chunk.last { return true; } }
++    return false;
++}
++
++fn cg_reserve_js(wm: WasmModule&, rt: RtPlan&, ir: const IrModule&, fid: i64, direct: bool) {
 +    if rt.js_wasm_funcs[fid] >= 0 { return; }
-+    let fidx = wm_reserve_func(wm, rt.ty_js_fn);
++    let arity = ir_fast_arity(ir, fid);
++    let entry = arity >= 0 && arity < ENTRY_ARITIES && !cg_chunked(ir, fid);
++    let fidx = wm_reserve_func(wm, if entry { rt.ty_entries[arity] } else { rt.ty_js_fn });
 +    rt.js_wasm_funcs[fid] = fidx;
 +    let slot = rt.js_table_slots[fid];
 +    if slot < 0 { rt.js_table_slots[fid] = wm_add_table_func(wm, fidx); }
 +    else { wm.table_funcs[slot] = fidx; }
-+    let fk = if direct { ir_fast_arity(ir, fid) } else { -1 };
-+    if fk >= 0 {
-+        rt.js_fast_funcs[fid] = wm_reserve_func(wm, types[fk]);
-+        rt.js_fast_arity[fid] = fk;
++    if entry {
++        rt.js_fast_funcs[fid] = fidx;
++        rt.js_fast_arity[fid] = arity;
++        rt.js_entries[fid] = rt_entry(ir, fid, arity);
++        if (ir.funcs[fid].flags & FN_CONSTRUCTOR) != 0 { rt.class_entries = true; }
++        if ir.funcs[fid].derived_this >= 0 { rt.derived_entries = true; }
++    } else if direct && arity >= 0 && (ir.funcs[fid].flags & FN_CONSTRUCTOR) == 0 {
++        rt.js_fast_funcs[fid] = wm_reserve_func(wm, rt.ty_entries[arity]);
++        rt.js_fast_arity[fid] = arity;
 +    }
 +}
 +
@@ -162,7 +176,7 @@ index a18cfdb..0e4ae35 100644
 +    let fast = rt.js_fast_funcs[fid] >= 0;
 +    let fk = if fast { rt.js_fast_arity[fid] } else { 0 };
 +    cg_emit_func_body(wm, rt, m, ir, fid, fast, fk);
-+    if fast { cg_emit_fast_stub(wm, rt, fid, fk); }
++    if fast && rt.js_entries[fid] == 0 { cg_emit_fast_stub(wm, rt, fid, fk); }
 +}
 +
 +// Return false if the runtime's own data did not fit below program_base.
@@ -181,7 +195,7 @@ index a18cfdb..0e4ae35 100644
      rt.empty_constructors = ir.empty_constructors;
  
      // 1. Register function types.
-@@ -10080,6 +10148,8 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -10463,6 +10545,8 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
          rt.imp_clock_time_get = wm_add_import_func(wm, "wasi_snapshot_preview1", "clock_time_get", ty_clock);
      }
  
@@ -190,7 +204,7 @@ index a18cfdb..0e4ae35 100644
      // 3. Register JS exception tag.
      rt.tag_js_exn = wm_add_tag(wm, rt.ty_exn_tag);
  
-@@ -10154,7 +10224,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -10537,7 +10621,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      rt.no_object = rt_align8(rt.data_end);
      rt.data_end = rt.no_object + 16;
      if ir.has_silent_try { rt.g_catch_silent = wm_add_global_i32(wm, true, 0); }
@@ -199,7 +213,7 @@ index a18cfdb..0e4ae35 100644
      rt.g_realm_inited = wm_add_global_i32(wm, true, 0);
      rt.g_gc_requested = wm_add_global_i32(wm, true, 0);
      rt.g_gc_floor = wm_add_global_i32(wm, true, 0);
-@@ -10294,7 +10364,8 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -10677,7 +10761,8 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      rt.g_rng_state = wm_add_global_i64(wm, true, 88172645463325252);
      rt.g_try_exn = wm_add_global_i64(wm, true, JS_UNDEF);
      for _ in ir.const_lit_count {
@@ -209,7 +223,7 @@ index a18cfdb..0e4ae35 100644
      }
      rt.can_block = can_block;
      if test_host && (ir.needs & NEED_AGENTS) != 0 {
-@@ -10440,8 +10511,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -10823,8 +10908,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      if shaped {
          rt.shape_state = rt_align8(rt.data_end);
          rt.shape_arena = rt.shape_state + SHAPE_STATE_BYTES;
@@ -219,7 +233,7 @@ index a18cfdb..0e4ae35 100644
          rt.fn_new_shaped = wm_reserve_func(wm, ty_i32_i32_i64);
          rt.fn_copy_record = wm_reserve_func(wm, wm_add_type(wm, p_i64_i32_i64[..], p_i64[..]));
          rt.fn_assign_record = wm_reserve_func(wm, wm_add_type(wm, p_i64_i32_i64[..], p_i64[..]));
-@@ -10465,7 +10535,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -10848,7 +10932,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      rt.fn_typed_length = wm_reserve_func(wm, rt.ty_i32_i32);
      rt.fn_prop_bucket = wm_reserve_func(wm, rt.ty_i32_i64_i32);
      rt.fn_prop_find_own = wm_reserve_func(wm, rt.ty_i32_i64_i32);
@@ -228,7 +242,7 @@ index a18cfdb..0e4ae35 100644
          rt.private_names = (rt.data_end + 3) & (~3);
          rt.data_end = rt.private_names + 4;
          rt.fn_define_private = wm_reserve_func(wm, rt.ty_i64_i64_i64_i32_i64);
-@@ -10580,7 +10650,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -10963,7 +11047,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
          rt.null_proto_obj = rt_align8(rt.data_end);
          rt.data_end = rt.null_proto_obj + 32;
      }
@@ -237,10 +251,19 @@ index a18cfdb..0e4ae35 100644
          rt.str_scratch = rt_align8(rt.data_end);
          rt.data_end = rt.str_scratch + STR_SCRATCH_BYTES;
          var p_empty: u8[0] = [];
-@@ -10786,6 +10856,13 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
-     var widths: i64[>..] = [];
-     widths.resize(CAPTURE_LIMIT + 1, 0);
-     var calls: i64[5] = [0, 0, 0, 0, 0];
+@@ -11139,6 +11223,8 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+     var entry_params: u8[>..] = [WT_I32, WT_I64];
+     for _ in ENTRY_ARITIES + 1 { rt.ty_entries.push(wm_add_type(wm, entry_params[..], p_i64[..])); entry_params.push(WT_I64); }
+     for i in ir.funcs.len { let arity = ir_fast_arity(ir, i); if arity >= 0 && arity < ENTRY_ARITIES { rt.entries = true; break; } }
++    // The runtime must be ready for any program.
++    if program_base > 0 { rt.entries = true; rt.class_entries = true; rt.derived_entries = true; }
+ 
+     // Each global name shares a checked slot lookup. Only functions with
+     // a potential direct caller need a second, register-argument entry.
+@@ -11166,6 +11252,13 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+     var supers: i64[4] = [0, 0, 0, 0];
+     var looped = false;     // whether a loop started in this function
+     var at_func: i64 = 0;
 +    var order: i64[>..] = [];
 +    let prelude = ir_prelude_order(m, ir, order);
 +    let split = program_base > 0;
@@ -248,11 +271,11 @@ index a18cfdb..0e4ae35 100644
 +    // split layout one use in the prelude is enough to get a helper, and
 +    // helpers for the program alone are reserved after the runtime.
 +    var shared_widths: i64[>..] = [];
-     for op in ir.ops {
-         if rt.g_script_scope < 0 && op.code == IR_GLOBAL_GET {
-             rt.atom_glob_cache[op.a].reads += 1;
-@@ -10871,29 +10948,27 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
-             } else if op.a <= 4 && op.c != CALL_STRINGIFY { calls[op.a] += 1; }
+     for op, at in ir.ops {
+         while at_func < ir.funcs.len && ir.funcs[at_func].ops_start <= at { looped = false; at_func += 1; }
+         if op.code == IR_LOOP { looped = true; }
+@@ -11255,33 +11348,31 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+             } else if op.a <= 4 && op.c != CALL_STRINGIFY { calls[op.a] += if looped { 3 } else { 1 }; }
          }
      }
 +    if split {
@@ -293,10 +316,16 @@ index a18cfdb..0e4ae35 100644
 -        }
 -    }
 +    cg_global_readers(wm, rt, m, ty_void_i64, split);
+     for argc in news.len {
+         let params: u8[5] = [WT_I64, WT_I64, WT_I64, WT_I64, WT_I64];
+-        if argc < supers.len { rt.super_adapters.push(if supers[argc] > 0 { wm_reserve_func(wm, wm_add_type(wm, params[0..argc + 2], p_i64[..])) } else { -1 }); }
+-        rt.new_adapters.push(if news[argc] > 0 { wm_reserve_func(wm, wm_add_type(wm, params[0..argc + 1], p_i64[..])) } else { -1 });
++        if argc < supers.len { rt.super_adapters.push(if split || supers[argc] > 0 { wm_reserve_func(wm, wm_add_type(wm, params[0..argc + 2], p_i64[..])) } else { -1 }); }
++        rt.new_adapters.push(if split || news[argc] > 0 { wm_reserve_func(wm, wm_add_type(wm, params[0..argc + 1], p_i64[..])) } else { -1 });
+     }
      if rt.fn_checked_push >= 0 || rt.fn_batch_append >= 0 {
          rt.g_push_offset = wm_add_global_i32(wm, true, 0);
-         if rt.g_push_fn < 0 { rt.g_push_fn = wm_add_global_i64(wm, true, 0); }
-@@ -10909,30 +10984,62 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11298,49 +11389,67 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      }
      for argc in 5 {
          var adapter: i64 = -1;
@@ -305,41 +334,62 @@ index a18cfdb..0e4ae35 100644
          rt.call_adapters.push(adapter);
      }
  
+-    // The functions of a chunk keep an entry for argument vectors, because
+-    // the stub that loads the chunk stands in for it.
+-    var split: bool[>..] = [];
+-    split.resize(ir.funcs.len, false);
+-    for chunk in ir.chunks { for i in chunk.last - chunk.first + 1 { split[chunk.first + i] = true; } }
 -    for fid in ir.funcs.len {
+-        let arity = if split[fid] { -1 } else { ir_fast_arity(ir, fid) };
+-        if arity >= 0 && arity < ENTRY_ARITIES {
+-            let id = wm_reserve_func(wm, rt.ty_entries[arity]);
+-            rt.js_wasm_funcs.push(id);
+-            rt.js_table_slots.push(wm_add_table_func(wm, id));
+-            rt.js_fast_funcs.push(id);
+-            rt.js_fast_arity.push(arity);
+-            rt.js_entries.push(rt_entry(ir, fid, arity));
+-            if (ir.funcs[fid].flags & FN_CONSTRUCTOR) != 0 { rt.class_entries = true; }
+-            if ir.funcs[fid].derived_this >= 0 { rt.derived_entries = true; }
+-            continue;
++    rt.js_wasm_funcs.resize(ir.funcs.len, -1);
++    rt.js_table_slots.resize(ir.funcs.len, -1);
++    rt.js_fast_funcs.resize(ir.funcs.len, -1);
++    rt.js_fast_arity.resize(ir.funcs.len, -1);
++    rt.js_entries.resize(ir.funcs.len, 0);
++    if split {
++        // The runtime calls the top level, so its index comes first.
++        cg_reserve_js(wm, rt, ir, 0, false);
++        for fid in order[..prelude] { cg_reserve_js(wm, rt, ir, fid, direct[fid]); }
++        if ir.empty_constructors > 0 {
++            for i in 4 { cg_reserve_js(wm, rt, ir, ir.empty_constructors + i, false); }
+         }
+-        rt.js_entries.push(0);
 -        let fidx = wm_reserve_func(wm, rt.ty_js_fn);
 -        let slot = wm_add_table_func(wm, fidx);
 -        rt.js_wasm_funcs.push(fidx);
 -        rt.js_table_slots.push(slot);
--        let fk = if direct[fid] { ir_fast_arity(ir, fid) } else { -1 };
+-        let fk = if direct[fid] && (ir.funcs[fid].flags & FN_CONSTRUCTOR) == 0 { ir_fast_arity(ir, fid) } else { -1 };
 -        if fk >= 0 {
--            let fty = if fk == 0 { ty_fast0 } else if fk == 1 { ty_fast1 } else if fk == 2 { ty_fast2 } else if fk == 3 { ty_fast3 } else { ty_fast4 };
--            let ff = wm_reserve_func(wm, fty);
+-            let ff = wm_reserve_func(wm, rt.ty_entries[fk]);
 -            rt.js_fast_funcs.push(ff);
 -            rt.js_fast_arity.push(fk);
 -        } else {
 -            rt.js_fast_funcs.push(-1);
 -            rt.js_fast_arity.push(-1);
-+    let ty_fast: i64[5] = [ty_fast0, ty_fast1, ty_fast2, ty_fast3, ty_fast4];
-+    rt.js_wasm_funcs.resize(ir.funcs.len, -1);
-+    rt.js_table_slots.resize(ir.funcs.len, -1);
-+    rt.js_fast_funcs.resize(ir.funcs.len, -1);
-+    rt.js_fast_arity.resize(ir.funcs.len, -1);
-+    if split {
-+        // The runtime calls the top level, so its index comes first.
-+        cg_reserve_js(wm, rt, ir, 0, false, ty_fast[..]);
-+        for fid in order[..prelude] { cg_reserve_js(wm, rt, ir, fid, direct[fid], ty_fast[..]); }
-+        if ir.empty_constructors > 0 {
-+            for i in 4 { cg_reserve_js(wm, rt, ir, ir.empty_constructors + i, false, ty_fast[..]); }
-+        }
 +        // Function.toString needs the full source table and its storage mode
 +        // when we emit the runtime. Only defer the program's Wasm indices.
 +        for fid in order[prelude..] {
 +            if rt.js_table_slots[fid] < 0 { rt.js_table_slots[fid] = wm_add_table_func(wm, -1); }
          }
 +    } else {
-+        for fid in ir.funcs.len { cg_reserve_js(wm, rt, ir, fid, direct[fid], ty_fast[..]); }
++        for fid in ir.funcs.len { cg_reserve_js(wm, rt, ir, fid, direct[fid]); }
      }
 -    if rt.fn_new_shaped >= 0 { cg_shape_roots(wm, rt, ir); }
+     rt.js_hinted.append(direct[..]);
+-    call_targets(rt, ir, m.atoms.len);
++    // The prelude only guesses at its own functions, so that its code is the
++    // same in every worker.
++    call_targets(rt, ir, m.atoms.len, if split { order[..prelude] } else { order[..] });
  
      var chunk_sources: WasmDataSeg[>..] = [];
 +    cg_swap_data(rt);
@@ -360,7 +410,8 @@ index a18cfdb..0e4ae35 100644
 +                let key = model_atom_bytes(m, op.a);
 +                if key.len > 0 && (key[0] < '0' || key[0] > '9') { ic_cap += 2; }
 +            }
-+            if op.code == IR_PROP_SET && rt.fn_set_cached >= 0 && op.a < PRIVATE_KEY { ic_cap += 2; }
++            if op.code == IR_PROP_SET && rt.fn_set_cached >= 0 && op.a < PRIVATE_KEY { ic_cap += 4; }
++            if rt.fn_set_cached >= 0 && op.code == IR_DEF_PROP && (op.b == 2 || op.a >= PRIVATE_KEY) { ic_cap += 2; }
 +            if (op.code == IR_PROP_GET || op.code == IR_PROP_SET) && op.a >= PRIVATE_KEY { ic_cap += 1; }
 +        }
 +    }
@@ -375,7 +426,7 @@ index a18cfdb..0e4ae35 100644
  
      // Generic entries can share frame bookkeeping. Keep the prologue
      // inline on direct calls and for sites with special caller semantics.
-@@ -10958,7 +11065,13 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11366,7 +11475,13 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      emit_rt_str_to_num(wm, rt);
      emit_rt_to_num(wm, rt, m);
      // Materialize program string atoms before emitting the pre-seeded short string pool.
@@ -390,7 +441,7 @@ index a18cfdb..0e4ae35 100644
      emit_rt_str_alloc(wm, rt, m);
      emit_rt_num_to_str(wm, rt, m);
      emit_rt_to_str(wm, rt, m);
-@@ -11215,37 +11328,32 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11625,38 +11740,41 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      emit_rt_call_builtin(wm, rt, m, ir.explain);
      if rt.fn_encode_buffer >= 0 { emit_encode_buffer(wm, rt, m); }
  
@@ -407,24 +458,35 @@ index a18cfdb..0e4ae35 100644
 +    if split {
 +        cg_record_shapes(wm, rt, m, ir, order[..prelude]);
 +        for fid in order[..prelude] { cg_emit_js(wm, rt, m, ir, fid); }
++        // Helpers that are otherwise made at their first use.
++        let _ = method_find(wm, rt); let _ = method_note(wm, rt);
++        let _ = dense_find(wm, rt); let _ = dense_take(wm, rt); let _ = dense_slice(wm, rt);
++        let _ = fields_find(wm, rt); let _ = fields_fill(wm, rt); let _ = text_case(wm, rt);
 +        // The runtime is complete. Add what only the program uses.
 +        cg_swap_data(rt);
 +        for width in widths.len {
 +            if width >= 2 && widths[width] >= 4 && rt.capture_helpers[width] < 0 {
 +                rt.capture_helpers[width] = cg_capture_helper(wm, rt, width);
              }
--            if op.code == IR_PROP_SET && rt.fn_set_cached >= 0 && op.a < PRIVATE_KEY { ic_cap += 2; }
+-            if op.code == IR_PROP_SET && rt.fn_set_cached >= 0 && op.a < PRIVATE_KEY { ic_cap += 4; }
+-            if rt.fn_set_cached >= 0 && op.code == IR_DEF_PROP && (op.b == 2 || op.a >= PRIVATE_KEY) { ic_cap += 2; }
 -            if (op.code == IR_PROP_GET || op.code == IR_PROP_SET) && op.a >= PRIVATE_KEY { ic_cap += 1; }
          }
-+        for fid in order[prelude..] { cg_reserve_js(wm, rt, ir, fid, direct[fid], ty_fast[..]); }
-+        cg_global_readers(wm, rt, m, ty_void_i64, false);
-+        for atom in ir.str_atoms { let _ = rt_static_str_atom(wm, rt, m, atom); }
-     }
+-    }
 -    if ic_cap > 0 {
 -        rt.ic_base = rt_align8(rt.data_end);
 -        rt.ic_bytes = ic_cap * IC_ENTRY_SIZE;
 -        rt.data_end = rt.ic_base + rt.ic_bytes;
 -    }
++        for fid in order[prelude..] { cg_reserve_js(wm, rt, ir, fid, direct[fid]); }
++        // Guess again with all functions, the program's first.
++        var known: i64[>..] = [];
++        known.append(order[prelude..]); known.append(order[..prelude]);
++        call_targets(rt, ir, m.atoms.len, known[..]);
++        rt.named_adapters.clear(); rt.method_adapters.clear();
++        cg_global_readers(wm, rt, m, ty_void_i64, false);
++        for atom in ir.str_atoms { let _ = rt_static_str_atom(wm, rt, m, atom); }
++    }
 +    cg_record_shapes(wm, rt, m, ir, order[..]);
 +    if rt.fn_new_shaped >= 0 { cg_shape_roots(wm, rt, ir); }
 +
@@ -433,7 +495,7 @@ index a18cfdb..0e4ae35 100644
 -        if rt.js_fast_funcs[fid] >= 0 {
 -            let fk = rt.js_fast_arity[fid];
 -            cg_emit_func_body(wm, rt, m, ir, fid, true, fk);
--            cg_emit_fast_stub(wm, rt, fid, fk);
+-            if rt.js_entries[fid] == 0 { cg_emit_fast_stub(wm, rt, fid, fk); }
 -        } else {
 -            cg_emit_func_body(wm, rt, m, ir, fid, false, 0);
 -        }
@@ -449,7 +511,7 @@ index a18cfdb..0e4ae35 100644
      // 9. Emit `_start` last (after all static string data segments are placed!).
      if embedded { emit_embedded(wm, rt, m, ir, ty_void_i64); }
      emit_private_names(wm, rt, m);
-@@ -11259,16 +11367,19 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11670,16 +11788,19 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      var load_error: i64 = 0;
      if loader >= 0 { load_error = TAG_STR | rt_static_str(wm, rt, m, "Module chunk was not loaded"); }
      cg_emit_start(wm, rt, m, ir, embedded);
@@ -513,7 +575,7 @@ index 188576b..a967472 100644
      aliases: i64[>..] = [],
      literals_only: bool = false,
 diff --git a/ir.goose b/ir.goose
-index c7b791f..9b0b4b3 100644
+index f494531..999165e 100644
 --- a/ir.goose
 +++ b/ir.goose
 @@ -626,6 +626,7 @@ root struct IrModule {
@@ -550,10 +612,10 @@ index c7b791f..9b0b4b3 100644
      if ir.atom_to_str_idx.len < m.atoms.len {
          ir.atom_to_str_idx.resize(m.atoms.len, -1);
 diff --git a/lower.goose b/lower.goose
-index a63e4c3..1c871a8 100644
+index 6698988..424c73e 100644
 --- a/lower.goose
 +++ b/lower.goose
-@@ -3422,11 +3422,16 @@ recursive fn low_stmt(lc: Lowerer&, m: Model&, a: const Ast&, r: const Res&, ir:
+@@ -3420,11 +3420,16 @@ recursive fn low_stmt(lc: Lowerer&, m: Model&, a: const Ast&, r: const Res&, ir:
      }
      if s.kind == STMT_EXPORT_DEFAULT {
          if (s.flags & SF_EXPORT_STMT) != 0 {
@@ -691,10 +753,10 @@ index 3d34f89..3b04948 100644
          if m.has_error {
              if owner == a.entry_unit { return; }
 diff --git a/opt.goose b/opt.goose
-index cd78fd3..eb17b17 100644
+index 780a220..bc7824b 100644
 --- a/opt.goose
 +++ b/opt.goose
-@@ -33239,9 +33239,6 @@ fn optimize_ir(m: Model&, ir: IrModule&, embedded: bool, test_host: bool) {
+@@ -33247,9 +33247,6 @@ fn optimize_ir(m: Model&, ir: IrModule&, embedded: bool, test_host: bool) {
      ir.atom_to_str_idx.clear();
      // Always reserve index 0 for empty string if any strings are used.
      let _ = ir_intern_str_atom(ir, m, ATOM_EMPTY);
@@ -704,7 +766,7 @@ index cd78fd3..eb17b17 100644
  
      var origins: i64[>..] = [];
      if ir.record_keys.len > 0 {
-@@ -33250,7 +33247,11 @@ fn optimize_ir(m: Model&, ir: IrModule&, embedded: bool, test_host: bool) {
+@@ -33258,7 +33255,11 @@ fn optimize_ir(m: Model&, ir: IrModule&, embedded: bool, test_host: bool) {
      }
      var records = false;
      ir.gc_root_count = 0;
@@ -717,7 +779,7 @@ index cd78fd3..eb17b17 100644
          var has_loop = false;
          if f.name_atom >= 0 { let _ = ir_intern_str_atom(ir, m, f.name_atom); }
          var next = f.ops_start;
-@@ -33292,6 +33293,9 @@ fn optimize_ir(m: Model&, ir: IrModule&, embedded: bool, test_host: bool) {
+@@ -33300,6 +33301,9 @@ fn optimize_ir(m: Model&, ir: IrModule&, embedded: bool, test_host: bool) {
              }
          }
      }
@@ -856,7 +918,7 @@ index bce9a34..6414740 100644
          trial.helpers = !site.literals_only;
          trial.caller = fid;
 diff --git a/rt_builtins.goose b/rt_builtins.goose
-index 31818f5..7c697a2 100644
+index de158f8..9006559 100644
 --- a/rt_builtins.goose
 +++ b/rt_builtins.goose
 @@ -1,6 +1,7 @@
@@ -867,7 +929,7 @@ index 31818f5..7c697a2 100644
  import rt_foreign;
  import rt_utf8;
  import ir;
-@@ -1390,6 +1391,7 @@ fn emit_rt_init_realm(wm: WasmModule&, rt: RtPlan&, m: Model&) {
+@@ -1391,6 +1392,7 @@ fn emit_rt_init_realm(wm: WasmModule&, rt: RtPlan&, m: Model&) {
      w_local_get(b, 0); w_push_static_str(b, wm, rt, m, "performance"); w_local_get(b, 2); w_i64_extend_i32_u(b); w_i64_const(b, TAG_OBJ); w_i64_or(b); w_i32_const(b, PDF_WRITABLE | PDF_CONFIG); w_call(b, rt.fn_prop_def_raw);
  
      // Global functions & values
@@ -875,7 +937,7 @@ index 31818f5..7c697a2 100644
      w_def_builtin(b, wm, rt, m, 0, "print", BI_PRINT, 1);
      w_def_builtin(b, wm, rt, m, 0, "isNaN", BI_IS_NAN, 1);
      w_def_builtin(b, wm, rt, m, 0, "isFinite", BI_IS_FINITE, 1);
-@@ -2208,9 +2210,10 @@ fn w_async_wait(b: u8[>..]&, rt: const RtPlan&) {
+@@ -2209,9 +2211,10 @@ fn w_async_wait(b: u8[>..]&, rt: const RtPlan&) {
      w_if(b, WT_I32); w_global_get(b, rt.g_microtasks);
      w_else(b); w_local_get(b, 10); w_i32_load(b, 28); w_end(b);
      w_i64_extend_i32_u(b); w_i64_const(b, TAG_ARR); w_i64_or(b);
@@ -887,7 +949,7 @@ index 31818f5..7c697a2 100644
      w_call(b, rt.fn_arr_push); w_drop(b);
      w_local_get(b, 15); w_return(b);
  }
-@@ -2713,6 +2716,7 @@ fn emit_rt_call_builtin(wm: WasmModule&, rt: RtPlan&, m: Model&, explain: bool)
+@@ -2721,6 +2724,7 @@ fn emit_rt_call_builtin(wm: WasmModule&, rt: RtPlan&, m: Model&, explain: bool)
      builtin_group(b, wm, rt, plan, "globals");
      if rt.utf8 { emit_utf8_methods(b, wm, rt, m); }
      if rt.extended_globals && rt.utf8 { builtin_group(b, wm, rt, plan, "host"); }
@@ -984,10 +1046,10 @@ index 227061d..8fb39be 100644
      // rt_await(v: i64) -> i64: drains microtasks; if Promise, returns fulfilled value or throws rejection!
      {
 diff --git a/rt_layout.goose b/rt_layout.goose
-index a50740b..7e479b1 100644
+index c37734f..4dc0656 100644
 --- a/rt_layout.goose
 +++ b/rt_layout.goose
-@@ -1053,6 +1053,8 @@ struct RealmMethod {
+@@ -1054,6 +1054,8 @@ struct RealmMethod {
  
  struct GlobalSlot {
      reads: i64 = 0,
@@ -996,7 +1058,7 @@ index a50740b..7e479b1 100644
      declared: bool = false,
      cache: i64 = -1,
      reader: i64 = -1,
-@@ -1107,6 +1109,13 @@ root struct RtPlan {
+@@ -1115,6 +1117,13 @@ root struct RtPlan {
      ty_i32_i64_i64_i64_i32_void: i64 = -1,
  
      // Tag.
@@ -1010,7 +1072,7 @@ index a50740b..7e479b1 100644
      tag_js_exn: i64 = -1,
  
      // Globals.
-@@ -1764,6 +1773,11 @@ root struct RtPlan {
+@@ -1801,6 +1810,11 @@ root struct RtPlan {
      print_lit_ptr: i64[>..] = [],
      print_lit_len: i64[>..] = [],
      data_end: i64 = MEM_DATA_START,
@@ -1023,10 +1085,10 @@ index a50740b..7e479b1 100644
      heap_start: i64 = 0,
  }
 diff --git a/rt_obj.goose b/rt_obj.goose
-index fb2daa6..3792129 100644
+index ee52372..a136961 100644
 --- a/rt_obj.goose
 +++ b/rt_obj.goose
-@@ -359,17 +359,7 @@ fn emit_ascii_chars(wm: WasmModule&, rt: const RtPlan&) {
+@@ -360,17 +360,7 @@ fn emit_ascii_chars(wm: WasmModule&, rt: const RtPlan&) {
  }
  
  // rt_str_alloc(src_ptr: i32, len: i32) -> i64 (TAG_STR)
@@ -1045,7 +1107,7 @@ index fb2daa6..3792129 100644
      var seeded: bool[>..] = [];
      seeded.resize(512, false);
      var entry_bytes: u8[>..] = [];
-@@ -387,8 +377,24 @@ fn emit_rt_str_alloc(wm: WasmModule&, rt: RtPlan&, m: const Model&) {
+@@ -388,8 +378,24 @@ fn emit_rt_str_alloc(wm: WasmModule&, rt: RtPlan&, m: const Model&) {
          for k in 8 { entry_bytes.push(((word >> ((8 * k) as u64)) & 255) as! u8); }
          for k in 4 { entry_bytes.push(((s.len >> (8 * k)) & 255) as! u8); }
          for k in 4 { entry_bytes.push(((ptr >> (8 * k)) & 255) as! u8); }
@@ -1071,7 +1133,7 @@ index fb2daa6..3792129 100644
  
      // params: 0=src, 1=len; locals i32: 2=entry/ptr, 3=slot_off/dst, 4=tmp1, 5=tmp2; local i64: 6=word
      w_local_get(b, 1); w_i32_eqz(b);
-@@ -3682,6 +3688,20 @@ fn emit_rt_prop_get(wm: WasmModule&, rt: RtPlan&, m: Model&) {
+@@ -3683,6 +3689,20 @@ fn emit_rt_prop_get(wm: WasmModule&, rt: RtPlan&, m: Model&) {
      // params: 0=target, 1=key, 2=receiver
      // locals i32: 3=cur_ptr, 4=entry, 5=idx, 6=tmp, 7=kind, 8=elem_ptr
      // locals i64: 9=norm_key, 10=getter. Local f64: 11=tmp_f
@@ -1092,7 +1154,7 @@ index fb2daa6..3792129 100644
      w_get_byte_element(b);
      w_private_access(b, rt, false);
      // Throw TypeError on null / undefined property access!
-@@ -5793,6 +5813,33 @@ fn emit_rt_call(wm: WasmModule&, rt: RtPlan&, m: Model&) {
+@@ -5794,6 +5814,33 @@ fn emit_rt_call(wm: WasmModule&, rt: RtPlan&, m: Model&) {
      w_local_get(b, 5); w_i32_load(b, 36); w_local_tee(b, 6);
      w_if(b, WT_VOID);
          if rt.fn_call_builtin >= 0 {
@@ -1126,7 +1188,7 @@ index fb2daa6..3792129 100644
              // Fast paths only after builtin identity, proxy and realm dispatch.
              // No arguments need coercion here. Byte offsets are UTF-16 indices
              // on an ASCII receiver, even when the needle contains non-ASCII.
-@@ -5938,7 +5985,7 @@ fn emit_rt_call(wm: WasmModule&, rt: RtPlan&, m: Model&) {
+@@ -5939,7 +5986,7 @@ fn emit_rt_call(wm: WasmModule&, rt: RtPlan&, m: Model&) {
              w_local_get(b, 6); w_i32_const(b, BI_DISPOSE_RESUME); w_i32_sub(b); w_i32_const(b, 1); w_i32_le_u(b); w_i32_or(b);
              w_if(b, WT_VOID); w_local_get(b, 5); w_i64_load(b, 40); w_local_set(b, 1); w_end(b);
              w_local_get(b, 6); w_local_get(b, 1); w_local_get(b, 2); w_local_get(b, 3); w_local_get(b, 4);
@@ -1135,8 +1197,36 @@ index fb2daa6..3792129 100644
          }
          w_i64_const(b, JS_UNDEF); w_return(b);
      w_end(b);
+diff --git a/targets.goose b/targets.goose
+index c846436..9c28e3d 100644
+--- a/targets.goose
++++ b/targets.goose
+@@ -19,17 +19,19 @@ fn target_stored(ir: const IrModule&, f: IrFunc, pos: i64) -> i64 {
+ 
+ // Collect the functions that the program stores under each name, and the
+ // name under which each call finds its callee.
+-fn call_targets(rt: RtPlan&, ir: const IrModule&, atoms: i64) {
++fn call_targets(rt: RtPlan&, ir: const IrModule&, atoms: i64, funcs: const i64[:]) {
++    rt.target_first.clear(); rt.target_fids.clear(); rt.target_next.clear();
+     rt.target_first.resize(atoms, -1);
+     rt.call_names.resize(ir.ops.len, -1);
+     rt.method_calls.resize(ir.ops.len, -1);
+-    for f in ir.funcs {
++    for fid in funcs {
++        let f = ir.funcs[fid];
+         for i in f.ops_len {
+             let pos = f.ops_start + i;
+             let op = ir.ops[pos];
+             if (op.code == IR_DEF_PROP || op.code == IR_PROP_SET) && op.a >= 0 && op.a < atoms {
+-                let fid = target_stored(ir, f, pos);
+-                if fid > 0 && rt.js_entries[fid] > 0 && rt.js_entries[fid] < 8 { target_add(rt, op.a, fid); }
++                let stored = target_stored(ir, f, pos);
++                if stored > 0 && rt.js_entries[stored] > 0 && rt.js_entries[stored] < 8 { target_add(rt, op.a, stored); }
+             }
+             if op.code != IR_PROP_GET || op.a < 0 || op.a >= atoms || i == 0 || i + 1 >= f.ops_len { continue; }
+             let save = ir.ops[pos - 1];
 diff --git a/wasm_enc.goose b/wasm_enc.goose
-index 06ebea8..0355af3 100644
+index eb5986d..281f505 100644
 --- a/wasm_enc.goose
 +++ b/wasm_enc.goose
 @@ -157,6 +157,7 @@ fn w_block(b: u8[>..]&, bt: u8) { b.push(0x02); b.push(bt); }
