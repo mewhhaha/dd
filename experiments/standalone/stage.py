@@ -263,7 +263,7 @@ def native_artifacts(tree):
     # streaming SHA-256. Only the server gets these bindings, never JS guests.
     sys.path.insert(0, str(work/"https/tests/dd"))
     import native
-    native.install_file_equal(tree)
+    native.install_file_equal(tree, build)
     guest = tree/"src/guest"
     native.enable_sha_hw(guest)
     path = guest/"dd_crypto.goose"

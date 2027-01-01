@@ -67,7 +67,7 @@ diff --git a/src/aot/store_baseline.goose b/src/aot/store_baseline.goose
 diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
 --- a/src/aot/store_compile.goose
 +++ b/src/aot/store_compile.goose
-@@ -473,6 +473,11 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
+@@ -483,6 +483,11 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
              session.reused += 1;
              if session.saving { baseline_save(session,a,idx as i64,fast_lbls[idx],key,body,fixes,external); }
          } else if !session.enabled || !session_reuse(session,a,m,i,labels[idx],costs) {
@@ -79,7 +79,7 @@ diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
              let base = BodyStart { a.code.len,a.fixups.len,a.safepoints.len,a.roots.len };
              let local_labels = a.labels.len;
              if pool.index.len != 0 && pool.index[i] >= 0 {
-@@ -643,14 +648,21 @@ fn store_compile_session(session: StoreSession&, raw: const u8[:], profile: Stor
+@@ -662,14 +667,21 @@ fn store_compile_session(session: StoreSession&, raw: const u8[:], profile: Stor
  fn try_store_compile(session: StoreSession&, raw: const u8[:], profile: StoreProfile,
                            elf: u8[>..]&, error: u8[>..]&, component: bool, defined_order: const u32[:],
                            inlines: const CrossModuleInline[:], pgo_data: const u8[:],
@@ -381,7 +381,7 @@ diff --git a/src/validate/validator.goose b/src/validate/validator.goose
  
  struct Operand {
      unknown: bool = false,
-@@ -2591,7 +2592,7 @@ fn validate_for_runtime(m: wdec::Module&, features: const wtype::FeatureSet&, li
+@@ -2571,7 +2572,7 @@ fn require_widths(m: const wdec::Module&) -> wtype::Error {
  // drop and untyped select have no immediate carrying the operand's
  // width. Preserve that information for the native stack emitter.
  fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&,
@@ -390,7 +390,7 @@ diff --git a/src/validate/validator.goose b/src/validate/validator.goose
      var st = ValState { record_codegen: true, collect_bounds: true, native_boxes: native_boxes, fuel_points: fuel, record_roots: fuel, .. };
      for ty in m.subtypes {
          // Non-final function hierarchies also require the native type
-@@ -2614,7 +2615,7 @@ fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, li
+@@ -2594,7 +2595,7 @@ fn validate_for_codegen(m: wdec::Module&, features: const wtype::FeatureSet&, li
          }
      }
      if st.record_roots { st.root_work = 16777216; }
@@ -399,7 +399,7 @@ diff --git a/src/validate/validator.goose b/src/validate/validator.goose
      if wtype::err_is_ok(err) {
          // A body containing only direct tail jumps has no suspended
          // operands, even when the target's signature has references.
-@@ -2713,7 +2714,7 @@ fn validate_decoded_input(m: const wdec::Module&, features: const wtype::Feature
+@@ -2694,7 +2695,7 @@ fn validate_decoded_input(m: const wdec::Module&, features: const wtype::Feature
  }
  
  fn validate_active(m: const wdec::Module&, features: const wtype::FeatureSet&, limits: const wtype::ResourceLimits&,
@@ -408,7 +408,7 @@ diff --git a/src/validate/validator.goose b/src/validate/validator.goose
      let es = validate_module_sections(m, features, m.bytes, st, limits);
      if !wtype::err_is_ok(es) { return es; }
  
-@@ -2751,14 +2752,31 @@ fn validate_active(m: const wdec::Module&, features: const wtype::FeatureSet&, l
+@@ -2732,14 +2733,31 @@ fn validate_active(m: const wdec::Module&, features: const wtype::FeatureSet&, l
              if st.collect_bounds { st.bounds.push(st.current); }
          }
      } else {
