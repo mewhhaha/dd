@@ -119,4 +119,4 @@ verifies the input hashes and reads the two data files from commit
 `./build.sh` uses prebuilt release binaries (or local sibling checkouts) of:
 
 - **`goosew` (`mewhhaha/goose-to-wasm`, pinned `v2026.6-37`)** — Goose language compiler and standard library used to compile `src/*.goose` to WebAssembly.
-- **`wtime-aot` (`mewhhaha/wtime`, pinned `v0.18.59`)** — Ahead-of-time WebAssembly compiler used to compile `build/scriptw-compiler.wasm` and Scriptw's emitted WASI `.wasm` modules to native executables.
+- **`wtime-aot` (`mewhhaha/wtime`, pinned `v0.18.61`)** — Ahead-of-time WebAssembly compiler used to compile `build/scriptw-compiler.wasm` and Scriptw's emitted WASI `.wasm` modules to native executables.
