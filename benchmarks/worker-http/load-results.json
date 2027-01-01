@@ -1357,6 +1357,110 @@
           "client_cores": 0.05,
           "pss_mib": 370.7
         }
+      },
+      "Cache read, 1,000 entries": {
+        "1": {
+          "requests_per_s": 5392,
+          "requests": 10787,
+          "failed": 0,
+          "p50_ms": 0.165,
+          "p99_ms": 11.72,
+          "cpu_us": 186.0,
+          "client_cores": 0.06,
+          "pss_mib": 150.6
+        },
+        "8": {
+          "requests_per_s": 7602,
+          "requests": 15936,
+          "failed": 0,
+          "p50_ms": 0.98,
+          "p99_ms": 14.25,
+          "cpu_us": 133.4,
+          "client_cores": 0.08,
+          "pss_mib": 156.3
+        },
+        "64": {
+          "requests_per_s": 9446,
+          "requests": 19806,
+          "failed": 0,
+          "p50_ms": 6.11,
+          "p99_ms": 22.62,
+          "cpu_us": 107.8,
+          "client_cores": 0.09,
+          "pss_mib": 172.0
+        },
+        "256": {
+          "requests_per_s": 8883,
+          "requests": 18174,
+          "failed": 0,
+          "p50_ms": 9.98,
+          "p99_ms": 447.51,
+          "cpu_us": 112.4,
+          "client_cores": 0.09,
+          "pss_mib": 206.4
+        },
+        "1024": {
+          "requests_per_s": 6559,
+          "requests": 13723,
+          "failed": 0,
+          "p50_ms": 138.13,
+          "p99_ms": 197.97,
+          "cpu_us": 153.9,
+          "client_cores": 0.08,
+          "pss_mib": 312.8
+        }
+      },
+      "Cache write, 1,000 entries": {
+        "1": {
+          "requests_per_s": 1633,
+          "requests": 3267,
+          "failed": 0,
+          "p50_ms": 0.559,
+          "p99_ms": 20.13,
+          "cpu_us": 506.3,
+          "client_cores": 0.04,
+          "pss_mib": 319.4
+        },
+        "8": {
+          "requests_per_s": 2431,
+          "requests": 5089,
+          "failed": 0,
+          "p50_ms": 3.21,
+          "p99_ms": 22.17,
+          "cpu_us": 333.0,
+          "client_cores": 0.04,
+          "pss_mib": 319.8
+        },
+        "64": {
+          "requests_per_s": 3173,
+          "requests": 6651,
+          "failed": 0,
+          "p50_ms": 19.07,
+          "p99_ms": 54.55,
+          "cpu_us": 252.8,
+          "client_cores": 0.04,
+          "pss_mib": 324.7
+        },
+        "256": {
+          "requests_per_s": 2755,
+          "requests": 5629,
+          "failed": 0,
+          "p50_ms": 82.26,
+          "p99_ms": 242.27,
+          "cpu_us": 289.6,
+          "client_cores": 0.04,
+          "pss_mib": 354.5
+        },
+        "1024": {
+          "requests_per_s": 2713,
+          "requests": 5690,
+          "failed": 0,
+          "p50_ms": 293.92,
+          "p99_ms": 518.65,
+          "cpu_us": 306.7,
+          "client_cores": 0.04,
+          "pss_mib": 362.5
+        }
       }
     },
     "workerd, an object each": {
@@ -1982,6 +2086,424 @@
           "cpu_us": 349.3,
           "client_cores": 0.04,
           "pss_mib": 608.8
+        }
+      },
+      "Cache read, 1,000 entries": {
+        "1": {
+          "requests_per_s": 9347,
+          "requests": 18910,
+          "failed": 0,
+          "p50_ms": 0.1,
+          "p99_ms": 7.72,
+          "cpu_us": 101.2,
+          "client_cores": 0.13,
+          "pss_mib": 401.2
+        },
+        "8": {
+          "requests_per_s": 14687,
+          "requests": 30757,
+          "failed": 0,
+          "p50_ms": 0.501,
+          "p99_ms": 13.15,
+          "cpu_us": 69.1,
+          "client_cores": 0.13,
+          "pss_mib": 403.7
+        },
+        "64": {
+          "requests_per_s": 12168,
+          "requests": 25498,
+          "failed": 0,
+          "p50_ms": 4.82,
+          "p99_ms": 22.33,
+          "cpu_us": 75.5,
+          "client_cores": 0.11,
+          "pss_mib": 368.8
+        },
+        "256": {
+          "requests_per_s": 14290,
+          "requests": 29109,
+          "failed": 0,
+          "p50_ms": 5.93,
+          "p99_ms": 880.52,
+          "cpu_us": 69.9,
+          "client_cores": 0.13,
+          "pss_mib": 370.2
+        },
+        "1024": {
+          "requests_per_s": 9328,
+          "requests": 19256,
+          "failed": 0,
+          "p50_ms": 102.55,
+          "p99_ms": 163.05,
+          "cpu_us": 108.0,
+          "client_cores": 0.11,
+          "pss_mib": 384.6
+        }
+      },
+      "Cache write, 1,000 entries": {
+        "1": {
+          "requests_per_s": 2588,
+          "requests": 5403,
+          "failed": 0,
+          "p50_ms": 0.353,
+          "p99_ms": 7.81,
+          "cpu_us": 294.6,
+          "client_cores": 0.05,
+          "pss_mib": 388.1
+        },
+        "8": {
+          "requests_per_s": 3689,
+          "requests": 7725,
+          "failed": 0,
+          "p50_ms": 2.09,
+          "p99_ms": 11.81,
+          "cpu_us": 212.8,
+          "client_cores": 0.04,
+          "pss_mib": 386.1
+        },
+        "64": {
+          "requests_per_s": 5295,
+          "requests": 11098,
+          "failed": 0,
+          "p50_ms": 11.22,
+          "p99_ms": 32.69,
+          "cpu_us": 136.8,
+          "client_cores": 0.05,
+          "pss_mib": 390.0
+        },
+        "256": {
+          "requests_per_s": 5308,
+          "requests": 10902,
+          "failed": 0,
+          "p50_ms": 19.53,
+          "p99_ms": 680.19,
+          "cpu_us": 137.4,
+          "client_cores": 0.06,
+          "pss_mib": 389.3
+        },
+        "1024": {
+          "requests_per_s": 4175,
+          "requests": 8756,
+          "failed": 0,
+          "p50_ms": 219.05,
+          "p99_ms": 271.51,
+          "cpu_us": 185.9,
+          "client_cores": 0.06,
+          "pss_mib": 389.7
+        }
+      }
+    },
+    "workerd, KV binding": {
+      "KV read, one key": {
+        "1": {
+          "requests_per_s": 2038,
+          "requests": 4125,
+          "failed": 0,
+          "p50_ms": 0.465,
+          "p99_ms": 7.8,
+          "cpu_us": 483.3,
+          "client_cores": 0.04,
+          "pss_mib": 277.4
+        },
+        "8": {
+          "requests_per_s": 3323,
+          "requests": 6969,
+          "failed": 0,
+          "p50_ms": 2.26,
+          "p99_ms": 19.18,
+          "cpu_us": 307.6,
+          "client_cores": 0.04,
+          "pss_mib": 340.1
+        },
+        "64": {
+          "requests_per_s": 5071,
+          "requests": 10632,
+          "failed": 0,
+          "p50_ms": 11.14,
+          "p99_ms": 39.79,
+          "cpu_us": 203.7,
+          "client_cores": 0.05,
+          "pss_mib": 324.0
+        },
+        "256": {
+          "requests_per_s": 4291,
+          "requests": 8815,
+          "failed": 0,
+          "p50_ms": 54.09,
+          "p99_ms": 338.16,
+          "cpu_us": 237.5,
+          "client_cores": 0.05,
+          "pss_mib": 357.4
+        },
+        "1024": {
+          "requests_per_s": 1219,
+          "requests": 2535,
+          "failed": 0,
+          "p50_ms": 557.31,
+          "p99_ms": 972.03,
+          "cpu_us": 826.4,
+          "client_cores": 0.03,
+          "pss_mib": 446.9
+        }
+      },
+      "KV read, 10,000 keys": {
+        "1": {
+          "requests_per_s": 2065,
+          "requests": 4337,
+          "failed": 0,
+          "p50_ms": 0.466,
+          "p99_ms": 16.57,
+          "cpu_us": 476.0,
+          "client_cores": 0.04,
+          "pss_mib": 525.9
+        },
+        "8": {
+          "requests_per_s": 3364,
+          "requests": 7052,
+          "failed": 0,
+          "p50_ms": 2.24,
+          "p99_ms": 30.06,
+          "cpu_us": 303.8,
+          "client_cores": 0.05,
+          "pss_mib": 548.8
+        },
+        "64": {
+          "requests_per_s": 4900,
+          "requests": 10272,
+          "failed": 0,
+          "p50_ms": 11.41,
+          "p99_ms": 49.06,
+          "cpu_us": 209.7,
+          "client_cores": 0.05,
+          "pss_mib": 538.1
+        },
+        "256": {
+          "requests_per_s": 4308,
+          "requests": 8831,
+          "failed": 0,
+          "p50_ms": 20.16,
+          "p99_ms": 528.51,
+          "cpu_us": 232.4,
+          "client_cores": 0.05,
+          "pss_mib": 534.1
+        },
+        "1024": {
+          "requests_per_s": 1306,
+          "requests": 2735,
+          "failed": 0,
+          "p50_ms": 682.33,
+          "p99_ms": 850.83,
+          "cpu_us": 779.8,
+          "client_cores": 0.03,
+          "pss_mib": 574.0
+        }
+      },
+      "KV list, 100 keys": {
+        "1": {
+          "requests_per_s": 112,
+          "requests": 224,
+          "failed": 0,
+          "p50_ms": 8.37,
+          "p99_ms": 24.19,
+          "cpu_us": 9638.8,
+          "client_cores": 0.01,
+          "pss_mib": 561.1
+        },
+        "8": {
+          "requests_per_s": 113,
+          "requests": 237,
+          "failed": 0,
+          "p50_ms": 66.97,
+          "p99_ms": 127.32,
+          "cpu_us": 9316.7,
+          "client_cores": 0.01,
+          "pss_mib": 563.3
+        },
+        "64": {
+          "requests_per_s": 61,
+          "requests": 128,
+          "failed": 0,
+          "p50_ms": 1140.0,
+          "p99_ms": 1160.0,
+          "cpu_us": 17129.2,
+          "client_cores": 0.01,
+          "pss_mib": 582.3
+        },
+        "256": {
+          "requests_per_s": 0,
+          "requests": 0,
+          "failed": 0,
+          "p50_ms": 0.0,
+          "p99_ms": 0.0,
+          "cpu_us": 2137506.4,
+          "client_cores": 0.01,
+          "pss_mib": 593.1
+        },
+        "1024": {
+          "requests_per_s": 0,
+          "requests": 0,
+          "failed": 0,
+          "p50_ms": 0.0,
+          "p99_ms": 0.0,
+          "cpu_us": 2116076.5,
+          "client_cores": 0.02,
+          "pss_mib": 596.3
+        }
+      },
+      "KV write, one key": {
+        "1": {
+          "requests_per_s": 986,
+          "requests": 2013,
+          "failed": 0,
+          "p50_ms": 0.98,
+          "p99_ms": 12.22,
+          "cpu_us": 880.9,
+          "client_cores": 0.03,
+          "pss_mib": 1117.5
+        },
+        "8": {
+          "requests_per_s": 1479,
+          "requests": 3095,
+          "failed": 0,
+          "p50_ms": 5.2,
+          "p99_ms": 29.58,
+          "cpu_us": 597.5,
+          "client_cores": 0.03,
+          "pss_mib": 1115.7
+        },
+        "64": {
+          "requests_per_s": 2282,
+          "requests": 4782,
+          "failed": 0,
+          "p50_ms": 25.63,
+          "p99_ms": 68.78,
+          "cpu_us": 406.8,
+          "client_cores": 0.03,
+          "pss_mib": 1084.3
+        },
+        "256": {
+          "requests_per_s": 1571,
+          "requests": 3193,
+          "failed": 0,
+          "p50_ms": 145.48,
+          "p99_ms": 216.18,
+          "cpu_us": 611.6,
+          "client_cores": 0.03,
+          "pss_mib": 881.4
+        },
+        "1024": {
+          "requests_per_s": 495,
+          "requests": 1024,
+          "failed": 0,
+          "p50_ms": 1000.0,
+          "p99_ms": 1040.0,
+          "cpu_us": 1987.3,
+          "client_cores": 0.03,
+          "pss_mib": 885.9
+        }
+      },
+      "KV write, 10,000 keys": {
+        "1": {
+          "requests_per_s": 918,
+          "requests": 1876,
+          "failed": 0,
+          "p50_ms": 1.02,
+          "p99_ms": 31.6,
+          "cpu_us": 900.2,
+          "client_cores": 0.03,
+          "pss_mib": 915.6
+        },
+        "8": {
+          "requests_per_s": 1506,
+          "requests": 3130,
+          "failed": 0,
+          "p50_ms": 5.16,
+          "p99_ms": 31.41,
+          "cpu_us": 587.3,
+          "client_cores": 0.04,
+          "pss_mib": 891.2
+        },
+        "64": {
+          "requests_per_s": 2177,
+          "requests": 4540,
+          "failed": 0,
+          "p50_ms": 25.84,
+          "p99_ms": 74.26,
+          "cpu_us": 426.1,
+          "client_cores": 0.04,
+          "pss_mib": 877.2
+        },
+        "256": {
+          "requests_per_s": 1676,
+          "requests": 3437,
+          "failed": 0,
+          "p50_ms": 148.05,
+          "p99_ms": 272.98,
+          "cpu_us": 573.0,
+          "client_cores": 0.04,
+          "pss_mib": 882.9
+        },
+        "1024": {
+          "requests_per_s": 533,
+          "requests": 1101,
+          "failed": 0,
+          "p50_ms": 965.29,
+          "p99_ms": 1000.0,
+          "cpu_us": 1850.9,
+          "client_cores": 0.04,
+          "pss_mib": 886.1
+        }
+      },
+      "KV, 9 reads to 1 write": {
+        "1": {
+          "requests_per_s": 1710,
+          "requests": 3581,
+          "failed": 0,
+          "p50_ms": 0.5,
+          "p99_ms": 25.79,
+          "cpu_us": 552.9,
+          "client_cores": 0.04,
+          "pss_mib": 887.4
+        },
+        "8": {
+          "requests_per_s": 2642,
+          "requests": 5526,
+          "failed": 0,
+          "p50_ms": 2.9,
+          "p99_ms": 34.37,
+          "cpu_us": 371.9,
+          "client_cores": 0.04,
+          "pss_mib": 889.7
+        },
+        "64": {
+          "requests_per_s": 3727,
+          "requests": 7800,
+          "failed": 0,
+          "p50_ms": 15.3,
+          "p99_ms": 69.25,
+          "cpu_us": 263.0,
+          "client_cores": 0.05,
+          "pss_mib": 899.2
+        },
+        "256": {
+          "requests_per_s": 3319,
+          "requests": 6816,
+          "failed": 0,
+          "p50_ms": 58.45,
+          "p99_ms": 784.0,
+          "cpu_us": 295.8,
+          "client_cores": 0.05,
+          "pss_mib": 908.4
+        },
+        "1024": {
+          "requests_per_s": 693,
+          "requests": 1445,
+          "failed": 0,
+          "p50_ms": 1370.0,
+          "p99_ms": 1630.0,
+          "cpu_us": 1456.4,
+          "client_cores": 0.03,
+          "pss_mib": 900.4
         }
       }
     }
@@ -3342,6 +3864,110 @@
             "client_cores": 0.05,
             "pss_mib": 374.8
           }
+        },
+        "Cache read, 1,000 entries": {
+          "1": {
+            "requests_per_s": 5238,
+            "requests": 10478,
+            "failed": 0,
+            "p50_ms": 0.165,
+            "p99_ms": 12.64,
+            "cpu_us": 190.6,
+            "client_cores": 0.06,
+            "pss_mib": 150.6
+          },
+          "8": {
+            "requests_per_s": 7602,
+            "requests": 15936,
+            "failed": 0,
+            "p50_ms": 0.98,
+            "p99_ms": 14.52,
+            "cpu_us": 133.4,
+            "client_cores": 0.08,
+            "pss_mib": 156.3
+          },
+          "64": {
+            "requests_per_s": 9446,
+            "requests": 19806,
+            "failed": 0,
+            "p50_ms": 6.11,
+            "p99_ms": 22.62,
+            "cpu_us": 107.8,
+            "client_cores": 0.09,
+            "pss_mib": 172.0
+          },
+          "256": {
+            "requests_per_s": 8954,
+            "requests": 18174,
+            "failed": 0,
+            "p50_ms": 9.98,
+            "p99_ms": 441.93,
+            "cpu_us": 112.3,
+            "client_cores": 0.09,
+            "pss_mib": 202.1
+          },
+          "1024": {
+            "requests_per_s": 6635,
+            "requests": 13752,
+            "failed": 0,
+            "p50_ms": 137.67,
+            "p99_ms": 177.0,
+            "cpu_us": 153.9,
+            "client_cores": 0.08,
+            "pss_mib": 313.0
+          }
+        },
+        "Cache write, 1,000 entries": {
+          "1": {
+            "requests_per_s": 1536,
+            "requests": 3225,
+            "failed": 0,
+            "p50_ms": 0.581,
+            "p99_ms": 20.13,
+            "cpu_us": 522.1,
+            "client_cores": 0.05,
+            "pss_mib": 319.4
+          },
+          "8": {
+            "requests_per_s": 2361,
+            "requests": 4943,
+            "failed": 0,
+            "p50_ms": 3.26,
+            "p99_ms": 22.17,
+            "cpu_us": 351.6,
+            "client_cores": 0.04,
+            "pss_mib": 319.8
+          },
+          "64": {
+            "requests_per_s": 3173,
+            "requests": 6651,
+            "failed": 0,
+            "p50_ms": 19.07,
+            "p99_ms": 54.55,
+            "cpu_us": 252.8,
+            "client_cores": 0.03,
+            "pss_mib": 324.7
+          },
+          "256": {
+            "requests_per_s": 2726,
+            "requests": 5561,
+            "failed": 0,
+            "p50_ms": 82.26,
+            "p99_ms": 148.7,
+            "cpu_us": 300.7,
+            "client_cores": 0.04,
+            "pss_mib": 353.4
+          },
+          "1024": {
+            "requests_per_s": 2452,
+            "requests": 5120,
+            "failed": 0,
+            "p50_ms": 358.42,
+            "p99_ms": 431.94,
+            "cpu_us": 341.8,
+            "client_cores": 0.04,
+            "pss_mib": 362.5
+          }
         }
       },
       "workerd, an object each": {
@@ -3967,6 +4593,424 @@
             "cpu_us": 345.7,
             "client_cores": 0.04,
             "pss_mib": 608.8
+          }
+        },
+        "Cache read, 1,000 entries": {
+          "1": {
+            "requests_per_s": 9006,
+            "requests": 18910,
+            "failed": 0,
+            "p50_ms": 0.102,
+            "p99_ms": 7.72,
+            "cpu_us": 105.5,
+            "client_cores": 0.13,
+            "pss_mib": 400.6
+          },
+          "8": {
+            "requests_per_s": 13678,
+            "requests": 28657,
+            "failed": 0,
+            "p50_ms": 0.534,
+            "p99_ms": 12.5,
+            "cpu_us": 74.2,
+            "client_cores": 0.12,
+            "pss_mib": 403.7
+          },
+          "64": {
+            "requests_per_s": 12443,
+            "requests": 26088,
+            "failed": 0,
+            "p50_ms": 4.77,
+            "p99_ms": 21.03,
+            "cpu_us": 75.0,
+            "client_cores": 0.11,
+            "pss_mib": 368.5
+          },
+          "256": {
+            "requests_per_s": 14655,
+            "requests": 29927,
+            "failed": 0,
+            "p50_ms": 5.67,
+            "p99_ms": 880.52,
+            "cpu_us": 68.0,
+            "client_cores": 0.13,
+            "pss_mib": 373.1
+          },
+          "1024": {
+            "requests_per_s": 9925,
+            "requests": 20770,
+            "failed": 0,
+            "p50_ms": 99.95,
+            "p99_ms": 576.57,
+            "cpu_us": 102.6,
+            "client_cores": 0.11,
+            "pss_mib": 380.4
+          }
+        },
+        "Cache write, 1,000 entries": {
+          "1": {
+            "requests_per_s": 2588,
+            "requests": 5176,
+            "failed": 0,
+            "p50_ms": 0.353,
+            "p99_ms": 16.8,
+            "cpu_us": 301.3,
+            "client_cores": 0.04,
+            "pss_mib": 385.0
+          },
+          "8": {
+            "requests_per_s": 3657,
+            "requests": 7662,
+            "failed": 0,
+            "p50_ms": 2.11,
+            "p99_ms": 11.81,
+            "cpu_us": 212.8,
+            "client_cores": 0.04,
+            "pss_mib": 383.1
+          },
+          "64": {
+            "requests_per_s": 5247,
+            "requests": 11009,
+            "failed": 0,
+            "p50_ms": 11.41,
+            "p99_ms": 32.02,
+            "cpu_us": 136.8,
+            "client_cores": 0.05,
+            "pss_mib": 388.0
+          },
+          "256": {
+            "requests_per_s": 4870,
+            "requests": 10041,
+            "failed": 0,
+            "p50_ms": 19.53,
+            "p99_ms": 693.99,
+            "cpu_us": 144.7,
+            "client_cores": 0.05,
+            "pss_mib": 389.3
+          },
+          "1024": {
+            "requests_per_s": 3942,
+            "requests": 8259,
+            "failed": 0,
+            "p50_ms": 219.05,
+            "p99_ms": 334.05,
+            "cpu_us": 191.1,
+            "client_cores": 0.06,
+            "pss_mib": 389.7
+          }
+        }
+      },
+      "workerd, KV binding": {
+        "KV read, one key": {
+          "1": {
+            "requests_per_s": 2038,
+            "requests": 4077,
+            "failed": 0,
+            "p50_ms": 0.461,
+            "p99_ms": 9.16,
+            "cpu_us": 483.3,
+            "client_cores": 0.04,
+            "pss_mib": 280.8
+          },
+          "8": {
+            "requests_per_s": 3310,
+            "requests": 6939,
+            "failed": 0,
+            "p50_ms": 2.28,
+            "p99_ms": 19.02,
+            "cpu_us": 310.2,
+            "client_cores": 0.04,
+            "pss_mib": 330.5
+          },
+          "64": {
+            "requests_per_s": 4801,
+            "requests": 10072,
+            "failed": 0,
+            "p50_ms": 11.59,
+            "p99_ms": 44.84,
+            "cpu_us": 216.2,
+            "client_cores": 0.05,
+            "pss_mib": 320.0
+          },
+          "256": {
+            "requests_per_s": 4002,
+            "requests": 8207,
+            "failed": 0,
+            "p50_ms": 60.17,
+            "p99_ms": 240.15,
+            "cpu_us": 254.4,
+            "client_cores": 0.04,
+            "pss_mib": 357.0
+          },
+          "1024": {
+            "requests_per_s": 738,
+            "requests": 1536,
+            "failed": 0,
+            "p50_ms": 1010.0,
+            "p99_ms": 1310.0,
+            "cpu_us": 1379.8,
+            "client_cores": 0.02,
+            "pss_mib": 446.9
+          }
+        },
+        "KV read, 10,000 keys": {
+          "1": {
+            "requests_per_s": 2065,
+            "requests": 4337,
+            "failed": 0,
+            "p50_ms": 0.466,
+            "p99_ms": 15.06,
+            "cpu_us": 476.0,
+            "client_cores": 0.04,
+            "pss_mib": 504.2
+          },
+          "8": {
+            "requests_per_s": 3364,
+            "requests": 7052,
+            "failed": 0,
+            "p50_ms": 2.24,
+            "p99_ms": 29.47,
+            "cpu_us": 303.8,
+            "client_cores": 0.05,
+            "pss_mib": 526.7
+          },
+          "64": {
+            "requests_per_s": 4980,
+            "requests": 10436,
+            "failed": 0,
+            "p50_ms": 11.33,
+            "p99_ms": 48.41,
+            "cpu_us": 206.4,
+            "client_cores": 0.05,
+            "pss_mib": 531.3
+          },
+          "256": {
+            "requests_per_s": 4469,
+            "requests": 9219,
+            "failed": 0,
+            "p50_ms": 26.68,
+            "p99_ms": 442.76,
+            "cpu_us": 224.7,
+            "client_cores": 0.05,
+            "pss_mib": 534.1
+          },
+          "1024": {
+            "requests_per_s": 1306,
+            "requests": 2735,
+            "failed": 0,
+            "p50_ms": 682.33,
+            "p99_ms": 867.72,
+            "cpu_us": 779.8,
+            "client_cores": 0.03,
+            "pss_mib": 574.0
+          }
+        },
+        "KV list, 100 keys": {
+          "1": {
+            "requests_per_s": 112,
+            "requests": 224,
+            "failed": 0,
+            "p50_ms": 8.37,
+            "p99_ms": 23.84,
+            "cpu_us": 9638.8,
+            "client_cores": 0.01,
+            "pss_mib": 533.0
+          },
+          "8": {
+            "requests_per_s": 113,
+            "requests": 237,
+            "failed": 0,
+            "p50_ms": 66.85,
+            "p99_ms": 122.5,
+            "cpu_us": 9316.7,
+            "client_cores": 0.01,
+            "pss_mib": 535.0
+          },
+          "64": {
+            "requests_per_s": 61,
+            "requests": 128,
+            "failed": 0,
+            "p50_ms": 827.92,
+            "p99_ms": 848.54,
+            "cpu_us": 17129.2,
+            "client_cores": 0.01,
+            "pss_mib": 551.4
+          },
+          "256": {
+            "requests_per_s": 0,
+            "requests": 0,
+            "failed": 0,
+            "p50_ms": 0.0,
+            "p99_ms": 0.0,
+            "cpu_us": 2137506.4,
+            "client_cores": 0.01,
+            "pss_mib": 593.1
+          },
+          "1024": {
+            "requests_per_s": 0,
+            "requests": 0,
+            "failed": 0,
+            "p50_ms": 0.0,
+            "p99_ms": 0.0,
+            "cpu_us": 2116076.5,
+            "client_cores": 0.02,
+            "pss_mib": 596.3
+          }
+        },
+        "KV write, one key": {
+          "1": {
+            "requests_per_s": 1006,
+            "requests": 2013,
+            "failed": 0,
+            "p50_ms": 0.97,
+            "p99_ms": 1.3,
+            "cpu_us": 855.0,
+            "client_cores": 0.03,
+            "pss_mib": 1117.5
+          },
+          "8": {
+            "requests_per_s": 1531,
+            "requests": 3205,
+            "failed": 0,
+            "p50_ms": 4.99,
+            "p99_ms": 29.58,
+            "cpu_us": 579.5,
+            "client_cores": 0.03,
+            "pss_mib": 1115.7
+          },
+          "64": {
+            "requests_per_s": 2288,
+            "requests": 4792,
+            "failed": 0,
+            "p50_ms": 24.96,
+            "p99_ms": 68.78,
+            "cpu_us": 406.8,
+            "client_cores": 0.03,
+            "pss_mib": 1101.8
+          },
+          "256": {
+            "requests_per_s": 1741,
+            "requests": 3572,
+            "failed": 0,
+            "p50_ms": 144.31,
+            "p99_ms": 216.18,
+            "cpu_us": 553.2,
+            "client_cores": 0.03,
+            "pss_mib": 881.4
+          },
+          "1024": {
+            "requests_per_s": 495,
+            "requests": 1024,
+            "failed": 0,
+            "p50_ms": 1030.0,
+            "p99_ms": 1060.0,
+            "cpu_us": 1987.3,
+            "client_cores": 0.03,
+            "pss_mib": 885.9
+          }
+        },
+        "KV write, 10,000 keys": {
+          "1": {
+            "requests_per_s": 938,
+            "requests": 1876,
+            "failed": 0,
+            "p50_ms": 1.02,
+            "p99_ms": 14.59,
+            "cpu_us": 900.2,
+            "client_cores": 0.03,
+            "pss_mib": 920.8
+          },
+          "8": {
+            "requests_per_s": 1506,
+            "requests": 3130,
+            "failed": 0,
+            "p50_ms": 5.16,
+            "p99_ms": 26.71,
+            "cpu_us": 587.3,
+            "client_cores": 0.04,
+            "pss_mib": 912.1
+          },
+          "64": {
+            "requests_per_s": 2115,
+            "requests": 4404,
+            "failed": 0,
+            "p50_ms": 27.28,
+            "p99_ms": 75.61,
+            "cpu_us": 426.1,
+            "client_cores": 0.04,
+            "pss_mib": 877.2
+          },
+          "256": {
+            "requests_per_s": 1684,
+            "requests": 3453,
+            "failed": 0,
+            "p50_ms": 148.05,
+            "p99_ms": 209.9,
+            "cpu_us": 549.8,
+            "client_cores": 0.04,
+            "pss_mib": 882.9
+          },
+          "1024": {
+            "requests_per_s": 533,
+            "requests": 1101,
+            "failed": 0,
+            "p50_ms": 965.29,
+            "p99_ms": 1000.0,
+            "cpu_us": 1850.9,
+            "client_cores": 0.04,
+            "pss_mib": 886.1
+          }
+        },
+        "KV, 9 reads to 1 write": {
+          "1": {
+            "requests_per_s": 1705,
+            "requests": 3581,
+            "failed": 0,
+            "p50_ms": 0.504,
+            "p99_ms": 25.79,
+            "cpu_us": 552.9,
+            "client_cores": 0.04,
+            "pss_mib": 887.4
+          },
+          "8": {
+            "requests_per_s": 2642,
+            "requests": 5526,
+            "failed": 0,
+            "p50_ms": 2.9,
+            "p99_ms": 34.37,
+            "cpu_us": 371.9,
+            "client_cores": 0.04,
+            "pss_mib": 889.7
+          },
+          "64": {
+            "requests_per_s": 3727,
+            "requests": 7800,
+            "failed": 0,
+            "p50_ms": 15.3,
+            "p99_ms": 69.25,
+            "cpu_us": 263.0,
+            "client_cores": 0.05,
+            "pss_mib": 899.2
+          },
+          "256": {
+            "requests_per_s": 3391,
+            "requests": 6902,
+            "failed": 0,
+            "p50_ms": 40.87,
+            "p99_ms": 594.22,
+            "cpu_us": 295.8,
+            "client_cores": 0.05,
+            "pss_mib": 908.4
+          },
+          "1024": {
+            "requests_per_s": 693,
+            "requests": 1445,
+            "failed": 0,
+            "p50_ms": 1370.0,
+            "p99_ms": 1620.0,
+            "cpu_us": 1456.4,
+            "client_cores": 0.03,
+            "pss_mib": 900.4
           }
         }
       }
@@ -4596,6 +5640,110 @@
             "client_cores": 0.04,
             "pss_mib": 609.1
           }
+        },
+        "Cache read, 1,000 entries": {
+          "1": {
+            "requests_per_s": 9427,
+            "requests": 19795,
+            "failed": 0,
+            "p50_ms": 0.096,
+            "p99_ms": 8.19,
+            "cpu_us": 101.2,
+            "client_cores": 0.13,
+            "pss_mib": 401.2
+          },
+          "8": {
+            "requests_per_s": 14687,
+            "requests": 30757,
+            "failed": 0,
+            "p50_ms": 0.499,
+            "p99_ms": 13.71,
+            "cpu_us": 69.1,
+            "client_cores": 0.13,
+            "pss_mib": 403.6
+          },
+          "64": {
+            "requests_per_s": 12168,
+            "requests": 25498,
+            "failed": 0,
+            "p50_ms": 4.82,
+            "p99_ms": 24.3,
+            "cpu_us": 75.5,
+            "client_cores": 0.11,
+            "pss_mib": 368.8
+          },
+          "256": {
+            "requests_per_s": 14290,
+            "requests": 29044,
+            "failed": 0,
+            "p50_ms": 5.95,
+            "p99_ms": 877.23,
+            "cpu_us": 69.9,
+            "client_cores": 0.13,
+            "pss_mib": 368.3
+          },
+          "1024": {
+            "requests_per_s": 9174,
+            "requests": 19212,
+            "failed": 0,
+            "p50_ms": 103.38,
+            "p99_ms": 161.92,
+            "cpu_us": 111.2,
+            "client_cores": 0.11,
+            "pss_mib": 384.6
+          }
+        },
+        "Cache write, 1,000 entries": {
+          "1": {
+            "requests_per_s": 2573,
+            "requests": 5403,
+            "failed": 0,
+            "p50_ms": 0.36,
+            "p99_ms": 7.81,
+            "cpu_us": 294.6,
+            "client_cores": 0.05,
+            "pss_mib": 388.1
+          },
+          "8": {
+            "requests_per_s": 3718,
+            "requests": 7786,
+            "failed": 0,
+            "p50_ms": 2.07,
+            "p99_ms": 13.28,
+            "cpu_us": 212.0,
+            "client_cores": 0.05,
+            "pss_mib": 386.1
+          },
+          "64": {
+            "requests_per_s": 5295,
+            "requests": 11098,
+            "failed": 0,
+            "p50_ms": 11.22,
+            "p99_ms": 32.69,
+            "cpu_us": 137.2,
+            "client_cores": 0.05,
+            "pss_mib": 390.0
+          },
+          "256": {
+            "requests_per_s": 5308,
+            "requests": 10902,
+            "failed": 0,
+            "p50_ms": 28.92,
+            "p99_ms": 680.19,
+            "cpu_us": 137.4,
+            "client_cores": 0.06,
+            "pss_mib": 389.4
+          },
+          "1024": {
+            "requests_per_s": 4285,
+            "requests": 8952,
+            "failed": 0,
+            "p50_ms": 212.17,
+            "p99_ms": 267.86,
+            "cpu_us": 183.3,
+            "client_cores": 0.06,
+            "pss_mib": 390.0
+          }
         }
       },
       "workerd, one object": {
@@ -5221,6 +6369,110 @@
             "cpu_us": 290.7,
             "client_cores": 0.05,
             "pss_mib": 364.8
+          }
+        },
+        "Cache read, 1,000 entries": {
+          "1": {
+            "requests_per_s": 5585,
+            "requests": 11728,
+            "failed": 0,
+            "p50_ms": 0.158,
+            "p99_ms": 11.32,
+            "cpu_us": 179.7,
+            "client_cores": 0.07,
+            "pss_mib": 152.8
+          },
+          "8": {
+            "requests_per_s": 7700,
+            "requests": 16125,
+            "failed": 0,
+            "p50_ms": 0.96,
+            "p99_ms": 14.11,
+            "cpu_us": 131.8,
+            "client_cores": 0.08,
+            "pss_mib": 159.2
+          },
+          "64": {
+            "requests_per_s": 9635,
+            "requests": 20221,
+            "failed": 0,
+            "p50_ms": 6.0,
+            "p99_ms": 24.8,
+            "cpu_us": 105.6,
+            "client_cores": 0.09,
+            "pss_mib": 174.5
+          },
+          "256": {
+            "requests_per_s": 8735,
+            "requests": 17854,
+            "failed": 0,
+            "p50_ms": 9.97,
+            "p99_ms": 447.51,
+            "cpu_us": 114.8,
+            "client_cores": 0.09,
+            "pss_mib": 206.4
+          },
+          "1024": {
+            "requests_per_s": 6559,
+            "requests": 13723,
+            "failed": 0,
+            "p50_ms": 138.13,
+            "p99_ms": 247.72,
+            "cpu_us": 152.2,
+            "client_cores": 0.09,
+            "pss_mib": 311.7
+          }
+        },
+        "Cache write, 1,000 entries": {
+          "1": {
+            "requests_per_s": 1633,
+            "requests": 3267,
+            "failed": 0,
+            "p50_ms": 0.548,
+            "p99_ms": 7.83,
+            "cpu_us": 494.9,
+            "client_cores": 0.04,
+            "pss_mib": 320.8
+          },
+          "8": {
+            "requests_per_s": 2436,
+            "requests": 5114,
+            "failed": 0,
+            "p50_ms": 3.18,
+            "p99_ms": 15.74,
+            "cpu_us": 332.8,
+            "client_cores": 0.04,
+            "pss_mib": 323.3
+          },
+          "64": {
+            "requests_per_s": 2848,
+            "requests": 5970,
+            "failed": 0,
+            "p50_ms": 21.36,
+            "p99_ms": 58.16,
+            "cpu_us": 273.1,
+            "client_cores": 0.04,
+            "pss_mib": 318.1
+          },
+          "256": {
+            "requests_per_s": 2755,
+            "requests": 5629,
+            "failed": 0,
+            "p50_ms": 84.5,
+            "p99_ms": 242.27,
+            "cpu_us": 289.6,
+            "client_cores": 0.04,
+            "pss_mib": 354.5
+          },
+          "1024": {
+            "requests_per_s": 2741,
+            "requests": 5715,
+            "failed": 0,
+            "p50_ms": 293.92,
+            "p99_ms": 524.32,
+            "cpu_us": 306.7,
+            "client_cores": 0.04,
+            "pss_mib": 359.7
           }
         }
       },
@@ -5951,6 +7203,320 @@
             "cpu_us": 205.5,
             "client_cores": 0.13,
             "pss_mib": 644.0
+          }
+        }
+      },
+      "workerd, KV binding": {
+        "KV read, one key": {
+          "1": {
+            "requests_per_s": 2061,
+            "requests": 4327,
+            "failed": 0,
+            "p50_ms": 0.465,
+            "p99_ms": 5.27,
+            "cpu_us": 478.0,
+            "client_cores": 0.04,
+            "pss_mib": 277.4
+          },
+          "8": {
+            "requests_per_s": 3384,
+            "requests": 7092,
+            "failed": 0,
+            "p50_ms": 2.22,
+            "p99_ms": 19.29,
+            "cpu_us": 302.7,
+            "client_cores": 0.04,
+            "pss_mib": 344.7
+          },
+          "64": {
+            "requests_per_s": 5071,
+            "requests": 10632,
+            "failed": 0,
+            "p50_ms": 11.14,
+            "p99_ms": 32.96,
+            "cpu_us": 203.7,
+            "client_cores": 0.05,
+            "pss_mib": 324.0
+          },
+          "256": {
+            "requests_per_s": 4319,
+            "requests": 8815,
+            "failed": 0,
+            "p50_ms": 22.46,
+            "p99_ms": 396.11,
+            "cpu_us": 237.5,
+            "client_cores": 0.05,
+            "pss_mib": 357.4
+          },
+          "1024": {
+            "requests_per_s": 1261,
+            "requests": 2628,
+            "failed": 0,
+            "p50_ms": 557.31,
+            "p99_ms": 826.89,
+            "cpu_us": 806.3,
+            "client_cores": 0.03,
+            "pss_mib": 444.6
+          }
+        },
+        "KV read, 10,000 keys": {
+          "1": {
+            "requests_per_s": 2078,
+            "requests": 4364,
+            "failed": 0,
+            "p50_ms": 0.46,
+            "p99_ms": 16.86,
+            "cpu_us": 471.8,
+            "client_cores": 0.05,
+            "pss_mib": 525.9
+          },
+          "8": {
+            "requests_per_s": 3343,
+            "requests": 6999,
+            "failed": 0,
+            "p50_ms": 2.26,
+            "p99_ms": 31.14,
+            "cpu_us": 306.6,
+            "client_cores": 0.05,
+            "pss_mib": 549.3
+          },
+          "64": {
+            "requests_per_s": 4900,
+            "requests": 10272,
+            "failed": 0,
+            "p50_ms": 11.41,
+            "p99_ms": 50.7,
+            "cpu_us": 209.7,
+            "client_cores": 0.05,
+            "pss_mib": 552.5
+          },
+          "256": {
+            "requests_per_s": 4085,
+            "requests": 8494,
+            "failed": 0,
+            "p50_ms": 20.16,
+            "p99_ms": 531.47,
+            "cpu_us": 242.3,
+            "client_cores": 0.05,
+            "pss_mib": 553.6
+          },
+          "1024": {
+            "requests_per_s": 1212,
+            "requests": 2535,
+            "failed": 0,
+            "p50_ms": 712.96,
+            "p99_ms": 786.61,
+            "cpu_us": 831.8,
+            "client_cores": 0.03,
+            "pss_mib": 591.0
+          }
+        },
+        "KV list, 100 keys": {
+          "1": {
+            "requests_per_s": 113,
+            "requests": 226,
+            "failed": 0,
+            "p50_ms": 8.28,
+            "p99_ms": 24.19,
+            "cpu_us": 9432.3,
+            "client_cores": 0.01,
+            "pss_mib": 561.5
+          },
+          "8": {
+            "requests_per_s": 113,
+            "requests": 237,
+            "failed": 0,
+            "p50_ms": 68.28,
+            "p99_ms": 127.32,
+            "cpu_us": 9250.4,
+            "client_cores": 0.01,
+            "pss_mib": 566.6
+          },
+          "64": {
+            "requests_per_s": 61,
+            "requests": 128,
+            "failed": 0,
+            "p50_ms": 1140.0,
+            "p99_ms": 1160.0,
+            "cpu_us": 17012.4,
+            "client_cores": 0.01,
+            "pss_mib": 582.3
+          },
+          "256": {
+            "requests_per_s": 0,
+            "requests": 0,
+            "failed": 0,
+            "p50_ms": 0.0,
+            "p99_ms": 0.0,
+            "cpu_us": 2144929.5,
+            "client_cores": 0.01,
+            "pss_mib": 601.0
+          },
+          "1024": {
+            "requests_per_s": 0,
+            "requests": 0,
+            "failed": 0,
+            "p50_ms": 0.0,
+            "p99_ms": 0.0,
+            "cpu_us": 2121993.1,
+            "client_cores": 0.02,
+            "pss_mib": 619.9
+          }
+        },
+        "KV write, one key": {
+          "1": {
+            "requests_per_s": 986,
+            "requests": 2071,
+            "failed": 0,
+            "p50_ms": 0.98,
+            "p99_ms": 12.22,
+            "cpu_us": 880.9,
+            "client_cores": 0.03,
+            "pss_mib": 1125.7
+          },
+          "8": {
+            "requests_per_s": 1479,
+            "requests": 3095,
+            "failed": 0,
+            "p50_ms": 5.2,
+            "p99_ms": 28.68,
+            "cpu_us": 597.5,
+            "client_cores": 0.03,
+            "pss_mib": 1125.6
+          },
+          "64": {
+            "requests_per_s": 2214,
+            "requests": 4639,
+            "failed": 0,
+            "p50_ms": 26.6,
+            "p99_ms": 68.14,
+            "cpu_us": 413.7,
+            "client_cores": 0.03,
+            "pss_mib": 1084.3
+          },
+          "256": {
+            "requests_per_s": 1519,
+            "requests": 3114,
+            "failed": 0,
+            "p50_ms": 164.95,
+            "p99_ms": 324.69,
+            "cpu_us": 623.2,
+            "client_cores": 0.03,
+            "pss_mib": 925.8
+          },
+          "1024": {
+            "requests_per_s": 0,
+            "requests": 0,
+            "failed": 0,
+            "p50_ms": 0.0,
+            "p99_ms": 0.0,
+            "cpu_us": 2069932.5,
+            "client_cores": 0.02,
+            "pss_mib": 909.2
+          }
+        },
+        "KV write, 10,000 keys": {
+          "1": {
+            "requests_per_s": 882,
+            "requests": 1853,
+            "failed": 0,
+            "p50_ms": 1.02,
+            "p99_ms": 31.6,
+            "cpu_us": 902.5,
+            "client_cores": 0.03,
+            "pss_mib": 915.6
+          },
+          "8": {
+            "requests_per_s": 1547,
+            "requests": 3221,
+            "failed": 0,
+            "p50_ms": 4.91,
+            "p99_ms": 31.41,
+            "cpu_us": 583.7,
+            "client_cores": 0.04,
+            "pss_mib": 891.2
+          },
+          "64": {
+            "requests_per_s": 2245,
+            "requests": 4675,
+            "failed": 0,
+            "p50_ms": 25.47,
+            "p99_ms": 74.26,
+            "cpu_us": 406.5,
+            "client_cores": 0.04,
+            "pss_mib": 904.0
+          },
+          "256": {
+            "requests_per_s": 1676,
+            "requests": 3437,
+            "failed": 0,
+            "p50_ms": 145.24,
+            "p99_ms": 272.98,
+            "cpu_us": 573.0,
+            "client_cores": 0.04,
+            "pss_mib": 902.9
+          },
+          "1024": {
+            "requests_per_s": 537,
+            "requests": 1123,
+            "failed": 0,
+            "p50_ms": 998.83,
+            "p99_ms": 1030.0,
+            "cpu_us": 1831.9,
+            "client_cores": 0.04,
+            "pss_mib": 900.2
+          }
+        },
+        "KV, 9 reads to 1 write": {
+          "1": {
+            "requests_per_s": 1813,
+            "requests": 3807,
+            "failed": 0,
+            "p50_ms": 0.473,
+            "p99_ms": 24.83,
+            "cpu_us": 527.4,
+            "client_cores": 0.04,
+            "pss_mib": 914.6
+          },
+          "8": {
+            "requests_per_s": 2534,
+            "requests": 5303,
+            "failed": 0,
+            "p50_ms": 2.91,
+            "p99_ms": 36.08,
+            "cpu_us": 386.9,
+            "client_cores": 0.04,
+            "pss_mib": 923.2
+          },
+          "64": {
+            "requests_per_s": 3665,
+            "requests": 7673,
+            "failed": 0,
+            "p50_ms": 15.52,
+            "p99_ms": 80.22,
+            "cpu_us": 268.6,
+            "client_cores": 0.05,
+            "pss_mib": 909.5
+          },
+          "256": {
+            "requests_per_s": 3319,
+            "requests": 6816,
+            "failed": 0,
+            "p50_ms": 58.45,
+            "p99_ms": 784.0,
+            "cpu_us": 294.3,
+            "client_cores": 0.05,
+            "pss_mib": 910.5
+          },
+          "1024": {
+            "requests_per_s": 489,
+            "requests": 1024,
+            "failed": 0,
+            "p50_ms": 1500.0,
+            "p99_ms": 1810.0,
+            "cpu_us": 2076.0,
+            "client_cores": 0.03,
+            "pss_mib": 902.1
           }
         }
       }
@@ -7310,6 +8876,110 @@
             "client_cores": 0.05,
             "pss_mib": 370.7
           }
+        },
+        "Cache read, 1,000 entries": {
+          "1": {
+            "requests_per_s": 5392,
+            "requests": 10787,
+            "failed": 0,
+            "p50_ms": 0.165,
+            "p99_ms": 11.72,
+            "cpu_us": 186.0,
+            "client_cores": 0.06,
+            "pss_mib": 150.3
+          },
+          "8": {
+            "requests_per_s": 7528,
+            "requests": 15805,
+            "failed": 0,
+            "p50_ms": 1.0,
+            "p99_ms": 14.25,
+            "cpu_us": 134.7,
+            "client_cores": 0.08,
+            "pss_mib": 156.2
+          },
+          "64": {
+            "requests_per_s": 9397,
+            "requests": 19702,
+            "failed": 0,
+            "p50_ms": 6.22,
+            "p99_ms": 21.72,
+            "cpu_us": 108.3,
+            "client_cores": 0.09,
+            "pss_mib": 167.7
+          },
+          "256": {
+            "requests_per_s": 8883,
+            "requests": 18309,
+            "failed": 0,
+            "p50_ms": 10.16,
+            "p99_ms": 448.8,
+            "cpu_us": 112.4,
+            "client_cores": 0.09,
+            "pss_mib": 208.0
+          },
+          "1024": {
+            "requests_per_s": 6091,
+            "requests": 12666,
+            "failed": 0,
+            "p50_ms": 156.63,
+            "p99_ms": 197.97,
+            "cpu_us": 168.3,
+            "client_cores": 0.08,
+            "pss_mib": 312.8
+          }
+        },
+        "Cache write, 1,000 entries": {
+          "1": {
+            "requests_per_s": 1639,
+            "requests": 3279,
+            "failed": 0,
+            "p50_ms": 0.559,
+            "p99_ms": 24.4,
+            "cpu_us": 506.3,
+            "client_cores": 0.04,
+            "pss_mib": 318.9
+          },
+          "8": {
+            "requests_per_s": 2431,
+            "requests": 5089,
+            "failed": 0,
+            "p50_ms": 3.21,
+            "p99_ms": 23.3,
+            "cpu_us": 333.0,
+            "client_cores": 0.04,
+            "pss_mib": 319.4
+          },
+          "64": {
+            "requests_per_s": 3599,
+            "requests": 7548,
+            "failed": 0,
+            "p50_ms": 16.72,
+            "p99_ms": 52.7,
+            "cpu_us": 220.9,
+            "client_cores": 0.04,
+            "pss_mib": 334.6
+          },
+          "256": {
+            "requests_per_s": 3461,
+            "requests": 7200,
+            "failed": 0,
+            "p50_ms": 62.89,
+            "p99_ms": 730.43,
+            "cpu_us": 229.1,
+            "client_cores": 0.04,
+            "pss_mib": 367.5
+          },
+          "1024": {
+            "requests_per_s": 2713,
+            "requests": 5690,
+            "failed": 0,
+            "p50_ms": 293.36,
+            "p99_ms": 518.65,
+            "cpu_us": 302.2,
+            "client_cores": 0.05,
+            "pss_mib": 372.2
+          }
         }
       },
       "workerd, an object each": {
@@ -7935,6 +9605,424 @@
             "cpu_us": 349.3,
             "client_cores": 0.04,
             "pss_mib": 607.7
+          }
+        },
+        "Cache read, 1,000 entries": {
+          "1": {
+            "requests_per_s": 9347,
+            "requests": 18704,
+            "failed": 0,
+            "p50_ms": 0.1,
+            "p99_ms": 7.45,
+            "cpu_us": 101.0,
+            "client_cores": 0.13,
+            "pss_mib": 401.7
+          },
+          "8": {
+            "requests_per_s": 14708,
+            "requests": 30884,
+            "failed": 0,
+            "p50_ms": 0.501,
+            "p99_ms": 13.15,
+            "cpu_us": 69.0,
+            "client_cores": 0.13,
+            "pss_mib": 405.2
+          },
+          "64": {
+            "requests_per_s": 11211,
+            "requests": 23495,
+            "failed": 0,
+            "p50_ms": 5.27,
+            "p99_ms": 22.33,
+            "cpu_us": 80.2,
+            "client_cores": 0.11,
+            "pss_mib": 370.7
+          },
+          "256": {
+            "requests_per_s": 14149,
+            "requests": 29109,
+            "failed": 0,
+            "p50_ms": 5.93,
+            "p99_ms": 1060.0,
+            "cpu_us": 70.6,
+            "client_cores": 0.13,
+            "pss_mib": 370.2
+          },
+          "1024": {
+            "requests_per_s": 9328,
+            "requests": 19256,
+            "failed": 0,
+            "p50_ms": 102.55,
+            "p99_ms": 163.05,
+            "cpu_us": 108.0,
+            "client_cores": 0.11,
+            "pss_mib": 385.1
+          }
+        },
+        "Cache write, 1,000 entries": {
+          "1": {
+            "requests_per_s": 2634,
+            "requests": 5531,
+            "failed": 0,
+            "p50_ms": 0.351,
+            "p99_ms": 1.39,
+            "cpu_us": 293.1,
+            "client_cores": 0.05,
+            "pss_mib": 389.0
+          },
+          "8": {
+            "requests_per_s": 3689,
+            "requests": 7725,
+            "failed": 0,
+            "p50_ms": 2.09,
+            "p99_ms": 6.45,
+            "cpu_us": 213.0,
+            "client_cores": 0.04,
+            "pss_mib": 391.0
+          },
+          "64": {
+            "requests_per_s": 5510,
+            "requests": 11542,
+            "failed": 0,
+            "p50_ms": 10.8,
+            "p99_ms": 33.99,
+            "cpu_us": 133.0,
+            "client_cores": 0.05,
+            "pss_mib": 390.8
+          },
+          "256": {
+            "requests_per_s": 5570,
+            "requests": 11394,
+            "failed": 0,
+            "p50_ms": 16.25,
+            "p99_ms": 564.55,
+            "cpu_us": 131.4,
+            "client_cores": 0.06,
+            "pss_mib": 388.7
+          },
+          "1024": {
+            "requests_per_s": 4175,
+            "requests": 8756,
+            "failed": 0,
+            "p50_ms": 219.96,
+            "p99_ms": 271.51,
+            "cpu_us": 185.9,
+            "client_cores": 0.06,
+            "pss_mib": 389.2
+          }
+        }
+      },
+      "workerd, KV binding": {
+        "KV read, one key": {
+          "1": {
+            "requests_per_s": 1965,
+            "requests": 4125,
+            "failed": 0,
+            "p50_ms": 0.484,
+            "p99_ms": 7.8,
+            "cpu_us": 502.6,
+            "client_cores": 0.04,
+            "pss_mib": 263.0
+          },
+          "8": {
+            "requests_per_s": 3323,
+            "requests": 6969,
+            "failed": 0,
+            "p50_ms": 2.26,
+            "p99_ms": 19.18,
+            "cpu_us": 307.6,
+            "client_cores": 0.04,
+            "pss_mib": 340.1
+          },
+          "64": {
+            "requests_per_s": 5116,
+            "requests": 10724,
+            "failed": 0,
+            "p50_ms": 11.12,
+            "p99_ms": 39.79,
+            "cpu_us": 201.4,
+            "client_cores": 0.05,
+            "pss_mib": 328.0
+          },
+          "256": {
+            "requests_per_s": 4291,
+            "requests": 8821,
+            "failed": 0,
+            "p50_ms": 54.09,
+            "p99_ms": 338.16,
+            "cpu_us": 236.2,
+            "client_cores": 0.05,
+            "pss_mib": 362.7
+          },
+          "1024": {
+            "requests_per_s": 1219,
+            "requests": 2535,
+            "failed": 0,
+            "p50_ms": 542.52,
+            "p99_ms": 972.03,
+            "cpu_us": 826.4,
+            "client_cores": 0.03,
+            "pss_mib": 484.0
+          }
+        },
+        "KV read, 10,000 keys": {
+          "1": {
+            "requests_per_s": 1981,
+            "requests": 4162,
+            "failed": 0,
+            "p50_ms": 0.483,
+            "p99_ms": 16.57,
+            "cpu_us": 494.3,
+            "client_cores": 0.04,
+            "pss_mib": 534.4
+          },
+          "8": {
+            "requests_per_s": 3367,
+            "requests": 7054,
+            "failed": 0,
+            "p50_ms": 2.24,
+            "p99_ms": 30.06,
+            "cpu_us": 303.6,
+            "client_cores": 0.05,
+            "pss_mib": 548.8
+          },
+          "64": {
+            "requests_per_s": 4793,
+            "requests": 10029,
+            "failed": 0,
+            "p50_ms": 11.72,
+            "p99_ms": 49.06,
+            "cpu_us": 214.2,
+            "client_cores": 0.05,
+            "pss_mib": 538.1
+          },
+          "256": {
+            "requests_per_s": 4308,
+            "requests": 8831,
+            "failed": 0,
+            "p50_ms": 18.55,
+            "p99_ms": 528.51,
+            "cpu_us": 232.4,
+            "client_cores": 0.05,
+            "pss_mib": 533.1
+          },
+          "1024": {
+            "requests_per_s": 1473,
+            "requests": 3072,
+            "failed": 0,
+            "p50_ms": 527.59,
+            "p99_ms": 850.83,
+            "cpu_us": 694.8,
+            "client_cores": 0.04,
+            "pss_mib": 565.4
+          }
+        },
+        "KV list, 100 keys": {
+          "1": {
+            "requests_per_s": 109,
+            "requests": 219,
+            "failed": 0,
+            "p50_ms": 8.47,
+            "p99_ms": 25.86,
+            "cpu_us": 9810.6,
+            "client_cores": 0.01,
+            "pss_mib": 561.1
+          },
+          "8": {
+            "requests_per_s": 112,
+            "requests": 236,
+            "failed": 0,
+            "p50_ms": 66.97,
+            "p99_ms": 130.28,
+            "cpu_us": 9345.0,
+            "client_cores": 0.01,
+            "pss_mib": 563.3
+          },
+          "64": {
+            "requests_per_s": 61,
+            "requests": 128,
+            "failed": 0,
+            "p50_ms": 1160.0,
+            "p99_ms": 1200.0,
+            "cpu_us": 17301.2,
+            "client_cores": 0.01,
+            "pss_mib": 584.5
+          },
+          "256": {
+            "requests_per_s": 0,
+            "requests": 0,
+            "failed": 0,
+            "p50_ms": 0.0,
+            "p99_ms": 0.0,
+            "cpu_us": 2104648.8,
+            "client_cores": 0.01,
+            "pss_mib": 590.8
+          },
+          "1024": {
+            "requests_per_s": 0,
+            "requests": 0,
+            "failed": 0,
+            "p50_ms": 0.0,
+            "p99_ms": 0.0,
+            "cpu_us": 2103991.4,
+            "client_cores": 0.02,
+            "pss_mib": 592.1
+          }
+        },
+        "KV write, one key": {
+          "1": {
+            "requests_per_s": 963,
+            "requests": 1928,
+            "failed": 0,
+            "p50_ms": 1.0,
+            "p99_ms": 14.67,
+            "cpu_us": 911.1,
+            "client_cores": 0.03,
+            "pss_mib": 1097.3
+          },
+          "8": {
+            "requests_per_s": 1432,
+            "requests": 2998,
+            "failed": 0,
+            "p50_ms": 5.32,
+            "p99_ms": 31.77,
+            "cpu_us": 625.5,
+            "client_cores": 0.03,
+            "pss_mib": 922.3
+          },
+          "64": {
+            "requests_per_s": 2282,
+            "requests": 4782,
+            "failed": 0,
+            "p50_ms": 25.63,
+            "p99_ms": 69.51,
+            "cpu_us": 404.7,
+            "client_cores": 0.03,
+            "pss_mib": 918.7
+          },
+          "256": {
+            "requests_per_s": 1571,
+            "requests": 3193,
+            "failed": 0,
+            "p50_ms": 145.48,
+            "p99_ms": 215.29,
+            "cpu_us": 611.6,
+            "client_cores": 0.03,
+            "pss_mib": 876.3
+          },
+          "1024": {
+            "requests_per_s": 512,
+            "requests": 1073,
+            "failed": 0,
+            "p50_ms": 1000.0,
+            "p99_ms": 1040.0,
+            "cpu_us": 1849.5,
+            "client_cores": 0.03,
+            "pss_mib": 871.7
+          }
+        },
+        "KV write, 10,000 keys": {
+          "1": {
+            "requests_per_s": 918,
+            "requests": 1927,
+            "failed": 0,
+            "p50_ms": 1.0,
+            "p99_ms": 34.21,
+            "cpu_us": 898.9,
+            "client_cores": 0.03,
+            "pss_mib": 864.2
+          },
+          "8": {
+            "requests_per_s": 1420,
+            "requests": 2951,
+            "failed": 0,
+            "p50_ms": 5.35,
+            "p99_ms": 32.1,
+            "cpu_us": 624.9,
+            "client_cores": 0.04,
+            "pss_mib": 864.2
+          },
+          "64": {
+            "requests_per_s": 2177,
+            "requests": 4540,
+            "failed": 0,
+            "p50_ms": 25.84,
+            "p99_ms": 74.07,
+            "cpu_us": 430.2,
+            "client_cores": 0.04,
+            "pss_mib": 871.1
+          },
+          "256": {
+            "requests_per_s": 1281,
+            "requests": 2605,
+            "failed": 0,
+            "p50_ms": 185.13,
+            "p99_ms": 437.05,
+            "cpu_us": 752.3,
+            "client_cores": 0.04,
+            "pss_mib": 875.0
+          },
+          "1024": {
+            "requests_per_s": 0,
+            "requests": 0,
+            "failed": 0,
+            "p50_ms": 0.0,
+            "p99_ms": 0.0,
+            "cpu_us": 2041345.8,
+            "client_cores": 0.03,
+            "pss_mib": 868.1
+          }
+        },
+        "KV, 9 reads to 1 write": {
+          "1": {
+            "requests_per_s": 1710,
+            "requests": 3421,
+            "failed": 0,
+            "p50_ms": 0.5,
+            "p99_ms": 28.36,
+            "cpu_us": 554.5,
+            "client_cores": 0.04,
+            "pss_mib": 874.0
+          },
+          "8": {
+            "requests_per_s": 2815,
+            "requests": 5896,
+            "failed": 0,
+            "p50_ms": 2.65,
+            "p99_ms": 27.8,
+            "cpu_us": 346.2,
+            "client_cores": 0.04,
+            "pss_mib": 887.5
+          },
+          "64": {
+            "requests_per_s": 3920,
+            "requests": 8211,
+            "failed": 0,
+            "p50_ms": 15.01,
+            "p99_ms": 56.18,
+            "cpu_us": 249.9,
+            "client_cores": 0.05,
+            "pss_mib": 873.7
+          },
+          "256": {
+            "requests_per_s": 3277,
+            "requests": 6704,
+            "failed": 0,
+            "p50_ms": 60.01,
+            "p99_ms": 900.23,
+            "cpu_us": 306.3,
+            "client_cores": 0.05,
+            "pss_mib": 882.8
+          },
+          "1024": {
+            "requests_per_s": 914,
+            "requests": 1885,
+            "failed": 0,
+            "p50_ms": 1290.0,
+            "p99_ms": 1630.0,
+            "cpu_us": 1104.9,
+            "client_cores": 0.03,
+            "pss_mib": 878.4
           }
         }
       }

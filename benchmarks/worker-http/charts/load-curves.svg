@@ -165,6 +165,12 @@
 <circle cx="194.0" cy="472.6" r="4" fill="#176BFF" stroke="#F7F9FD" stroke-width="2"/>
 <circle cx="234.0" cy="472.7" r="4" fill="#176BFF" stroke="#F7F9FD" stroke-width="2"/>
 <circle cx="274.0" cy="471.9" r="4" fill="#176BFF" stroke="#F7F9FD" stroke-width="2"/>
+<path d="M74.0 525.6L134.0 512.8L194.0 518.8L234.0 513.7L274.0 525.6" fill="none" stroke="#FF663D" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="74.0" cy="525.6" r="4" fill="#FF663D" stroke="#F7F9FD" stroke-width="2"/>
+<circle cx="134.0" cy="512.8" r="4" fill="#FF663D" stroke="#F7F9FD" stroke-width="2"/>
+<circle cx="194.0" cy="518.8" r="4" fill="#FF663D" stroke="#F7F9FD" stroke-width="2"/>
+<circle cx="234.0" cy="513.7" r="4" fill="#FF663D" stroke="#F7F9FD" stroke-width="2"/>
+<circle cx="274.0" cy="525.6" r="4" fill="#FF663D" stroke="#F7F9FD" stroke-width="2"/>
 <text x="74" y="566" text-anchor="middle" font-size="12" font-weight="400">1</text>
 <text x="134" y="566" text-anchor="middle" font-size="12" font-weight="400">8</text>
 <text x="194" y="566" text-anchor="middle" font-size="12" font-weight="400">64</text>
@@ -327,6 +333,12 @@
 <circle cx="478.0" cy="852.4" r="4" fill="#176BFF" stroke="#F7F9FD" stroke-width="2"/>
 <circle cx="518.0" cy="851.2" r="4" fill="#176BFF" stroke="#F7F9FD" stroke-width="2"/>
 <circle cx="558.0" cy="852.8" r="4" fill="#176BFF" stroke="#F7F9FD" stroke-width="2"/>
+<path d="M358.0 891.6L418.0 886.3L478.0 878.6L518.0 878.5L558.0 884.0" fill="none" stroke="#FF663D" stroke-width="2" stroke-linejoin="round"/>
+<circle cx="358.0" cy="891.6" r="4" fill="#FF663D" stroke="#F7F9FD" stroke-width="2"/>
+<circle cx="418.0" cy="886.3" r="4" fill="#FF663D" stroke="#F7F9FD" stroke-width="2"/>
+<circle cx="478.0" cy="878.6" r="4" fill="#FF663D" stroke="#F7F9FD" stroke-width="2"/>
+<circle cx="518.0" cy="878.5" r="4" fill="#FF663D" stroke="#F7F9FD" stroke-width="2"/>
+<circle cx="558.0" cy="884.0" r="4" fill="#FF663D" stroke="#F7F9FD" stroke-width="2"/>
 <text x="358" y="922" text-anchor="middle" font-size="12" font-weight="400">1</text>
 <text x="418" y="922" text-anchor="middle" font-size="12" font-weight="400">8</text>
 <text x="478" y="922" text-anchor="middle" font-size="12" font-weight="400">64</text>

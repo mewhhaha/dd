@@ -1,5 +1,7 @@
-// workerd has no KV store or Memory of its own, so both arrangements here use
-// its Durable Objects with SQLite. load.py runs both and keeps the faster one.
+// dd's Memory is a Durable Object with its storage here. For KV, workerd has the
+// binding but no store behind it, so KV runs in three ways: in the same object as
+// the worker, in an object of its own, and through the binding with Miniflare's
+// store. load.py runs them all and keeps the fastest.
 import { DurableObject } from "cloudflare:workers";
 import worker from "./load.js";
 
@@ -40,10 +42,22 @@ export class Store extends DurableObject {
   }
 }
 
+// KV lists return names only, so the values take a second call.
+const binding = kv => ({
+  get: key => kv.get(key),
+  put: (key, value) => kv.put(key, value),
+  async list(options) {
+    const names = (await kv.list(options)).keys.map(key => key.name);
+    const values = await kv.get(names);
+    return names.map(key => ({ key, value: values.get(key) }));
+  },
+});
+
 export default {
   async fetch(request, env) {
     const path = new URL(request.url).pathname;
     if (path.startsWith("/plain")) return worker.fetch(request, {});
+    if (env.ARRANGEMENT === "KV binding") return worker.fetch(request, { KV: binding(env.KV) });
     if (env.ARRANGEMENT === "one object") return env.SITE.getByName("site").fetch(request);
     if (path.startsWith("/memory/")) return new Response(await env.STORE.getByName("object-" + path.split("/")[3]).run(path));
     return worker.fetch(request, { KV: env.STORE.getByName("kv") });

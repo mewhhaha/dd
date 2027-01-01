@@ -148,22 +148,37 @@ Requests per second at 1 / 8 / 64 / 256 / 1,024 connections, and p99 latency at 
 | KV list, 100 keys | 1,409 / 2,981 / 3,023 / 2,792 / 2,477 | 29.8 ms | 1,979 / 2,732 / 3,440 / 3,113 / 2,534 | 28.3 ms | one object |
 | Memory read, one object | 12,017 / 27,391 / 25,955 / 25,603 / 24,086 | 0.6 ms | 6,303 / 8,772 / 10,900 / 10,043 / 8,000 | 48.5 ms | one object |
 | Memory read, 1,000 objects | 8,952 / 36,039 / 43,447 / 41,608 / 38,013 | 3.1 ms | 5,789 / 8,427 / 10,297 / 9,745 / 7,814 | 49.5 ms | one object |
-| Cache read, 1,000 entries | 6,197 / 29,383 / 31,403 / 31,386 / 31,695 | 40.2 ms | – | – | – |
+| Cache read, 1,000 entries | 6,197 / 29,383 / 31,403 / 31,386 / 31,695 | 40.2 ms | 9,347 / 14,687 / 12,168 / 14,290 / 9,328 | 13.2 ms | an object each |
 | KV write, one key | 4,671 / 27,219 / 47,194 / 43,455 / 41,020 | 2.6 ms | 4,224 / 6,715 / 8,894 / 8,533 / 6,185 | 50.5 ms | one object |
 | KV write, 10,000 keys | 4,048 / 18,482 / 23,444 / 23,000 / 20,944 | 5.1 ms | 2,954 / 5,991 / 7,613 / 7,965 / 6,184 | 676.8 ms | one object |
 | KV, 9 reads to 1 write | 6,818 / 29,057 / 36,987 / 37,205 / 34,267 | 13.9 ms | 5,240 / 7,579 / 9,324 / 8,763 / 7,476 | 48.6 ms | an object each |
 | Memory update, one object | 3,055 / 15,739 / 18,932 / 18,149 / 17,996 | 4.9 ms | 3,069 / 3,769 / 5,049 / 4,766 / 4,358 | 66.1 ms | one object |
 | Memory update, 1,000 objects | 2,653 / 14,054 / 17,986 / 17,406 / 17,376 | 6.7 ms | 2,495 / 3,840 / 5,215 / 4,804 / 3,985 | 53.0 ms | one object |
 | Memory update, 10 items | 1,107 / 4,736 / 5,119 / 4,713 / 4,296 | 24.1 ms | 1,993 / 2,791 / 3,618 / 3,334 / 3,017 | 52.1 ms | one object |
-| Cache write, 1,000 entries | 3,366 / 9,366 / 10,759 / 10,990 / 10,668 | 27.9 ms | – | – | – |
+| Cache write, 1,000 entries | 3,366 / 9,366 / 10,759 / 10,990 / 10,668 | 27.9 ms | 2,588 / 3,689 / 5,295 / 5,308 / 4,175 | 680.2 ms | an object each |
+
+workerd’s KV at its peak in each arrangement:
+
+| Operation | KV binding with Miniflare’s store | An object each | One object |
+| --- | ---: | ---: | ---: |
+| KV read, one key | 5,071 | 10,724 | 10,513 |
+| KV read, 10,000 keys | 4,900 | 9,918 | 9,508 |
+| KV list, 100 keys | 113 | 2,349 | 3,440 |
+| KV write, one key | 2,282 | 8,687 | 8,894 |
+| KV write, 10,000 keys | 2,177 | 7,907 | 7,965 |
+| KV, 9 reads to 1 write | 3,727 | 9,324 | 8,880 |
+
+The binding’s `list` returns names without values, so the worker reads the values in a second call there. From 256 connections on, no such list finished within the two seconds.
 
 No request failed. Before and after each operation the runner checks 100 answers, and every acknowledged Memory update had to be in the stored counters.
 
 What to know when reading this:
 
-- **workerd’s storage is a stand-in.** It has no KV store or Memory of its own, so [load-workerd.js](load-workerd.js) builds both on Durable Objects with SQLite. “One object” runs the whole worker inside one Durable Object, which saves calls between objects. “An object each” gives KV one object and every Memory object its own. The charts and tables use the arrangement with the higher peak. Cloudflare’s hosted KV is a different system, and this says nothing about it.
-- **workerd’s Cache API** needs a separate cache service, so the two cache operations only show dd.
-- **Both sync KV and Memory writes to disk before they answer.**
+- **Memory is a Durable Object on workerd**, with the object’s own SQLite storage (`ctx.storage.kv`). [load-workerd.js](load-workerd.js) runs it two ways. “An object each” gives every Memory object its own Durable Object, as a worker for Cloudflare would. “One object” runs the whole worker inside one, which saves the calls between objects.
+- **workerd has the KV binding but no store behind it.** Its configuration names a service that keeps the values. “KV binding” uses the one from Miniflare, which `wrangler dev` sets up. In the other two arrangements KV is a Durable Object’s storage without that layer. Cloudflare’s hosted KV is a different system, and this says nothing about it.
+- **The cache is workerd’s own**, a directory on disk behind its `--experimental` flag. “An object each” there means that the worker runs outside any object. The cache and the KV binding were measured about an hour after the rest, on the same machine.
+- **The charts and tables use workerd’s fastest arrangement** for each operation.
+- **Both sync KV and Memory writes to disk before they answer.** That was checked with `strace` for the Durable Objects, not for Miniflare’s store.
 - **dd uses several cores.** It runs JavaScript on three here and storage on others, workerd runs a worker on one thread. A machine with fewer cores narrows the gap.
 - **The client shares the CPUs.** It used up to 0.75 of the four, most on the quickest operations, so those could go higher with a separate client.
 - **Many keys are slower than one** because dd answers a repeated read of an unchanged key from memory. The 10,000 keys together are too large for that cache.
@@ -171,7 +186,9 @@ What to know when reading this:
 dd is slower at listing keys: a list asks all 32 shards on the server’s one event loop. The change in `d27c40a`, which reads keys and values together and sends text without base64, raised its peak from about 690 to 3,000 lists per second. Updates of ten items are close because such a request makes ten reads and ten writes in JavaScript and waits for one commit.
 
 ```sh
-python3 -B benchmarks/worker-http/load.py --workerd "$WORKERD" > benchmarks/worker-http/load-results.json
+npm install --prefix out/workerd --ignore-scripts --no-audit --no-fund miniflare@5.20261217.1 workerd@1.20261227.1
+python3 -B benchmarks/worker-http/load.py --workerd "$WORKERD" \
+  --miniflare out/workerd/node_modules/miniflare > benchmarks/worker-http/load-results.json
 python3 benchmarks/worker-http/plot_readme.py
 ```
 
