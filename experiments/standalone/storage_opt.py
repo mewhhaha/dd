@@ -647,9 +647,9 @@ def patch_dd_storage(guest):
     )
     code = replace(
         code,
-        "        let rc = group_nodes(item, st, worker, binding, entity, ops, k.len > 0, k, v, json::member(root, \"outbox\"), replay, version);",
+        "        let rc = group_nodes(item, st, worker, binding, entity, ops, values, k.len > 0, k, v, json::member(root, \"outbox\"), replay, version);",
         "        let idx = if shard_hint >= 0 { shard_hint } else { state_shard_index(worker, binding, entity) };\n"
-        "        let rc = group_nodes(item, st, worker, binding, entity, ops, k.len > 0, k, v, json::member(root, \"outbox\"), replay, version, idx);",
+        "        let rc = group_nodes(item, st, worker, binding, entity, ops, values, k.len > 0, k, v, json::member(root, \"outbox\"), replay, version, idx);",
     )
     code = replace(
         code,
@@ -663,7 +663,7 @@ def patch_dd_storage(guest):
         "        result: const u8[:], outbox: const json::Node?, replay: u8[>..]&, expected: i64) -> i64 {\n"
         "    let idx = state_shard_index(worker, binding, entity);",
         "fn group_nodes(item: sqlite::ChangeSet&, st: DdStorage&, worker: const u8[:], binding: const u8[:],\n"
-        "        entity: const u8[:], ops: const json::Node&, has_token: bool, token: const u8[:],\n"
+        "        entity: const u8[:], ops: const json::Node&, values: const u8[:], has_token: bool, token: const u8[:],\n"
         "        result: const u8[:], outbox: const json::Node?, replay: u8[>..]&, expected: i64, shard_hint: i64 = -1) -> i64 {\n"
         "    let idx = if shard_hint >= 0 { shard_hint } else { state_shard_index(worker, binding, entity) };",
     )
@@ -681,6 +681,27 @@ def patch_dd_storage(guest):
             result.revisions[pos] = st.verified_revision;
             if item.free.changed { sqlite::stage_free(item); }
             if !sqlite::release_item(tx, item) { return false; }""",
+    )
+    # The provider reads each new value from the operation's JSON. DD sends
+    # the values raw behind the command, one for each put.
+    code = replace(code, "    let rc = stage_nodes(item, cmd, ops, outbox,",
+                   "    let rc = stage_nodes(item, cmd, ops, values, outbox,")
+    code = replace(code, "fn stage_nodes(tx: sqlite::ChangeSet&, cmd: sqlite::Command, ops: const json::Node&,",
+                   "fn stage_nodes(tx: sqlite::ChangeSet&, cmd: sqlite::Command, ops: const json::Node&, values: const u8[:],")
+    code = replace(code, "    var items = sqlite::Revisions {};\n    var cur .= ops.first;",
+                   "    var items = sqlite::Revisions {};\n    var rest = values;\n    var cur .= ops.first;")
+    code = replace(
+        code,
+        """                let v = json::member(cur, "v");
+                let e = json::member(cur, "e");
+                if v { let data, valid = json::as_string(v); if valid { value.append(data); } }""",
+        """                let e = json::member(cur, "e");
+                if op == "put" {
+                    let data, others = memory_frame(rest);
+                    rest = others;
+                    if data.len == 0 { return 0; }
+                    value.append(data);
+                }""",
     )
     # Single-command commit fast path in route_commit/stage_group: skips
     # copy(job), add_memory_commit re-encoding, and redundant SHA-256 in valid_group.

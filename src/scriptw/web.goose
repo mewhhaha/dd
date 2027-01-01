@@ -29,7 +29,9 @@ const WEB_CONTEXT: i64 = 4111;
 const WEB_UTF8: i64 = 4112;
 const WEB_HOST: i64 = 4113;
 const WEB_ORIGIN: i64 = 4114;
-const WEB_STORAGE: i64 = 4115; // three method slots per binding
+const WEB_TREE: i64 = 4115;
+const WEB_READY: i64 = 4116;
+const WEB_STORAGE: i64 = 4117; // three method slots per binding
 
 struct WebRealm {
     headers: i64 = -1,
@@ -86,6 +88,12 @@ fn web_install(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
     w_def_builtin(b, wm, rt, m, 0, "__dd_context", WEB_CONTEXT, 1);
     w_def_builtin(b, wm, rt, m, 0, "__dd_delay", WEB_DELAY, 1);
     w_def_builtin(b, wm, rt, m, 0, "__dd_host", WEB_HOST, 4);
+    w_def_builtin(b, wm, rt, m, 0, "__dd_tree", WEB_TREE, 1);
+    w_def_builtin(b, wm, rt, m, 0, "__dd_ready", WEB_READY, 0);
+    let status: u8[1] = [WT_I32];
+    let args: u8[2] = [WT_I64, WT_I32];
+    rt.fn_dd_tree = wm_reserve_func(wm, wm_add_type(wm, args[..], status[..]));
+    rt.g_dd_tree = wm_add_global_i32(wm, true, 0);
     w_global_get(b, rt.g_obj_proto); w_call(b, rt.fn_new_obj); w_i32_wrap_i64(b); w_local_set(b, 1);
     w_def_builtin(b, wm, rt, m, 1, "randomUUID", WEB_UUID, 0);
     w_local_get(b, 0); w_push_static_str(b, wm, rt, m, "crypto");
@@ -98,6 +106,87 @@ fn web_install(b: u8[>..]&, wm: WasmModule&, rt: RtPlan&, m: Model&) {
     rt.fn_web = wm_reserve_func(wm, rt.ty_builtin);
     emit_web_methods(wm, rt, m, web);
     emit_worker_fetch(wm, rt, m, web);
+}
+
+const TREE_DEPTH: i64 = 100;
+
+// Push whether local v is a value that JSON keeps as it is.
+fn tree_scalar(b: u8[>..]&, v: i64) {
+    w_has_tag_local(b, v, TAG_STR);
+    for value in [JS_NULL, JS_FALSE, JS_TRUE] { w_local_get(b, v); w_i64_const(b, value); w_i64_eq(b); w_i32_or(b); }
+    // JSON has no infinities, NaN or negative zero.
+    w_local_get(b, v); w_i64_const(b, 52); w_i64_shr_u(b); w_i64_const(b, 2047); w_i64_and(b); w_i64_const(b, 2047); w_i64_ne(b);
+    w_local_get(b, v); w_i64_const(b, 1 << 63); w_i64_ne(b); w_i32_and(b); w_i32_or(b);
+}
+
+// fn_dd_tree(value, depth): whether JSON text can stand for a structured
+// clone of the value. This is so for ordinary objects and dense arrays with
+// plain data in them, if no object occurs twice. Objects seen so far have
+// their mark word set and form a list. Nothing allocates here, so the
+// collector does not see these marks.
+fn emit_tree(wm: WasmModule&, rt: const RtPlan&) {
+    var b: u8[>..] = [];
+    // i32: 1 depth, 2 object, 3 values, 4 count, 5 bytes per value, 6 property flags. i64: 7 value
+    tree_scalar(b, 0); w_if(b, WT_VOID); w_i32_const(b, 1); w_return(b); w_end(b);
+    w_block(b, WT_VOID);
+        w_local_get(b, 1); w_i32_eqz(b); w_br_if(b, 0);
+        w_has_tag_local(b, 0, TAG_ARR); w_local_tee(b, 5);
+        w_has_tag_local(b, 0, TAG_OBJ); w_i32_or(b); w_i32_eqz(b); w_br_if(b, 0);
+        w_local_get(b, 0); w_i32_wrap_i64(b); w_local_tee(b, 2); w_i32_const(b, rt.heap_start); w_i32_lt_u(b); w_br_if(b, 0);
+        w_local_get(b, 2); w_i32_const(b, 4); w_i32_sub(b); w_i32_load(b, 0); w_br_if(b, 0);
+        w_local_get(b, 2); w_i32_const(b, 4); w_i32_sub(b); w_global_get(b, rt.g_dd_tree); w_i32_const(b, 1); w_i32_or(b); w_i32_store(b, 0);
+        w_local_get(b, 2); w_global_set(b, rt.g_dd_tree);
+        w_local_get(b, 5);
+        w_if(b, WT_VOID);
+            w_local_get(b, 2); w_i32_load(b, 0); w_i32_const(b, OK_ARR); w_i32_ne(b); w_br_if(b, 1);
+            w_local_get(b, 2); w_i32_load(b, 4); w_global_get(b, rt.g_arr_proto); w_i32_ne(b); w_br_if(b, 1);
+            w_local_get(b, 2); w_i32_load(b, 12); w_br_if(b, 1);
+            w_local_get(b, 2); w_i32_load(b, 24); w_local_tee(b, 4); w_local_get(b, 2); w_i32_load(b, 36); w_i32_lt_u(b); w_br_if(b, 1);
+            w_local_get(b, 2); w_i32_load(b, 32); w_local_set(b, 3);
+            w_i32_const(b, 8); w_local_set(b, 5);
+        w_else(b);
+            w_local_get(b, 2); w_i32_load(b, 0); w_br_if(b, 1);
+            w_local_get(b, 2); w_i32_load(b, 4); w_global_get(b, rt.g_obj_proto); w_i32_ne(b); w_br_if(b, 1);
+            w_local_get(b, 2); w_i32_load(b, 12); w_local_set(b, 4);
+            w_local_get(b, 2); w_i32_load(b, 20); w_i32_const(b, OF_RECORD); w_i32_and(b);
+            w_if(b, WT_VOID);
+                w_local_get(b, 2); w_i32_load(b, 24); w_local_set(b, 6);
+                // Records have default properties. Their keys can be symbols.
+                w_block(b, WT_VOID); w_loop(b, WT_VOID);
+                    w_local_get(b, 5); w_local_get(b, 4); w_i32_ge_u(b); w_br_if(b, 1);
+                    w_local_get(b, 6); w_i64_load(b, 8); w_local_set(b, 7);
+                    w_has_tag_local(b, 7, TAG_STR); w_i32_eqz(b); w_br_if(b, 4);
+                    big_step(b, 6, 8); big_step(b, 5, 1); w_br(b, 0);
+                w_end(b); w_end(b);
+                w_local_get(b, 2); w_i32_const(b, RECORD_VALUE_OFFSET); w_i32_add(b); w_local_set(b, 3);
+                w_i32_const(b, 8); w_local_set(b, 5);
+            w_else(b);
+                w_local_get(b, 2); w_i32_load(b, 8); w_i32_const(b, 8); w_i32_add(b); w_local_set(b, 3);
+                w_i32_const(b, PROP_ENTRY_SIZE); w_local_set(b, 5);
+            w_end(b);
+        w_end(b);
+        w_loop(b, WT_VOID);
+            w_local_get(b, 4); w_i32_eqz(b); w_if(b, WT_VOID); w_i32_const(b, 1); w_return(b); w_end(b);
+            w_block(b, WT_VOID);
+                w_local_get(b, 5); w_i32_const(b, PROP_ENTRY_SIZE); w_i32_eq(b);
+                w_if(b, WT_VOID);
+                    w_local_get(b, 3); w_i32_load(b, PROP_FLAGS - 8); w_local_tee(b, 6);
+                    w_i32_const(b, PDF_DELETED); w_i32_and(b); w_br_if(b, 1);
+                    w_local_get(b, 6); w_i32_const(b, ~(PDF_WRITABLE | PDF_CONFIG)); w_i32_and(b); w_i32_const(b, PDF_ENUM); w_i32_ne(b); w_br_if(b, 3);
+                    w_local_get(b, 3); w_i32_const(b, 8); w_i32_sub(b); w_i64_load(b, 0); w_local_set(b, 7);
+                    w_has_tag_local(b, 7, TAG_STR); w_i32_eqz(b); w_br_if(b, 3);
+                w_end(b);
+                w_local_get(b, 3); w_i64_load(b, 0); w_local_set(b, 7);
+                tree_scalar(b, 7); w_br_if(b, 0);
+                w_local_get(b, 7); w_local_get(b, 1); w_i32_const(b, 1); w_i32_sub(b); w_call(b, rt.fn_dd_tree);
+                w_i32_eqz(b); w_br_if(b, 2);
+            w_end(b);
+            w_local_get(b, 3); w_local_get(b, 5); w_i32_add(b); w_local_set(b, 3);
+            big_step(b, 4, -1); w_br(b, 0);
+        w_end(b);
+    w_end(b);
+    w_i32_const(b, 0);
+    wm_set_func_body(wm, rt.fn_dd_tree, 5, 1, 0, b[..]);
 }
 
 // Called inside dd_init's exception handler before publishing the worker.
@@ -560,6 +649,23 @@ fn emit_web_methods(wm: WasmModule&, rt: RtPlan&, m: Model&, web: const WebRealm
         w_call(b, rt.imp_clock_time_get); w_drop(b);
         w_i32_const(b, MEM_CLOCK_OUT); w_i64_load(b, 0); w_i64_const(b, 1000000); w_i64_div_u(b);
         w_f64_convert_i64_u(b); w_call(b, rt.fn_box_f64); w_return(b);
+    w_end(b);
+    // The platform code removes and replaces some of the globals above. That
+    // leaves the ECMAScript builtins alone, so shortcuts that depend on them
+    // stay valid until the worker itself changes one.
+    w_bi_case(b, WEB_READY);
+        w_i32_const(b, 0); w_global_set(b, rt.g_intrinsic_dirty); w_i64_const(b, JS_UNDEF); w_return(b);
+    w_end(b);
+    w_bi_case(b, WEB_TREE);
+        w_bi_arg(b, 0); w_i32_const(b, TREE_DEPTH); w_call(b, rt.fn_dd_tree); w_local_set(b, 7);
+        // Take the marks off again.
+        w_block(b, WT_VOID); w_loop(b, WT_VOID);
+            w_global_get(b, rt.g_dd_tree); w_local_tee(b, 8); w_i32_eqz(b); w_br_if(b, 1);
+            w_local_get(b, 8); w_i32_const(b, 4); w_i32_sub(b); w_local_tee(b, 8);
+            w_i32_load(b, 0); w_i32_const(b, -2); w_i32_and(b); w_global_set(b, rt.g_dd_tree);
+            w_local_get(b, 8); w_i32_const(b, 0); w_i32_store(b, 0); w_br(b, 0);
+        w_end(b); w_end(b);
+        w_i64_const(b, JS_TRUE); w_i64_const(b, JS_FALSE); w_local_get(b, 7); w_select(b); w_return(b);
     w_end(b);
     w_bi_case(b, WEB_CONTEXT);
         w_local_get(b, 3); w_if(b, WT_VOID);

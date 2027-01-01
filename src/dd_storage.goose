@@ -155,6 +155,35 @@ fn sql_cell_is_null(res: const SqlResult&, row: i64, col: i64) -> bool {
     return sql_cell(res, row, col).tag == 0;
 }
 
+// Replies for gathered reads, ready to copy. All go at once when the
+// bytes are full, so a removed worker leaves nothing to clean.
+// An entry counts while its shard has the same epoch, which another
+// connection's commit ends, and no write of this process has gone to the
+// shard's KV rows since. Commits to Memory keep it.
+extern fn sql_epoch(db: i64, idle: i64) -> i64 = "sql_epoch";
+const KV_CACHE_ENTRIES: i64 = 4096;
+const KV_CACHE_BYTES: i64 = 1 << 21;
+struct KvCached {
+    hash: i64 = 0,
+    round: i64 = -1,
+    start: i64 = 0,
+    split: i64 = 0,  // length of worker, binding and key
+    len: i64 = 0,
+    worker_len: i64 = 0,
+    binding_len: i64 = 0,
+    shard: i64 = 0,
+    epoch: i64 = -1,
+    writes: i64 = -1,
+}
+root struct KvCache {
+    entries: KvCached[>..] = [],
+    bytes: u8[>..] = [],
+    round: i64 = 0, // counts how often `bytes` was emptied
+    writes: i64[32] = [0; 32],
+    hits: i64 = 0,
+}
+var g_kv_cache = KvCache {};
+
 // --- Storage root state ---
 root struct DdStorage {
     data_dir: u8[>..] = [],
@@ -714,6 +743,7 @@ struct KvGroup {
 }
 
 fn kv_group_begin(st: DdStorage&, shard: i64) -> KvGroup {
+    g_kv_cache.writes[shard] += 1;
     let db = ensure_state_shard(st, shard);
     var p = SqlParams {};
     if db < 0 || dd_db_exec(db, "BEGIN IMMEDIATE", sqlp_finish(p)) < 0 {
@@ -926,6 +956,49 @@ fn kv_reply(val: const u8[:], enc: const u8[:], out: u8[>..]&) {
     out.append(val);
 }
 
+fn kv_cache_hash(worker: const u8[:], binding: const u8[:], key: const u8[:]) -> i64 {
+    var hash: i64 = 5381;
+    for c in worker { hash = (hash * 33 + c) & 0xffffffffffff; }
+    hash = (hash * 33 + 256) & 0xffffffffffff;
+    for c in binding { hash = (hash * 33 + c) & 0xffffffffffff; }
+    hash = (hash * 33 + 256) & 0xffffffffffff;
+    for c in key { hash = (hash * 33 + c) & 0xffffffffffff; }
+    return hash;
+}
+
+fn kv_cache_find(hash: i64, worker: const u8[:], binding: const u8[:], key: const u8[:]) -> i64 {
+    if g_kv_cache.entries.len == 0 { return -1; }
+    let index = (hash ^ (hash >> 17)) & (KV_CACHE_ENTRIES - 1);
+    let entry = g_kv_cache.entries[index];
+    if entry.hash != hash || entry.round != g_kv_cache.round ||
+        entry.worker_len != worker.len || entry.binding_len != binding.len ||
+        entry.split != worker.len + binding.len + key.len { return -1; }
+    let name = g_kv_cache.bytes[entry.start..entry.start + entry.split];
+    if name[..worker.len] != worker || name[worker.len..worker.len + binding.len] != binding ||
+        name[worker.len + binding.len..] != key { return -1; }
+    return index;
+}
+
+fn kv_cache_save(hash: i64, shard: i64, epoch: i64, worker: const u8[:], binding: const u8[:],
+    key: const u8[:], reply: const u8[:]) {
+    let split = worker.len + binding.len + key.len;
+    let len = split + reply.len;
+    if epoch < 0 || len > 65536 { return; }
+    if g_kv_cache.entries.len == 0 { g_kv_cache.entries.resize(KV_CACHE_ENTRIES, KvCached {}); }
+    if g_kv_cache.bytes.len + len > KV_CACHE_BYTES {
+        g_kv_cache.bytes.clear();
+        g_kv_cache.round += 1;
+    }
+    let start = g_kv_cache.bytes.len;
+    g_kv_cache.bytes.append(worker);
+    g_kv_cache.bytes.append(binding);
+    g_kv_cache.bytes.append(key);
+    g_kv_cache.bytes.append(reply);
+    g_kv_cache.entries[(hash ^ (hash >> 17)) & (KV_CACHE_ENTRIES - 1)] = KvCached { hash: hash, round: g_kv_cache.round,
+        start: start, split: split, len: len, worker_len: worker.len, binding_len: binding.len,
+        shard: shard, epoch: epoch, writes: g_kv_cache.writes[shard] };
+}
+
 // Several point reads of one binding, with the keys separated by line feeds.
 // The reply is a JSON array: the wire value, null for an absent key, or 1
 // for a key the caller must read by itself. Shards with a batch in progress
@@ -942,10 +1015,24 @@ fn state_kv_get_many(st: DdStorage&, busy: const bool[:], worker: const u8[:], b
         let key = keys[start..pos];
         pos += 1;
         if start > 0 { out.push(','); }
-        let shard = state_shard_index(worker, binding, key);
+        let hash = kv_cache_hash(worker, binding, key);
+        let found = kv_cache_find(hash, worker, binding, key);
+        let shard = if found >= 0 { g_kv_cache.entries[found].shard } else { state_shard_index(worker, binding, key) };
         var db = ensure_state_shard(st, shard);
+        // Taken before the row is read, so that a commit in between can
+        // only make the saved reply look older than it is.
+        let idle = !busy[shard];
+        let epoch = if !LOCAL_STORAGE || db < 0 || st.memory_mode { -1 } else { sql_epoch(db, if idle { 1 } else { 0 }) };
+        if found >= 0 && epoch >= 0 {
+            let entry = g_kv_cache.entries[found];
+            if entry.epoch == epoch && entry.writes == g_kv_cache.writes[shard] {
+                out.append(g_kv_cache.bytes[entry.start + entry.split..entry.start + entry.len]);
+                g_kv_cache.hits += 1;
+                continue;
+            }
+        }
         var reader: i64 = -1;
-        if db >= 0 && busy[shard] {
+        if db >= 0 && !idle {
             if !st.memory_mode { reader = borrow_reader(st, shard); }
             db = if reader >= 0 { reader_handle(reader) } else { -1 };
         }
@@ -953,14 +1040,16 @@ fn state_kv_get_many(st: DdStorage&, busy: const bool[:], worker: const u8[:], b
         let ok = db >= 0 && sql_query(db, "SELECT value, encoding FROM worker_kv WHERE worker = ? AND binding = ? AND key = ? AND deleted = 0", p, res) &&
             res.col_count == 2;
         if reader >= 0 { release_reader(reader); }
-        if ok && res.row_count == 0 { out.append("null"); continue; }
-        if ok && res.row_count == 1 {
+        if !ok || res.row_count > 1 { out.push('1'); continue; }
+        let reply = out.len;
+        if res.row_count == 0 { out.append("null"); }
+        else {
             wire.clear();
             kv_reply(sql_cell_bytes(res, 0, 0), sql_cell_bytes(res, 0, 1), wire);
             json::format_string(out, wire[..]);
-            continue;
         }
-        out.push('1');
+        // A read beside a running batch may see the rows from before it.
+        if idle { kv_cache_save(hash, shard, epoch, worker, binding, key, out[reply..]); }
     }
     out.push(']');
     return true;
@@ -1018,7 +1107,8 @@ fn state_mem_get_command(st: DdStorage&, worker: const u8[:], binding: const u8[
 }
 
 // Commit a staged memory batch atomically inside a single `BEGIN IMMEDIATE ... COMMIT` transaction.
-// `ops_json`: JSON array of `{"op":"put","k":"...","v":"...","e":"..."}` or `{"op":"del","k":"..."}`.
+// `ops_json`: JSON array of `{"op":"put","k":"...","e":"..."}` or `{"op":"del","k":"..."}`.
+// `values`: the encoded value of every put, in order, with 0x1e between them.
 // `outbox_json`: JSON array of `{"kind":"...","payload":"..."}`.
 // Returns: 1 = committed, 2 = replayed idempotency result, 0 = error, -1 = stale snapshot.
 fn state_mem_commit(
@@ -1027,6 +1117,7 @@ fn state_mem_commit(
     binding: const u8[:],
     entity_key: const u8[:],
     ops_json: const u8[:],
+    values: const u8[:],
     has_idem: bool,
     idem_key: const u8[:],
     idem_result_blob: const u8[:],
@@ -1042,7 +1133,7 @@ fn state_mem_commit(
     var odec: u8[>..] = [];
     let outbox, oerr = json::parse(outbox_json, odoc, odec);
     if oerr.len > 0 || !outbox { return 0; }
-    return state_mem_commit_nodes(st, worker, binding, entity_key, ops, has_idem,
+    return state_mem_commit_nodes(st, worker, binding, entity_key, ops, values, has_idem,
         idem_key, idem_result_blob, outbox, false, replay_out, expected);
 }
 
@@ -1052,6 +1143,7 @@ fn state_mem_commit_nodes(
     binding: const u8[:],
     entity_key: const u8[:],
     ops: const json::Node&,
+    values: const u8[:],
     has_idem: bool,
     idem_key: const u8[:],
     idem_result_blob: const u8[:],
@@ -1072,7 +1164,7 @@ fn state_mem_commit_nodes(
     }
     if !st.grouping_memory && dd_db_exec(db, "BEGIN IMMEDIATE", "") < 0 { return 0; }
     let floor = st.shard_versions[idx];
-    let rc = apply_memory_nodes(st, worker, binding, entity_key, ops, has_idem, idem_key,
+    let rc = apply_memory_nodes(st, worker, binding, entity_key, ops, values, has_idem, idem_key,
         idem_result_blob, outbox, replay_out, expected, idx, db);
     if !st.grouping_memory && (rc != 1 || dd_db_exec(db, "COMMIT", "") < 0) {
         let _ = dd_db_exec(db, "ROLLBACK", "");
@@ -1090,6 +1182,7 @@ fn apply_memory_nodes(
     binding: const u8[:],
     entity_key: const u8[:],
     ops: const json::Node&,
+    values: const u8[:],
     has_idem: bool,
     idem_key: const u8[:],
     idem_result_blob: const u8[:],
@@ -1131,6 +1224,7 @@ fn apply_memory_nodes(
     }
 
     // Scriptw already parsed the mutations in the commit envelope.
+    var rest = values;
     var cur .= ops.first;
     while cur {
         let op_n = json::member(cur, "op");
@@ -1140,11 +1234,12 @@ fn apply_memory_nodes(
             let k_s, ok_k = json::as_string(k_n);
             if ok_op && ok_k {
                 if op_s == "put" {
-                    let v_n = json::member(cur, "v");
                     let e_n = json::member(cur, "e");
-                    var v_s: u8[>..] = [];
                     var e_s: u8[>..] = [];
-                    if v_n { let vs, okv = json::as_string(v_n); if okv { v_s.append(vs); } }
+                    // Every encoded value has at least one byte.
+                    let value, others = memory_frame(rest);
+                    rest = others;
+                    if value.len == 0 { return 0; }
                     if e_n { let es, oke = json::as_string(e_n); if oke { e_s.append(es); } }
                     if e_s.len == 0 { e_s.append("v1"); }
                     sqlp_reset(p);
@@ -1152,7 +1247,7 @@ fn apply_memory_nodes(
                     sqlp_text(p, binding);
                     sqlp_text(p, entity_key);
                     sqlp_text(p, k_s);
-                    sqlp_blob(p, v_s[..]);
+                    sqlp_blob(p, value);
                     sqlp_text(p, e_s[..]);
                     sqlp_i64(p, ver);
                     if dd_db_exec(db, "INSERT INTO memory_state (worker, binding, entity_key, item_key, value, encoding, deleted, version) VALUES (?, ?, ?, ?, ?, ?, 0, ?) ON CONFLICT(worker, binding, entity_key, item_key) DO UPDATE SET value = excluded.value, encoding = excluded.encoding, deleted = 0, version = excluded.version", sqlp_finish(p)) < 0 {
@@ -1339,6 +1434,17 @@ fn memory_version(db: i64, worker: const u8[:], binding: const u8[:], entity: co
     return if rows.row_count == 0 { 0 } else { sql_cell_i64(rows, 0, 0) };
 }
 
+const MEMORY_VALUE_END: u8 = 0x1e;
+
+// Split at the first separator. A commit has its JSON first and then the
+// value of every put, in order.
+fn memory_frame(data: const u8[:]) -> const u8[:], const u8[:] {
+    for c, i in data {
+        if c == MEMORY_VALUE_END { return data[..i], data[i+1..]; }
+    }
+    return data, "";
+}
+
 // Keep small entities on the one-query path. Bound the initial values
 // before copying out of SQLite. The fifth row only signals more keys.
 fn memory_items(db: i64, worker: const u8[:], binding: const u8[:], entity: const u8[:],
@@ -1367,20 +1473,21 @@ fn memory_items(db: i64, worker: const u8[:], binding: const u8[:], entity: cons
         expected = sql_cell_i64(rows, 0, 1);
         if expected < 0 { return false; }
     }
-    reply.append("{\"items\":[");
+    // Values go before the JSON that names them, each followed by a byte
+    // that JSON text never contains. They are JSON already, so quoting
+    // them again would make both sides handle every character twice.
     var partial = false;
-    var first = true;
+    var names: u8[>..] = [];
     for r in rows.row_count {
         if !lookup && r == 0 { continue; }
         if !lookup && (r == 5 || sql_cell_is_null(rows, r, 1)) { partial = true; continue; }
-        if !first { reply.push(','); }
-        first = false;
-        reply.append("{\"k\":");
-        json::format_string(reply, sql_cell_bytes(rows, r, 0));
-        reply.append(",\"v\":");
-        json::format_string(reply, sql_cell_bytes(rows, r, 1));
-        reply.push('}');
+        if names.len > 0 { names.push(','); }
+        json::format_string(names, sql_cell_bytes(rows, r, 0));
+        reply.append(sql_cell_bytes(rows, r, 1));
+        reply.push(MEMORY_VALUE_END);
     }
+    reply.append("{\"keys\":[");
+    reply.append(names);
     reply.push(']');
     if partial {
         reply.append(",\"partial\":true");
@@ -1413,20 +1520,18 @@ fn memory_point(db: i64, read_only: bool, worker: const u8[:], binding: const u8
 }
 
 fn update_snapshot(key: const u8[:], value: const u8[:], reply: u8[>..]&) {
-    reply.append("{\"partial\":true,\"items\":[");
     if value.len > 0 {
-        reply.append("{\"k\":");
-        json::format_string(reply,key);
-        reply.append(",\"v\":");
-        json::format_string(reply,value);
-        reply.push('}');
+        reply.append(value);
+        reply.push(MEMORY_VALUE_END);
     }
+    reply.append("{\"partial\":true,\"keys\":[");
+    if value.len > 0 { json::format_string(reply,key); }
     reply.append("]}");
 }
 
 // Only an ordinary single-key update can lend its value to another
 // callback. Replays, socket actions and emitted effects stay serialized.
-fn staged_point(root: const json::Node&, key: u8[>..]&, value: u8[>..]&) -> bool {
+fn staged_point(root: const json::Node&, values: const u8[:], key: u8[>..]&, value: u8[>..]&) -> bool {
     let ops = json::member(root,"ops");
     let actions = json::member(root,"actions");
     let outbox = json::member(root,"outbox");
@@ -1445,11 +1550,8 @@ fn staged_point(root: const json::Node&, key: u8[>..]&, value: u8[>..]&) -> bool
     if !ok || !good { return false; }
     key.append(name);
     if operation == "del" { return true; }
-    let v = json::member(item,"v");
-    if operation != "put" || !v { return false; }
-    let bytes, encoded = json::as_string(v);
-    if !encoded || bytes.len == 0 { return false; }
-    value.append(bytes);
+    if operation != "put" || values.len == 0 { return false; }
+    value.append(values);
     return true;
 }
 
@@ -1470,7 +1572,8 @@ fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity
         if version < 0 { return false; }
         var doc: json::Node[>..] = [];
         var dec: u8[>..] = [];
-        let root, err = json::parse(payload, doc, dec);
+        let command, values = memory_frame(payload);
+        let root, err = json::parse(command, doc, dec);
         if err.len > 0 || !root { return false; }
         let ops = json::member(root, "ops");
         guard ops else { return false; }
@@ -1485,7 +1588,7 @@ fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity
         var replay: u8[>..] = [];
         let actions = json::member(root, "actions");
         let socket_effect = actions && actions.first;
-        let rc = state_mem_commit_nodes(st, worker, binding, entity, ops, k.len > 0, k, v, json::member(root, "outbox"), socket_effect, replay, version);
+        let rc = state_mem_commit_nodes(st, worker, binding, entity, ops, values, k.len > 0, k, v, json::member(root, "outbox"), socket_effect, replay, version);
         // A version mismatch is reported before any mutation. Preserve it
         // across the guest boundary without classifying IO errors as retries.
         if rc == -1 { reply.append("{\"conflict\":true}"); return true; }
@@ -1496,7 +1599,7 @@ fn memory_step(st: DdStorage&, worker: const u8[:], binding: const u8[:], entity
         if st.verify_point && payload.len <= 16384 {
             var point: u8[>..] = [];
             var predicted: u8[>..] = [];
-            if staged_point(root,point,predicted) {
+            if staged_point(root,values,point,predicted) {
                 let idx = state_shard_index(worker,binding,entity);
                 var actual: u8[>..] = [];
                 var revision: i64 = -1;

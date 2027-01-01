@@ -88,9 +88,11 @@ fn parse_server_args() -> bool {
     } else if threads.len == 0 && dd_guest_enabled() && process::cpus() >= 4 {
         // The second library loads when requests first overlap, so a worker
         // with one request at a time costs no extra memory. Two executors
-        // leave CPUs to the event loop and SQLite. The other two only help
-        // workers that compute for long. Let the OS place every thread.
-        g_srv.script_threads = 4;
+        // leave CPUs to the event loop and SQLite. The others only help
+        // workers that compute for long. One CPU stays free of them: with
+        // an executor on each, the event loop waits for a CPU while others
+        // idle, and all requests wait for it. The OS places every thread.
+        g_srv.script_threads = min(process::cpus() - 1, 4);
         g_srv.script_base = 2;
         script_libraries = 4;
     }
@@ -291,6 +293,7 @@ fn write_metrics_text(out: u8[>..]&) {
     out.append("\ndd_memory_largest_commit "); format_int(out,g_fetch.max_group);
     out.append("\ndd_memory_parallel_reads "); format_int(out,g_fetch.parallel_reads);
     out.append("\ndd_storage_inline_reads "); format_int(out,g_fetch.inline_reads);
+    out.append("\ndd_kv_cache_hits "); format_int(out,g_kv_cache.hits);
     out.append("\ndd_memory_snapshot_hits "); format_int(out,g_fetch.snapshot_hits);
     out.append("\ndd_memory_pipelined "); format_int(out,g_fetch.pipelined);
     out.append("\n# TYPE dd_scriptw_parallel_requests counter\ndd_scriptw_parallel_requests ");

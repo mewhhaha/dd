@@ -130,7 +130,7 @@ fn init_fetches() {
         // Enough slots for every request on the executors that light
         // workers use. An empty slot costs no guest memory.
         fetch_limit = NATIVE_FETCHES;
-        fetch_slots = NATIVE_FETCHES * max(1, script_core_count / 2);
+        fetch_slots = NATIVE_FETCHES * max(2, script_core_count) / 2;
         if env("DD_SCRIPTW_SLOTS", limit) {
             let n, valid = parse_i64_decimal(limit[..]);
             if valid && n >= SCRIPTW_SLOTS && n <= SYNC_LANE {
@@ -864,7 +864,7 @@ fn start_batch(shard: i64) -> bool {
         for i in slots { g_fetch.jobs[i].external_version = version; }
     }
     var batch: u8[>..] = [];
-    if write { kv_batch_begin(batch, g_storage.shard_versions[shard], slots.len); }
+    if write { g_kv_cache.writes[shard] += 1; kv_batch_begin(batch, g_storage.shard_versions[shard], slots.len); }
     var p = SqlParams {};
     // Identical adjacent gets can share one observation of the row.
     var prev: i64 = -1;
@@ -1319,10 +1319,11 @@ fn pipeline_updates() {
         if query.len == 0 || query[0] != 'u' || script_owners[slot] < 0 { continue; }
         var doc: json::Node[>..] = [];
         var text: u8[>..] = [];
-        let root, err = json::parse(args[parent.key_end+1..],doc,text);
+        let command, values = memory_frame(args[parent.key_end+1..]);
+        let root, err = json::parse(command,doc,text);
         var key: u8[>..] = [];
         var value: u8[>..] = [];
-        if err.len > 0 || !root || !staged_point(root,key,value) || query[1..] != key[..] { continue; }
+        if err.len > 0 || !root || !staged_point(root,values,key,value) || query[1..] != key[..] { continue; }
         var snapshot: u8[>..] = [];
         update_snapshot(key[..],value[..],snapshot);
         g_fetch.jobs[i].successor = slot;
