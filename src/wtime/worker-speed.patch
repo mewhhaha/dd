@@ -1,6 +1,7 @@
+diff --git a/src/aot/store_baseline.goose b/src/aot/store_baseline.goose
 --- a/src/aot/store_baseline.goose
 +++ b/src/aot/store_baseline.goose
-@@ -109,6 +109,8 @@
+@@ -109,6 +109,8 @@ fn baseline_key(a: const X64Asm&, m: const wdec::Module&, plan: const StorePlan&
      wrt::sha256(wdec::mod_slice(m,b.body_span),key);
      baseline_facts(key,a,m,plan,fast,(m.imported_funcs as i64)+i);
      key.push((a.store_finish >= 0) as u8);
@@ -9,9 +10,10 @@
      for ip in b.insns_start..b.insns_start+b.insns_len {
          let ins = m.insns[ip];
          if !baseline_op(ins.opcode) { return false; }
+diff --git a/src/aot/store_calls.goose b/src/aot/store_calls.goose
 --- a/src/aot/store_calls.goose
 +++ b/src/aot/store_calls.goose
-@@ -211,10 +211,10 @@
+@@ -211,10 +211,10 @@ fn store_tail_transfer(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec
      x64_bind(a,nested);
  }
  
@@ -25,7 +27,7 @@
  }
  
  fn store_safepoint(a: X64Asm&, pc: i64, frame: u32, start: i64) {
-@@ -471,16 +471,37 @@
+@@ -471,16 +471,37 @@ fn store_import_guard(a: X64Asm&, exit: i64, last: i64&) {
      }
  }
  
@@ -64,7 +66,7 @@
      store_bridge_guard(a,below+frame+store_bytes(args)+store_bytes(rets),stack);
      x64_push(a,RBP);
      x64_mov_rr(a,true,RBP,RSP);
-@@ -491,6 +512,7 @@
+@@ -491,6 +512,7 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
      x64_push(a,R14);
      x64_sub_ri(a,true,RSP,frame);
      if index < 0 { x64_mov_mr(a,true,RSP,chain+24,RAX); }
@@ -72,7 +74,7 @@
      // Publish the paused Wasm call site for the host. RBP+8 is the
      // return slot in the caller. Save its actual segment boundary, since
      // an imported function may itself call a different native instance.
-@@ -549,6 +571,7 @@
+@@ -549,6 +571,7 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
          x64_cmp_ri(a,false,R11,255);
          x64_jcc(a,CC_NE,trap);
          store_mem_regs(a);
@@ -80,7 +82,7 @@
          store_unwind_exception(a);
          x64_bind(a,normal);
      } else if !caller_checks { x64_jcc(a,CC_NE,trap); }
-@@ -559,11 +582,12 @@
+@@ -559,11 +582,12 @@ fn store_import(a: X64Asm&, m: const wdec::Module&, ty: wtype::SubTypeRec, index
      x64_mov_rm(a,true,pc,RBP,8);
      x64_mov_rm(a,true,R12,RBP,0);
      store_unpack(a,rets,RBP,dest,true,RSP,ab);
@@ -94,7 +96,7 @@
      if a.exceptions { x64_xor_rr(a,false,R11,R11); }
      x64_ret(a);
  }
-@@ -613,8 +637,119 @@
+@@ -613,8 +637,119 @@ fn store_grow(a: X64Asm&, wide: bool, index: u32) {
      x64_push(a,RAX);
  }
  
@@ -214,7 +216,7 @@
      let retry = x64_new_label(a);
      x64_bind(a,retry);
      let tmp: u8 = if a.refill < 0 { R11 } else { R10 };
-@@ -647,7 +782,7 @@
+@@ -647,7 +782,7 @@ fn store_fence(a: X64Asm&) {
  // The host installs a pointer to a 32-bit trap word for every Store.
  // Generated modules may move between engines with different epoch settings.
  fn store_poll_interrupt(a: X64Asm&, done: i64) {
@@ -223,9 +225,10 @@
      x64_mov_rm(a,true,R11,R15,216);
      x64_mov_rm(a,false,R11,R11,0);
      x64_test_rr(a,false,R11,R11);
+diff --git a/src/aot/store_compile.goose b/src/aot/store_compile.goose
 --- a/src/aot/store_compile.goose
 +++ b/src/aot/store_compile.goose
-@@ -252,6 +252,10 @@
+@@ -252,6 +252,10 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
      a.debug_info = profile.debug_info;
      a.optimize_store = get_opt_level(profile) != OptLevel.None;
      a.compact_store = get_opt_level(profile) == OptLevel.SpeedAndSize;
@@ -236,7 +239,7 @@
      a.relax_store = !profile.debug_info && !session.enabled && !placement.layout && !placement.outline;
      let first_mem_unshared = m.imported_memories == 0 && m.memories.len > 0 && !m.memories[0].shared;
      if !session.enabled && m.imported_memories + m.memories.len > 0 { a.grow_helper = x64_new_label(a); }
-@@ -311,6 +315,10 @@
+@@ -311,6 +315,10 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
      let init = x64_new_label(a);
      let done = x64_new_label(a);
      let fuel_trap = if fuel { x64_new_label(a) } else { -1 };
@@ -247,7 +250,7 @@
      var costs: u64[>..] = [];
      if fuel {
          costs.resize(m.insns.len,0);
-@@ -319,7 +327,8 @@
+@@ -319,7 +327,8 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
              let start = b.insns_start;
              let limit = start+b.insns_len-1;
              let arity = m.subtypes[m.functions[i]].len2;
@@ -257,7 +260,7 @@
              for j in start..limit {
                  if m.insns[j].opcode == 0x11 && a.fixed_calls.len != 0 {
                      a.fixed_calls[j] = wrt::fixed_call_target(eng,0,j);
-@@ -399,6 +408,7 @@
+@@ -399,6 +408,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
      var separate: bool[>..] = [];
      separate.resize(plan.func_types.len,profile.debug_info ||
          a.exceptions || plan.continuations || pool.index.len != 0);
@@ -265,7 +268,7 @@
      if m.has_start { separate[m.start_func] = true; }
      // Fuel lowering may turn a statically resolved table lookup into
      // a direct call using the operand-stack calling convention.
-@@ -421,7 +431,7 @@
+@@ -421,7 +431,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
          && inlines.len == 0;
      if use_store_fast {
          if a.exceptions { x64_compute_can_throw(m, false, true, a.can_throw, a.tail_target); }
@@ -274,7 +277,7 @@
          for fi in 0..fast_lbls.len {
              if fi < separate.len && !separate[fi] { fast_lbls[fi] = -1; }
              if based && fast_lbls[fi] >= 0 { fast_lbls[fi] = baseline_slot(fi,1); }
-@@ -447,25 +457,22 @@
+@@ -447,25 +457,22 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
              a.next_map = lo;
          }
          let lbl = x64_new_label(a);
@@ -307,7 +310,7 @@
              if m.has_start && m.start_func == idx { start_debit = costs[start]; }
              costs[start] = 0;
          }
-@@ -497,6 +504,7 @@
+@@ -497,6 +504,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
              }
              let err = x64_compile_func(a,m,i,labels,traps,false,dispatch,&pgo,plan.vectors,stack,fuel_trap,costs,profile.spectre,done,plan.slots,segments,plan.canon_count,alloc_fail,plan.fields,false,-1,false,[],true,&all_cold_stubs,[],fast_lbls);
              if !wtype::err_is_ok(err) { return false; }
@@ -315,7 +318,7 @@
              if outline {
                  if a.outlining && !outline_body(a,outline.functions[pool.index[i]],pool,body,local_labels,
                                                 base.fixes,base.maps,region,error) { return false; }
-@@ -586,6 +594,7 @@
+@@ -586,6 +594,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
      x64_bind(a,success);
      x64_mov_rr(a,true,RSP,RBX);
      store_restore(a);
@@ -323,7 +326,7 @@
      let bridge = x64_new_label(a);
      if a.collect >= 0 { store_collect_stub(a,bridge); }
      if a.cont_op >= 0 { store_suspend_stub(a,a.cont_op,traps.unreachable,false); }
-@@ -605,6 +614,7 @@
+@@ -605,6 +614,7 @@ fn store_emit(session: StoreSession&, eng: wrt::Engine&, profile: StoreProfile,
      a.collect = -1; // constant expressions use a separate initializer stack
      x64_bind(a,init);
      if !store_init(a,m,labels,traps.bounds,init_done,start_debit,fuel_trap,profile.spectre,traps.table_bounds,traps.bad_call,plan) { return false; }
@@ -331,9 +334,10 @@
      var flags: u32 = if m.has_start { 8 } else { 0 };
      if plan.gc { flags = flags|1; }
      if plan.exceptions { flags = flags|2; }
+diff --git a/src/aot/store_gc.goose b/src/aot/store_gc.goose
 --- a/src/aot/store_gc.goose
 +++ b/src/aot/store_gc.goose
-@@ -345,7 +345,7 @@
+@@ -345,7 +345,7 @@ fn native_type_check(a: X64Asm&, m: const wdec::Module&, h: wtype::HeapType,
  // at the target's depth with the target's ID in the instance's type map.
  // This also handles equivalent declarations in separate recursion groups.
  fn store_match_type(a: X64Asm&, m: const wdec::Module&, h: wtype::HeapType, slot: u32,
@@ -342,7 +346,7 @@
      if a.native_gc {
          let accepted = x64_new_label(a);
          native_type_check(a,m,h,false,accepted,miss);
-@@ -355,23 +355,23 @@
+@@ -355,23 +355,23 @@ fn store_match_type(a: X64Asm&, m: const wdec::Module&, h: wtype::HeapType, slot
      let ty = m.subtypes[h.idx];
      if !ty.final_ && h.kind != wtype::HeapKind.ExactDefined {
          let depth = store_type_depth(m.subtypes,h.idx);
@@ -375,9 +379,10 @@
      x64_cmp_rr(a,false,RDX,RCX);
      x64_jcc(a,CC_NE,miss);
  }
+diff --git a/src/aot/store_tables.goose b/src/aot/store_tables.goose
 --- a/src/aot/store_tables.goose
 +++ b/src/aot/store_tables.goose
-@@ -147,8 +147,8 @@
+@@ -147,8 +147,8 @@ fn store_table_access(a: X64Asm&, m: const wdec::Module&, idx: u32, write: bool,
      x64_pop(a,RAX);
      if table.index_type == wtype::IndexType.I32 { x64_mov_rr(a,false,RAX,RAX); }
      store_table_desc(a,idx,RDX);
@@ -388,7 +393,7 @@
      x64_jcc(a,CC_AE,trap);
      if spectre { store_fence(a); }
      x64_mov_rm(a,true,RDX,RDX,0);
-@@ -162,7 +162,7 @@
+@@ -162,7 +162,7 @@ fn store_check_ref(a: X64Asm&, m: const wdec::Module&, idx: u32, slot: u32, trap
      x64_jcc(a,CC_E,trap);
      if spectre { store_fence(a); }
      x64_mov_rm(a,false,RDX,RAX,16);
@@ -397,12 +402,13 @@
      if spectre { store_fence(a); }
  }
  
+diff --git a/src/aot/x64_asm.goose b/src/aot/x64_asm.goose
 --- a/src/aot/x64_asm.goose
 +++ b/src/aot/x64_asm.goose
-@@ -287,6 +287,10 @@
-     static_table0: bool = false,
+@@ -294,6 +294,10 @@ root struct X64Asm {
      static_table0_slots: i32[>..] = [],
      free_r13_r14: bool = false,
+     free_r13: bool = false,
 +    fuel_more: i64 = -1, // hands out the next slice of fuel, if not -1
 +    debit_exits: i64[>..] = [], // pairs of labels: a debit without enough fuel, and where it goes on
 +    light: u8[>..] = [], // Store functions that need no checks at entry, see store_light
@@ -410,9 +416,10 @@
      host_init: i64 = -1, // sets up a --host module's memory
      mem0_len_slot: i32 = CTX_MEM0_LEN,
      globals_offset: i32 = CTX_BYTES,
+diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
 --- a/src/aot/x64_codegen.goose
 +++ b/src/aot/x64_codegen.goose
-@@ -909,31 +909,35 @@
+@@ -910,31 +910,35 @@ fn x64_compile_func_body(
          sparse_analyze_func(m, body_idx, sparse_set, v_sp_init.block_loop_ips[..], true);
      }
      let sparse_bytes: i32 = if sparse_set.max_depth > 0 { sparse_set.max_depth * 32 } else { 0 };
@@ -453,7 +460,7 @@
          // Keep the normal stack floor even when all locals fit in volatile
          // registers. Failed attempts emit only text and shared-trap fixups.
          if library_stack_trap >= 0 && fast_ret_kind == 2 && optimize && !controls &&
-@@ -1496,7 +1500,7 @@
+@@ -1497,7 +1501,7 @@ fn x64_compile_func_body(
      var pins = LoopPins {};
      var sparse_active: ActiveSparseLoop[>..] = [];
      var saved_blocks: u8[>..] = [];
@@ -462,7 +469,7 @@
      if use_saved_map {
          x64_mark_saved_blocks(m, body, saved_blocks, !body.needs_stack_restore);
          let v_sb = vs;
-@@ -1674,13 +1678,18 @@
+@@ -1675,13 +1679,18 @@ fn x64_compile_func_body(
          var replaced: u32 = 0;
  
          if fuel_trap >= 0 {
@@ -482,7 +489,7 @@
              let pc = store_debit(a,costs[ip],fuel_trap,interrupt_exit);
              if pc >= 0 {
                  let base = (frame_bytes as u32)+(control_bytes as u32)+8*fuel_map.words;
-@@ -2602,6 +2611,19 @@
+@@ -2603,6 +2612,19 @@ fn x64_compile_func_body(
              if op == 0x11 || op == 0x13 { store_table_access(a,m,ins.b,false,traps.table_bounds,spectre); }
              else { x64_pop(a,RAX); }
              store_check_ref(a,m,ins.a,store_slots[ins.a],traps.bad_call,spectre);
@@ -502,7 +509,7 @@
              if tail { store_tail_transfer(a,m,m.subtypes[ins.a],incoming); }
              if dispatch.len == 0 { dispatch.resize(m.subtypes.len,-1); }
              if dispatch[ins.a] < 0 { dispatch[ins.a] = x64_new_label(a); }
-@@ -3625,7 +3647,7 @@
+@@ -3627,7 +3649,7 @@ fn x64_compile_func(
      let callee_saved_calls = ((!a.baseline || use_base_vs) && (!a.exceptions || use_eh_vs) && !host_tail && !pgo_mixed && !recording) || use_store_vs;
      // Incremental compilation reuses cached bodies across edits without hashing module-wide
      // import references, so keep indirect calls conservative while a session is active.
@@ -511,9 +518,10 @@
      let controls = (managed && !use_store_vs) || body.needs_stack_restore;
      // While counting, preserve each original block. In particular do not
      // replace whole loops or combine branches in the virtual stack.
+diff --git a/src/aot/x64_vreg.goose b/src/aot/x64_vreg.goose
 --- a/src/aot/x64_vreg.goose
 +++ b/src/aot/x64_vreg.goose
-@@ -3268,7 +3268,7 @@
+@@ -3268,7 +3268,7 @@ fn vs_prepare_fast_abi(a: X64Asm&, m: const wdec::Module&, fast_lbls: i64[>..]&,
                  let cty = m.subtypes[ctid];
                  if !vs_is_fast_sig(m, cty) || vs_fast_scalar_params(m, cty) > 5 { ok = false; break; }
              } else if op == 0x13 {
@@ -522,9 +530,10 @@
                  let cty = m.subtypes[ins.a];
                  if !vs_is_fast_sig(m, cty) || vs_fast_scalar_params(m, cty) > 5 { ok = false; break; }
              }
+diff --git a/src/c_api/layout.goose b/src/c_api/layout.goose
 --- a/src/c_api/layout.goose
 +++ b/src/c_api/layout.goose
-@@ -13,4 +13,5 @@
+@@ -13,4 +13,5 @@ let ACTIVE_STACKS: u64 = 168;
  let WARM_STACKS: u64 = 176;
  let WARM_STACK_COUNT: u64 = 184;
  let ENGINE_SIZE: u64 = 192;
