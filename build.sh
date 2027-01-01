@@ -145,10 +145,10 @@ prepare_wtime() {
 }
 
 prepare_scriptw() {
-  local rev=079c7b993a2b90984293165596eb6c0d4c5368bb
+  local rev=33a1aa6e5211a0b55b93d486e06596d772e04427
   local archive="$ROOT/toolchain/scriptw-$rev.tar.gz"
   fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
-    8c6359a2d4bd0d855332a1365a38fb4d851795f54f67ff98d34064df12bdd857
+    18854cea8b746c90fbc94907b1ea0819623636d95810e4dd426b34819ebf227e
   prepare_wtime
   python3 scripts/prepare-scriptw.py "$archive" "$rev" "$WTIME_SRC/src"
   SCRIPTW_SRC="out/scriptw-$rev"
