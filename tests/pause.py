@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 TOKEN = "x" * 32
 # The first request builds state that later ones use, so pausing pays off.
 LAZY = """let table, count = 0, kept = '', started = 0;
-function build() { const out = []; for (let i = 0; i < 20000; i++) out.push((i * 2654435761) % 1000003); return out.sort((a, b) => a - b) }
+function build() { const out = []; for (let i = 0; i < 60000; i++) out.push((i * 2654435761) % 1000003); return out.sort((a, b) => a - b) }
 export default { async fetch(request) {
   table ??= build(); started ||= Date.now();
   const mine = kept; kept = request.headers.get('x-keep') ?? kept;
