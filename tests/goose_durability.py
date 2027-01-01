@@ -85,13 +85,13 @@ def check_stock(root, deployment, deleted, previous, count):
                 checked.add("kv")
             state = query("SELECT item_key, value, version FROM memory_state WHERE deleted=0").fetchall()
             if state:
-                assert {k: (json.loads(v)["r"], rev) for k, v, rev in state} == {
+                assert {k: (json.loads(v), rev) for k, v, rev in state} == {
                     "count": (count, floor), "other": (count+10, floor), "huge": ("a"*5000, 1),
                     **{"k"*140+str(i): (i, 1) for i in range(30)}}
                 assert query("SELECT max_version FROM memory_meta").fetchall() == [(floor,)]
                 assert floor >= count
                 (key, result, revision), = query("SELECT idempotency_key, result_blob, revision FROM memory_commands")
-                assert (key, json.loads(result)["r"], revision) == ("once", 1, 1)
+                assert (key, json.loads(result), revision) == ("once", 1, 1)
                 memory_wal = db.relative_to(root).with_suffix(".db-wal")
                 checked.add("memory")
     assert checked == {"control", "kv", "memory"}
