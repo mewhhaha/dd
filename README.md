@@ -85,6 +85,29 @@ One host serves 24 shops and 8 social sites. Popular sites get most requests, an
 
 On a site that is already loaded, workerd is faster at two of the twelve operations: publishing a post (0.9 ms against 2.0 ms) and checking out (1.0 ms against 1.1 ms). Publishing writes ten objects, and dd syncs each write to disk before the worker continues. [How this load works](benchmarks/worker-http/README.md#many-small-sites).
 
+### Load test per kind of storage
+
+One worker has a route for each operation. The load rises from 1 to 1,024 connections, and the table shows the most requests per second each server reached. Values are about 1 KB. Median of three rounds, measured with [dd `d27c40a`](https://github.com/mewhhaha/dd/commit/d27c40a).
+
+| Operation | dd | workerd | |
+| --- | ---: | ---: | ---: |
+| No storage | 111,017 | 29,398 | 3.8x |
+| KV read, one key | 95,860 | 10,724 | 8.9x |
+| KV read, 10,000 keys | 44,341 | 9,918 | 4.5x |
+| KV list, 100 keys | 3,023 | 3,440 | 0.9x |
+| Memory read, one object | 27,391 | 10,900 | 2.5x |
+| Memory read, 1,000 objects | 43,447 | 10,297 | 4.2x |
+| Cache read, 1,000 entries | 31,695 | – | |
+| KV write, one key | 47,194 | 8,894 | 5.3x |
+| KV write, 10,000 keys | 23,444 | 7,965 | 2.9x |
+| KV, 9 reads to 1 write | 37,205 | 9,324 | 4.0x |
+| Memory update, one object | 18,932 | 5,049 | 3.7x |
+| Memory update, 1,000 objects | 17,986 | 5,215 | 3.4x |
+| Memory update, 10 items | 5,119 | 3,618 | 1.4x |
+| Cache write, 1,000 entries | 10,990 | – | |
+
+workerd has no KV store or Memory of its own, so both run there on Durable Objects with SQLite, in whichever of two arrangements was faster. Its Cache API needs a separate service, so dd’s cache has no comparison. dd is slower at listing keys, and with a single connection also at updates that change ten items (1,107 against 1,993). The load generator shares the four CPUs with the server, which costs dd the most on the quickest operations. [Every level and how it works](benchmarks/worker-http/README.md#load-test-per-kind-of-storage).
+
 ### Requests per second
 
 Sixteen connections without a pause. Median of three rounds.
