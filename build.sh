@@ -11,7 +11,7 @@ ARCH="$(uname -m)"
 WTIME_BACKEND=x64
 if [[ "$ARCH" == arm64 || "$ARCH" == aarch64 ]]; then WTIME_BACKEND=aarch64; fi
 
-GOOSE_VERSION="v2026.6-35"
+GOOSE_VERSION="v2026.6-37"
 WTIME_VERSION="v0.18.59"
 
 fetch_verified() {
@@ -40,15 +40,15 @@ resolve_goosew() {
   case "$OS/$ARCH" in
     Linux/x86_64)
       pkg="goose-to-wasm-${GOOSE_VERSION}-linux-x64"
-      sha="3031d5fd6b13976c18bf4c27ea1fca973a9f5c173fd15617305a548939081695"
+      sha="20c57ea9def5ac68da7521bdf53628f5366e8768d2f73b4cd551da5e12e79f41"
       ;;
     Darwin/arm64)
       pkg="goose-to-wasm-${GOOSE_VERSION}-macos-arm64"
-      sha="f0a0de3d68004b0d360c4bc2b0d7171d356c20feeffffd41a5a14dfa77f30451"
+      sha="a4ed9b1b3b325a332d39f17cd631641f5e40382d7093c262efe9d982e7a0f710"
       ;;
     Darwin/x86_64)
       pkg="goose-to-wasm-${GOOSE_VERSION}-macos-x64"
-      sha="bb3a9f1bd4214aed5d53dac96fffc17c159c6974a8dcd8b27ecfad8255beb240"
+      sha="12cba6d090a77a41561b3e82b660942f5a813dc797bbb1bafa379cf677c75105"
       ;;
     *)
       echo "unsupported platform for automatic goosew fetch: $OS/$ARCH (set GOOSEW=/path/to/goosew)" >&2
@@ -131,10 +131,10 @@ prepare_wtime() {
 }
 
 prepare_scriptw() {
-  local rev=94bef273e7facdb89e03b1632619656e9c5bfd48
+  local rev=1534f8dac40b39ecaec35d1b9f6ae1ef04089cae
   local archive="$ROOT/toolchain/scriptw-$rev.tar.gz"
   fetch_verified "https://codeload.github.com/mewhhaha/scriptw/tar.gz/$rev" "$archive" \
-    d3cdb8af9223d5b51e5daf5f0ed786a19317fe142f193d57ccb97daa298c0a6b
+    bdabc488f187728b8e656d58851355f00f184c36cf67b7f256e6dea4178026cf
   prepare_wtime
   python3 scripts/prepare-scriptw.py "$archive" "$rev" "$WTIME_SRC/src"
   SCRIPTW_SRC="out/scriptw-$rev"

@@ -5,170 +5,170 @@
   "medians": {
     "dd": {
       "shop": {
-        "p50_ms": 0.214,
-        "p95_ms": 0.757,
-        "p99_ms": 1.407,
+        "p50_ms": 0.191,
+        "p95_ms": 0.617,
+        "p99_ms": 1.105,
         "operations_ms": {
           "home": 0.185,
-          "product": 0.163,
-          "search": 0.234,
-          "view cart": 0.115,
-          "add to cart": 0.414,
-          "checkout": 0.936
+          "product": 0.157,
+          "search": 0.203,
+          "view cart": 0.116,
+          "add to cart": 0.397,
+          "checkout": 0.805
         },
-        "requests_per_s": 15663,
-        "cpu_us": 200.1,
-        "loaded_p99_ms": 5.49,
-        "pss_mib": 223.1
+        "requests_per_s": 18685,
+        "cpu_us": 169.0,
+        "loaded_p99_ms": 3.94,
+        "pss_mib": 118.1
       },
       "social": {
-        "p50_ms": 0.337,
-        "p95_ms": 1.779,
-        "p99_ms": 2.433,
+        "p50_ms": 0.317,
+        "p95_ms": 1.046,
+        "p99_ms": 2.281,
         "operations_ms": {
-          "feed": 0.286,
-          "profile": 0.236,
-          "read post": 0.196,
-          "like": 0.489,
-          "comment": 0.452,
-          "publish": 1.909
+          "feed": 0.28,
+          "profile": 0.218,
+          "read post": 0.179,
+          "like": 0.398,
+          "comment": 0.365,
+          "publish": 1.825
         },
-        "requests_per_s": 10692,
-        "cpu_us": 300.6,
-        "loaded_p99_ms": 8.8,
-        "pss_mib": 205.9
+        "requests_per_s": 12261,
+        "cpu_us": 264.3,
+        "loaded_p99_ms": 7.36,
+        "pss_mib": 117.4
       },
       "chat": {
-        "p50_ms": 0.512,
-        "p95_ms": 1.019,
-        "p99_ms": 1.659,
+        "p50_ms": 0.464,
+        "p95_ms": 0.838,
+        "p99_ms": 1.179,
         "operations_ms": {
-          "channel": 0.438,
-          "channels": 0.224,
-          "send": 0.753,
-          "react": 0.651,
-          "mark seen": 0.562,
-          "search messages": 0.351
+          "channel": 0.434,
+          "channels": 0.202,
+          "send": 0.629,
+          "react": 0.686,
+          "mark seen": 0.507,
+          "search messages": 0.338
         },
-        "requests_per_s": 8917,
-        "cpu_us": 373.9,
-        "loaded_p99_ms": 4.93,
-        "pss_mib": 210.4
+        "requests_per_s": 9927,
+        "cpu_us": 331.8,
+        "loaded_p99_ms": 3.85,
+        "pss_mib": 100.1
       },
       "blog": {
-        "p50_ms": 0.424,
-        "p95_ms": 0.977,
-        "p99_ms": 1.576,
+        "p50_ms": 0.452,
+        "p95_ms": 0.804,
+        "p99_ms": 1.188,
         "operations_ms": {
-          "article": 0.485,
-          "index": 0.11,
-          "rss": 0.121,
-          "comment on article": 0.423,
-          "preview": 0.115,
-          "edit": 1.06
+          "article": 0.492,
+          "index": 0.106,
+          "rss": 0.123,
+          "comment on article": 0.395,
+          "preview": 0.105,
+          "edit": 0.936
         },
-        "requests_per_s": 15841,
-        "cpu_us": 217.5,
-        "loaded_p99_ms": 3.33,
-        "pss_mib": 200.4
+        "requests_per_s": 16727,
+        "cpu_us": 192.7,
+        "loaded_p99_ms": 2.72,
+        "pss_mib": 86.3
       },
       "analytics": {
-        "p50_ms": 0.823,
-        "p95_ms": 1.294,
-        "p99_ms": 2.121,
+        "p50_ms": 0.656,
+        "p95_ms": 1.008,
+        "p99_ms": 1.281,
         "operations_ms": {
-          "events": 0.825,
-          "dashboard": 0.381,
-          "export": 0.366
+          "events": 0.656,
+          "dashboard": 0.315,
+          "export": 0.333
         },
-        "requests_per_s": 4408,
-        "cpu_us": 717.0,
-        "loaded_p99_ms": 10.43,
-        "pss_mib": 392.7
+        "requests_per_s": 5523,
+        "cpu_us": 592.0,
+        "loaded_p99_ms": 7.61,
+        "pss_mib": 216.8
       }
     },
     "workerd": {
       "shop": {
-        "p50_ms": 0.32,
-        "p95_ms": 0.67,
-        "p99_ms": 0.833,
+        "p50_ms": 0.302,
+        "p95_ms": 0.598,
+        "p99_ms": 0.72,
         "operations_ms": {
-          "home": 0.26,
-          "product": 0.261,
-          "search": 0.285,
-          "view cart": 0.167,
-          "add to cart": 0.52,
-          "checkout": 0.638
+          "home": 0.254,
+          "product": 0.245,
+          "search": 0.288,
+          "view cart": 0.161,
+          "add to cart": 0.446,
+          "checkout": 0.556
         },
-        "requests_per_s": 4723,
-        "cpu_us": 200.0,
-        "loaded_p99_ms": 16.9,
-        "pss_mib": 159.8
+        "requests_per_s": 5434,
+        "cpu_us": 181.2,
+        "loaded_p99_ms": 7.41,
+        "pss_mib": 161.0
       },
       "social": {
-        "p50_ms": 0.351,
-        "p95_ms": 0.702,
-        "p99_ms": 0.915,
+        "p50_ms": 0.319,
+        "p95_ms": 0.647,
+        "p99_ms": 0.744,
         "operations_ms": {
-          "feed": 0.314,
-          "profile": 0.289,
-          "read post": 0.197,
-          "like": 0.483,
-          "comment": 0.477,
-          "publish": 0.504
+          "feed": 0.295,
+          "profile": 0.275,
+          "read post": 0.205,
+          "like": 0.471,
+          "comment": 0.431,
+          "publish": 0.439
         },
-        "requests_per_s": 4606,
-        "cpu_us": 208.0,
-        "loaded_p99_ms": 9.6,
-        "pss_mib": 160.2
+        "requests_per_s": 4969,
+        "cpu_us": 190.7,
+        "loaded_p99_ms": 9.41,
+        "pss_mib": 160.4
       },
       "chat": {
-        "p50_ms": 0.422,
-        "p95_ms": 0.8,
-        "p99_ms": 0.922,
+        "p50_ms": 0.403,
+        "p95_ms": 0.709,
+        "p99_ms": 0.841,
         "operations_ms": {
-          "channel": 0.372,
-          "channels": 0.219,
-          "send": 0.535,
-          "react": 0.516,
-          "mark seen": 0.484,
-          "search messages": 0.372
+          "channel": 0.346,
+          "channels": 0.192,
+          "send": 0.512,
+          "react": 0.499,
+          "mark seen": 0.456,
+          "search messages": 0.338
         },
-        "requests_per_s": 3580,
-        "cpu_us": 259.2,
-        "loaded_p99_ms": 8.99,
-        "pss_mib": 160.7
+        "requests_per_s": 3880,
+        "cpu_us": 240.9,
+        "loaded_p99_ms": 7.94,
+        "pss_mib": 160.2
       },
       "blog": {
-        "p50_ms": 0.34,
-        "p95_ms": 0.667,
-        "p99_ms": 0.855,
+        "p50_ms": 0.323,
+        "p95_ms": 0.597,
+        "p99_ms": 0.731,
         "operations_ms": {
-          "article": 0.32,
-          "index": 0.236,
-          "rss": 0.214,
-          "comment on article": 0.514,
-          "preview": 0.196,
-          "edit": 0.606
+          "article": 0.307,
+          "index": 0.23,
+          "rss": 0.176,
+          "comment on article": 0.477,
+          "preview": 0.185,
+          "edit": 0.53
         },
-        "requests_per_s": 5446,
-        "cpu_us": 179.4,
-        "loaded_p99_ms": 8.51,
-        "pss_mib": 158.2
+        "requests_per_s": 6007,
+        "cpu_us": 163.1,
+        "loaded_p99_ms": 8.95,
+        "pss_mib": 156.8
       },
       "analytics": {
-        "p50_ms": 0.652,
-        "p95_ms": 0.886,
-        "p99_ms": 1.252,
+        "p50_ms": 0.636,
+        "p95_ms": 0.813,
+        "p99_ms": 1.108,
         "operations_ms": {
-          "events": 0.688,
-          "dashboard": 0.374,
-          "export": 0.355
+          "events": 0.66,
+          "dashboard": 0.364,
+          "export": 0.349
         },
-        "requests_per_s": 2094,
-        "cpu_us": 431.6,
-        "loaded_p99_ms": 12.42,
-        "pss_mib": 162.4
+        "requests_per_s": 2249,
+        "cpu_us": 401.8,
+        "loaded_p99_ms": 11.7,
+        "pss_mib": 160.9
       }
     }
   },
@@ -176,510 +176,510 @@
     {
       "dd": {
         "shop": {
-          "p50_ms": 0.198,
-          "p95_ms": 0.679,
-          "p99_ms": 1.2,
+          "p50_ms": 0.191,
+          "p95_ms": 0.598,
+          "p99_ms": 1.085,
           "operations_ms": {
-            "home": 0.185,
-            "product": 0.159,
-            "search": 0.225,
-            "view cart": 0.115,
-            "add to cart": 0.378,
-            "checkout": 0.801
+            "home": 0.177,
+            "product": 0.154,
+            "search": 0.199,
+            "view cart": 0.111,
+            "add to cart": 0.397,
+            "checkout": 0.805
           },
-          "requests_per_s": 17030,
-          "cpu_us": 191.6,
-          "loaded_p99_ms": 4.74,
-          "pss_mib": 223.1
+          "requests_per_s": 18211,
+          "cpu_us": 175.9,
+          "loaded_p99_ms": 4.21,
+          "pss_mib": 117.0
         },
         "social": {
-          "p50_ms": 0.331,
-          "p95_ms": 1.771,
-          "p99_ms": 2.25,
+          "p50_ms": 0.317,
+          "p95_ms": 1.046,
+          "p99_ms": 2.296,
           "operations_ms": {
-            "feed": 0.286,
-            "profile": 0.236,
-            "read post": 0.196,
-            "like": 0.465,
-            "comment": 0.428,
-            "publish": 1.896
+            "feed": 0.293,
+            "profile": 0.241,
+            "read post": 0.19,
+            "like": 0.413,
+            "comment": 0.39,
+            "publish": 1.883
           },
-          "requests_per_s": 10833,
-          "cpu_us": 296.1,
-          "loaded_p99_ms": 8.12,
-          "pss_mib": 205.9
+          "requests_per_s": 11567,
+          "cpu_us": 274.5,
+          "loaded_p99_ms": 7.02,
+          "pss_mib": 113.6
         },
         "chat": {
-          "p50_ms": 0.505,
-          "p95_ms": 1.019,
-          "p99_ms": 1.727,
+          "p50_ms": 0.522,
+          "p95_ms": 1.064,
+          "p99_ms": 1.375,
           "operations_ms": {
-            "channel": 0.438,
-            "channels": 0.224,
-            "send": 0.68,
-            "react": 0.651,
-            "mark seen": 0.562,
-            "search messages": 0.42
+            "channel": 0.44,
+            "channels": 0.218,
+            "send": 0.765,
+            "react": 0.702,
+            "mark seen": 0.566,
+            "search messages": 0.338
           },
-          "requests_per_s": 8887,
-          "cpu_us": 375.2,
-          "loaded_p99_ms": 4.93,
-          "pss_mib": 251.7
+          "requests_per_s": 9927,
+          "cpu_us": 341.8,
+          "loaded_p99_ms": 3.78,
+          "pss_mib": 99.5
         },
         "blog": {
-          "p50_ms": 0.403,
-          "p95_ms": 0.884,
-          "p99_ms": 1.439,
+          "p50_ms": 0.452,
+          "p95_ms": 0.848,
+          "p99_ms": 1.227,
           "operations_ms": {
-            "article": 0.489,
-            "index": 0.11,
-            "rss": 0.121,
-            "comment on article": 0.423,
-            "preview": 0.119,
-            "edit": 1.06
+            "article": 0.514,
+            "index": 0.111,
+            "rss": 0.13,
+            "comment on article": 0.395,
+            "preview": 0.109,
+            "edit": 1.009
           },
-          "requests_per_s": 15841,
-          "cpu_us": 217.5,
-          "loaded_p99_ms": 3.33,
-          "pss_mib": 200.5
+          "requests_per_s": 17851,
+          "cpu_us": 186.9,
+          "loaded_p99_ms": 2.54,
+          "pss_mib": 91.8
         },
         "analytics": {
-          "p50_ms": 0.823,
-          "p95_ms": 1.385,
-          "p99_ms": 2.121,
+          "p50_ms": 0.656,
+          "p95_ms": 0.981,
+          "p99_ms": 1.281,
           "operations_ms": {
-            "events": 0.825,
-            "dashboard": 0.396,
-            "export": 0.381
+            "events": 0.611,
+            "dashboard": 0.315,
+            "export": 0.333
           },
-          "requests_per_s": 4408,
-          "cpu_us": 734.8,
-          "loaded_p99_ms": 9.86,
-          "pss_mib": 378.1
+          "requests_per_s": 5523,
+          "cpu_us": 592.0,
+          "loaded_p99_ms": 7.61,
+          "pss_mib": 216.5
         }
       },
       "workerd": {
         "shop": {
-          "p50_ms": 0.316,
-          "p95_ms": 0.656,
-          "p99_ms": 0.807,
+          "p50_ms": 0.303,
+          "p95_ms": 0.583,
+          "p99_ms": 0.72,
           "operations_ms": {
-            "home": 0.259,
-            "product": 0.247,
-            "search": 0.285,
-            "view cart": 0.161,
-            "add to cart": 0.534,
-            "checkout": 0.638
+            "home": 0.308,
+            "product": 0.245,
+            "search": 0.257,
+            "view cart": 0.146,
+            "add to cart": 0.446,
+            "checkout": 0.556
           },
-          "requests_per_s": 4723,
-          "cpu_us": 197.3,
-          "loaded_p99_ms": 18.55,
-          "pss_mib": 160.0
+          "requests_per_s": 5303,
+          "cpu_us": 181.2,
+          "loaded_p99_ms": 7.31,
+          "pss_mib": 157.1
         },
         "social": {
-          "p50_ms": 0.353,
-          "p95_ms": 0.702,
-          "p99_ms": 0.977,
+          "p50_ms": 0.341,
+          "p95_ms": 0.678,
+          "p99_ms": 0.882,
           "operations_ms": {
-            "feed": 0.327,
-            "profile": 0.289,
+            "feed": 0.295,
+            "profile": 0.275,
             "read post": 0.206,
-            "like": 0.483,
-            "comment": 0.477,
-            "publish": 0.506
+            "like": 0.486,
+            "comment": 0.431,
+            "publish": 0.498
           },
-          "requests_per_s": 4606,
-          "cpu_us": 208.0,
-          "loaded_p99_ms": 22.93,
-          "pss_mib": 159.8
+          "requests_per_s": 4552,
+          "cpu_us": 206.3,
+          "loaded_p99_ms": 10.18,
+          "pss_mib": 159.0
         },
         "chat": {
-          "p50_ms": 0.422,
-          "p95_ms": 0.75,
-          "p99_ms": 0.91,
+          "p50_ms": 0.407,
+          "p95_ms": 0.739,
+          "p99_ms": 0.841,
           "operations_ms": {
-            "channel": 0.381,
-            "channels": 0.219,
-            "send": 0.535,
-            "react": 0.507,
-            "mark seen": 0.484,
-            "search messages": 0.373
+            "channel": 0.341,
+            "channels": 0.209,
+            "send": 0.512,
+            "react": 0.513,
+            "mark seen": 0.496,
+            "search messages": 0.365
           },
-          "requests_per_s": 3580,
-          "cpu_us": 259.2,
-          "loaded_p99_ms": 10.73,
-          "pss_mib": 160.7
+          "requests_per_s": 3880,
+          "cpu_us": 240.9,
+          "loaded_p99_ms": 8.28,
+          "pss_mib": 160.2
         },
         "blog": {
-          "p50_ms": 0.34,
-          "p95_ms": 0.702,
-          "p99_ms": 0.917,
+          "p50_ms": 0.31,
+          "p95_ms": 0.597,
+          "p99_ms": 0.72,
           "operations_ms": {
-            "article": 0.32,
-            "index": 0.236,
-            "rss": 0.214,
-            "comment on article": 0.514,
-            "preview": 0.196,
-            "edit": 0.606
+            "article": 0.289,
+            "index": 0.186,
+            "rss": 0.167,
+            "comment on article": 0.475,
+            "preview": 0.161,
+            "edit": 0.516
           },
-          "requests_per_s": 5251,
-          "cpu_us": 185.4,
-          "loaded_p99_ms": 10.48,
-          "pss_mib": 157.0
+          "requests_per_s": 6059,
+          "cpu_us": 161.7,
+          "loaded_p99_ms": 8.95,
+          "pss_mib": 155.4
+        },
+        "analytics": {
+          "p50_ms": 0.621,
+          "p95_ms": 0.812,
+          "p99_ms": 1.091,
+          "operations_ms": {
+            "events": 0.66,
+            "dashboard": 0.364,
+            "export": 0.349
+          },
+          "requests_per_s": 2249,
+          "cpu_us": 401.8,
+          "loaded_p99_ms": 11.7,
+          "pss_mib": 161.1
+        }
+      }
+    },
+    {
+      "workerd": {
+        "shop": {
+          "p50_ms": 0.292,
+          "p95_ms": 0.598,
+          "p99_ms": 0.69,
+          "operations_ms": {
+            "home": 0.219,
+            "product": 0.245,
+            "search": 0.288,
+            "view cart": 0.161,
+            "add to cart": 0.473,
+            "checkout": 0.564
+          },
+          "requests_per_s": 5434,
+          "cpu_us": 181.9,
+          "loaded_p99_ms": 7.89,
+          "pss_mib": 161.5
+        },
+        "social": {
+          "p50_ms": 0.319,
+          "p95_ms": 0.647,
+          "p99_ms": 0.744,
+          "operations_ms": {
+            "feed": 0.257,
+            "profile": 0.27,
+            "read post": 0.183,
+            "like": 0.46,
+            "comment": 0.417,
+            "publish": 0.439
+          },
+          "requests_per_s": 4969,
+          "cpu_us": 190.4,
+          "loaded_p99_ms": 9.41,
+          "pss_mib": 160.4
+        },
+        "chat": {
+          "p50_ms": 0.4,
+          "p95_ms": 0.671,
+          "p99_ms": 0.764,
+          "operations_ms": {
+            "channel": 0.346,
+            "channels": 0.192,
+            "send": 0.565,
+            "react": 0.499,
+            "mark seen": 0.456,
+            "search messages": 0.337
+          },
+          "requests_per_s": 4208,
+          "cpu_us": 232.4,
+          "loaded_p99_ms": 7.32,
+          "pss_mib": 162.8
+        },
+        "blog": {
+          "p50_ms": 0.323,
+          "p95_ms": 0.596,
+          "p99_ms": 0.731,
+          "operations_ms": {
+            "article": 0.307,
+            "index": 0.23,
+            "rss": 0.176,
+            "comment on article": 0.477,
+            "preview": 0.185,
+            "edit": 0.53
+          },
+          "requests_per_s": 6007,
+          "cpu_us": 163.1,
+          "loaded_p99_ms": 8.98,
+          "pss_mib": 156.8
+        },
+        "analytics": {
+          "p50_ms": 0.636,
+          "p95_ms": 0.813,
+          "p99_ms": 1.108,
+          "operations_ms": {
+            "events": 0.658,
+            "dashboard": 0.333,
+            "export": 0.318
+          },
+          "requests_per_s": 2348,
+          "cpu_us": 391.3,
+          "loaded_p99_ms": 11.15,
+          "pss_mib": 160.7
+        }
+      },
+      "dd": {
+        "shop": {
+          "p50_ms": 0.189,
+          "p95_ms": 0.617,
+          "p99_ms": 1.105,
+          "operations_ms": {
+            "home": 0.185,
+            "product": 0.157,
+            "search": 0.203,
+            "view cart": 0.118,
+            "add to cart": 0.461,
+            "checkout": 0.98
+          },
+          "requests_per_s": 19760,
+          "cpu_us": 165.5,
+          "loaded_p99_ms": 3.82,
+          "pss_mib": 120.1
+        },
+        "social": {
+          "p50_ms": 0.317,
+          "p95_ms": 1.108,
+          "p99_ms": 2.217,
+          "operations_ms": {
+            "feed": 0.257,
+            "profile": 0.204,
+            "read post": 0.179,
+            "like": 0.398,
+            "comment": 0.362,
+            "publish": 1.781
+          },
+          "requests_per_s": 12261,
+          "cpu_us": 264.3,
+          "loaded_p99_ms": 8.54,
+          "pss_mib": 117.4
+        },
+        "chat": {
+          "p50_ms": 0.443,
+          "p95_ms": 0.825,
+          "p99_ms": 1.179,
+          "operations_ms": {
+            "channel": 0.384,
+            "channels": 0.202,
+            "send": 0.546,
+            "react": 0.686,
+            "mark seen": 0.477,
+            "search messages": 0.328
+          },
+          "requests_per_s": 10067,
+          "cpu_us": 327.9,
+          "loaded_p99_ms": 3.85,
+          "pss_mib": 100.7
+        },
+        "blog": {
+          "p50_ms": 0.402,
+          "p95_ms": 0.796,
+          "p99_ms": 1.173,
+          "operations_ms": {
+            "article": 0.435,
+            "index": 0.105,
+            "rss": 0.115,
+            "comment on article": 0.381,
+            "preview": 0.105,
+            "edit": 0.936
+          },
+          "requests_per_s": 16727,
+          "cpu_us": 192.7,
+          "loaded_p99_ms": 2.72,
+          "pss_mib": 86.3
         },
         "analytics": {
           "p50_ms": 0.646,
-          "p95_ms": 0.886,
-          "p99_ms": 1.252,
+          "p95_ms": 1.008,
+          "p99_ms": 1.248,
           "operations_ms": {
-            "events": 0.71,
-            "dashboard": 0.379,
-            "export": 0.355
+            "events": 0.656,
+            "dashboard": 0.312,
+            "export": 0.326
           },
-          "requests_per_s": 2026,
-          "cpu_us": 437.7,
-          "loaded_p99_ms": 12.42,
-          "pss_mib": 163.3
-        }
-      }
-    },
-    {
-      "workerd": {
-        "shop": {
-          "p50_ms": 0.32,
-          "p95_ms": 0.67,
-          "p99_ms": 0.833,
-          "operations_ms": {
-            "home": 0.273,
-            "product": 0.263,
-            "search": 0.295,
-            "view cart": 0.167,
-            "add to cart": 0.52,
-            "checkout": 0.64
-          },
-          "requests_per_s": 4631,
-          "cpu_us": 202.3,
-          "loaded_p99_ms": 16.9,
-          "pss_mib": 159.2
-        },
-        "social": {
-          "p50_ms": 0.346,
-          "p95_ms": 0.729,
-          "p99_ms": 0.915,
-          "operations_ms": {
-            "feed": 0.307,
-            "profile": 0.283,
-            "read post": 0.197,
-            "like": 0.516,
-            "comment": 0.524,
-            "publish": 0.504
-          },
-          "requests_per_s": 4411,
-          "cpu_us": 213.6,
-          "loaded_p99_ms": 8.71,
-          "pss_mib": 161.7
-        },
-        "chat": {
-          "p50_ms": 0.423,
-          "p95_ms": 0.801,
-          "p99_ms": 0.965,
-          "operations_ms": {
-            "channel": 0.369,
-            "channels": 0.212,
-            "send": 0.526,
-            "react": 0.516,
-            "mark seen": 0.474,
-            "search messages": 0.36
-          },
-          "requests_per_s": 3566,
-          "cpu_us": 260.7,
-          "loaded_p99_ms": 8.99,
-          "pss_mib": 160.4
-        },
-        "blog": {
-          "p50_ms": 0.345,
-          "p95_ms": 0.667,
-          "p99_ms": 0.855,
-          "operations_ms": {
-            "article": 0.326,
-            "index": 0.241,
-            "rss": 0.251,
-            "comment on article": 0.541,
-            "preview": 0.208,
-            "edit": 0.613
-          },
-          "requests_per_s": 5446,
-          "cpu_us": 178.3,
-          "loaded_p99_ms": 8.47,
-          "pss_mib": 158.2
-        },
-        "analytics": {
-          "p50_ms": 0.652,
-          "p95_ms": 0.842,
-          "p99_ms": 1.199,
-          "operations_ms": {
-            "events": 0.682,
-            "dashboard": 0.37,
-            "export": 0.351
-          },
-          "requests_per_s": 2094,
-          "cpu_us": 424.6,
-          "loaded_p99_ms": 10.96,
-          "pss_mib": 162.4
-        }
-      },
-      "dd": {
-        "shop": {
-          "p50_ms": 0.214,
-          "p95_ms": 0.757,
-          "p99_ms": 1.407,
-          "operations_ms": {
-            "home": 0.198,
-            "product": 0.163,
-            "search": 0.235,
-            "view cart": 0.117,
-            "add to cart": 0.414,
-            "checkout": 0.936
-          },
-          "requests_per_s": 15095,
-          "cpu_us": 209.4,
-          "loaded_p99_ms": 5.49,
-          "pss_mib": 224.6
-        },
-        "social": {
-          "p50_ms": 0.337,
-          "p95_ms": 1.903,
-          "p99_ms": 2.477,
-          "operations_ms": {
-            "feed": 0.288,
-            "profile": 0.254,
-            "read post": 0.197,
-            "like": 0.492,
-            "comment": 0.456,
-            "publish": 1.909
-          },
-          "requests_per_s": 10630,
-          "cpu_us": 302.4,
-          "loaded_p99_ms": 9.71,
-          "pss_mib": 195.2
-        },
-        "chat": {
-          "p50_ms": 0.512,
-          "p95_ms": 1.024,
-          "p99_ms": 1.659,
-          "operations_ms": {
-            "channel": 0.44,
-            "channels": 0.221,
-            "send": 0.753,
-            "react": 0.601,
-            "mark seen": 0.547,
-            "search messages": 0.351
-          },
-          "requests_per_s": 8917,
-          "cpu_us": 373.9,
-          "loaded_p99_ms": 5.14,
-          "pss_mib": 210.4
-        },
-        "blog": {
-          "p50_ms": 0.424,
-          "p95_ms": 1.015,
-          "p99_ms": 1.903,
-          "operations_ms": {
-            "article": 0.485,
-            "index": 0.108,
-            "rss": 0.119,
-            "comment on article": 0.398,
-            "preview": 0.114,
-            "edit": 1.072
-          },
-          "requests_per_s": 15588,
-          "cpu_us": 221.9,
-          "loaded_p99_ms": 3.61,
-          "pss_mib": 200.4
-        },
-        "analytics": {
-          "p50_ms": 0.755,
-          "p95_ms": 1.219,
-          "p99_ms": 1.918,
-          "operations_ms": {
-            "events": 0.872,
-            "dashboard": 0.378,
-            "export": 0.355
-          },
-          "requests_per_s": 4382,
-          "cpu_us": 717.0,
-          "loaded_p99_ms": 10.43,
-          "pss_mib": 392.7
+          "requests_per_s": 5525,
+          "cpu_us": 581.8,
+          "loaded_p99_ms": 7.55,
+          "pss_mib": 217.4
         }
       }
     },
     {
       "dd": {
         "shop": {
-          "p50_ms": 0.216,
-          "p95_ms": 0.833,
-          "p99_ms": 1.44,
+          "p50_ms": 0.209,
+          "p95_ms": 0.673,
+          "p99_ms": 1.245,
           "operations_ms": {
-            "home": 0.183,
-            "product": 0.17,
-            "search": 0.234,
-            "view cart": 0.114,
-            "add to cart": 0.507,
-            "checkout": 0.989
+            "home": 0.193,
+            "product": 0.177,
+            "search": 0.256,
+            "view cart": 0.116,
+            "add to cart": 0.383,
+            "checkout": 0.796
           },
-          "requests_per_s": 15663,
-          "cpu_us": 200.1,
-          "loaded_p99_ms": 6.07,
-          "pss_mib": 222.9
+          "requests_per_s": 18685,
+          "cpu_us": 169.0,
+          "loaded_p99_ms": 3.94,
+          "pss_mib": 118.1
         },
         "social": {
-          "p50_ms": 0.339,
-          "p95_ms": 1.779,
-          "p99_ms": 2.433,
+          "p50_ms": 0.318,
+          "p95_ms": 0.992,
+          "p99_ms": 2.281,
           "operations_ms": {
-            "feed": 0.282,
-            "profile": 0.234,
-            "read post": 0.194,
-            "like": 0.489,
-            "comment": 0.452,
-            "publish": 1.995
+            "feed": 0.28,
+            "profile": 0.218,
+            "read post": 0.165,
+            "like": 0.386,
+            "comment": 0.365,
+            "publish": 1.825
           },
-          "requests_per_s": 10692,
-          "cpu_us": 300.6,
-          "loaded_p99_ms": 8.8,
-          "pss_mib": 210.0
+          "requests_per_s": 12544,
+          "cpu_us": 262.7,
+          "loaded_p99_ms": 7.36,
+          "pss_mib": 120.7
         },
         "chat": {
-          "p50_ms": 0.517,
-          "p95_ms": 1.005,
-          "p99_ms": 1.653,
+          "p50_ms": 0.464,
+          "p95_ms": 0.838,
+          "p99_ms": 1.103,
           "operations_ms": {
-            "channel": 0.427,
-            "channels": 0.227,
-            "send": 0.787,
-            "react": 0.733,
-            "mark seen": 0.751,
+            "channel": 0.434,
+            "channels": 0.2,
+            "send": 0.629,
+            "react": 0.608,
+            "mark seen": 0.507,
             "search messages": 0.348
           },
-          "requests_per_s": 9494,
-          "cpu_us": 353.8,
-          "loaded_p99_ms": 4.9,
-          "pss_mib": 179.1
+          "requests_per_s": 9854,
+          "cpu_us": 331.8,
+          "loaded_p99_ms": 4.03,
+          "pss_mib": 100.1
         },
         "blog": {
-          "p50_ms": 0.439,
-          "p95_ms": 0.977,
-          "p99_ms": 1.576,
+          "p50_ms": 0.459,
+          "p95_ms": 0.804,
+          "p99_ms": 1.188,
           "operations_ms": {
-            "article": 0.477,
-            "index": 0.112,
-            "rss": 0.121,
-            "comment on article": 0.453,
-            "preview": 0.115,
-            "edit": 0.962
+            "article": 0.492,
+            "index": 0.106,
+            "rss": 0.123,
+            "comment on article": 0.42,
+            "preview": 0.105,
+            "edit": 0.866
           },
-          "requests_per_s": 16585,
-          "cpu_us": 208.9,
-          "loaded_p99_ms": 3.11,
-          "pss_mib": 200.3
+          "requests_per_s": 15972,
+          "cpu_us": 201.8,
+          "loaded_p99_ms": 2.87,
+          "pss_mib": 83.9
         },
         "analytics": {
-          "p50_ms": 0.823,
-          "p95_ms": 1.294,
-          "p99_ms": 2.171,
+          "p50_ms": 0.707,
+          "p95_ms": 1.09,
+          "p99_ms": 1.348,
           "operations_ms": {
-            "events": 0.811,
-            "dashboard": 0.381,
-            "export": 0.366
+            "events": 0.823,
+            "dashboard": 0.36,
+            "export": 0.339
           },
-          "requests_per_s": 4459,
-          "cpu_us": 715.0,
-          "loaded_p99_ms": 11.82,
-          "pss_mib": 393.8
+          "requests_per_s": 5019,
+          "cpu_us": 636.9,
+          "loaded_p99_ms": 8.04,
+          "pss_mib": 216.8
         }
       },
       "workerd": {
         "shop": {
-          "p50_ms": 0.322,
-          "p95_ms": 0.724,
-          "p99_ms": 0.873,
+          "p50_ms": 0.302,
+          "p95_ms": 0.625,
+          "p99_ms": 0.727,
           "operations_ms": {
-            "home": 0.26,
-            "product": 0.261,
-            "search": 0.285,
-            "view cart": 0.167,
-            "add to cart": 0.492,
-            "checkout": 0.586
+            "home": 0.254,
+            "product": 0.274,
+            "search": 0.292,
+            "view cart": 0.176,
+            "add to cart": 0.444,
+            "checkout": 0.501
           },
-          "requests_per_s": 4754,
-          "cpu_us": 200.0,
-          "loaded_p99_ms": 10.32,
-          "pss_mib": 159.8
+          "requests_per_s": 5505,
+          "cpu_us": 174.8,
+          "loaded_p99_ms": 7.41,
+          "pss_mib": 161.0
         },
         "social": {
-          "p50_ms": 0.351,
-          "p95_ms": 0.674,
-          "p99_ms": 0.8,
+          "p50_ms": 0.302,
+          "p95_ms": 0.6,
+          "p99_ms": 0.7,
           "operations_ms": {
-            "feed": 0.314,
-            "profile": 0.296,
-            "read post": 0.183,
-            "like": 0.461,
-            "comment": 0.473,
-            "publish": 0.501
+            "feed": 0.296,
+            "profile": 0.284,
+            "read post": 0.205,
+            "like": 0.471,
+            "comment": 0.46,
+            "publish": 0.435
           },
-          "requests_per_s": 4750,
-          "cpu_us": 206.8,
-          "loaded_p99_ms": 9.6,
-          "pss_mib": 160.2
+          "requests_per_s": 4991,
+          "cpu_us": 190.7,
+          "loaded_p99_ms": 8.76,
+          "pss_mib": 161.0
         },
         "chat": {
-          "p50_ms": 0.417,
-          "p95_ms": 0.8,
-          "p99_ms": 0.922,
+          "p50_ms": 0.403,
+          "p95_ms": 0.709,
+          "p99_ms": 0.927,
           "operations_ms": {
-            "channel": 0.372,
-            "channels": 0.222,
-            "send": 0.539,
-            "react": 0.518,
-            "mark seen": 0.491,
-            "search messages": 0.372
+            "channel": 0.346,
+            "channels": 0.188,
+            "send": 0.495,
+            "react": 0.471,
+            "mark seen": 0.392,
+            "search messages": 0.338
           },
-          "requests_per_s": 3630,
-          "cpu_us": 257.3,
-          "loaded_p99_ms": 8.67,
-          "pss_mib": 161.8
+          "requests_per_s": 3767,
+          "cpu_us": 253.8,
+          "loaded_p99_ms": 7.94,
+          "pss_mib": 159.9
         },
         "blog": {
-          "p50_ms": 0.331,
-          "p95_ms": 0.648,
-          "p99_ms": 0.764,
+          "p50_ms": 0.334,
+          "p95_ms": 0.647,
+          "p99_ms": 0.799,
           "operations_ms": {
-            "article": 0.311,
-            "index": 0.217,
-            "rss": 0.2,
-            "comment on article": 0.459,
-            "preview": 0.184,
-            "edit": 0.547
+            "article": 0.327,
+            "index": 0.244,
+            "rss": 0.219,
+            "comment on article": 0.522,
+            "preview": 0.195,
+            "edit": 0.611
           },
-          "requests_per_s": 5545,
-          "cpu_us": 179.4,
-          "loaded_p99_ms": 8.51,
-          "pss_mib": 158.9
+          "requests_per_s": 5640,
+          "cpu_us": 174.9,
+          "loaded_p99_ms": 8.48,
+          "pss_mib": 158.1
         },
         "analytics": {
-          "p50_ms": 0.679,
-          "p95_ms": 0.905,
-          "p99_ms": 1.26,
+          "p50_ms": 0.654,
+          "p95_ms": 0.878,
+          "p99_ms": 1.148,
           "operations_ms": {
-            "events": 0.688,
-            "dashboard": 0.374,
-            "export": 0.363
+            "events": 0.685,
+            "dashboard": 0.375,
+            "export": 0.356
           },
-          "requests_per_s": 2114,
-          "cpu_us": 431.6,
-          "loaded_p99_ms": 12.62,
-          "pss_mib": 161.4
+          "requests_per_s": 2147,
+          "cpu_us": 432.2,
+          "loaded_p99_ms": 12.18,
+          "pss_mib": 160.9
         }
       }
     }

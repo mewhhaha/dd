@@ -31,16 +31,15 @@ fn dd_exports(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule&, ty_f
     // normal 8 MiB job threshold still applies within a large fetch. At this
     // boundary the previous request's temporary buffers are no longer live.
     var alloc: u8[>..] = [];
-    w_global_get(alloc, rt.g_heap_ptr); w_global_get(alloc, rt.g_gc_end); w_i32_sub(alloc);
-    w_global_get(alloc, rt.g_gc_reused); w_i32_add(alloc);
-    // A large worker's live data costs time in every collection.
-    w_local_tee(alloc, 1); w_i32_const(alloc, 6 << 20); w_i32_ge_u(alloc);
-    // Every collection visits all live data, so wait for four times as much
-    // new data, up to 16 MiB.
+    w_gc_charge(alloc, rt);
+    // With 2 MiB the heap of a small worker stays in the processor's cache.
+    w_local_tee(alloc, 1); w_i32_const(alloc, 2 << 20); w_i32_ge_u(alloc);
+    // Every collection visits all live data, so wait for eight times as
+    // much new data, up to 8 MiB.
     w_local_get(alloc, 1);
-    w_global_get(alloc, rt.g_gc_end); w_i32_const(alloc, rt.heap_start); w_i32_sub(alloc); w_i32_const(alloc, 2); w_i32_shl(alloc);
+    w_global_get(alloc, rt.g_gc_live); w_i32_const(alloc, 3); w_i32_shl(alloc);
     w_i32_ge_u(alloc);
-    w_local_get(alloc, 1); w_i32_const(alloc, 16 << 20); w_i32_ge_u(alloc); w_i32_or(alloc);
+    w_local_get(alloc, 1); w_i32_const(alloc, 8 << 20); w_i32_ge_u(alloc); w_i32_or(alloc);
     w_i32_and(alloc);
     w_if(alloc, WT_VOID); w_call(alloc, rt.fn_gc_collect); drain_jobs(alloc, rt); w_end(alloc);
     w_local_get(alloc, 0); w_call(alloc, rt.fn_alloc);
