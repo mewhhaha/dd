@@ -24,7 +24,8 @@ export default {
       const n = Number(url.searchParams.get("n") || "12");
       for (let b = 0; b < n; b++) {
         await mem.atomic(tx => {
-          for (let i = 0; i < 8; i++) tx.put(`p/${String(b).padStart(2, "0")}/${i}`, "x".repeat(256));
+          // Sized so that the leaf holding "s" keeps room for the resizes in 1b.
+          for (let i = 0; i < 8; i++) tx.put(`p/${String(b).padStart(2, "0")}/${i}`, "x".repeat(258));
           if (b === 0) {
             tx.put("z", 0);
             tx.put("s", "init");

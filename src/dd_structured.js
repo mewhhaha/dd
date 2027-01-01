@@ -1,6 +1,10 @@
 // Keep the persisted v1 graph format. Byte conversions are
 // supplied by the embedding runtime.
-globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
+// isTree tells whether JSON represents a value exactly. Such values are stored
+// as plain JSON, which decoders of every version accept.
+globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException, isTree = () => false) {
+  const { parse, stringify } = JSON;
+  const arrayPrototype = Array.prototype;
   // Only restore built-in views available in this runtime. Persist names so
   // workers with different sets of supported constructors can share records.
   const viewNames = ["Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
@@ -13,6 +17,12 @@ globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
   }
 
   function encodeStructured(root) {
+    // JSON calls toJSON, a structured clone does not. $dd marks a graph.
+    if (isTree(root) && arrayPrototype.toJSON === undefined && root?.$dd === undefined) return stringify(root);
+    return encodeGraph(root);
+  }
+
+  function encodeGraph(root) {
     const objs = [];
     const seen = new Map();
     function walk(v) {
@@ -81,12 +91,12 @@ globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
       return { $t: "ref", id };
     }
     const val = walk(root);
-    return JSON.stringify({ $dd: 1, o: objs, r: val });
+    return stringify({ $dd: 1, o: objs, r: val });
   }
 
   function decodeStructured(text) {
     if (text === null || text === undefined) return null;
-    const parsed = JSON.parse(text);
+    const parsed = parse(text);
     if (!parsed || typeof parsed !== "object" || parsed.$dd !== 1) return parsed;
     const rawObjs = parsed.o || [];
     const made = new Array(rawObjs.length);
@@ -153,5 +163,5 @@ globalThis.__dd_codec = function (bytesToBase64, base64ToBytes, DOMException) {
     return rev(parsed.r);
   }
 
-  return { encodeStructured, decodeStructured };
+  return { encodeStructured, encodeGraph, decodeStructured };
 };

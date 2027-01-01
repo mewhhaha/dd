@@ -140,8 +140,10 @@ jobs:
         run: python3 tests/guest.py
       - name: Check pausing idle workers to disk
         run: python3 tests/pause.py
-      - name: Check gathered reads, absent keys and prepared shards
+      - name: Check gathered reads, writes by other processes and prepared shards
         run: python3 tests/reads.py
+      - name: Check stored structured values and base64
+        run: python3 tests/values.py
       - name: Check Memory transactions that a request starts together
         run: python3 tests/commits.py
       - name: Compare reused runtime code with newly compiled code

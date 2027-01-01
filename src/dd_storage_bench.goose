@@ -68,25 +68,25 @@ fn check_batch(db: i64, shard: i64, floor: i64) -> bool {
 fn check_memory_revision() -> bool {
     var reply: u8[>..] = [];
     var version: i64 = -1;
-    let seed = "[{\"op\":\"put\",\"k\":\"a\"},{\"op\":\"put\",\"k\":\"b\"},{\"op\":\"put\",\"k\":\"c\"},{\"op\":\"put\",\"k\":\"d\"},{\"op\":\"put\",\"k\":\"z\",\"v\":\"old\"}]";
-    if state_mem_commit(store, "worker", "M", "id", seed, false, "", "", "[]", reply, -1) != 1 { return false; }
+    let seed = "[{\"op\":\"put\",\"k\":\"a\"},{\"op\":\"put\",\"k\":\"b\"},{\"op\":\"put\",\"k\":\"c\"},{\"op\":\"put\",\"k\":\"d\"},{\"op\":\"put\",\"k\":\"z\"}]";
+    if state_mem_commit(store, "worker", "M", "id", seed, "0\x1e0\x1e0\x1e0\x1eold", false, "", "", "[]", reply, -1) != 1 { return false; }
     if !memory_step(store, "worker", "M", "id", "r", version, reply) || version < 0 { return false; }
     let writes = store.committed_commands;
     let shard = state_shard_index("worker", "M", "id");
     let floor = store.shard_versions[shard];
     for _ in 100 {
-        if state_mem_commit(store, "worker", "M", "id", "[]", false, "", "", "[]", reply, version) != 1 { return false; }
+        if state_mem_commit(store, "worker", "M", "id", "[]", "", false, "", "", "[]", reply, version) != 1 { return false; }
         var observed = version;
         if !memory_step(store, "worker", "M", "id", "v", observed, reply) || observed != -1 { return false; }
     }
     if store.committed_commands != writes || store.shard_versions[shard] != floor
         || memory_version(store.shard_dbs[shard], "worker", "M", "id") != version { return false; }
-    let change = "[{\"op\":\"put\",\"k\":\"z\",\"v\":\"new\"}]";
-    if state_mem_commit(store, "worker", "M", "id", change, false, "", "", "[]", reply, -1) != 1 { return false; }
+    let change = "[{\"op\":\"put\",\"k\":\"z\"}]";
+    if state_mem_commit(store, "worker", "M", "id", change, "new", false, "", "", "[]", reply, -1) != 1 { return false; }
     reply.clear();
     if memory_step(store, "worker", "M", "id", "gz", version, reply) { return false; }
     if memory_step(store, "worker", "M", "id", "lz", version, reply) { return false; }
-    if state_mem_commit(store, "worker", "M", "id", "[]", false, "", "", "[]", reply, version) != -1 { return false; }
+    if state_mem_commit(store, "worker", "M", "id", "[]", "", false, "", "", "[]", reply, version) != -1 { return false; }
     if memory_step(store, "worker", "M", "id", "v", version, reply) || version != -1 { return false; }
     return store.committed_commands == writes + 1 && reply.len == 0;
 }
@@ -100,7 +100,7 @@ fn check_memory_group() -> bool {
     let floor = store.shard_versions[shard];
     if dd_db_exec(db, "CREATE TEMP TRIGGER reject_item BEFORE INSERT ON memory_meta WHEN NEW.entity_key = '118' BEGIN SELECT RAISE(ABORT, 'reject'); END", "") < 0 { return false; }
     var job = SqlJob { db: db, token: shard, write: true, floor: floor, group_count: 4, batch: [], .. };
-    let command = "c{\"ops\":[{\"op\":\"put\",\"k\":\"n\",\"v\":\"1\"}],\"idem_key\":\"id\",\"idem_result\":\"ok\"}";
+    let command = "c{\"ops\":[{\"op\":\"put\",\"k\":\"n\"}],\"idem_key\":\"id\",\"idem_result\":\"ok\"}\x1e1";
     for entity in ["57", "86", "118", "122"] {
         var args: u8[>..] = [];
         args.append("ROOMS");
@@ -132,7 +132,7 @@ fn check_memory_chain() -> bool {
     let db = ensure_state_shard(store, shard);
     if db < 0 { return false; }
     let floor = memory_version(db,"parallel","ROOMS","122");
-    let command = "c{\"ops\":[{\"op\":\"put\",\"k\":\"n\",\"v\":\"1\"}],\"actions\":[],\"outbox\":[],\"idem_key\":\"\",\"idem_result\":\"\"}";
+    let command = "c{\"ops\":[{\"op\":\"put\",\"k\":\"n\"}],\"actions\":[],\"outbox\":[],\"idem_key\":\"\",\"idem_result\":\"\"}\x1e1";
     for pass in 2 {
         var job = SqlJob { db: db, token: shard, write: true, group_count: 128, floor: floor + 128*pass, batch: [], .. };
         for i in job.group_count {

@@ -170,6 +170,8 @@ def process_storage(src):
     code = cut(path.read_text(), "        if job.token >= STATE_SHARDS {", "        var rows: u8[>..] = [];", "")
     # The event loop never opens a shard here, so it cannot read one itself.
     code = replace(code, "const LOCAL_STORAGE: bool = true;", "const LOCAL_STORAGE: bool = false;")
+    code = replace(code, 'extern fn sql_epoch(db: i64, idle: i64) -> i64 = "sql_epoch";',
+                   "fn sql_epoch(db: i64, idle: i64) -> i64 { return -1; }")
     path.write_text(replace(code, "return if enqueue_sql(SqlJob", "return if qput(SqlJob"))
 
 

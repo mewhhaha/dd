@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "bytes.h"
 #include <sqlite3.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -22,12 +23,18 @@ typedef struct {
     sqlite3_stmt *version;
     atomic_int pending_writes;
     atomic_int memory_users;
+    const volatile uint32_t *log; // the header of SQLite's index of the log
+    uint32_t seen[12];
+    sqlite3_stmt *foreign;
+    int64_t commits;
+    int64_t epoch;
 } Database;
 
 void dd_db_close(int64_t id) {
     Database *db = (Database *)(intptr_t)id;
     for (int i = 0; i < CACHE; ++i) sqlite3_finalize(db->stmt[i]);
     sqlite3_finalize(db->version);
+    sqlite3_finalize(db->foreign);
     sqlite3_close(db->observer);
     sqlite3_close(db->conn);
     free(db);
@@ -118,6 +125,44 @@ int64_t sql_version(int64_t id) {
     if (sqlite3_reset(stmt) != SQLITE_OK) version = -1;
     sqlite3_mutex_leave(lock);
     return version;
+}
+
+// A number that stays the same while no other connection has committed to
+// this shard. Commits of this connection do not change it. Every commit
+// writes a new header (12 words, first of two copies) into the shared index
+// of the write-ahead log, a documented format, so looking at that memory
+// says without a system call that nothing happened. Only the event loop
+// calls this. It may use the connection itself only while the shard is idle,
+// and gets -1 when it has to ask SQLite but cannot. Numbers are never
+// reused, not even by another connection.
+int64_t sql_epoch(int64_t id, int64_t idle) {
+    static int64_t last;
+    Database *db = (Database *)(intptr_t)id;
+    uint32_t now[12];
+    if (db->log) {
+        for (int i = 0; i < 12; ++i) now[i] = db->log[i];
+        atomic_thread_fence(memory_order_acquire);
+        if (!memcmp(now, db->seen, sizeof now)) return db->epoch;
+    }
+    if (!idle) return -1;
+    if (!db->foreign && sqlite3_prepare_v3(db->conn, "PRAGMA data_version", -1,
+            SQLITE_PREPARE_PERSISTENT, &db->foreign, NULL) != SQLITE_OK) return -1;
+    // The header was read before this question. A commit in between leaves
+    // an old header behind, and so only makes the next call ask again.
+    int64_t commits = sqlite3_step(db->foreign) == SQLITE_ROW ? sqlite3_column_int64(db->foreign, 0) : -1;
+    if (sqlite3_reset(db->foreign) != SQLITE_OK || commits < 0) return -1;
+    if (!db->epoch || commits != db->commits) db->epoch = ++last;
+    db->commits = commits;
+    if (db->log) {
+        memcpy(db->seen, now, sizeof now);
+        return db->epoch;
+    }
+    sqlite3_file *file = NULL;
+    void volatile *map = NULL;
+    if (sqlite3_file_control(db->conn, "main", SQLITE_FCNTL_FILE_POINTER, &file) == SQLITE_OK &&
+        file && file->pMethods && file->pMethods->iVersion >= 2 && file->pMethods->xShmMap &&
+        file->pMethods->xShmMap(file, 0, 32768, 0, &map) == SQLITE_OK) db->log = map;
+    return db->epoch;
 }
 
 static int64_t result(int rc) {

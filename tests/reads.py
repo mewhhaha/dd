@@ -1,9 +1,10 @@
-"""Check gathered KV reads, absent keys and prepared shard files."""
+"""Check gathered KV reads and their copies, absent keys and prepared shard files."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import json
 import os
 from pathlib import Path
+import random
 import socket
 import sqlite3
 import subprocess
@@ -59,6 +60,12 @@ export default {
       return new Response(id);
     }
     if (url.pathname === "/read") return new Response(await KV.get("shared"));
+    if (url.pathname === "/many") return Response.json(await all(KV, Array.from({ length: 16 }, (_, i) => "many/" + i)));
+    if (url.pathname === "/set") {
+      const [key, value] = id.split("=");
+      await (value ? KV.put(key, value) : KV.delete(key));
+      return new Response("ok");
+    }
     if (url.pathname === "/pairs") {
       // Every request writes its own keys while others read theirs.
       const keys = Array.from({ length: 12 }, (_, i) => `pair/${id}/${i}`);
@@ -130,6 +137,45 @@ def shards(work):
     return {name for name in names if name.endswith(".db")}
 
 
+def foreign(work, public, private):
+    """Repeated reads see every write, also one by another process."""
+    rng = random.Random(3)
+    want = [None] * 16
+    state, = work.glob("**/state")
+    hits = lambda: int(request(private, "/metrics", {"Authorization": f"Bearer {TOKEN}"}).split("\ndd_kv_cache_hits ")[1].split()[0])
+    before = hits()
+    files = {}
+    for i in range(16):
+        request(public, f"/set?id=many/{i}%3Dseed{i}")
+        want[i] = f"seed{i}"
+    for file in state.glob("shard-*.db"):
+        with closing(sqlite3.connect(file)) as db:
+            for key, in db.execute("SELECT key FROM worker_kv WHERE key LIKE 'many/%'"):
+                files[key] = file
+    for round in range(300):
+        i, kind = rng.randrange(16), rng.randrange(6)
+        if kind == 0:
+            want[i] = f"own{round}"
+            request(public, f"/set?id=many/{i}%3D{want[i]}")
+        elif kind == 1:
+            want[i] = None
+            request(public, f"/set?id=many/{i}%3D")
+        elif kind == 2:
+            want[i] = f"other{round}"
+            with closing(sqlite3.connect(files[f"many/{i}"], timeout=10)) as db, db:
+                db.execute("UPDATE worker_kv SET value = ?, encoding = 'text', deleted = 0 WHERE key = ?", (want[i].encode(), f"many/{i}"))
+        elif kind == 3:
+            # Commits to Memory in the same files keep the copies.
+            for name in range(8):
+                request(public, f"/count?id=many{name}")
+        elif kind == 4:
+            with closing(sqlite3.connect(files[f"many/{i}"], timeout=10)) as db:
+                db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for _ in range(2):
+            assert json.loads(request(public, "/many")) == want, (round, kind, i)
+    assert hits() - before > 4000, hits() - before
+
+
 def main():
     with TemporaryDirectory() as temp:
         work = Path(temp)
@@ -160,6 +206,7 @@ def main():
                 assert set(pool.map(lambda i: request(public, f"/pairs?id={i}"), range(96))) == {"ok"}
                 counts = list(pool.map(lambda i: request(public, f"/count?id={i % 8}"), range(80)))
             assert sorted(map(int, counts)) == sorted(list(range(1, 11)) * 8), counts
+            foreign(work, public, private)
             metrics = request(private, "/metrics", {"Authorization": f"Bearer {TOKEN}"})
             assert int(metrics.split("\ndd_storage_inline_reads ")[1].split()[0]) > 0
         finally:
@@ -172,7 +219,7 @@ def main():
         assert request(public, "/read") == "199"
         stop(process)
         assert used <= shards(work)
-    print("PASS gathered reads, absent keys and prepared shards")
+    print("PASS gathered reads, writes by other processes, absent keys and prepared shards")
 
 
 if __name__ == "__main__":

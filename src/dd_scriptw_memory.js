@@ -1,7 +1,7 @@
 // Memory callbacks stay synchronous. A partial snapshot can suspend for
 // additional point and prefix reads before committing staged changes.
 (function () {
-  const { encodeStructured: encode, decodeStructured: decode, encodeBytes, decodeBytes } = globalThis.__dd_values;
+  const { encodeStructured: encode, encodeGraph, decodeStructured: decode, encodeBytes, decodeBytes } = globalThis.__dd_values;
   delete globalThis.__dd_values;
   const onSettle = globalThis.__dd_onSettle;
   delete globalThis.__dd_onSettle;
@@ -49,6 +49,19 @@
     held = commit;
     Promise.resolve().then(settle);
   });
+  // Encoded values are JSON text, which never contains this character. They
+  // travel as they are, and JSON around them only names their keys.
+  const END = "\x1e";
+  function unpack(reply) {
+    const end = reply.lastIndexOf(END);
+    const found = JSON.parse(end < 0 ? reply : reply.slice(end + 1));
+    if (found.replay !== undefined) return found;
+    const { keys } = found;
+    found.texts = keys.length === 0 ? [] : keys.length === 1 ? [reply.slice(0, end)] : reply.slice(0, end).split(END);
+    if (found.texts.length !== keys.length) throw new Error("Memory operation failed");
+    return found;
+  }
+
   function conflict() {
     const error = new Error("Memory changed before commit");
     error.name = "MemoryConflictError";
@@ -91,11 +104,11 @@
           // for its key in the same round trip that opens the snapshot.
           const open = query => {
             if (held) commitHeld("d");
-            snapshot = JSON.parse(binding.call(entity, query));
+            snapshot = unpack(binding.call(entity, query));
             if (snapshot.replay !== undefined) return;
             release = write || snapshot.partial;
-            const items = snapshot.items;
-            for (let i = 0; i < items.length; i++) values.set(items[i].k, items[i].v);
+            const { keys, texts } = snapshot;
+            for (let i = 0; i < keys.length; i++) values.set(keys[i], texts[i]);
           };
           // An idempotency hit must skip the callback entirely.
           if (idem) {
@@ -118,8 +131,8 @@
             } else if (!snapshot) {
               open("u" + k);
             } else if (snapshot.partial && !values.has(k) && !staged.has(k)) {
-              const rows = JSON.parse(binding.call(entity, "g" + k)).items;
-              if (rows.length) values.set(k, rows[0].v);
+              const { texts } = unpack(binding.call(entity, "g" + k));
+              if (texts.length) values.set(k, texts[0]);
             }
             return k;
           };
@@ -134,10 +147,9 @@
               const prefix = options && options.prefix ? String(options.prefix) : "";
               const limit = options && options.limit != null ? Number(options.limit) : Infinity;
               if (snapshot.partial) {
-                const rows = JSON.parse(binding.call(entity, "l" + prefix)).items;
-                for (let i = 0; i < rows.length; i++) {
-                  const row = rows[i];
-                  if (!staged.has(row.k)) values.set(row.k, row.v);
+                const { keys, texts } = unpack(binding.call(entity, "l" + prefix));
+                for (let i = 0; i < keys.length; i++) {
+                  if (!staged.has(keys[i])) values.set(keys[i], texts[i]);
                 }
                 if (!prefix) snapshot.partial = false;
               }
@@ -159,7 +171,8 @@
             tx.emit = function (kind, payload) {
               check();
               if (typeof kind !== "string" || !kind.trim()) throw new TypeError("Expected a Memory effect kind");
-              outbox.push({ kind, payload: encode(payload) });
+              // Programs outside dd read these, so they keep one format.
+              outbox.push({ kind, payload: encodeGraph(payload) });
             };
             tx.accept = function () {
               check();
@@ -187,7 +200,7 @@
               const k = String(key);
               const v = encode(value);
               values.set(k, v);
-              staged.set(k, { op: "put", k, v, e: "v1" });
+              staged.set(k, { op: "put", k, e: "v1" });
             };
             tx.delete = function (key) {
               const k = ensure(key);
@@ -215,7 +228,8 @@
               }
               return result;
             }
-            const payload = JSON.stringify({ ops, actions, outbox, idem_key: idem, idem_result: idem ? encode(result) : "" });
+            let payload = JSON.stringify({ ops, actions, outbox, idem_key: idem, idem_result: idem ? encode(result) : "" });
+            for (let i = 0; i < ops.length; i++) if (ops[i].op === "put") payload += END + values.get(ops[i].k);
             release = false;
             if (!idem && !actions.length && !outbox.length) return hold({ binding, entity, payload, result });
             const committed = JSON.parse(binding.call(entity, "c" + payload));

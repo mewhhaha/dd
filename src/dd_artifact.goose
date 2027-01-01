@@ -161,6 +161,7 @@ fn scriptw_emit(source: const u8[:], bindings: const u8[:], modules: const u8[:]
     if memory {
         model.src.append(MEMORY_JS);
     }
+    model.src.append("{ const ready = globalThis.__dd_ready; delete globalThis.__dd_ready; ready(); }");
     model.src.push('\n');
     model.source_start = model.src.len;
     if !sw::compile_dd_worker_js(model, source, modules, bytes, err) { return false; }

@@ -238,7 +238,7 @@ def main():
     parser.add_argument("--workerd", help="native workerd executable")
     parser.add_argument("--dir", help="directory for the servers' data")
     parser.add_argument("--tenants", type=int, default=32)
-    parser.add_argument("--live", type=int, default=8, help="tenants workerd keeps loaded (dd keeps 8)")
+    parser.add_argument("--live", type=int, default=16, help="tenants workerd keeps loaded (dd keeps up to 16 under load)")
     parser.add_argument("--requests", type=int, default=20000, help="length of the recorded mixture")
     parser.add_argument("--sequential", type=int, default=2000)
     parser.add_argument("--connections", type=int, default=16)

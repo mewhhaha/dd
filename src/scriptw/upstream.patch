@@ -853,17 +853,19 @@
 +    cached: bool = false,
      declared: bool = false,
      cache: i64 = -1,
-@@ -1079,4 +1081,9 @@
+@@ -1079,4 +1081,11 @@
  
      // Tag.
 +    g_dd_context: i64 = -1,
++    g_dd_tree: i64 = -1,
++    fn_dd_tree: i64 = -1,
 +    tag_dd_bridge: i64 = -1,
 +    imp_dd_bridge_read: i64 = -1,
 +    fn_web: i64 = -1,
 +    fn_worker_fetch: i64 = -1,
      tag_js_exn: i64 = -1,
  
-@@ -1679,4 +1686,9 @@
+@@ -1679,4 +1688,9 @@
      print_lit_len: i64[>..] = [],
      data_end: i64 = MEM_DATA_START,
 +    // Program data goes above the runtime's, so that one worker's literals

@@ -57,31 +57,31 @@
     return asciiBytesToString(out);
   }
 
+  // The forgiving decoder of the Infra Standard: padding is optional.
   function base64ToBytes(str) {
-    const s = String(str);
-    if (s.length === 0) return new Uint8Array(0);
-    let clean = s;
-    if (clean.indexOf(" ") >= 0 || clean.indexOf("\n") >= 0 || clean.indexOf("\r") >= 0 || clean.indexOf("\t") >= 0 || clean.indexOf("\f") >= 0) {
-      clean = clean.replace(/[\t\n\f\r ]+/g, "");
+    let s = String(str);
+    if (/[\t\n\f\r ]/.test(s)) s = s.replace(/[\t\n\f\r ]+/g, "");
+    let len = s.length;
+    if (len % 4 === 0 && len > 0 && s.charCodeAt(len - 1) === 61) len -= s.charCodeAt(len - 2) === 61 ? 2 : 1;
+    const invalid = () => new DOMException("Invalid base64 string", "InvalidCharacterError");
+    if (len % 4 === 1) throw invalid();
+    const whole = len - len % 4;
+    const out = new Uint8Array((len * 3) >> 2);
+    let o = 0, i = 0;
+    for (; i < whole; i += 4) {
+      const a = s.charCodeAt(i), b = s.charCodeAt(i + 1), c = s.charCodeAt(i + 2), d = s.charCodeAt(i + 3);
+      const n = (B64_REV[a] << 18) | (B64_REV[b] << 12) | (B64_REV[c] << 6) | B64_REV[d];
+      if ((a | b | c | d) > 127 || n < 0) throw invalid();
+      out[o++] = n >> 16;
+      out[o++] = n >> 8;
+      out[o++] = n;
     }
-    if (clean.length === 0) return new Uint8Array(0);
-    let pad = 0;
-    if (clean.endsWith("==")) pad = 2;
-    else if (clean.endsWith("=")) pad = 1;
-    const len = clean.length;
-    const outLen = ((len >> 2) * 3) - pad;
-    const out = new Uint8Array(outLen < 0 ? 0 : outLen);
-    let o = 0;
-    for (let i = 0; i < len; i += 4) {
-      const c0 = B64_REV[clean.charCodeAt(i)] ?? -1;
-      const c1 = B64_REV[clean.charCodeAt(i + 1)] ?? -1;
-      const c2 = clean.charCodeAt(i + 2) === 61 ? 0 : (B64_REV[clean.charCodeAt(i + 2)] ?? -1);
-      const c3 = clean.charCodeAt(i + 3) === 61 ? 0 : (B64_REV[clean.charCodeAt(i + 3)] ?? -1);
-      if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) throw new DOMException("Invalid base64 string", "InvalidCharacterError");
-      const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
-      if (o < out.length) out[o++] = (n >> 16) & 0xff;
-      if (o < out.length) out[o++] = (n >> 8) & 0xff;
-      if (o < out.length) out[o++] = n & 0xff;
+    if (i < len) {
+      const a = s.charCodeAt(i), b = s.charCodeAt(i + 1), c = i + 2 < len ? s.charCodeAt(i + 2) : 65;
+      const n = (B64_REV[a] << 18) | (B64_REV[b] << 12) | (B64_REV[c] << 6);
+      if ((a | b | c) > 127 || n < 0) throw invalid();
+      out[o++] = n >> 16;
+      if (o < out.length) out[o++] = n >> 8;
     }
     return out;
   }
@@ -99,7 +99,8 @@
     }
     return bytesToBase64(bytes);
   };
-  const values = G.__dd_codec(bytesToBase64, base64ToBytes, DOMException);
+  const values = G.__dd_codec(bytesToBase64, base64ToBytes, DOMException, G.__dd_tree);
+  delete G.__dd_tree;
   G.__dd_values = { ...values, encodeBytes: bytesToBase64, decodeBytes: base64ToBytes };
   G.structuredClone = value => values.decodeStructured(values.encodeStructured(value));
   delete G.__dd_codec;
