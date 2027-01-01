@@ -144,7 +144,7 @@ Scriptw-generated Wasm includes the runtime and application. The compiler allows
 
 The [adapter](../src/scriptw/adapter.goose) drains Scriptw's promise jobs and uses Wasm stack switching for the host bridge. Snapshots save and restore mutable globals only. Scriptw's immutable primitive constants retain their initial values.
 
-Before allocating the next input, the adapter collects once the worker has allocated 6 MiB since the previous collection, or four times what was alive after it if that is more, up to 16 MiB. The 8 MiB threshold still applies between promise jobs within a request. Collecting smaller heaps more frequently reduces pause length at a cost in CPU. The HTTP adapter keeps the request and response reachable through Wasm globals while promise jobs run. During streaming these globals keep the packed headers and stream promise alive.
+Before allocating the next input, the adapter collects once the worker has allocated 2 MiB since the previous collection, or four times what was alive after it if that is more, up to 16 MiB. A small heap stays in the processor’s cache, which saves more than the extra collections cost. The 8 MiB threshold still applies between promise jobs within a request. The HTTP adapter keeps the request and response reachable through Wasm globals while promise jobs run. During streaming these globals keep the packed headers and stream promise alive.
 
 #### Scriptw request bodies and response streams
 
