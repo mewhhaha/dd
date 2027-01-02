@@ -109,7 +109,7 @@ diff --git a/src/aot/store_cont.goose b/src/aot/store_cont.goose
 diff --git a/src/aot/store_encode.goose b/src/aot/store_encode.goose
 --- a/src/aot/store_encode.goose
 +++ b/src/aot/store_encode.goose
-@@ -227,8 +227,8 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
+@@ -235,8 +235,8 @@ fn encode_store_metadata(m: const wdec::Module&, plan: StorePlan&, out: u8[>..]&
              if el.items_len > 0 { ranges += 1; }
          } else { plan.elem_offsets.push(-1); }
      }
@@ -146,7 +146,7 @@ diff --git a/src/aot/store_exceptions.goose b/src/aot/store_exceptions.goose
          x64_mov_rr(a,true,RSP,R12);
          x64_mov_rm(a,true,R12,R15,0);
          x64_test_rr(a,true,RAX,RAX);
-@@ -64,8 +67,8 @@ fn store_catch(a: X64Asm&, m: const wdec::Module&, c: wdec::CatchRec,
+@@ -75,8 +78,8 @@ fn store_catch(a: X64Asm&, m: const wdec::Module&, c: wdec::CatchRec,
      if c.has_tag {
          x64_mov_rm(a,true,RCX,R15,176);
          x64_mov_rm(a,false,RCX,RCX,(4*c.tag) as i32);
@@ -160,7 +160,7 @@ diff --git a/src/aot/store_exceptions.goose b/src/aot/store_exceptions.goose
 diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
 --- a/src/aot/x64_codegen.goose
 +++ b/src/aot/x64_codegen.goose
-@@ -514,7 +514,8 @@ fn x64_compute_can_throw(m: const wdec::Module&, cdylib: bool, store: bool, out:
+@@ -527,7 +527,8 @@ fn x64_compute_can_throw(m: const wdec::Module&, cdylib: bool, store: bool, out:
                  }
              } else if ca_depth == 0 || op == 0x12 || op == 0x13 || op == 0x15 {
                  // A tail call has left the try_table around it.
@@ -170,7 +170,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
                      out[fidx] = true;
                  } else if op == 0x10 || op == 0x12 {
                      let target = ins.a as i64;
-@@ -927,7 +928,7 @@ fn x64_compile_func_body(
+@@ -940,7 +941,7 @@ fn x64_compile_func_body(
              x64_alu_rm(a,true,0x3B,R11,R15,XL_FLOOR);
          } else if fast_ret_kind != 0 {
              x64_lea_disp(a,RAX,RSP,-(needed as i32));
@@ -179,7 +179,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
          } else {
              x64_lea_disp(a,RAX,RSP,-(needed as i32));
              x64_mov_rm(a,true,RDX,R15,if store { 40 } else { XL_FLOOR });
-@@ -972,7 +973,7 @@ fn x64_compile_func_body(
+@@ -985,7 +986,7 @@ fn x64_compile_func_body(
      // Compact only contiguous bodies without recorded code offsets.
      let relax = !a.baseline && !a.recording_layout && !a.splitting && !a.outlining && !debug_info && !a.debug_info &&
          !recording && a.regions.len == 0 && a.leaves.len == 0 && (!store || a.relax_store) &&
@@ -188,7 +188,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
      var code_start = a.code.len;
      let fixup_start = a.fixups.len;
      let label_start = a.labels.len;
-@@ -1541,6 +1542,7 @@ fn x64_compile_func_body(
+@@ -1554,6 +1555,7 @@ fn x64_compile_func_body(
          straight_plan(straight, m, body.insns_start, body_end_ip, offsets.len - 1);
          v_run.straight_ip = straight_next(straight, body.insns_start);
      }
@@ -196,7 +196,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
      var step: i64 = 0;
      while step < count {
          let cur_step = step;
-@@ -1655,7 +1657,7 @@ fn x64_compile_func_body(
+@@ -1668,7 +1670,7 @@ fn x64_compile_func_body(
          if count_heads.len != 0 && count_heads[cur_step] { x64_count_block(a, ip); }
          var ins = m.insns[ip];
          if steps.len > 0 && ins.opcode == 0x0d && cur_step+1 < steps.len && steps[cur_step+1] != ip+1 { ins.opcode = 0x1a; }
@@ -205,7 +205,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
          if fixed {
              ins.opcode = 0x10;
              ins.a = a.fixed_calls[ip] as u32;
-@@ -1673,6 +1675,13 @@ fn x64_compile_func_body(
+@@ -1686,6 +1688,13 @@ fn x64_compile_func_body(
          var replaced: u32 = 0;
  
          if fuel_trap >= 0 {
@@ -219,7 +219,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
              let pc = store_debit(a,costs[ip],fuel_trap,interrupt_exit);
              if pc >= 0 {
                  let base = (frame_bytes as u32)+(control_bytes as u32)+8*fuel_map.words;
-@@ -1930,6 +1939,18 @@ fn x64_compile_func_body(
+@@ -1943,6 +1952,18 @@ fn x64_compile_func_body(
                  step = unroll_start_ip - body.insns_start;
                  continue;
              }
@@ -238,7 +238,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
              v_st.in_hr = hr_active;
              let no_extra_pin = !a.free_r13_r14 && !a.free_r13 && (v_st.pinned_mask & (vs_reg_bit(R13) | vs_reg_bit(RDI) | vs_reg_bit(R11))) == 0;
              if op == 0x20 && !a.streaming && no_extra_pin && heap_sort_done_ip < 0 && optimize && !store && !spectre && !controls && !hr_active &&
-@@ -2005,7 +2026,7 @@ fn x64_compile_func_body(
+@@ -2018,7 +2039,7 @@ fn x64_compile_func_body(
                  }
              }
              if op == 0x02 || op == 0x03 || op == 0x04 || op == 0x0C || op == 0x0D || op == 0x0E
@@ -247,7 +247,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
                  || op == 0xFB18 || op == 0xFB19 || op == 0xFB25 || op == 0xFB26 {
                  vs_seal_block_dom(v_st, blocks);
              }
-@@ -2015,7 +2036,8 @@ fn x64_compile_func_body(
+@@ -2028,7 +2049,8 @@ fn x64_compile_func_body(
              } else {
                  let is_gf = op == 0x10 && (ins.a as i64) < guard_funcs.len && guard_funcs[ins.a].global_idx >= 0;
                  let flush_cf = !is_gf && (op == 0x03 || op == 0x04 || op == 0x05 || op == 0x0B
@@ -257,7 +257,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
                  vs_flush(a, v_st, offsets, flush_cf);
                  vs_gpcache_clear(v_st);
              }
-@@ -2087,9 +2109,76 @@ fn x64_compile_func_body(
+@@ -2100,9 +2122,76 @@ fn x64_compile_func_body(
                      targets.push(if target.is_loop { target.start_lbl } else { target.end_lbl });
                  }
              }
@@ -336,7 +336,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
          } else if op == 8 || op == 10 {
              x64_native_throw(a,m,ins,handler,traps.bad_call);
          } else if op == 0x1f {
-@@ -2519,8 +2608,12 @@ fn x64_compile_func_body(
+@@ -2532,8 +2621,12 @@ fn x64_compile_func_body(
              if dispatch[ins.a] < 0 { dispatch[ins.a] = x64_new_label(a); }
              x64_call(a,dispatch[ins.a]);
              if a.collect >= 0 { a.collect_return = a.code.len; }
@@ -351,7 +351,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
          } else if op == 0x11 || (op >= 0x13 && op <= 0x15) {
              if op == 0x11 || op == 0x13 { x64_table_access(a, m, ins.b, false, traps.table_bounds); }
              else { x64_pop(a, RAX); }
-@@ -3358,7 +3451,10 @@ fn x64_compile_func_body(
+@@ -3371,7 +3464,10 @@ fn x64_compile_func_body(
          if uw_outline { a.relax_branches = false; }
          x64_bind(a,unwind);
          native_gc_leave(a,native_slot);
@@ -363,7 +363,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
          else if frameless {
              if v_ep {
                  var ri = v_ep.saved_regs.len - 1;
-@@ -3520,8 +3616,8 @@ fn x64_compile_func(
+@@ -3533,8 +3629,8 @@ fn x64_compile_func(
      let store = store_stack_trap >= 0;
      let checked = store || library_stack_trap >= 0;
      let managed = store || a.exceptions || a.native_gc;
