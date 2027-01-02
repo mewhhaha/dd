@@ -1,5 +1,5 @@
 diff --git a/codegen.goose b/codegen.goose
-index 9031303..a583159 100644
+index 56af9b6..9028421 100644
 --- a/codegen.goose
 +++ b/codegen.goose
 @@ -2,6 +2,7 @@
@@ -475,7 +475,7 @@ index 9031303..a583159 100644
              emit_rx_step(wm, rt, m);
              emit_rx_record(wm, rt);
              emit_rx_replace(wm, rt, m);
-@@ -11719,44 +11837,48 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11719,45 +11837,49 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      emit_rt_call_builtin(wm, rt, m, ir.explain);
      if rt.fn_encode_buffer >= 0 { emit_encode_buffer(wm, rt, m); }
  
@@ -496,7 +496,7 @@ index 9031303..a583159 100644
 +        let _ = method_find(wm, rt); let _ = method_note(wm, rt);
 +        let _ = dense_find(wm, rt); let _ = dense_take(wm, rt); let _ = dense_slice(wm, rt);
 +        let _ = fields_find(wm, rt); let _ = fields_fill(wm, rt); let _ = text_case(wm, rt);
-+        let _ = method_is(wm, rt); let _ = view_set(wm, rt);
++        let _ = method_is(wm, rt); let _ = view_set(wm, rt); let _ = rt_tail_call(wm, rt);
 +        // The runtime is complete. Add what only the program uses.
 +        cg_swap_data(rt);
 +        if rt.regex { rx_emit_literals(wm, rt, m); }
@@ -548,13 +548,14 @@ index 9031303..a583159 100644
 +    }
      // 9. Emit `_start` last (after all static string data segments are placed!).
      if embedded { emit_embedded(wm, rt, m, ir, ty_void_i64); }
+     emit_tail_call(wm, rt, m);
      emit_private_names(wm, rt, m);
      emit_prop_get(wm, rt);
 +    if split && rt.fn_index_write >= 0 { emit_index_write(wm, rt); }
      // Include program literals in the immutable key range.
      emit_rt_record(wm, rt);
      emit_copy_record(wm, rt);
-@@ -11766,17 +11888,20 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11767,17 +11889,20 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      var load_error: i64 = 0;
      if loader >= 0 { load_error = TAG_STR | rt_static_str(wm, rt, m, "Module chunk was not loaded"); }
      cg_emit_start(wm, rt, m, ir, embedded);
@@ -1121,7 +1122,7 @@ index f0d01a2..5baa3d8 100644
      // rt_await(v: i64) -> i64: drains microtasks; if Promise, returns fulfilled value or throws rejection!
      {
 diff --git a/rt_layout.goose b/rt_layout.goose
-index 519983d..891f951 100644
+index 8009ad6..fe31738 100644
 --- a/rt_layout.goose
 +++ b/rt_layout.goose
 @@ -1064,6 +1064,8 @@ struct RealmMethod {
@@ -1147,7 +1148,7 @@ index 519983d..891f951 100644
      tag_js_exn: i64 = -1,
  
      // Globals.
-@@ -1821,6 +1830,11 @@ root struct RtPlan {
+@@ -1822,6 +1831,11 @@ root struct RtPlan {
      print_lit_ptr: i64[>..] = [],
      print_lit_len: i64[>..] = [],
      data_end: i64 = MEM_DATA_START,
@@ -1160,7 +1161,7 @@ index 519983d..891f951 100644
      heap_start: i64 = 0,
  }
 diff --git a/rt_obj.goose b/rt_obj.goose
-index 35d2f0c..234db98 100644
+index ae50f03..71dbc8f 100644
 --- a/rt_obj.goose
 +++ b/rt_obj.goose
 @@ -361,17 +361,7 @@ fn emit_ascii_chars(wm: WasmModule&, rt: const RtPlan&) {
@@ -1250,7 +1251,7 @@ index 35d2f0c..234db98 100644
      w_get_byte_element(b);
      w_private_access(b, rt, false);
      // Throw TypeError on null / undefined property access!
-@@ -5818,6 +5843,33 @@ fn emit_rt_call(wm: WasmModule&, rt: RtPlan&, m: Model&) {
+@@ -5829,6 +5854,33 @@ fn emit_rt_call(wm: WasmModule&, rt: RtPlan&, m: Model&) {
      w_local_get(b, 5); w_i32_load(b, 36); w_local_tee(b, 6);
      w_if(b, WT_VOID);
          if rt.fn_call_builtin >= 0 {
@@ -1284,7 +1285,7 @@ index 35d2f0c..234db98 100644
              // Fast paths only after builtin identity, proxy and realm dispatch.
              // No arguments need coercion here. Byte offsets are UTF-16 indices
              // on an ASCII receiver, even when the needle contains non-ASCII.
-@@ -5963,7 +6015,7 @@ fn emit_rt_call(wm: WasmModule&, rt: RtPlan&, m: Model&) {
+@@ -5974,7 +6026,7 @@ fn emit_rt_call(wm: WasmModule&, rt: RtPlan&, m: Model&) {
              w_local_get(b, 6); w_i32_const(b, BI_DISPOSE_RESUME); w_i32_sub(b); w_i32_const(b, 1); w_i32_le_u(b); w_i32_or(b);
              w_if(b, WT_VOID); w_local_get(b, 5); w_i64_load(b, 40); w_local_set(b, 1); w_end(b);
              w_local_get(b, 6); w_local_get(b, 1); w_local_get(b, 2); w_local_get(b, 3); w_local_get(b, 4);
