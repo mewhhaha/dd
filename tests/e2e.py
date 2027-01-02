@@ -1916,6 +1916,33 @@ export default { fetch() {
         1, [1, 2],
     ], body
 
+    # Endless recursion, also through builtins, must reach scriptw's limit of
+    # calls before the worker's native stack ends, so the worker can catch it.
+    deploy("recursion", """
+const nest = {
+  plain: () => nest.plain() + 1,
+  map: () => [1].map(nest.map),
+  sort: () => [2, 1].sort(() => nest.sort()),
+  replace: () => "aa".replace(/a/g, nest.replace),
+  parse: () => JSON.parse("[1]", nest.parse),
+  stringify: () => JSON.stringify({toJSON: nest.stringify}),
+  proxy: () => new Proxy(nest.proxy, {})(),
+  construct: () => Reflect.construct(class { constructor() { nest.construct(); } }, []),
+  spread: (...a) => Math.max(...[1].map(() => nest.spread(...a))),
+};
+export default {async fetch() {
+  await new Promise(done => setTimeout(done, 1));
+  const out = {};
+  for (const name in nest) try { nest[name](); } catch (e) { out[name] = e.name; }
+  return Response.json(out);
+}};
+""")
+    for _ in range(2):
+        st, _, body = get("recursion")
+        assert st == 200 and json.loads(body) == dict.fromkeys(
+            ["plain", "map", "sort", "replace", "parse", "stringify", "proxy", "construct", "spread"],
+            "RangeError"), (st, body)
+
     # Each worker gets its own global and web constructors. A pair of
     # overlapping service calls must keep independent Cache API namespaces.
     for name in ("left", "right"):
