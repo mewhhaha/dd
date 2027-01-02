@@ -419,7 +419,7 @@ diff --git a/src/aot/x64_asm.goose b/src/aot/x64_asm.goose
 diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
 --- a/src/aot/x64_codegen.goose
 +++ b/src/aot/x64_codegen.goose
-@@ -910,31 +910,35 @@ fn x64_compile_func_body(
+@@ -923,31 +923,35 @@ fn x64_compile_func_body(
          sparse_analyze_func(m, body_idx, sparse_set, v_sp_init.block_loop_ips[..], true);
      }
      let sparse_bytes: i32 = if sparse_set.max_depth > 0 { sparse_set.max_depth * 32 } else { 0 };
@@ -460,7 +460,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
          // Keep the normal stack floor even when all locals fit in volatile
          // registers. Failed attempts emit only text and shared-trap fixups.
          if library_stack_trap >= 0 && fast_ret_kind == 2 && optimize && !controls &&
-@@ -1497,7 +1501,7 @@ fn x64_compile_func_body(
+@@ -1510,7 +1514,7 @@ fn x64_compile_func_body(
      var pins = LoopPins {};
      var sparse_active: ActiveSparseLoop[>..] = [];
      var saved_blocks: u8[>..] = [];
@@ -469,7 +469,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
      if use_saved_map {
          x64_mark_saved_blocks(m, body, saved_blocks, !body.needs_stack_restore);
          let v_sb = vs;
-@@ -1675,13 +1679,18 @@ fn x64_compile_func_body(
+@@ -1688,13 +1692,18 @@ fn x64_compile_func_body(
          var replaced: u32 = 0;
  
          if fuel_trap >= 0 {
@@ -489,7 +489,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
              let pc = store_debit(a,costs[ip],fuel_trap,interrupt_exit);
              if pc >= 0 {
                  let base = (frame_bytes as u32)+(control_bytes as u32)+8*fuel_map.words;
-@@ -2603,6 +2612,19 @@ fn x64_compile_func_body(
+@@ -2616,6 +2625,19 @@ fn x64_compile_func_body(
              if op == 0x11 || op == 0x13 { store_table_access(a,m,ins.b,false,traps.table_bounds,spectre); }
              else { x64_pop(a,RAX); }
              store_check_ref(a,m,ins.a,store_slots[ins.a],traps.bad_call,spectre);
@@ -509,7 +509,7 @@ diff --git a/src/aot/x64_codegen.goose b/src/aot/x64_codegen.goose
              if tail { store_tail_transfer(a,m,m.subtypes[ins.a],incoming); }
              if dispatch.len == 0 { dispatch.resize(m.subtypes.len,-1); }
              if dispatch[ins.a] < 0 { dispatch[ins.a] = x64_new_label(a); }
-@@ -3627,7 +3649,7 @@ fn x64_compile_func(
+@@ -3640,7 +3662,7 @@ fn x64_compile_func(
      let callee_saved_calls = ((!a.baseline || use_base_vs) && (!a.exceptions || use_eh_vs) && !host_tail && !pgo_mixed && !recording) || use_store_vs;
      // Incremental compilation reuses cached bodies across edits without hashing module-wide
      // import references, so keep indirect calls conservative while a session is active.

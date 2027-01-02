@@ -45,9 +45,11 @@ def main():
         # Depending on the runtime's own functions, some builds never fill it:
         # then take the frame that comes closest.
         size, _ = stack_top(temp, 0)
-        step = stack_top(temp, 1)[0] - size
-        count = max(range(4096), key=lambda n: (size + n * step - 1) % 4096)
-        assert stack_top(temp, count) == (size + count * step, 3), "stack top moves with linear memory"
+        # Frames end at a multiple of 16 and a function can add an odd number of
+        # words, so count in pairs.
+        pair = stack_top(temp, 2)[0] - size
+        count = max(range(4096), key=lambda n: (size + n * pair - 1) % 4096)
+        assert stack_top(temp, 2 * count) == (size + count * pair, 3), "stack top moves with linear memory"
         park(temp / "small", "export default { fetch() { return new Response('ok') } }")
         subprocess.run([*shlex.split(os.environ.get("CC", "clang")), "-O1", "-w", "-pthread",
                         f'-DDD_GUEST="{guest}"', ROOT / "tests/parked.c", "-lcrypto", "-ldl", "-o", temp / "test"],

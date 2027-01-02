@@ -27,7 +27,7 @@ def extract(name, dest, *paths, strip=0):
         # Both server and worker linkers import this staged provider. Review
         # dd's patched src/aot against the runner's reserved slots on repin.
         with (dest / "build.py").open("a") as builder:
-            builder.write('\nCONTEXT_PINS["6324593a289dc3d338f3b31e00083a624c74b2a2eea7ead89025f23736ed6505"] = "layout-v1"\n')
+            builder.write('\nCONTEXT_PINS["a3cafc5d1593d79302c2f26ee48549ed77b39743774cbb390b588d00d89620a4"] = "layout-v1"\n')
 
 
 def sqlite_provider(work):

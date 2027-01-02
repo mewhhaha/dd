@@ -973,7 +973,7 @@ diff -ruN a/src/onepass/build.goose b/src/onepass/build.goose
  fn global_get(g: i64) -> i64 {
      var x: i64 = dval[latest[nlocals + g]];
      if x == 0 {
-@@ -612,26 +559,29 @@
+@@ -612,26 +559,31 @@
      alive = false;
  }
  fn throw(k: i64) {
@@ -986,6 +986,8 @@ diff -ruN a/src/onepass/build.goose b/src/onepass/build.goose
  }
  // Behind the code of a try_table: finds which of its labels an exception goes to.
 +const STORE_STATE: i64 = 144; const ACTIVE: i64 = 128; const TAG_IDS: i64 = 176;
++// The word of a record that says whether its space can be used again.
++const CAUGHT: i64 = 4;
  fn catches(at: i64) {
      let was = p;
      p = at;
@@ -1009,7 +1011,7 @@ diff -ruN a/src/onepass/build.goose b/src/onepass/build.goose
              let next = new_block(from);
              let go = edge_to(from, next);
              cur = from;
-@@ -639,15 +589,17 @@
+@@ -639,15 +591,19 @@
              cur = next; alive = true;
              continue;
          }
@@ -1025,13 +1027,15 @@ diff -ruN a/src/onepass/build.goose b/src/onepass/build.goose
 -    for i in x.np { push(get_cell(tags[k].cell + i, tys[x.params + i])); }
 +fn caught(state: i64, record: i64, k: i64) {
 +    let _ = effect(XSTORE, 0, 0, state, num(0), 0, ACTIVE);
-+    if k < 0 { return; }
-+    let t = tags[k]; let x = types[t.ty];
-+    for i in x.np { push(from_store(record, tag_offsets[t.offsets + i], tys[x.params + i])); }
++    if k >= 0 {
++        let t = tags[k]; let x = types[t.ty];
++        for i in x.np { push(from_store(record, tag_offsets[t.offsets + i], tys[x.params + i])); }
++    }
++    let _ = effect(XSTORE, 0, 0, record, num(0), 0, CAUGHT);
  }
  // A call that is the last thing its function does. The function called takes
  // its place, if all arguments fit into registers.
-@@ -655,9 +607,7 @@
+@@ -655,9 +611,7 @@
      let t = types[ty];
      var ints: i64 = 0; var floats: i64 = 0;
      for i in t.np { let x = tys[t.params + i]; if type_float(x) { floats += 1; } else { ints += if x == V128 { 2 } else { 1 }; } }
@@ -1042,7 +1046,7 @@ diff -ruN a/src/onepass/build.goose b/src/onepass/build.goose
      let id = call_of(func, ty);
      ins[id].ty = 0; ins[id].bits = TAIL as! u8;
      end_block(RET, 0, 0, 0);
-@@ -700,7 +650,7 @@
+@@ -700,7 +654,7 @@
      cache_mask = 0;
      for g, i in globals { if g.mutable && dval[latest[nlocals + i]] != 0 { set_var(nlocals + i, 0); } }
      if dval[latest[nvars - 1]] != 0 { set_var(nvars - 1, 0); }
@@ -1051,7 +1055,7 @@ diff -ruN a/src/onepass/build.goose b/src/onepass/build.goose
          let c = effect(THREW, I32, 1, 0, 0, 0, 0);
          let from = cur;
          let thrown = thrown_edge();
-@@ -940,14 +890,18 @@
+@@ -940,14 +894,18 @@
      join(fi);
      pop_frame();
  }
@@ -1072,7 +1076,7 @@ diff -ruN a/src/onepass/build.goose b/src/onepass/build.goose
          skip_immediate(op);
      }
  }
-@@ -962,7 +916,7 @@
+@@ -962,7 +920,7 @@
  }
  fn add_local(ty: i64) {
      local_var.push(var_ty.len as! u32); local_ty.push(ty as! u8);
@@ -1081,7 +1085,7 @@ diff -ruN a/src/onepass/build.goose b/src/onepass/build.goose
  }
  fn half(v: i64, k: i64) -> i64 {
      if ins[v].op != LOAD16 { return half_of(v, k); }
-@@ -1056,31 +1010,20 @@
+@@ -1056,31 +1014,20 @@
          push(gvn_find(0xe0 + op, if op < 4 { I32 } else { I64 }, if op < 4 { 32 } else { 64 }, a, 0, 0, 0));
          return;
      }
@@ -1118,7 +1122,7 @@ diff -ruN a/src/onepass/build.goose b/src/onepass/build.goose
      p = b.start;
      ins.clear(); twos.clear(); twos.push(0); twos.push(0); uses.clear(); blocks.clear(); edges.clear(); loops.clear(); phi_ops.clear(); args.clear(); doms.clear();
      fact_block.clear(); fact_true.clear(); fact_of.clear(); facts.clear(); facts.push(Fact { bb: 0, next: 0, lo: 0, hi: 0 });
-@@ -1093,11 +1036,10 @@
+@@ -1093,11 +1040,10 @@
      edges.push(Edge { from: 0, time: 0, args: 0, mask: 0, seq: 0 });
      loops.push(Loop { header: 0, pre: 0, parent: 0, depth: 0 });
      pends.push(Pend { phi: 0, variable: 0, start: 0, next: 0 });
@@ -1131,7 +1135,7 @@ diff -ruN a/src/onepass/build.goose b/src/onepass/build.goose
          for _ in n { add_local(ty); }
      }
      nlocals = var_ty.len;
-@@ -1127,8 +1069,14 @@
+@@ -1127,8 +1073,14 @@
      alive = true;
      frame_ids = 1;
      frames.push(Frame { kind: 0, height: 0, bb: 0, results: t.results as! u32, nr: t.nr as! u32, time: 0, touched: 0, id: 1, mask: 0, seq: 0, alive: true });
@@ -1146,7 +1150,7 @@ diff -ruN a/src/onepass/build.goose b/src/onepass/build.goose
          let op = byte();
          if op == 0x20 { local_get(u()); }
          else if op == 0x21 { local_set(u(), pop()); }
-@@ -1185,26 +1133,10 @@
+@@ -1185,26 +1137,10 @@
              let g: i64 = global_at[u()]; let x = pop();
              if globals[g].wide { global_set(g, half(x, 0)); global_set(g + 1, half(x, 1)); } else { global_set(g, x); }
          }
@@ -1608,7 +1612,7 @@ diff -ruN a/src/onepass/emit.goose b/src/onepass/emit.goose
  fn emit_value(v: i64) {
      let op: i64 = ins[v].op;
      now = start[v];
-@@ -1225,44 +1085,38 @@
+@@ -1225,44 +1085,45 @@
      else if op >= 0x36 && op <= STORE16 { emit_store(v, op); }
      else if op >= 0x67 && op <= 0x8a { emit_int(v, op); }
      else if is_compare(op) { emit_compare(v); }
@@ -1637,6 +1641,13 @@ diff -ruN a/src/onepass/emit.goose b/src/onepass/emit.goose
 -        m_idx(ctx, RAX, 3, first_global - (ins[v].imm & 0xffffffff) * 8);
 -        rm(1, if op == TGET { 0x8b } else { 0x89 }, r);
 -        if op == TGET { done(v, r); }
++    else if op == XSTORE && ins[v].imm == CAUGHT { // as store_caught
++        let b = reg_of(ins[v].a, RCX);
++        m_at(b, CAUGHT); rm(0, 0xf6, 0); e(1, 1); // test byte [record+4],1
++        let kept = short(5);
++        m_at(b, CAUGHT); rm(0, 0x80, 1); e(2, 1); // or byte [record+4],2
++        land(kept);
++    }
 +    else if op == XSTORE {
 +        let r = reg_of(ins[v].b, RAX); let b = reg_of(ins[v].a, RCX);
 +        m_at(b, ins[v].imm); rm(1, 0x89, r);
@@ -1672,7 +1683,7 @@ diff -ruN a/src/onepass/emit.goose b/src/onepass/emit.goose
      else if op == LOW { let d = target(v); let s = reg_of(ins[v].b, RCX); let x = reg_of(ins[v].a, RAX); vrr(2, 0, if ins[v].ty == I64 { 1 } else { 0 }, 0xf5, d, s, x); done(v, d); }
      else if op == BSWAP {
          let d = target(v); let w: i64 = if ins[v].ty == I64 { 1 } else { 0 };
-@@ -1298,7 +1152,7 @@
+@@ -1298,7 +1159,7 @@
  fn unwind() { leave(); e(0xc3f9, 2); }
  fn leave() {
      if frame > 0 { alu_ri(1, 0, RSP, frame); }
@@ -1681,7 +1692,7 @@ diff -ruN a/src/onepass/emit.goose b/src/onepass/emit.goose
  }
  // A block that only returns. Jumps to it return themselves where they can.
  fn is_ret(b: i64) -> bool { return blocks[b].term == RET && block_len[b] == 0 && blocks[b].preds > 1; }
-@@ -1371,7 +1225,7 @@
+@@ -1371,7 +1232,7 @@
          if ins[x.last].bits != TAIL || ins[x.last].op != CALL && ins[x.last].op != CALLI { ret(b, -1); }
      }
      else if x.term == UNWIND { unwind(); }
@@ -1690,7 +1701,7 @@ diff -ruN a/src/onepass/emit.goose b/src/onepass/emit.goose
  }
  
  // The order of the code: the paths that run most often fall from block to block.
-@@ -1475,7 +1329,7 @@
+@@ -1475,7 +1336,7 @@
      for k in block_len[b] {
          let v: i64 = seq[block_seq[b] as i64 + k];
          let op: i64 = ins[v].op;
@@ -1699,7 +1710,7 @@ diff -ruN a/src/onepass/emit.goose b/src/onepass/emit.goose
          if !((op >= 0x28 && op <= 0x3e) || (op >= 0x45 && op <= 0xc4 && !is_div(op)) || op == SELECT || op == GGET || op == GSET || op == BSWAP || op == LOW) { return false; }
          if ins[v].ty == 0 || uses[v] == 0 { continue; }
          let h: i64 = home[v];
-@@ -1511,19 +1365,12 @@
+@@ -1511,19 +1372,12 @@
  }
  fn prologue(from: i64) {
      early = false; pushes = 0;
@@ -1724,7 +1735,7 @@ diff -ruN a/src/onepass/emit.goose b/src/onepass/emit.goose
      }
      if frame > 0 { alu_ri(1, 5, RSP, frame); }
      for loc, i in param_loc {
-@@ -1544,7 +1391,7 @@
+@@ -1544,7 +1398,7 @@
      return block_at[to];
  }
  fn emit_function() {
@@ -1733,7 +1744,7 @@ diff -ruN a/src/onepass/emit.goose b/src/onepass/emit.goose
      block_at.clear(); block_at.resize(blocks.len, 0); through.clear(); through.resize(blocks.len, 0);
      next_reload = 0;
      returned.clear(); returned.resize(blocks.len, 0);
-@@ -1558,7 +1405,7 @@
+@@ -1558,7 +1412,7 @@
          early = bare[b] != 0;
          if early { frame = 0; pushes = 0; } else { frame = (out_words + all_slots()) * 8; pushes = popcount((used_regs & CALLEE_SAVED) as! u64) as i64; }
          block_at[b] = at as! u32; fresh_at = -1; zero_at = -1;
@@ -1742,7 +1753,7 @@ diff -ruN a/src/onepass/emit.goose b/src/onepass/emit.goose
          let first: i64 = block_seq[b];
          // Blocks move, and the list of reloads is in the order of the code.
          if reloads.len > 0 { find_reload(block_pos[b]); }
-@@ -1571,10 +1418,7 @@
+@@ -1571,10 +1425,7 @@
          // Nothing but a jump: others can go where it leads.
          if jumps.len > 0 && at == block_at[b] as i64 + 5 && jumps[jumps.len - 1].pos == block_at[b] + 1 { through[b] = jumps[jumps.len - 1].bb; }
      }
@@ -1754,7 +1765,7 @@ diff -ruN a/src/onepass/emit.goose b/src/onepass/emit.goose
      if thrown.len > 0 {
          for x in thrown { patch32(x, at - x - 4); }
          early = false; frame = (out_words + all_slots()) * 8;
-@@ -1618,7 +1462,6 @@
+@@ -1618,7 +1469,6 @@
  
  fn compile_function(f: i64) {
      build(f);
