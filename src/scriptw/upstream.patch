@@ -1,5 +1,5 @@
 diff --git a/codegen.goose b/codegen.goose
-index 56af9b6..9028421 100644
+index 500d7aa..603fab0 100644
 --- a/codegen.goose
 +++ b/codegen.goose
 @@ -2,6 +2,7 @@
@@ -72,7 +72,7 @@ index 56af9b6..9028421 100644
      }
  }
  
-@@ -5292,7 +5294,8 @@ fn cg_emit_func_body(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule
+@@ -5307,7 +5309,8 @@ fn cg_emit_func_body(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule
      if checkpoint {
          if rt.gc_roots == 0 {
              rt.gc_roots = rt_align8(rt.data_end);
@@ -82,7 +82,7 @@ index 56af9b6..9028421 100644
          }
          // Retain every allocation that could be held by a suspended
          // caller, including values on its opaque Wasm operand stack.
-@@ -9168,7 +9171,7 @@ fn cg_emit_func_body(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule
+@@ -9222,7 +9225,7 @@ fn cg_emit_func_body(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule
          } else if c == IR_CONST_LIT {
              ir_block_try.push(try_catch_stack.len); arms.push(false);
              if rt.g_intrinsic_dirty >= 0 && op.a < rt.const_lit_globals.len {
@@ -91,7 +91,7 @@ index 56af9b6..9028421 100644
                  w_global_get(b, rt.g_intrinsic_dirty); w_i32_eqz(b);
                  w_global_get(b, g); w_i64_const(b, 0); w_i64_ne(b); w_i32_and(b);
                  w_if(b, WT_I64);
-@@ -9180,7 +9183,7 @@ fn cg_emit_func_body(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule
+@@ -9234,7 +9237,7 @@ fn cg_emit_func_body(wm: WasmModule&, rt: RtPlan&, m: Model&, ir: const IrModule
          } else if c == IR_CONST_LIT_END {
              if ir_block_try.len > 0 { ir_block_try.pop(); arms.pop(); }
              if rt.g_intrinsic_dirty >= 0 && op.a < rt.const_lit_globals.len {
@@ -100,7 +100,7 @@ index 56af9b6..9028421 100644
                  w_local_tee(b, T0);
                  w_global_get(b, rt.g_intrinsic_dirty); w_i32_eqz(b);
                  w_if(b, WT_VOID);
-@@ -10464,14 +10467,93 @@ fn cg_effect_symbols(rt: const RtPlan&, ir: const IrModule&) {
+@@ -10518,14 +10521,93 @@ fn cg_effect_symbols(rt: const RtPlan&, ir: const IrModule&) {
  }
  
  fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool, can_block: bool, embedded: bool, chunk_dir: const u8[:]) {
@@ -195,7 +195,7 @@ index 56af9b6..9028421 100644
      rt.empty_constructors = ir.empty_constructors;
  
      // 1. Register function types.
-@@ -10547,6 +10629,8 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -10601,6 +10683,8 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
          rt.imp_clock_time_get = wm_add_import_func(wm, "wasi_snapshot_preview1", "clock_time_get", ty_clock);
      }
  
@@ -204,7 +204,7 @@ index 56af9b6..9028421 100644
      // 3. Register JS exception tag.
      rt.tag_js_exn = wm_add_tag(wm, rt.ty_exn_tag);
  
-@@ -10576,7 +10660,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -10630,7 +10714,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      }
      rt.prop_cache = rt.data_end; rt.data_end += PROP_CACHE_BYTES;
      rt.read_cache = rt_align8(rt.data_end); rt.data_end = rt.read_cache + ACCESS_CACHE_BYTES;
@@ -213,7 +213,7 @@ index 56af9b6..9028421 100644
      if ir.guard_stringify { rt.json_results = rt.data_end; rt.data_end += JSON_RESULT_SLOTS * JSON_RESULT_SIZE; }
      if (ir.needs & NEED_ACTIVE_CALLS) != 0 {
          rt.frames_base = rt.data_end; rt.data_end += TRACE_FRAMES * ACTIVE_FRAME_SIZE;
-@@ -10622,7 +10706,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -10676,7 +10760,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      rt.no_object = rt_align8(rt.data_end);
      rt.data_end = rt.no_object + 16;
      if ir.has_silent_try { rt.g_catch_silent = wm_add_global_i32(wm, true, 0); }
@@ -222,7 +222,7 @@ index 56af9b6..9028421 100644
      rt.g_realm_inited = wm_add_global_i32(wm, true, 0);
      rt.g_gc_requested = wm_add_global_i32(wm, true, 0);
      rt.g_gc_floor = wm_add_global_i32(wm, true, 0);
-@@ -10762,7 +10846,8 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -10816,7 +10900,8 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      rt.g_rng_state = wm_add_global_i64(wm, true, 88172645463325252);
      rt.g_try_exn = wm_add_global_i64(wm, true, JS_UNDEF);
      for _ in ir.const_lit_count {
@@ -232,7 +232,7 @@ index 56af9b6..9028421 100644
      }
      rt.can_block = can_block;
      if test_host && (ir.needs & NEED_AGENTS) != 0 {
-@@ -10908,8 +10993,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -10962,8 +11047,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      if shaped {
          rt.shape_state = rt_align8(rt.data_end);
          rt.shape_arena = rt.shape_state + SHAPE_STATE_BYTES;
@@ -242,7 +242,7 @@ index 56af9b6..9028421 100644
          rt.fn_new_shaped = wm_reserve_func(wm, ty_i32_i32_i64);
          rt.fn_copy_record = wm_reserve_func(wm, wm_add_type(wm, p_i64_i32_i64[..], p_i64[..]));
          rt.fn_assign_record = wm_reserve_func(wm, wm_add_type(wm, p_i64_i32_i64[..], p_i64[..]));
-@@ -10933,7 +11017,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -10987,7 +11071,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      rt.fn_typed_length = wm_reserve_func(wm, rt.ty_i32_i32);
      rt.fn_prop_bucket = wm_reserve_func(wm, rt.ty_i32_i64_i32);
      rt.fn_prop_find_own = wm_reserve_func(wm, rt.ty_i32_i64_i32);
@@ -251,7 +251,7 @@ index 56af9b6..9028421 100644
          rt.private_names = (rt.data_end + 3) & (~3);
          rt.data_end = rt.private_names + 4;
          rt.fn_define_private = wm_reserve_func(wm, rt.ty_i64_i64_i64_i32_i64);
-@@ -10990,7 +11074,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11044,7 +11128,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      rt.fn_own_attributes = wm_reserve_func(wm, rt.ty_i64_i64_i32);
      rt.fn_enum_begin = wm_reserve_func(wm, rt.ty_i64_i64);
      rt.fn_enum_next = wm_reserve_func(wm, rt.ty_i64_i64);
@@ -260,7 +260,7 @@ index 56af9b6..9028421 100644
      rt.fn_copy_properties = wm_reserve_func(wm, rt.ty_i64_i64_i64_i32_i64);
      rt.fn_in = wm_reserve_func(wm, rt.ty_i64_i64_i64);
      rt.fn_ordinary_instanceof = wm_reserve_func(wm, rt.ty_i64_i64_i64);
-@@ -11050,7 +11134,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11104,7 +11188,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
          rt.null_proto_obj = rt_align8(rt.data_end);
          rt.data_end = rt.null_proto_obj + 32;
      }
@@ -269,7 +269,7 @@ index 56af9b6..9028421 100644
          rt.str_scratch = rt_align8(rt.data_end);
          rt.data_end = rt.str_scratch + STR_SCRATCH_BYTES;
          var p_empty: u8[0] = [];
-@@ -11230,6 +11314,8 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11284,6 +11368,8 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      var entry_params: u8[>..] = [WT_I32, WT_I64];
      for _ in ENTRY_ARITIES + 1 { rt.ty_entries.push(wm_add_type(wm, entry_params[..], p_i64[..])); entry_params.push(WT_I64); }
      for i in ir.funcs.len { let arity = ir_fast_arity(ir, i); if arity >= 0 && arity < ENTRY_ARITIES { rt.entries = true; break; } }
@@ -278,7 +278,7 @@ index 56af9b6..9028421 100644
  
      // Each global name shares a checked slot lookup. Only functions with
      // a potential direct caller need a second, register-argument entry.
-@@ -11257,6 +11343,13 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11311,6 +11397,13 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      var supers: i64[4] = [0, 0, 0, 0];
      var looped = false;     // whether a loop started in this function
      var at_func: i64 = 0;
@@ -292,7 +292,7 @@ index 56af9b6..9028421 100644
      for op, at in ir.ops {
          while at_func < ir.funcs.len && ir.funcs[at_func].ops_start <= at { looped = false; at_func += 1; }
          if op.code == IR_LOOP { looped = true; }
-@@ -11344,33 +11437,31 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11398,33 +11491,31 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
              } else if op.a <= 4 && op.c != CALL_STRINGIFY { calls[op.a] += if looped { 3 } else { 1 }; }
          }
      }
@@ -343,7 +343,7 @@ index 56af9b6..9028421 100644
      }
      if rt.fn_checked_push >= 0 || rt.fn_batch_append >= 0 {
          rt.g_push_offset = wm_add_global_i32(wm, true, 0);
-@@ -11388,49 +11479,72 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11442,49 +11533,72 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      }
      for argc in 5 {
          var adapter: i64 = -1;
@@ -449,7 +449,7 @@ index 56af9b6..9028421 100644
  
      // Generic entries can share frame bookkeeping. Keep the prologue
      // inline on direct calls and for sites with special caller semantics.
-@@ -11456,7 +11570,13 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11510,7 +11624,13 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      emit_rt_str_to_num(wm, rt);
      emit_rt_to_num(wm, rt, m);
      // Materialize program string atoms before emitting the pre-seeded short string pool.
@@ -464,7 +464,7 @@ index 56af9b6..9028421 100644
      emit_rt_str_alloc(wm, rt, m);
      emit_rt_num_to_str(wm, rt, m);
      emit_rt_to_str(wm, rt, m);
-@@ -11651,9 +11771,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11705,9 +11825,7 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
              emit_rx_first(wm, rt);
              emit_rx_run(wm, rt, m);
              emit_rx_find(wm, rt);
@@ -475,7 +475,7 @@ index 56af9b6..9028421 100644
              emit_rx_step(wm, rt, m);
              emit_rx_record(wm, rt);
              emit_rx_replace(wm, rt, m);
-@@ -11719,45 +11837,49 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11773,45 +11891,50 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      emit_rt_call_builtin(wm, rt, m, ir.explain);
      if rt.fn_encode_buffer >= 0 { emit_encode_buffer(wm, rt, m); }
  
@@ -497,6 +497,7 @@ index 56af9b6..9028421 100644
 +        let _ = dense_find(wm, rt); let _ = dense_take(wm, rt); let _ = dense_slice(wm, rt);
 +        let _ = fields_find(wm, rt); let _ = fields_fill(wm, rt); let _ = text_case(wm, rt);
 +        let _ = method_is(wm, rt); let _ = view_set(wm, rt); let _ = rt_tail_call(wm, rt);
++        let _ = dense_apply(wm, rt); let _ = rt_arg_append(wm, rt); let _ = rt_is_builtin(wm, rt);
 +        // The runtime is complete. Add what only the program uses.
 +        cg_swap_data(rt);
 +        if rt.regex { rx_emit_literals(wm, rt, m); }
@@ -555,7 +556,7 @@ index 56af9b6..9028421 100644
      // Include program literals in the immutable key range.
      emit_rt_record(wm, rt);
      emit_copy_record(wm, rt);
-@@ -11767,17 +11889,20 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
+@@ -11821,17 +11944,20 @@ fn codegen_module(m: Model&, ir: const IrModule&, out: u8[>..]&, test_host: bool
      var load_error: i64 = 0;
      if loader >= 0 { load_error = TAG_STR | rt_static_str(wm, rt, m, "Module chunk was not loaded"); }
      cg_emit_start(wm, rt, m, ir, embedded);
@@ -651,10 +652,10 @@ index d2092e8..e33cf8a 100644
              let tf = funcs[fid];
              if !tf.is_strict || tf.mapped_args || (tf.flags & (FN_CONSTRUCTOR | FN_ARROW | FN_GEN | FN_ASYNC | FN_EVAL)) != 0 { continue; }
 diff --git a/ir.goose b/ir.goose
-index 0e8cfdc..b70aa80 100644
+index ab51405..26fbd79 100644
 --- a/ir.goose
 +++ b/ir.goose
-@@ -628,6 +628,7 @@ root struct IrModule {
+@@ -632,6 +632,7 @@ root struct IrModule {
      needs: i64 = 0,
      // Ordered list of static string atoms referenced in the IR (mapped to Wasm data offsets).
      str_atoms: i64[>..] = [],
@@ -662,7 +663,7 @@ index 0e8cfdc..b70aa80 100644
      atom_to_str_idx: i64[>..] = [],
  }
  
-@@ -639,6 +640,24 @@ fn ir_emit_num(ir: IrModule&, v: f64) {
+@@ -643,6 +644,24 @@ fn ir_emit_num(ir: IrModule&, v: f64) {
      ir.ops.push(IrOp { code: IR_NUM, a: 0, b: 0, c: 0, num: v });
  }
  
@@ -828,10 +829,10 @@ index 3d34f89..3b04948 100644
          if m.has_error {
              if owner == a.entry_unit { return; }
 diff --git a/opt.goose b/opt.goose
-index f89f0a1..e238611 100644
+index d4cc622..808947d 100644
 --- a/opt.goose
 +++ b/opt.goose
-@@ -33504,9 +33504,6 @@ fn optimize_ir(m: Model&, ir: IrModule&, embedded: bool, test_host: bool) {
+@@ -33580,9 +33580,6 @@ fn optimize_ir(m: Model&, ir: IrModule&, embedded: bool, test_host: bool) {
      ir.atom_to_str_idx.clear();
      // Always reserve index 0 for empty string if any strings are used.
      let _ = ir_intern_str_atom(ir, m, ATOM_EMPTY);
@@ -841,7 +842,7 @@ index f89f0a1..e238611 100644
  
      var origins: i64[>..] = [];
      if ir.record_keys.len > 0 {
-@@ -33515,7 +33512,11 @@ fn optimize_ir(m: Model&, ir: IrModule&, embedded: bool, test_host: bool) {
+@@ -33591,7 +33588,11 @@ fn optimize_ir(m: Model&, ir: IrModule&, embedded: bool, test_host: bool) {
      }
      var records = false;
      ir.gc_root_count = 0;
@@ -854,7 +855,7 @@ index f89f0a1..e238611 100644
          var has_loop = false;
          if f.name_atom >= 0 { let _ = ir_intern_str_atom(ir, m, f.name_atom); }
          var next = f.ops_start;
-@@ -33557,6 +33558,9 @@ fn optimize_ir(m: Model&, ir: IrModule&, embedded: bool, test_host: bool) {
+@@ -33633,6 +33634,9 @@ fn optimize_ir(m: Model&, ir: IrModule&, embedded: bool, test_host: bool) {
              }
          }
      }
@@ -1122,7 +1123,7 @@ index f0d01a2..5baa3d8 100644
      // rt_await(v: i64) -> i64: drains microtasks; if Promise, returns fulfilled value or throws rejection!
      {
 diff --git a/rt_layout.goose b/rt_layout.goose
-index 8009ad6..fe31738 100644
+index 5f2ef8f..918f057 100644
 --- a/rt_layout.goose
 +++ b/rt_layout.goose
 @@ -1064,6 +1064,8 @@ struct RealmMethod {
@@ -1148,7 +1149,7 @@ index 8009ad6..fe31738 100644
      tag_js_exn: i64 = -1,
  
      // Globals.
-@@ -1822,6 +1831,11 @@ root struct RtPlan {
+@@ -1825,6 +1834,11 @@ root struct RtPlan {
      print_lit_ptr: i64[>..] = [],
      print_lit_len: i64[>..] = [],
      data_end: i64 = MEM_DATA_START,
